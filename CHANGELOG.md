@@ -48,6 +48,10 @@ First public version, `0.1.0`.
   lookup and draft-model decoding.
 - C ABI (`libaether.so`, `include/aether.h`) and an Android sample app
   (CPU, GPU, DSP).
+- Examples on the public API: `generate` (greedy, reply streamed),
+  `chat` (chat template, system message, backend as an option) and
+  `examples/c/smoke.c` for the C ABI. A logits example waits for the
+  low-level layer.
 
 ### Not yet
 

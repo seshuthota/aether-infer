@@ -53,6 +53,26 @@ select the other backends; a build without their feature returns an
 `ErrorKind::Unsupported` error. `emit` receives bytes, not text, because a
 character can be split across tokens.
 
+## Examples
+
+Three runnable examples, and the experiments and benchmarks the numbers in
+this repository came from:
+
+```
+cargo run --release --example generate -- testdata/models/stories15M/stories15M.bin "Once upon a time"
+cargo run --release --example chat -- testdata/models/Qwen2.5-0.5B-Instruct "Why is the sky blue?" [--gpu | --dsp] [--cores 2-7]
+cc -O2 -Iinclude examples/c/smoke.c -Ltarget/release -laether -o smoke
+LD_LIBRARY_PATH=target/release ./smoke testdata/models/stories15M/stories15M.bin "Once upon a time"
+```
+
+`generate` is greedy decoding with the reply streamed out; `chat` sets the
+family's chat template and a system message, and takes the backend as an
+option; `examples/c/smoke.c` is the same engine through `include/aether.h`.
+`--gpu` and `--dsp` want a GGUF (`tools/fetch_models.sh gguf` makes the
+Q4_0 and Q8_0 files with llama.cpp's tools); the CPU path loads the
+Hugging Face checkpoint above as it is. A logits example waits for the
+low-level `eval(tokens, pos) -> logits` call, which is not public yet.
+
 ## Models
 
 | Family | Tested with | Notes |
@@ -111,7 +131,8 @@ OpenCL, and the DSP both ways.
 - `src/` — the library: `format`, `tokenizer`, `model`, `session` and
   `kernels`; `src/api.rs` is the public `Model` / `Backend` / `Session`
   API; `src/ffi.rs` + `include/aether.h` are the C ABI.
-- `examples/` — experiments and benchmarks, including `bench_suite`.
+- `examples/` — the three user-facing examples above, and the experiments
+  and benchmarks behind the published numbers (`bench_suite` among them).
 - `shaders/`, `dsp/` — Vulkan and Hexagon kernels, built by `build.rs`.
 - `android/` — the sample app.
 - `tools/` — the Python reference generators that produce the goldens.
