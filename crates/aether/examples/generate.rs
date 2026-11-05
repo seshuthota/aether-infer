@@ -18,14 +18,10 @@ fn main() -> Result<(), aether::Error> {
     print!("{prompt}");
     let _ = std::io::stdout().flush();
     let mut out = Print::default();
-    let stats = session.generate(
-        prompt,
-        &GenerateOptions { temperature: Some(0.0), max_tokens: 128, ..Default::default() },
-        |piece| {
-            out.push(piece);
-            true
-        },
-    )?;
+    let stats = session.generate(prompt, &GenerateOptions { temperature: Some(0.0), max_tokens: 128, ..Default::default() }, |piece| {
+        out.push(piece);
+        true
+    })?;
     out.finish();
     eprintln!(
         "\n[prefill {} tokens in {:.1} ms, {} decode steps in {:.2} s]",

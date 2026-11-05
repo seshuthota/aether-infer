@@ -224,14 +224,7 @@ pub unsafe fn gemm_rows(out: *mut f32, d: usize, rows: std::ops::Range<usize>, x
 /// [`super::scalar::attention_head`]. It is [`attention_group`] with one
 /// head, so the two give the same bits.
 #[inline(never)] // keep a separate symbol so profiles attribute time per kernel
-pub fn attention_head<'a>(
-    out: &mut [f32],
-    q: &[f32],
-    keys: impl Fn(usize) -> &'a [f32],
-    values: impl Fn(usize) -> &'a [f32],
-    pos: usize,
-    scores: &mut [f32],
-) {
+pub fn attention_head<'a>(out: &mut [f32], q: &[f32], keys: impl Fn(usize) -> &'a [f32], values: impl Fn(usize) -> &'a [f32], pos: usize, scores: &mut [f32]) {
     attention_group(out, q, q.len(), keys, values, pos, scores)
 }
 

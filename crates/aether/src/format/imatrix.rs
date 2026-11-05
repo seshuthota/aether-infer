@@ -327,7 +327,11 @@ mod tests {
     /// different order, hence a tolerance rather than equality).
     #[test]
     fn collected_imatrix_matches_llama_imatrix() {
-        let (Some(f32), Some(want), Some(calib)) = (host_golden("gguf/smollm2-135m-f32.gguf"), host_golden("imatrix/smollm2-135m-10.imatrix.gguf"), host_golden("imatrix/calib.txt")) else { return };
+        let (Some(f32), Some(want), Some(calib)) =
+            (host_golden("gguf/smollm2-135m-f32.gguf"), host_golden("imatrix/smollm2-135m-10.imatrix.gguf"), host_golden("imatrix/calib.txt"))
+        else {
+            return;
+        };
         let want = Imatrix::open(want).unwrap();
         let cores: Vec<usize> = (0..std::thread::available_parallelism().map_or(1, |n| n.get())).collect();
         let mut s = crate::session::Session::open(&f32, None, 512, Format::F32, Some(&cores)).unwrap();

@@ -53,8 +53,5 @@ fn main() {
     let mut sorted = times.clone();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let mean = times.iter().sum::<f64>() / times.len() as f64;
-    println!(
-        "   min {:.0}  median {:.0}  mean {:.0}  max {:.0}",
-        sorted[0], sorted[sorted.len() / 2], mean, sorted[sorted.len() - 1]
-    );
+    println!("   min {:.0}  median {:.0}  mean {:.0}  max {:.0}", sorted[0], sorted[sorted.len() / 2], mean, sorted[sorted.len() - 1]);
 }

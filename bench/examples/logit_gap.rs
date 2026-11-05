@@ -35,7 +35,9 @@ fn main() {
             let rows = s.model.forward_batch_logits(&toks[np + b..np + b + bs], np + b, 0).to_vec();
             for r in 0..bs {
                 let d = rows[r * v..(r + 1) * v].iter().zip(&dec[b + r]).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
-                if b == 0 && r == 0 { first = d; }
+                if b == 0 && r == 0 {
+                    first = d;
+                }
                 worst = worst.max(d);
             }
         }

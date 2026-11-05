@@ -11,7 +11,6 @@
 //! raises the clock under load), then 5 timed trials: median and best.
 
 use aether::kernels::vulkan::{Buffer, Gpu, Kernel};
-use aether::spirv;
 use ash::vk::MemoryPropertyFlags as M;
 
 /// GB/s of `bytes_per_rep` moved per dispatch: median and best of 5.
@@ -35,7 +34,13 @@ fn main() {
     println!("# subgroup operations: {:?}", i.subgroup_ops);
     println!("# shared memory per workgroup: {} KB", i.max_shared_memory / 1024);
     println!("# extensions: {}", i.extensions.join(" "));
-    println!("# subgroup {} | max workgroup {} | max storage buffer {} MB | timestamp {} ns", i.subgroup_size, i.max_workgroup_invocations, i.max_storage_buffer_range >> 20, i.timestamp_period);
+    println!(
+        "# subgroup {} | max workgroup {} | max storage buffer {} MB | timestamp {} ns",
+        i.subgroup_size,
+        i.max_workgroup_invocations,
+        i.max_storage_buffer_range >> 20,
+        i.timestamp_period
+    );
     for (n, (size, flags)) in i.heaps.iter().enumerate() {
         println!("# heap {n}: {:.0} MB {flags:?}", *size as f64 / (1 << 20) as f64);
     }
@@ -43,8 +48,9 @@ fn main() {
         println!("# memory type {n}: heap {heap} {flags:?}");
     }
 
-    let read = Kernel::new(&gpu, spirv!("read"), 2, 4).unwrap();
-    let copy = Kernel::new(&gpu, spirv!("copy"), 2, 4).unwrap();
+    let (read_spv, copy_spv) = aether::kernels::vulkan::bandwidth_spirv();
+    let read = Kernel::new(&gpu, read_spv, 2, 4).unwrap();
+    let copy = Kernel::new(&gpu, copy_spv, 2, 4).unwrap();
     let groups = std::env::args().nth(1).map_or(512, |g| g.parse().unwrap());
     let sums = gpu.buffer(groups as usize * 256 * 16).unwrap();
     println!("# {groups} workgroups of 256; storage buffers may use memory types {:#b}", sums.allowed_types);

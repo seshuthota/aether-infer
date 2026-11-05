@@ -31,6 +31,13 @@ macro_rules! spirv {
     };
 }
 
+/// The SPIR-V of `shaders/read.comp` and `shaders/copy.comp`, for the
+/// bandwidth benchmark: `spirv!` expands `env!("OUT_DIR")` in the crate that
+/// calls it, and only this crate has a build script that defines it.
+pub fn bandwidth_spirv() -> (&'static [u8], &'static [u8]) {
+    (include_bytes!(concat!(env!("OUT_DIR"), "/read.spv")), include_bytes!(concat!(env!("OUT_DIR"), "/copy.spv")))
+}
+
 pub type Result<T> = std::result::Result<T, String>;
 
 /// Descriptor sets the pool behind [`Kernel::bind`] holds (and eight times as
@@ -38,11 +45,7 @@ pub type Result<T> = std::result::Result<T, String>;
 const MAX_SETS: u32 = 4096;
 
 fn desc_type(texel: &[usize], binding: usize) -> vk::DescriptorType {
-    if texel.contains(&binding) {
-        vk::DescriptorType::UNIFORM_TEXEL_BUFFER
-    } else {
-        vk::DescriptorType::STORAGE_BUFFER
-    }
+    if texel.contains(&binding) { vk::DescriptorType::UNIFORM_TEXEL_BUFFER } else { vk::DescriptorType::STORAGE_BUFFER }
 }
 
 fn vkr(what: &str) -> impl FnOnce(vk::Result) -> String + '_ {
@@ -214,13 +217,18 @@ impl Gpu {
             let device = instance.create_device(phys, &dinfo, None).map_err(vkr("create device"))?;
             let queue = device.get_device_queue(family, 0);
             let pool = device
-                .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                    None,
+                )
                 .map_err(vkr("create command pool"))?;
             let sizes = [
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 8 * MAX_SETS },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_TEXEL_BUFFER, descriptor_count: MAX_SETS },
             ];
-            let sets = device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(MAX_SETS).pool_sizes(&sizes), None).map_err(vkr("descriptor pool"))?;
+            let sets = device
+                .create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(MAX_SETS).pool_sizes(&sizes), None)
+                .map_err(vkr("descriptor pool"))?;
             Ok(Gpu { _entry: entry, instance, phys, device, queue, pool, sets, views: Default::default(), info })
         }
     }
@@ -245,7 +253,13 @@ impl Gpu {
         // on an error).
         unsafe {
             let buf = d
-                .create_buffer(&vk::BufferCreateInfo::default().size(size as u64).usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER).sharing_mode(vk::SharingMode::EXCLUSIVE), None)
+                .create_buffer(
+                    &vk::BufferCreateInfo::default()
+                        .size(size as u64)
+                        .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER)
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                    None,
+                )
                 .map_err(vkr("create buffer"))?;
             let req = d.get_buffer_memory_requirements(buf);
             let Some(mem_type) = self.info.types.iter().enumerate().position(|(i, &(_, t))| req.memory_type_bits & (1 << i) != 0 && t.contains(flags)) else {
@@ -261,7 +275,9 @@ impl Gpu {
             };
             let mapped = d.bind_buffer_memory(buf, mem, 0).and_then(|_| d.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()));
             match mapped {
-                Ok(ptr) => Ok(Buffer { device: d.clone(), buf, mem, ptr: ptr as *mut u8, size, mem_type: mem_type as u32, allowed_types: req.memory_type_bits }),
+                Ok(ptr) => {
+                    Ok(Buffer { device: d.clone(), buf, mem, ptr: ptr as *mut u8, size, mem_type: mem_type as u32, allowed_types: req.memory_type_bits })
+                }
                 Err(e) => {
                     d.destroy_buffer(buf, None);
                     d.free_memory(mem, None);
@@ -283,18 +299,29 @@ impl Gpu {
         // (the previous run was waited for); the command buffer, query pool
         // and fence are freed before returning.
         unsafe {
-            let infos: Vec<[vk::DescriptorBufferInfo; 1]> = buffers.iter().map(|b| [vk::DescriptorBufferInfo { buffer: b.buf, offset: 0, range: vk::WHOLE_SIZE }]).collect();
+            let infos: Vec<[vk::DescriptorBufferInfo; 1]> =
+                buffers.iter().map(|b| [vk::DescriptorBufferInfo { buffer: b.buf, offset: 0, range: vk::WHOLE_SIZE }]).collect();
             let writes: Vec<vk::WriteDescriptorSet> = infos
                 .iter()
                 .enumerate()
-                .map(|(i, info)| vk::WriteDescriptorSet::default().dst_set(kernel.set).dst_binding(i as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(info))
+                .map(|(i, info)| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(kernel.set)
+                        .dst_binding(i as u32)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(info)
+                })
                 .collect();
             d.update_descriptor_sets(&writes, &[]);
 
             let cb = d
-                .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1),
+                )
                 .map_err(vkr("allocate command buffer"))?[0];
-            let qp = d.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2), None).map_err(vkr("create query pool"))?;
+            let qp = d
+                .create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2), None)
+                .map_err(vkr("create query pool"))?;
             let fence = d.create_fence(&vk::FenceCreateInfo::default(), None).map_err(vkr("create fence"))?;
             let result = (|| {
                 d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(vkr("begin"))?;
@@ -305,10 +332,20 @@ impl Gpu {
                     d.cmd_push_constants(cb, kernel.layout, vk::ShaderStageFlags::COMPUTE, 0, push);
                 }
                 d.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, qp, 0);
-                let barrier = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+                let barrier = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
                 for r in 0..reps {
                     if r > 0 {
-                        d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &barrier, &[], &[]);
+                        d.cmd_pipeline_barrier(
+                            cb,
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::DependencyFlags::empty(),
+                            &barrier,
+                            &[],
+                            &[],
+                        );
                     }
                     d.cmd_dispatch(cb, groups[0], groups[1], groups[2]);
                 }
@@ -426,7 +463,13 @@ impl Kernel {
         unsafe {
             let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(vkr("create shader module"))?;
             let binds: Vec<_> = (0..bindings as u32)
-                .map(|i| vk::DescriptorSetLayoutBinding::default().binding(i).descriptor_type(desc_type(texel, i as usize)).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE))
+                .map(|i| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(i)
+                        .descriptor_type(desc_type(texel, i as usize))
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                })
                 .collect();
             let set_layout = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binds), None).map_err(vkr("set layout"))?;
             let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: push_bytes }];
@@ -436,11 +479,14 @@ impl Kernel {
                 li = li.push_constant_ranges(&ranges);
             }
             let layout = d.create_pipeline_layout(&li, None).map_err(vkr("pipeline layout"))?;
-            let entries: Vec<vk::SpecializationMapEntry> = (0..spec.len() as u32).map(|i| vk::SpecializationMapEntry { constant_id: i, offset: 4 * i, size: 4 }).collect();
+            let entries: Vec<vk::SpecializationMapEntry> =
+                (0..spec.len() as u32).map(|i| vk::SpecializationMapEntry { constant_id: i, offset: 4 * i, size: 4 }).collect();
             let data: Vec<u8> = spec.iter().flat_map(|v| v.to_le_bytes()).collect();
             let si = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
-            let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main").specialization_info(&si);
-            let mut required = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfoEXT::default().required_subgroup_size(gpu.info.required_subgroup_size.unwrap_or(0));
+            let mut stage =
+                vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main").specialization_info(&si);
+            let mut required =
+                vk::PipelineShaderStageRequiredSubgroupSizeCreateInfoEXT::default().required_subgroup_size(gpu.info.required_subgroup_size.unwrap_or(0));
             if gpu.info.required_subgroup_size.is_some() {
                 stage = stage.push_next(&mut required);
             }
@@ -451,8 +497,11 @@ impl Kernel {
             if !texel.is_empty() {
                 sizes.push(vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_TEXEL_BUFFER, descriptor_count: texel.len() as u32 });
             }
-            let desc_pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).map_err(vkr("descriptor pool"))?;
-            let set = d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(desc_pool).set_layouts(&sets)).map_err(vkr("descriptor set"))?[0];
+            let desc_pool =
+                d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).map_err(vkr("descriptor pool"))?;
+            let set = d
+                .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(desc_pool).set_layouts(&sets))
+                .map_err(vkr("descriptor set"))?[0];
             Ok(Kernel { device: d.clone(), module, set_layout, layout, pipeline, desc_pool, set, bindings, texel: texel.to_vec(), spec: spec.to_vec() })
         }
     }
@@ -479,8 +528,11 @@ impl Kernel {
         // SAFETY: live device, pool and layout; the set is written before
         // any command buffer uses it.
         unsafe {
-            let set = d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(gpu.sets).set_layouts(&layouts)).map_err(vkr("descriptor set"))?[0];
-            let infos: Vec<[vk::DescriptorBufferInfo; 1]> = at.iter().map(|&(b, o)| [vk::DescriptorBufferInfo { buffer: b.buf, offset: o as u64, range: vk::WHOLE_SIZE }]).collect();
+            let set = d
+                .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(gpu.sets).set_layouts(&layouts))
+                .map_err(vkr("descriptor set"))?[0];
+            let infos: Vec<[vk::DescriptorBufferInfo; 1]> =
+                at.iter().map(|&(b, o)| [vk::DescriptorBufferInfo { buffer: b.buf, offset: o as u64, range: vk::WHOLE_SIZE }]).collect();
             let mut views = Vec::new();
             for &i in &self.texel {
                 let (b, o) = at[i];
@@ -496,8 +548,16 @@ impl Kernel {
                 .iter()
                 .enumerate()
                 .map(|(i, info)| match self.texel.iter().position(|&t| t == i) {
-                    Some(v) => vk::WriteDescriptorSet::default().dst_set(set).dst_binding(i as u32).descriptor_type(vk::DescriptorType::UNIFORM_TEXEL_BUFFER).texel_buffer_view(&views[v]),
-                    None => vk::WriteDescriptorSet::default().dst_set(set).dst_binding(i as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(info),
+                    Some(v) => vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(i as u32)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
+                        .texel_buffer_view(&views[v]),
+                    None => vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(i as u32)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(info),
                 })
                 .collect();
             d.update_descriptor_sets(&writes, &[]);
@@ -553,9 +613,21 @@ impl Recorder<'_> {
     /// Everything dispatched so far finishes, and its writes are visible,
     /// before anything dispatched later starts.
     pub fn barrier(&mut self) {
-        let b = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+        let b = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
         // SAFETY: recording into a live command buffer.
-        unsafe { self.device.cmd_pipeline_barrier(self.cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &b, &[], &[]) };
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.cb,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &b,
+                &[],
+                &[],
+            )
+        };
     }
 }
 
@@ -617,10 +689,19 @@ impl Gpu {
         // before it is returned.
         unsafe {
             let cb = d
-                .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1),
+                )
                 .map_err(vkr("allocate command buffer"))?[0];
             let fence = d.create_fence(&vk::FenceCreateInfo::default(), None).map_err(vkr("create fence"))?;
-            let qp = if timed { Some(d.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(MAX_STAMPS), None).map_err(vkr("create query pool"))?) } else { None };
+            let qp = if timed {
+                Some(
+                    d.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(MAX_STAMPS), None)
+                        .map_err(vkr("create query pool"))?,
+                )
+            } else {
+                None
+            };
             let mut cmds = Commands { device: d.clone(), pool: self.pool, cb, fence, queries: qp.map(|q| (q, 0)) };
             d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).map_err(vkr("begin"))?;
             if let Some(q) = qp {
@@ -771,7 +852,13 @@ impl MatQ {
                     }
                     let (scales, mins) = quant::q4_k_scales_mins(&b.scales);
                     let word = |a: &[u8]| u32::from_le_bytes(a.try_into().unwrap());
-                    s[5 * k..5 * k + 5].copy_from_slice(&[b.d as u32 | (b.dmin as u32) << 16, word(&scales[..4]), word(&scales[4..]), word(&mins[..4]), word(&mins[4..])]);
+                    s[5 * k..5 * k + 5].copy_from_slice(&[
+                        b.d as u32 | (b.dmin as u32) << 16,
+                        word(&scales[..4]),
+                        word(&scales[4..]),
+                        word(&mins[..4]),
+                        word(&mins[4..]),
+                    ]);
                 }
             }
             Weight::Q6_K(b) => {
@@ -839,7 +926,10 @@ impl Gpu {
         assert!(!(glu && norm), "a GLU input is not normalized");
         assert!(rows_per_32 > 0 && rows_per_32.is_multiple_of(4));
         if self.info.subgroup_size < 32 || !self.info.subgroup_ops.contains(vk::SubgroupFeatureFlags::SHUFFLE) {
-            return Err(format!("q4_0_gemv needs subgroup shuffles and subgroups of at least 32 lanes ({} lanes, {:?})", self.info.subgroup_size, self.info.subgroup_ops));
+            return Err(format!(
+                "q4_0_gemv needs subgroup shuffles and subgroups of at least 32 lanes ({} lanes, {:?})",
+                self.info.subgroup_size, self.info.subgroup_ops
+            ));
         }
         Kernel::with_spec(self, crate::spirv!("q4_0_gemv"), 5, 12, &[rows_per_32 / 4, accum.into(), glu.into(), norm.into()])
     }
@@ -863,7 +953,10 @@ impl Gpu {
         assert!(rows_per_32 > 0 && rows_per_32.is_multiple_of(4));
         assert!([2, 6, 8, 12, 14].contains(&ty), "ggml type {ty} has no GPU kernel");
         if self.info.subgroup_size < 32 || !self.info.subgroup_ops.contains(vk::SubgroupFeatureFlags::SHUFFLE) {
-            return Err(format!("qx_gemv needs subgroup shuffles and subgroups of at least 32 lanes ({} lanes, {:?})", self.info.subgroup_size, self.info.subgroup_ops));
+            return Err(format!(
+                "qx_gemv needs subgroup shuffles and subgroups of at least 32 lanes ({} lanes, {:?})",
+                self.info.subgroup_size, self.info.subgroup_ops
+            ));
         }
         Kernel::with_spec(self, crate::spirv!("qx_gemv"), 5, 20, &[rows_per_32 / 4, accum.into(), glu.into(), norm.into(), ty, 1])
     }
@@ -876,7 +969,10 @@ impl Gpu {
         assert!((2..=8).contains(&max_tokens), "2 to 8 tokens");
         assert!([2, 6, 8, 12, 14].contains(&ty), "ggml type {ty} has no GPU kernel");
         if self.info.subgroup_size < 32 || !self.info.subgroup_ops.contains(vk::SubgroupFeatureFlags::SHUFFLE) {
-            return Err(format!("qx_gemv needs subgroup shuffles and subgroups of at least 32 lanes ({} lanes, {:?})", self.info.subgroup_size, self.info.subgroup_ops));
+            return Err(format!(
+                "qx_gemv needs subgroup shuffles and subgroups of at least 32 lanes ({} lanes, {:?})",
+                self.info.subgroup_size, self.info.subgroup_ops
+            ));
         }
         Kernel::with_spec(self, crate::spirv!("qx_gemv"), 5, 20, &[1, accum.into(), glu.into(), 0, ty, max_tokens])
     }
@@ -923,7 +1019,10 @@ impl Gpu {
             return Err("qx_gemv_q8 needs int8 dot products (VK_KHR_shader_integer_dot_product)".into());
         }
         if self.info.subgroup_size < 32 || !self.info.subgroup_ops.contains(vk::SubgroupFeatureFlags::SHUFFLE) {
-            return Err(format!("qx_gemv_q8 needs subgroup shuffles and subgroups of at least 32 lanes ({} lanes, {:?})", self.info.subgroup_size, self.info.subgroup_ops));
+            return Err(format!(
+                "qx_gemv_q8 needs subgroup shuffles and subgroups of at least 32 lanes ({} lanes, {:?})",
+                self.info.subgroup_size, self.info.subgroup_ops
+            ));
         }
         Kernel::with_spec(self, crate::spirv!("qx_gemv_q8"), 4, 16, &[accum.into(), ty, max_tokens])
     }
@@ -1235,11 +1334,13 @@ impl MatQT {
                     let high = |g: usize| (0..16).fold(0u32, |h, l| h | ((p[16 * g + l] >> 4) as u32) << (2 * l));
                     // Paired: byte 2h the high bits of values 8h + 0, 2, 4, 6
                     // (value 8h + 2i in bits 2i), byte 2h + 1 of the odd ones.
-                    let paired_high = |w: usize| (0..2).flat_map(|hh| [0, 1].map(|o| (hh, o))).fold(0u32, |a, (hh, o)| {
-                        let h = 2 * w + hh;
-                        let byte = (0..4).fold(0u32, |x, i| x | ((p[8 * h + 2 * i + o] >> 4) as u32) << (2 * i));
-                        a | byte << (8 * (2 * hh + o))
-                    });
+                    let paired_high = |w: usize| {
+                        (0..2).flat_map(|hh| [0, 1].map(|o| (hh, o))).fold(0u32, |a, (hh, o)| {
+                            let h = 2 * w + hh;
+                            let byte = (0..4).fold(0u32, |x, i| x | ((p[8 * h + 2 * i + o] >> 4) as u32) << (2 * i));
+                            a | byte << (8 * (2 * hh + o))
+                        })
+                    };
                     let (h0, h1) = if paired { (paired_high(0), paired_high(1)) } else { (high(0), high(1)) };
                     put(8 * k + j, &[n[0], n[1], n[2], n[3], h0, h1], &[half(d * b.scales[2 * j] as f32), half(d * b.scales[2 * j + 1] as f32)]);
                 }
@@ -1280,7 +1381,11 @@ impl Gpu {
     /// long (0: the matrix's rows).
     pub fn record_qx_gemm_h(r: &mut Recorder, mm: &Bound, w: &MatQT, tokens: usize, ostride: usize) {
         let npad = Gpu::f16t_pad(tokens);
-        r.dispatch(mm, &push_u32(&[w.rows as u32, w.nb as u32, tokens as u32, npad as u32, ostride as u32]), [w.rows.div_ceil(256) as u32, (npad / 8) as u32, 1]);
+        r.dispatch(
+            mm,
+            &push_u32(&[w.rows as u32, w.nb as u32, tokens as u32, npad as u32, ostride as u32]),
+            [w.rows.div_ceil(256) as u32, (npad / 8) as u32, 1],
+        );
     }
 
     /// The transpose and the product once, then the product `reps` more
@@ -1532,7 +1637,10 @@ mod tests {
                 let (a, b) = (got_x.as_slice::<u8>(), want_x.as_slice::<u8>());
                 let mut differ = 0;
                 for p in 0..tokens * nb {
-                    let (d, dr) = (f32::from_le_bytes(a[48 * p + 32..48 * p + 36].try_into().unwrap()), f32::from_le_bytes(b[48 * p + 32..48 * p + 36].try_into().unwrap()));
+                    let (d, dr) = (
+                        f32::from_le_bytes(a[48 * p + 32..48 * p + 36].try_into().unwrap()),
+                        f32::from_le_bytes(b[48 * p + 32..48 * p + 36].try_into().unwrap()),
+                    );
                     assert!((d - dr).abs() <= dr * 2f32.powi(-11), "{} {name} piece {p}: d {d}, gguf-py {dr}", dir.display());
                     for k in 0..32 {
                         let (q, qr) = (a[48 * p + k] as i8 as i32, b[48 * p + k] as i8 as i32);
@@ -1685,7 +1793,15 @@ mod tests {
             let (tokens, cols) = (xs[0], xs[1]);
             let (xq, xd) = quantize(&xv, tokens, cols, false);
             std::fs::write(path("xd.bin"), xd.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
-            run_py(&["ref", name, &rows.to_string(), &cols.to_string(), dir.join(format!("w_{name}.bin")).to_str().unwrap(), &path("xd.bin"), &path("want.bin")]);
+            run_py(&[
+                "ref",
+                name,
+                &rows.to_string(),
+                &cols.to_string(),
+                dir.join(format!("w_{name}.bin")).to_str().unwrap(),
+                &path("xd.bin"),
+                &path("want.bin"),
+            ]);
             let want = f32s(&std::fs::read(path("want.bin")).unwrap());
             let m = MatQ::new(&gpu, &w, rows).unwrap();
             let nb = cols / 32;
@@ -1738,7 +1854,9 @@ mod tests {
             // SwiGLU's input: gate x, up a different row order of x.
             let (xs, xv) = crate::testutil::read_npy(&dir.join("x.npy"));
             let (tokens, cols) = (xs[0], xs[1]);
-            let glu: Vec<f32> = (0..tokens).flat_map(|t| xv[t * cols..(t + 1) * cols].iter().chain(&xv[(tokens - 1 - t) * cols..(tokens - t) * cols]).copied().collect::<Vec<_>>()).collect();
+            let glu: Vec<f32> = (0..tokens)
+                .flat_map(|t| xv[t * cols..(t + 1) * cols].iter().chain(&xv[(tokens - 1 - t) * cols..(tokens - t) * cols]).copied().collect::<Vec<_>>())
+                .collect();
             quantize(&glu, tokens, cols, true);
             cases += 1;
         }
@@ -2121,7 +2239,8 @@ mod tests {
         };
         let run = |b: &Bound, p: &[u8], g: [u32; 3]| gpu.submit(&gpu.record(|r| r.dispatch(b, p, g)).unwrap(), false).unwrap();
         let cases = |prefix: &str| -> Vec<std::path::PathBuf> {
-            let mut v: Vec<_> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with(prefix)).collect();
+            let mut v: Vec<_> =
+                std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with(prefix)).collect();
             v.sort();
             v
         };

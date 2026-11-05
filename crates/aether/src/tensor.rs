@@ -269,6 +269,4 @@ mod tests {
     fn from_vec_rejects_wrong_length() {
         Tensor::from_vec(&[2, 3], vec![0.0; 5]);
     }
-
-
 }

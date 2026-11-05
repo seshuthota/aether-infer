@@ -60,7 +60,11 @@ impl Tokenizer {
         let mut byte_token = [None; 256];
         let mut token_byte = HashMap::new();
         for (id, t) in id_to_token.iter().enumerate().filter(|&(i, _)| types[i] == 6) {
-            let b = t.strip_prefix("<0x").and_then(|h| h.strip_suffix('>')).and_then(|h| u8::from_str_radix(h, 16).ok()).ok_or_else(|| bad(format!("byte token {t:?}")))?;
+            let b = t
+                .strip_prefix("<0x")
+                .and_then(|h| h.strip_suffix('>'))
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+                .ok_or_else(|| bad(format!("byte token {t:?}")))?;
             byte_token[b as usize] = Some(id);
             token_byte.insert(id, b);
         }
@@ -180,12 +184,9 @@ mod tests {
     /// for `google/gemma-4-E2B-it`, and decode to exactly its text.
     #[test]
     fn gemma4_matches_hf_tokenizers_on_corpus() {
-        let (Some(m), Some(c), Some(e), Some(d)) = (
-            golden("gguf/gemma-4-E2B-it-Q4_0.gguf"),
-            golden("gemma4/corpus.txt"),
-            golden("gemma4/encoded.txt"),
-            golden("gemma4/decoded.txt"),
-        ) else {
+        let (Some(m), Some(c), Some(e), Some(d)) =
+            (golden("gguf/gemma-4-E2B-it-Q4_0.gguf"), golden("gemma4/corpus.txt"), golden("gemma4/encoded.txt"), golden("gemma4/decoded.txt"))
+        else {
             return;
         };
         let t = Tokenizer::from_gguf(&crate::format::gguf::Gguf::open(m).unwrap()).unwrap();

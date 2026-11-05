@@ -19,9 +19,9 @@
 
 use super::config::{Activation, Config, RopeLayout};
 use crate::aligned::AlignedBuf;
+use crate::format::imatrix::Imatrix;
 use crate::kernels as k;
 use crate::pool::{SharedOut, ThreadPool, par_chunks_mut};
-use crate::format::imatrix::Imatrix;
 use crate::weight::{Format, Weight};
 use std::io;
 
@@ -330,9 +330,8 @@ fn attention_whole(pool: Option<&ThreadPool>, c: &Config, layer: usize, out: &mu
                     // SAFETY: head h is handed to exactly one thread, and its
                     // output slice and score row are disjoint from every other
                     // head's (both lengths checked above).
-                    let (oh, sh) = unsafe {
-                        (std::slice::from_raw_parts_mut(o.ptr().add(h * hs), hs), std::slice::from_raw_parts_mut(sc.ptr().add(h * seq), seq))
-                    };
+                    let (oh, sh) =
+                        unsafe { (std::slice::from_raw_parts_mut(o.ptr().add(h * hs), hs), std::slice::from_raw_parts_mut(sc.ptr().add(h * seq), seq)) };
                     head(h, oh, sh);
                 }
             });
@@ -404,7 +403,18 @@ fn attention_chunked(pool: Option<&ThreadPool>, c: &Config, layer: usize, out: &
 /// ones fill in at the end. Each block of items has its own scores buffer;
 /// every head's result is computed exactly as in [`attention`].
 #[allow(clippy::too_many_arguments)]
-fn attention_batch(pool: Option<&ThreadPool>, c: &Config, layer: usize, out: &mut [f32], q: &[f32], kc: &[f32], vc: &[f32], scores: &mut [f32], start: usize, t: usize) {
+fn attention_batch(
+    pool: Option<&ThreadPool>,
+    c: &Config,
+    layer: usize,
+    out: &mut [f32],
+    q: &[f32],
+    kc: &[f32],
+    vc: &[f32],
+    scores: &mut [f32],
+    start: usize,
+    t: usize,
+) {
     let window = c.window(layer).unwrap_or(usize::MAX);
     let Some(p) = pool.filter(|p| p.threads() > 1 && t > 1) else {
         for i in 0..t {
@@ -622,14 +632,14 @@ struct Batch {
     cap: usize,
     /// Logits of several positions, `[k, vocab]` (perplexity evaluation).
     logits: Vec<f32>,
-    x: AlignedBuf,   // [cap, dim]
-    xb: AlignedBuf,  // [cap, dim] / [cap, q_dim]
-    xb2: AlignedBuf, // [cap, dim]
-    q: AlignedBuf,    // [cap, q_dim]
-    gate: AlignedBuf, // [cap, n_heads]
-    hb: AlignedBuf,   // [cap, hidden]
-    hb2: AlignedBuf,  // [cap, hidden]
-    conv: AlignedBuf, // [cap, 3·dim]
+    x: AlignedBuf,      // [cap, dim]
+    xb: AlignedBuf,     // [cap, dim] / [cap, q_dim]
+    xb2: AlignedBuf,    // [cap, dim]
+    q: AlignedBuf,      // [cap, q_dim]
+    gate: AlignedBuf,   // [cap, n_heads]
+    hb: AlignedBuf,     // [cap, hidden]
+    hb2: AlignedBuf,    // [cap, hidden]
+    conv: AlignedBuf,   // [cap, 3·dim]
     ple_in: AlignedBuf, // [cap, n_layers · ple_dim]
     ple_g: AlignedBuf,  // [cap, ple_dim]
 }

@@ -143,9 +143,7 @@ mod tests {
     /// llama2.c's own `encode` gives (tools/llama2c_encode.c).
     #[test]
     fn encode_matches_llama2c_on_corpus() {
-        let (Some(t), Some(corpus), Some(expected)) =
-            (tokenizer(), golden("stories15M/corpus.txt"), golden("stories15M/encoded.txt"))
-        else {
+        let (Some(t), Some(corpus), Some(expected)) = (tokenizer(), golden("stories15M/corpus.txt"), golden("stories15M/encoded.txt")) else {
             return;
         };
         let corpus = std::fs::read_to_string(corpus).unwrap();

@@ -38,11 +38,11 @@
 
 use crate::chat::ThinkFilter;
 use crate::model::sampler::Sampler;
-use crate::session::{Drafter, Session as CpuSession, Text};
 #[cfg(feature = "hexagon")]
 use crate::session::DspSession;
 #[cfg(feature = "vulkan")]
 use crate::session::GpuSession;
+use crate::session::{Drafter, Session as CpuSession, Text};
 use crate::weight::Format;
 use std::fmt;
 use std::io;

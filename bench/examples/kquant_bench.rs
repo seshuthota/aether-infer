@@ -24,8 +24,8 @@
 //! same shape is the format the engine already decodes at the ceiling.
 
 use aether::bench::bench;
-use aether::model::load_any;
 use aether::model::config::Config;
+use aether::model::load_any;
 use aether::model::transformer::Weights;
 use aether::pool::ThreadPool;
 use aether::sys::affinity;
@@ -39,7 +39,8 @@ use std::path::PathBuf;
 fn cols(name: &str, c: &Config) -> Option<usize> {
     Some(match name {
         "ffn_down" => c.hidden_dim,
-        "ffn_gate" | "ffn_up" | "attn_q" | "attn_k" | "attn_v" | "attn_output" | "attn_gate" | "shortconv.in_proj" | "shortconv.out_proj" | "token_embd" | "output" => c.dim,
+        "ffn_gate" | "ffn_up" | "attn_q" | "attn_k" | "attn_v" | "attn_output" | "attn_gate" | "shortconv.in_proj" | "shortconv.out_proj" | "token_embd"
+        | "output" => c.dim,
         _ => return None,
     })
 }

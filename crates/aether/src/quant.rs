@@ -1394,7 +1394,15 @@ mod tests {
         let Some(root) = golden("quant_imatrix") else { return };
         let mut dirs: Vec<_> = std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path()).collect();
         dirs.sort();
-        fn check<B: Copy + PartialEq + std::fmt::Debug>(dir: &Path, name: &str, rows: &[f32], n: usize, qw: &[f32], per_row: usize, f: impl Fn(&[f32], Option<&[f32]>, &mut [B])) {
+        fn check<B: Copy + PartialEq + std::fmt::Debug>(
+            dir: &Path,
+            name: &str,
+            rows: &[f32],
+            n: usize,
+            qw: &[f32],
+            per_row: usize,
+            f: impl Fn(&[f32], Option<&[f32]>, &mut [B]),
+        ) {
             for (suffix, qw) in [("", None), ("_im", Some(qw))] {
                 let want = blocks_from_bytes::<B>(&std::fs::read(dir.join(format!("w_{name}{suffix}.bin"))).unwrap());
                 for (r, row) in rows.chunks_exact(n).enumerate() {

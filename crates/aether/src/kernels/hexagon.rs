@@ -589,9 +589,10 @@ mod tests {
     /// them go in the build directory.
     #[cfg(not(target_os = "android"))]
     fn sim_program(name: &str) -> Option<impl Fn(&[&str]) -> String> {
-        use std::process::Command;
         use std::path::PathBuf;
-        let sdk = std::env::var("HEXAGON_SDK_ROOT").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap()).join(".hexagon-sdk/6.4.0.2"));
+        use std::process::Command;
+        let sdk =
+            std::env::var("HEXAGON_SDK_ROOT").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap()).join(".hexagon-sdk/6.4.0.2"));
         let bin = sdk.join("tools/HEXAGON_Tools/19.0.04/Tools/bin");
         if !bin.join("hexagon-sim").exists() {
             return None;
@@ -616,7 +617,15 @@ mod tests {
             }
         }
         Some(move |args: &[&str]| {
-            let out = Command::new(bin.join("hexagon-sim")).arg("-mv79").arg(&exe).arg("--").args(args).env("LD_LIBRARY_PATH", &dir).current_dir(&dir).output().unwrap();
+            let out = Command::new(bin.join("hexagon-sim"))
+                .arg("-mv79")
+                .arg(&exe)
+                .arg("--")
+                .args(args)
+                .env("LD_LIBRARY_PATH", &dir)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
             let text = String::from_utf8_lossy(&out.stdout).into_owned();
             assert!(out.status.success() && text.contains("ok\n"), "{name} on the simulator: {text}{}", String::from_utf8_lossy(&out.stderr));
             text
@@ -653,7 +662,16 @@ mod tests {
             std::fs::write(&wp, &wb).unwrap();
             std::fs::write(&xp, &x).unwrap();
             for per in [1, 3, 8] {
-                run(&[wp.to_str().unwrap(), xp.to_str().unwrap(), op.to_str().unwrap(), &rows.to_string(), &nb.to_string(), &tokens.to_string(), &per.to_string(), &(fmt as u32).to_string()]);
+                run(&[
+                    wp.to_str().unwrap(),
+                    xp.to_str().unwrap(),
+                    op.to_str().unwrap(),
+                    &rows.to_string(),
+                    &nb.to_string(),
+                    &tokens.to_string(),
+                    &per.to_string(),
+                    &(fmt as u32).to_string(),
+                ]);
                 let got: Vec<f32> = std::fs::read(&op).unwrap().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
                 let (_, rel) = crate::testutil::max_errors(&got, &want);
                 assert!(rel < 1e-6 * (cols as f32).sqrt().max(4.0), "{} {name}, {per} tokens a call: rel {rel:.2e}", dir.display());
@@ -692,9 +710,28 @@ mod tests {
         let py = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/.venv/bin/python");
         assert!(py.exists(), "numpy venv is missing at {}", py.display());
         let mut vals = vec![
-            0.0f32, 1.0, -1.0, 0.5, -0.5, 0.1, -0.1, 3.14159265, 100.0, -100.0, 65504.0, 65520.0, -65504.0, -65520.0,
-            1.0 + 2f32.powi(-11), 1.0 + 3.0 * 2f32.powi(-11), -(1.0 + 2f32.powi(-11)), -(1.0 + 3.0 * 2f32.powi(-11)),
-            2f32.powi(-25), 3.0 * 2f32.powi(-25), 1e-8, -1e-8,
+            0.0f32,
+            1.0,
+            -1.0,
+            0.5,
+            -0.5,
+            0.1,
+            -0.1,
+            3.14159265,
+            100.0,
+            -100.0,
+            65504.0,
+            65520.0,
+            -65504.0,
+            -65520.0,
+            1.0 + 2f32.powi(-11),
+            1.0 + 3.0 * 2f32.powi(-11),
+            -(1.0 + 2f32.powi(-11)),
+            -(1.0 + 3.0 * 2f32.powi(-11)),
+            2f32.powi(-25),
+            3.0 * 2f32.powi(-25),
+            1e-8,
+            -1e-8,
         ];
         // −0 is the known miss. It sits at a fixed lane so the rest of the
         // vector still has to match numpy bit for bit.
@@ -710,7 +747,8 @@ mod tests {
         let (inp, outp, want_h, want_f) = (dir.join("in.bin"), dir.join("out.bin"), dir.join("h.bin"), dir.join("f.bin"));
         std::fs::write(&inp, vals.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()).unwrap();
         let script = "import numpy as np, sys\nx = np.fromfile(sys.argv[1], dtype='<f4')\nh = x.astype(np.float16)\nh.view(np.uint16).tofile(sys.argv[2])\nh.astype(np.float32).tofile(sys.argv[3])\n";
-        let st = std::process::Command::new(&py).args(["-c", script, inp.to_str().unwrap(), want_h.to_str().unwrap(), want_f.to_str().unwrap()]).status().unwrap();
+        let st =
+            std::process::Command::new(&py).args(["-c", script, inp.to_str().unwrap(), want_h.to_str().unwrap(), want_f.to_str().unwrap()]).status().unwrap();
         assert!(st.success(), "numpy f16 reference failed");
         run(&[inp.to_str().unwrap(), outp.to_str().unwrap(), &n.to_string()]);
         let raw = std::fs::read(&outp).unwrap();
@@ -748,7 +786,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let arr = |d: &Path, n: &str| crate::testutil::read_npy(&d.join(format!("{n}.npy"))).1;
         // Rows of n floats, each padded with zeros to whole vectors.
-        let padded = |v: &[f32], n: usize| -> Vec<u8> { v.chunks(n).flat_map(|r| r.iter().copied().chain(std::iter::repeat(0.0).take(n.div_ceil(32) * 32 - n))).flat_map(f32::to_le_bytes).collect() };
+        let padded = |v: &[f32], n: usize| -> Vec<u8> {
+            v.chunks(n).flat_map(|r| r.iter().copied().chain(std::iter::repeat(0.0).take(n.div_ceil(32) * 32 - n))).flat_map(f32::to_le_bytes).collect()
+        };
         let unpad = |b: &[u8], n: usize| -> Vec<f32> {
             let f: Vec<f32> = b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
             f.chunks(n.div_ceil(32) * 32).flat_map(|r| r[..n].to_vec()).collect()
@@ -761,7 +801,8 @@ mod tests {
         let out = dir.join("out.bin");
         let o = out.to_str().unwrap().to_string();
         let cases = |prefix: &str| {
-            let mut v: Vec<_> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with(prefix)).collect();
+            let mut v: Vec<_> =
+                std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with(prefix)).collect();
             v.sort();
             v
         };
@@ -800,7 +841,14 @@ mod tests {
             let q = arr(&d, "q");
             let nq = q.len() / hs;
             let bytes = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
-            let args = [file("q.bin", &bytes(&q)), file("k.bin", &bytes(&arr(&d, "k"))), file("v.bin", &bytes(&arr(&d, "v"))), file("qn.bin", &bytes(&arr(&d, "qn"))), file("kn.bin", &bytes(&arr(&d, "kn"))), file("rot.bin", &bytes(&arr(&d, "rot")))];
+            let args = [
+                file("q.bin", &bytes(&q)),
+                file("k.bin", &bytes(&arr(&d, "k"))),
+                file("v.bin", &bytes(&arr(&d, "v"))),
+                file("qn.bin", &bytes(&arr(&d, "qn"))),
+                file("kn.bin", &bytes(&arr(&d, "kn"))),
+                file("rot.bin", &bytes(&arr(&d, "rot"))),
+            ];
             let mut a: Vec<&str> = vec!["qknorm"];
             a.extend(args.iter().map(|s| s.as_str()));
             let (nq_s, hs_s, pairs_s) = (nq.to_string(), hs.to_string(), pairs.to_string());
@@ -814,7 +862,17 @@ mod tests {
         for d in cases("normadd_") {
             let (x, t, w, want) = (arr(&d, "x"), arr(&d, "t"), arr(&d, "w"), arr(&d, "out"));
             let (n, scale) = (w.len(), arr(&d, "scale")[0]);
-            run(&["normadd", &file("x.bin", &padded(&x, n)), &file("t.bin", &padded(&t, n)), &file("w.bin", &padded(&w, n)), &o, &(x.len() / n).to_string(), &n.to_string(), &scale.to_string(), "1e-6"]);
+            run(&[
+                "normadd",
+                &file("x.bin", &padded(&x, n)),
+                &file("t.bin", &padded(&t, n)),
+                &file("w.bin", &padded(&w, n)),
+                &o,
+                &(x.len() / n).to_string(),
+                &n.to_string(),
+                &scale.to_string(),
+                "1e-6",
+            ]);
             check(&d, &unpad(&std::fs::read(&out).unwrap(), n), &want, 1e-5);
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -849,12 +907,20 @@ mod tests {
             let nb = cols / QK;
             let mut wb = vec![0u8; fmt.bytes(rows, nb)];
             repack_qx(&w, rows, &mut wb);
-            let (wp, tp, hp, bp) = (dir_out.join(format!("{name}.w")), dir_out.join(format!("{name}.tiles")), dir_out.join(format!("{name}.f16")), dir_out.join(format!("{name}.bin")));
+            let (wp, tp, hp, bp) = (
+                dir_out.join(format!("{name}.w")),
+                dir_out.join(format!("{name}.tiles")),
+                dir_out.join(format!("{name}.f16")),
+                dir_out.join(format!("{name}.bin")),
+            );
             std::fs::write(&wp, &wb).unwrap();
             // The ggml bytes are row-major, so the first `rows` rows are a prefix.
             let all = std::fs::read(dir.join(format!("w_{name}.bin"))).unwrap();
             std::fs::write(&bp, &all[..all.len() / rows_full * rows]).unwrap();
-            let st = std::process::Command::new(&py).args(["-c", script, gguf_py.to_str().unwrap(), name, &rows.to_string(), &cols.to_string(), bp.to_str().unwrap(), hp.to_str().unwrap()]).output().unwrap();
+            let st = std::process::Command::new(&py)
+                .args(["-c", script, gguf_py.to_str().unwrap(), name, &rows.to_string(), &cols.to_string(), bp.to_str().unwrap(), hp.to_str().unwrap()])
+                .output()
+                .unwrap();
             assert!(st.status.success(), "gguf-py {name}: {}", String::from_utf8_lossy(&st.stderr));
             let groups = rows.div_ceil(32);
             run(&[wp.to_str().unwrap(), tp.to_str().unwrap(), &groups.to_string(), &nb.to_string(), &(fmt as u32).to_string()]);
@@ -887,7 +953,16 @@ mod tests {
                     }
                 }
             }
-            assert!(worst.0 < 2e-3, "{} {name}: relative {:.3e} at row {} col {} got {} ref {} (bound 2e-3)", dir.display(), worst.0, worst.1, worst.2, worst.3, worst.4);
+            assert!(
+                worst.0 < 2e-3,
+                "{} {name}: relative {:.3e} at row {} col {} got {} ref {} (bound 2e-3)",
+                dir.display(),
+                worst.0,
+                worst.1,
+                worst.2,
+                worst.3,
+                worst.4
+            );
         };
         let mut cases = 0;
         for dir in std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()) {
@@ -1042,7 +1117,8 @@ mod tests {
             let (xs, xv) = crate::testutil::read_npy(&dir.join("x.npy"));
             let (_, want) = crate::testutil::read_npy(&dir.join("out_q4_0_a.npy"));
             let bytes = std::fs::read(dir.join("w_q4_0.bin")).unwrap();
-            let blocks: Vec<BlockQ4_0> = bytes.as_chunks::<18>().0.iter().map(|c| BlockQ4_0 { d: u16::from_le_bytes([c[0], c[1]]), qs: c[2..].try_into().unwrap() }).collect();
+            let blocks: Vec<BlockQ4_0> =
+                bytes.as_chunks::<18>().0.iter().map(|c| BlockQ4_0 { d: u16::from_le_bytes([c[0], c[1]]), qs: c[2..].try_into().unwrap() }).collect();
             let (rows, tokens) = (ws[0], xs[0]);
             let w = d.q4_0_matrix(&blocks, rows).unwrap();
             let mut x = d.shared(xv.len() * 4).unwrap();
@@ -1055,7 +1131,13 @@ mod tests {
                 d.hmx_gemm(&w, &x, &mut out, tokens, threads).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
                 let got: Vec<f32> = (0..tokens).flat_map(|t| out.as_slice::<f32>()[t * stride..][..rows].to_vec()).collect();
                 let (_, rel) = crate::testutil::max_errors(&got, &want);
-                assert!(rel < 3.0 * 2f32.powi(-11), "{}, {threads} threads: rel {rel:.2e}; first outputs {:?} against {:?}", dir.display(), &got[..4.min(got.len())], &want[..4.min(want.len())]);
+                assert!(
+                    rel < 3.0 * 2f32.powi(-11),
+                    "{}, {threads} threads: rel {rel:.2e}; first outputs {:?} against {:?}",
+                    dir.display(),
+                    &got[..4.min(got.len())],
+                    &want[..4.min(want.len())]
+                );
             }
         }
         assert!(cases >= 11, "only {cases} golden cases");
@@ -1074,9 +1156,15 @@ mod tests {
             let (ws, _) = crate::testutil::read_npy(&dir.join("w.npy"));
             let (_, want) = crate::testutil::read_npy(&dir.join("out_q4_0_b.npy"));
             let bytes = std::fs::read(dir.join("w_q4_0.bin")).unwrap();
-            let blocks: Vec<BlockQ4_0> = bytes.as_chunks::<18>().0.iter().map(|c| BlockQ4_0 { d: u16::from_le_bytes([c[0], c[1]]), qs: c[2..].try_into().unwrap() }).collect();
+            let blocks: Vec<BlockQ4_0> =
+                bytes.as_chunks::<18>().0.iter().map(|c| BlockQ4_0 { d: u16::from_le_bytes([c[0], c[1]]), qs: c[2..].try_into().unwrap() }).collect();
             let bytes = std::fs::read(dir.join("x_q8_0.bin")).unwrap();
-            let x: Vec<BlockQ8_0> = bytes.as_chunks::<34>().0.iter().map(|c| BlockQ8_0 { d: u16::from_le_bytes([c[0], c[1]]), qs: c[2..].iter().map(|&b| b as i8).collect::<Vec<_>>().try_into().unwrap() }).collect();
+            let x: Vec<BlockQ8_0> = bytes
+                .as_chunks::<34>()
+                .0
+                .iter()
+                .map(|c| BlockQ8_0 { d: u16::from_le_bytes([c[0], c[1]]), qs: c[2..].iter().map(|&b| b as i8).collect::<Vec<_>>().try_into().unwrap() })
+                .collect();
             let w = d.q4_0_matrix(&blocks, ws[0]).unwrap();
             let mut xbuf = d.q8_0_vector(w.nb).unwrap();
             let mut out = d.shared(4 * ws[0].div_ceil(32) * 32).unwrap();

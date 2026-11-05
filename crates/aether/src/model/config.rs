@@ -195,8 +195,6 @@ impl Config {
     pub fn all_attention(&mut self, theta: f32, layout: RopeLayout) {
         self.rope_theta = theta;
         self.rope_layout = layout;
-        self.layers = (0..self.n_layers)
-            .map(|_| LayerKind::Attention { window: None, rope: Rope { theta, pairs: self.head_dim / 2, layout } })
-            .collect();
+        self.layers = (0..self.n_layers).map(|_| LayerKind::Attention { window: None, rope: Rope { theta, pairs: self.head_dim / 2, layout } }).collect();
     }
 }

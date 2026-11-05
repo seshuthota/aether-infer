@@ -21,7 +21,7 @@
 
 use aether::eval::{Score, log_probs};
 use aether::kernels::hexagon::{Dsp, MAX_FEW};
-use aether::model::dsp::{DspModel, ATTN_CY_PARTS, ATTN_CY_STRIDE};
+use aether::model::dsp::{ATTN_CY_PARTS, ATTN_CY_STRIDE, DspModel};
 use aether::session::Session;
 use aether::weight::Format;
 use std::io::Write;
@@ -357,5 +357,12 @@ fn main() {
     }
     let dt = t2.elapsed().as_secs_f64();
     eprintln!();
-    println!("Final estimate: PPL = {:.4} +/- {:.5}  ({} tokens scored, {:.1} s, {:.1} tok/s through the DSP)", s.ppl(), s.ppl_err(), s.count, dt, (chunks * (ctx - 1)) as f64 / dt);
+    println!(
+        "Final estimate: PPL = {:.4} +/- {:.5}  ({} tokens scored, {:.1} s, {:.1} tok/s through the DSP)",
+        s.ppl(),
+        s.ppl_err(),
+        s.count,
+        dt,
+        (chunks * (ctx - 1)) as f64 / dt
+    );
 }

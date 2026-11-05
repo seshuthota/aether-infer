@@ -130,10 +130,7 @@ impl ThreadPool {
             return f(0, 1);
         }
         let s = &*self.shared;
-        assert!(
-            s.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok(),
-            "ThreadPool::run called from two threads at once"
-        );
+        assert!(s.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok(), "ThreadPool::run called from two threads at once");
         // SAFETY (lifetime erasure): workers only dereference `job` after
         // seeing the new epoch and before incrementing `done`, and this
         // function does not return until `done == n - 1`; so the reference

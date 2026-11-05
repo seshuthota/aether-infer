@@ -25,8 +25,8 @@
 //! Like llama-bench, token ids are synthetic (a fixed pseudo-random
 //! sequence): speed does not depend on which tokens they are.
 
-use aether::model::{Config, Transformer, load_any};
 use aether::model::transformer::Weights;
+use aether::model::{Config, Transformer, load_any};
 use aether::monitor::Monitor;
 use aether::pool::ThreadPool;
 use aether::sys::affinity;
@@ -53,11 +53,7 @@ fn percentile(v: &[f64], q: f64) -> f64 {
 
 /// One Android system property (`getprop`), empty if unavailable (host runs).
 fn prop(name: &str) -> String {
-    std::process::Command::new("getprop")
-        .arg(name)
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default()
+    std::process::Command::new("getprop").arg(name).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
 }
 
 fn jstr(s: &str) -> String {
@@ -224,7 +220,11 @@ fn main() {
         Monitor::start(Duration::from_millis(500), (!spare.is_empty()).then_some(&spare[..])).unwrap()
     });
 
-    println!("# bench_suite {} | {quant} | weights {weight_mb:.1} MB | backend {backend} | cores {:?} ({threads} threads) | load {load_ms:.0} ms", path.display(), cores.as_deref().unwrap_or(&[]));
+    println!(
+        "# bench_suite {} | {quant} | weights {weight_mb:.1} MB | backend {backend} | cores {:?} ({threads} threads) | load {load_ms:.0} ms",
+        path.display(),
+        cores.as_deref().unwrap_or(&[])
+    );
     println!("test,tok_per_s,ms");
     let mut prefill_json = Vec::new();
     for &p in &pp {
@@ -241,7 +241,12 @@ fn main() {
         let p95 = percentile(&times, 0.95);
         let t = median(times);
         println!("pp{p},{:.1},{:.1}", p as f64 / t, t * 1e3);
-        prefill_json.push(format!("{{\"prompt_tokens\":{p},\"median_ms\":{:.1},\"p95_ms\":{:.1},\"tokens_per_second\":{:.1}}}", t * 1e3, p95 * 1e3, p as f64 / t));
+        prefill_json.push(format!(
+            "{{\"prompt_tokens\":{p},\"median_ms\":{:.1},\"p95_ms\":{:.1},\"tokens_per_second\":{:.1}}}",
+            t * 1e3,
+            p95 * 1e3,
+            p as f64 / t
+        ));
     }
     let mut decode_json = Vec::new();
     for &d in &depths {
@@ -268,7 +273,12 @@ fn main() {
         println!("tg{tg}@d{d},{:.1},{:.1}", tg as f64 / t, t * 1e3);
         let (m, p95) = (median(per_token.clone()), percentile(&per_token, 0.95));
         println!("# tg{tg}@d{d} per token: median {:.2} ms, p95 {:.2} ms ({} samples)", m * 1e3, p95 * 1e3, per_token.len());
-        decode_json.push(format!("{{\"context_depth\":{d},\"median_ms_per_token\":{:.2},\"p95_ms_per_token\":{:.2},\"tokens_per_second\":{:.1}}}", m * 1e3, p95 * 1e3, tg as f64 / t));
+        decode_json.push(format!(
+            "{{\"context_depth\":{d},\"median_ms_per_token\":{:.2},\"p95_ms_per_token\":{:.2},\"tokens_per_second\":{:.1}}}",
+            m * 1e3,
+            p95 * 1e3,
+            tg as f64 / t
+        ));
     }
     // Time to first token for a 64-token prompt: prefill, then the first
     // token is the argmax of the returned logits.

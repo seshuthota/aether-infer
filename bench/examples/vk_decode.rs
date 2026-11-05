@@ -38,9 +38,16 @@ fn main() {
     // qprofile: the same with the per-stage profile.
     let repeat = if mode == "queued" || mode == "qprofile" { 8 } else { 1 };
     let profiled = mode.is_empty() || mode == "qprofile";
-    let mut m = GpuModel::with(&gpu, config, weights, Options { profile: profiled, repeat, decode_f32, ..Options::default() }).unwrap_or_else(|e| panic!("{e}"));
+    let mut m =
+        GpuModel::with(&gpu, config, weights, Options { profile: profiled, repeat, decode_f32, ..Options::default() }).unwrap_or_else(|e| panic!("{e}"));
     m.spin = mode == "spin" || std::env::args().nth(4).is_some_and(|a| a == "spin");
-    println!("# {path} on {} | {} | fence: {} | x for the products: {}", gpu.info.name, if mode.is_empty() { "profiled" } else { &mode }, if m.spin { "polled" } else { "slept on" }, if decode_f32 { "f32" } else { "int8 where the GPU has it" });
+    println!(
+        "# {path} on {} | {} | fence: {} | x for the products: {}",
+        gpu.info.name,
+        if mode.is_empty() { "profiled" } else { &mode },
+        if m.spin { "polled" } else { "slept on" },
+        if decode_f32 { "f32" } else { "int8 where the GPU has it" }
+    );
     if mode == "sustain" {
         let secs: u64 = std::env::args().nth(3).map_or(120, |v| v.parse().unwrap());
         let monitor = Monitor::start(Duration::from_millis(500), None).unwrap();

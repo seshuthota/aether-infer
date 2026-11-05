@@ -356,7 +356,11 @@ impl GemmaGpu {
             _kernels: kernels,
         };
         let mut stages = Vec::new();
-        let step = if opt.profile { gpu.record_timed(|r| m.record_pass(r, 1, 0, false, 0..nl, true, &mut stages))? } else { gpu.record(|r| m.record_pass(r, 1, 0, false, 0..nl, true, &mut stages))? };
+        let step = if opt.profile {
+            gpu.record_timed(|r| m.record_pass(r, 1, 0, false, 0..nl, true, &mut stages))?
+        } else {
+            gpu.record(|r| m.record_pass(r, 1, 0, false, 0..nl, true, &mut stages))?
+        };
         if !opt.profile {
             stages.clear();
         }
@@ -402,7 +406,8 @@ impl GemmaGpu {
             }
             p
         };
-        let norm = |r: &mut Recorder, b: &Bound| r.dispatch(b, &fpush(&[dim as u32], &[eps]).into_iter().chain(0u32.to_le_bytes()).collect::<Vec<u8>>(), [nt, 1, 1]);
+        let norm =
+            |r: &mut Recorder, b: &Bound| r.dispatch(b, &fpush(&[dim as u32], &[eps]).into_iter().chain(0u32.to_le_bytes()).collect::<Vec<u8>>(), [nt, 1, 1]);
         let add = |r: &mut Recorder, b: &Bound, scale: f32| r.dispatch(b, &fpush(&[dim as u32], &[eps, scale]), [nt, 1, 1]);
         fn mats(p: &[(Mat, usize)]) -> Vec<&Mat> {
             p.iter().map(|(m, _)| m).collect()
@@ -416,11 +421,29 @@ impl GemmaGpu {
             let heads = c.n_heads + if ly.own { 2 * c.n_kv_heads } else { 0 };
             r.dispatch(
                 &ly.post,
-                &fpush(&[ly.hs as u32, c.n_heads as u32, c.n_kv_heads as u32, ly.qkv_dim as u32, ly.cache_off as u32, ly.rot_off as u32, self.rot_stride as u32, ly.pairs as u32, ly.own.into(), c.v_norm.into()], &[qscale, eps]),
+                &fpush(
+                    &[
+                        ly.hs as u32,
+                        c.n_heads as u32,
+                        c.n_kv_heads as u32,
+                        ly.qkv_dim as u32,
+                        ly.cache_off as u32,
+                        ly.rot_off as u32,
+                        self.rot_stride as u32,
+                        ly.pairs as u32,
+                        ly.own.into(),
+                        c.v_norm.into(),
+                    ],
+                    &[qscale, eps],
+                ),
                 [nt, heads as u32, 1],
             );
             end(r, "q/k/v norm + RoPE + cache");
-            r.dispatch(&ly.attn, &push(&[c.n_heads as u32, c.n_kv_heads as u32, ly.hs as u32, chunks, ly.cache_off as u32, ly.qkv_dim as u32, ly.window as u32]), [c.n_heads as u32, chunks, nt]);
+            r.dispatch(
+                &ly.attn,
+                &push(&[c.n_heads as u32, c.n_kv_heads as u32, ly.hs as u32, chunks, ly.cache_off as u32, ly.qkv_dim as u32, ly.window as u32]),
+                [c.n_heads as u32, chunks, nt],
+            );
             end(r, "attention");
             r.dispatch(&ly.merge, &push(&[ly.hs as u32, chunks, ly.window as u32]), [c.n_heads as u32, nt, 1]);
             end(r, "attention merge");
@@ -458,7 +481,11 @@ impl GemmaGpu {
             (Some(cm), true) => {
                 norm(r, &self.fnorm);
                 end(r, "rmsnorm");
-                r.dispatch(cm, &push(&[self.cls.rows() as u32, self.cls.nb() as u32, nt, self.cls.rows() as u32]), [self.cls.rows().div_ceil(64) as u32, n.div_ceil(64) as u32, 1]);
+                r.dispatch(
+                    cm,
+                    &push(&[self.cls.rows() as u32, self.cls.nb() as u32, nt, self.cls.rows() as u32]),
+                    [self.cls.rows().div_ceil(64) as u32, n.div_ceil(64) as u32, 1],
+                );
                 end(r, "classifier");
                 if let (Some(cap), Some(b)) = (cap, &self.cap_all) {
                     r.dispatch(b, &fpush(&[nt * v], &[cap]), groups_for(n * c.vocab_size, 256));

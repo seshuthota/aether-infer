@@ -50,9 +50,7 @@ impl AlignedBuf {
     pub fn zeros(len: usize) -> AlignedBuf {
         // `array` computes len * 4 with an overflow check and alignment 4;
         // `align_to` raises the alignment to 64 and leaves the size alone.
-        let layout = Layout::array::<f32>(len)
-            .and_then(|l| l.align_to(ALIGN))
-            .expect("AlignedBuf size overflows");
+        let layout = Layout::array::<f32>(len).and_then(|l| l.align_to(ALIGN)).expect("AlignedBuf size overflows");
 
         if layout.size() == 0 {
             // Calling the allocator with size 0 is undefined behaviour, so an
@@ -67,9 +65,7 @@ impl AlignedBuf {
         // one requirement `alloc_zeroed` puts on its caller.
         let raw = unsafe { alloc_zeroed(layout) };
         // A null return means out of memory; abort the way `Vec` does.
-        let Some(ptr) = NonNull::new(raw.cast::<f32>()) else {
-            handle_alloc_error(layout)
-        };
+        let Some(ptr) = NonNull::new(raw.cast::<f32>()) else { handle_alloc_error(layout) };
         AlignedBuf { ptr, len, layout }
     }
 

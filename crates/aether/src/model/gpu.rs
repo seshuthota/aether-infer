@@ -401,12 +401,25 @@ impl F16 {
 /// as [`parts`] splits them. Kernels are made as needed into `ks`, by
 /// format (0: `q4_0_gemm_h`) and `accum`.
 #[allow(clippy::too_many_arguments)]
-fn h_parts(gpu: &Gpu, ks: &mut Vec<((u32, bool), Kernel)>, int8: bool, pure: bool, ws: &[(&Weight, usize)], what: &str, accum: bool, xt: &Buffer, out: &Buffer) -> Result<Vec<HPart>> {
+fn h_parts(
+    gpu: &Gpu,
+    ks: &mut Vec<((u32, bool), Kernel)>,
+    int8: bool,
+    pure: bool,
+    ws: &[(&Weight, usize)],
+    what: &str,
+    accum: bool,
+    xt: &Buffer,
+    out: &Buffer,
+) -> Result<Vec<HPart>> {
     let total = ws.iter().map(|w| w.1).sum();
     let mats = if pure {
         vec![(HMat::Q4_0(MatQ4_0T::new(gpu, &q4_0_stacked(ws, what)?, total)?), 0)]
     } else {
-        parts(gpu, ws, what, |ws| stacked(ws, what, |w, rows| if int8 { MatQT::new_paired(gpu, w, rows) } else { MatQT::new(gpu, w, rows) }))?.into_iter().map(|(m, at)| (HMat::Qx(m, total), at)).collect()
+        parts(gpu, ws, what, |ws| stacked(ws, what, |w, rows| if int8 { MatQT::new_paired(gpu, w, rows) } else { MatQT::new(gpu, w, rows) }))?
+            .into_iter()
+            .map(|(m, at)| (HMat::Qx(m, total), at))
+            .collect()
     };
     mats.into_iter()
         .map(|(m, at)| {
@@ -417,7 +430,18 @@ fn h_parts(gpu: &Gpu, ks: &mut Vec<((u32, bool), Kernel)>, int8: bool, pure: boo
             let i = match ks.iter().position(|(k, _)| *k == key) {
                 Some(i) => i,
                 None => {
-                    ks.push((key, if key.0 == 0 && int8 { gpu.q4_0_gemm_q8_kernel(accum)? } else if key.0 == 0 { gpu.q4_0_gemm_h_kernel(accum)? } else if int8 { gpu.qx_gemm_q8_kernel(key.0, accum)? } else { gpu.qx_gemm_h_kernel(key.0, accum)? }));
+                    ks.push((
+                        key,
+                        if key.0 == 0 && int8 {
+                            gpu.q4_0_gemm_q8_kernel(accum)?
+                        } else if key.0 == 0 {
+                            gpu.q4_0_gemm_h_kernel(accum)?
+                        } else if int8 {
+                            gpu.qx_gemm_q8_kernel(key.0, accum)?
+                        } else {
+                            gpu.qx_gemm_h_kernel(key.0, accum)?
+                        },
+                    ));
                     ks.len() - 1
                 }
             };
@@ -543,7 +567,8 @@ impl GpuModel {
         let cls = mat(weights.classifier.as_ref().unwrap_or(&weights.token_embedding), c.vocab_size, "classifier")?;
         // The prompt pass's shaders read Q4_0 only.
         let single_q4_0 = |p: &[(Mat, usize)]| p.len() == 1 && p[0].0.q4_0().is_some();
-        let pure = cls.q4_0().is_some() && layers.iter().all(|ly| single_q4_0(&ly.wqkv) && ly.wo.q4_0().is_some() && single_q4_0(&ly.w_gate_up) && ly.w_down.q4_0().is_some());
+        let pure = cls.q4_0().is_some()
+            && layers.iter().all(|ly| single_q4_0(&ly.wqkv) && ly.wo.q4_0().is_some() && single_q4_0(&ly.w_gate_up) && ly.w_down.q4_0().is_some());
         let final_norm = f32buf(&weights.final_norm)?;
 
         // One row per token of a batch; decoding uses row 0.
@@ -739,14 +764,17 @@ impl GpuModel {
 
         let int8 = gpu.info.int_dot && !opt.f16_gemm && !opt.f32_gemm;
         let f16 = if int8 || (gpu.info.fp16 && !opt.f32_gemm) {
-            let (tk, tk_glu) = if int8 { (gpu.quant_xp_kernel(false)?, gpu.quant_xp_kernel(true)?) } else { (gpu.to_f16t_kernel(false)?, gpu.to_f16t_kernel(true)?) };
+            let (tk, tk_glu) =
+                if int8 { (gpu.quant_xp_kernel(false)?, gpu.quant_xp_kernel(true)?) } else { (gpu.to_f16t_kernel(false)?, gpu.to_f16t_kernel(true)?) };
             let xt = gpu.buffer(dim.max(hid) * Gpu::f16t_pad(batch) * 2)?;
             let mut ks = Vec::new();
             let mut mm = Vec::new();
             for (l, lw) in weights.layers.iter().enumerate() {
                 let a = lw.attention().ok_or_else(|| format!("layer {l} is not attention"))?;
-            let (wk, wv) = a.kv().ok_or_else(|| format!("layer {l} has no K/V"))?;
-                let mut h = |ws: &[(&Weight, usize)], what: &str, accum: bool, out: &Buffer| h_parts(gpu, &mut ks, int8, pure, ws, &format!("layer {l} {what}"), accum, &xt, out);
+                let (wk, wv) = a.kv().ok_or_else(|| format!("layer {l} has no K/V"))?;
+                let mut h = |ws: &[(&Weight, usize)], what: &str, accum: bool, out: &Buffer| {
+                    h_parts(gpu, &mut ks, int8, pure, ws, &format!("layer {l} {what}"), accum, &xt, out)
+                };
                 mm.push([
                     h(&[(&a.wq, dim), (wk, kv_dim), (wv, kv_dim)], "wq/wk/wv", false, &qkv)?,
                     h(&[(&a.wo, dim)], "wo", true, &x)?,
@@ -755,10 +783,29 @@ impl GpuModel {
                 ]);
             }
             let cls_mm = match &logits_all {
-                Some(l) => h_parts(gpu, &mut ks, int8, pure, &[(weights.classifier.as_ref().unwrap_or(&weights.token_embedding), c.vocab_size)], "classifier", false, &xt, l)?.pop(),
+                Some(l) => h_parts(
+                    gpu,
+                    &mut ks,
+                    int8,
+                    pure,
+                    &[(weights.classifier.as_ref().unwrap_or(&weights.token_embedding), c.vocab_size)],
+                    "classifier",
+                    false,
+                    &xt,
+                    l,
+                )?
+                .pop(),
                 None => None,
             };
-            let f = F16 { int8, t_xb: tk.bind(gpu, &[&xb, &xt])?, t_xb2: tk.bind(gpu, &[&xb2, &xt])?, t_glu: tk_glu.bind(gpu, &[&hb12, &xt])?, mm, cls_mm, _xt: xt };
+            let f = F16 {
+                int8,
+                t_xb: tk.bind(gpu, &[&xb, &xt])?,
+                t_xb2: tk.bind(gpu, &[&xb2, &xt])?,
+                t_glu: tk_glu.bind(gpu, &[&hb12, &xt])?,
+                mm,
+                cls_mm,
+                _xt: xt,
+            };
             f16_kernels = vec![tk, tk_glu];
             f16_kernels.extend(ks.into_iter().map(|(_, k)| k));
             Some(f)
@@ -850,7 +897,9 @@ impl GpuModel {
             stages.push(name);
         };
         // A matrix product: GEMV for one token, GEMM for several.
-        let gemv = |r: &mut Recorder, k: &Bound, m: &Mat| r.dispatch(k, &push(&[m.rows() as u32, m.nb() as u32, eps]), groups_for(m.rows(), 4 * gemv_r(m.rows()) as usize));
+        let gemv = |r: &mut Recorder, k: &Bound, m: &Mat| {
+            r.dispatch(k, &push(&[m.rows() as u32, m.nb() as u32, eps]), groups_for(m.rows(), 4 * gemv_r(m.rows()) as usize))
+        };
         // A GEMM over `n` tokens: `q4_0_gemm` takes rows, nb, tokens;
         // `qx_gemm` also the length of a token's output row (`stride`: the
         // stacked q/k/v or gate/up when this matrix is one part of it).
@@ -862,7 +911,9 @@ impl GpuModel {
         // With Logits::Few: the decode shader for several tokens, 4 rows per
         // 32 lanes (`stride` as for `qx_gemm`; 0 is the matrix's rows).
         let few = n > 1 && matches!(out, Logits::Few);
-        let gemv_n = |r: &mut Recorder, k: &Bound, m: &Mat, stride: usize| r.dispatch(k, &push(&[m.rows() as u32, m.nb() as u32, 0, nt, stride as u32]), groups_for(m.rows(), 16));
+        let gemv_n = |r: &mut Recorder, k: &Bound, m: &Mat, stride: usize| {
+            r.dispatch(k, &push(&[m.rows() as u32, m.nb() as u32, 0, nt, stride as u32]), groups_for(m.rows(), 16))
+        };
         // With Q8: quantize the product's input (`quant`: 0 xb, 1 xb2, 2
         // gate/up through SwiGLU), then the int8 products of the smallest
         // size that holds the pass.
@@ -872,11 +923,20 @@ impl GpuModel {
             r.dispatch(&q8.unwrap().quant[i], &push(&[nb as u32, nt]), groups_for(n * nb, 64));
             r.barrier();
         };
-        let gemv_q8 = |r: &mut Recorder, k: &Bound, m: &Mat, stride: usize| r.dispatch(k, &push(&[m.rows() as u32, m.nb() as u32, nt, stride as u32]), groups_for(m.rows(), 16));
+        let gemv_q8 = |r: &mut Recorder, k: &Bound, m: &Mat, stride: usize| {
+            r.dispatch(k, &push(&[m.rows() as u32, m.nb() as u32, nt, stride as u32]), groups_for(m.rows(), 16))
+        };
         // With f16 products, product i of layer l (q/k/v, wo, gate/up,
         // down) transposes its input (`t`) and runs the f16 shaders.
         let f16 = self.f16.as_ref().filter(|_| n > 1 && !few);
-        let product = |r: &mut Recorder, gemv_b: &[Bound], gemm_b: &[Bound], few_b: &[Bound], ms: &[&Mat], stride: usize, h: Option<(&Bound, &[HPart])>, q8_b: (usize, &[Bound])| {
+        let product = |r: &mut Recorder,
+                       gemv_b: &[Bound],
+                       gemm_b: &[Bound],
+                       few_b: &[Bound],
+                       ms: &[&Mat],
+                       stride: usize,
+                       h: Option<(&Bound, &[HPart])>,
+                       q8_b: (usize, &[Bound])| {
             if n == 1 && q8.is_none() {
                 gemv_b.iter().zip(ms).for_each(|(k, m)| gemv(r, k, m));
             } else if q8.is_some() {
@@ -911,13 +971,25 @@ impl GpuModel {
             // the older tiled or per-token shaders are asked for; decode and
             // a few-token pass: one workgroup a token, merged over chunks.
             if n > 1 && !few && !self.attn_chunked && !self.attn_per_token {
-                r.dispatch(&b.attn_flash, &push(&[c.n_heads as u32, c.n_kv_heads as u32, hs as u32, layer_off, qkv_dim, nt]), [c.n_heads as u32, nt.div_ceil(32), 1]);
+                r.dispatch(
+                    &b.attn_flash,
+                    &push(&[c.n_heads as u32, c.n_kv_heads as u32, hs as u32, layer_off, qkv_dim, nt]),
+                    [c.n_heads as u32, nt.div_ceil(32), 1],
+                );
                 end(r, "attention");
             } else {
                 if n > 1 && !few && !self.attn_per_token {
-                    r.dispatch(&b.attn_tile, &push(&[c.n_heads as u32, c.n_kv_heads as u32, hs as u32, chunks, layer_off, qkv_dim, nt]), [c.n_heads as u32, chunks, nt.div_ceil(32)]);
+                    r.dispatch(
+                        &b.attn_tile,
+                        &push(&[c.n_heads as u32, c.n_kv_heads as u32, hs as u32, chunks, layer_off, qkv_dim, nt]),
+                        [c.n_heads as u32, chunks, nt.div_ceil(32)],
+                    );
                 } else {
-                    r.dispatch(&b.attn, &push(&[c.n_heads as u32, c.n_kv_heads as u32, hs as u32, chunks, layer_off, qkv_dim, 0]), [c.n_heads as u32, chunks, nt]);
+                    r.dispatch(
+                        &b.attn,
+                        &push(&[c.n_heads as u32, c.n_kv_heads as u32, hs as u32, chunks, layer_off, qkv_dim, 0]),
+                        [c.n_heads as u32, chunks, nt],
+                    );
                 }
                 end(r, "attention");
                 r.dispatch(&b.merge, &push(&[hs as u32, chunks, 0]), [c.n_heads as u32, nt, 1]);
@@ -1118,7 +1190,11 @@ pub enum GpuNet {
 
 impl GpuNet {
     pub fn with(gpu: &Gpu, config: Config, weights: Weights, opt: Options) -> Result<GpuNet> {
-        Ok(if config.uniform() { GpuNet::Uniform(GpuModel::with(gpu, config, weights, opt)?) } else { GpuNet::Gemma(GemmaGpu::with(gpu, config, weights, opt)?) })
+        Ok(if config.uniform() {
+            GpuNet::Uniform(GpuModel::with(gpu, config, weights, opt)?)
+        } else {
+            GpuNet::Gemma(GemmaGpu::with(gpu, config, weights, opt)?)
+        })
     }
 
     pub fn config(&self) -> &Config {

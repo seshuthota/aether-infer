@@ -138,12 +138,7 @@ impl Monitor {
     /// Stops the sampler (after one final sample) and returns the report.
     pub fn stop(mut self) -> Report {
         let samples = self.finish();
-        Report {
-            cpus: std::mem::take(&mut self.cpus),
-            zones: std::mem::take(&mut self.zones),
-            battery_status: self.battery_status.take(),
-            samples,
-        }
+        Report { cpus: std::mem::take(&mut self.cpus), zones: std::mem::take(&mut self.zones), battery_status: self.battery_status.take(), samples }
     }
 
     fn finish(&mut self) -> Vec<Sample> {
@@ -226,11 +221,7 @@ impl Report {
 
     /// Lowest clock each core was seen at, in kHz (shows throttling).
     pub fn min_freq_khz(&self) -> Vec<(usize, Option<u64>)> {
-        self.cpus
-            .iter()
-            .enumerate()
-            .map(|(i, &c)| (c, self.samples.iter().filter_map(|s| s.freq_khz[i]).min()))
-            .collect()
+        self.cpus.iter().enumerate().map(|(i, &c)| (c, self.samples.iter().filter_map(|s| s.freq_khz[i]).min())).collect()
     }
 
     /// One-paragraph summary for the end of a benchmark's output.
@@ -312,7 +303,13 @@ mod tests {
     fn counter_energy_uses_the_window_between_steps() {
         let mut samples = Vec::new();
         for t in 0..90 {
-            let c = if t < 10 { 1_000_000 } else if t < 70 { 990_000 } else { 980_000 };
+            let c = if t < 10 {
+                1_000_000
+            } else if t < 70 {
+                990_000
+            } else {
+                980_000
+            };
             samples.push(Sample { counter_uah: Some(c), ..sample(t as f64, 0, 4_000_000) });
         }
         let r = report(samples);

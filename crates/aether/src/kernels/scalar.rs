@@ -200,14 +200,7 @@ pub fn add_inplace(x: &mut [f32], y: &[f32]) {
 /// score_t = q·k_t / sqrt(head_size); weights = softmax(scores);
 /// out = Σ weight_t · v_t.
 #[inline(never)] // keep a separate symbol so profiles attribute time per kernel
-pub fn attention_head<'a>(
-    out: &mut [f32],
-    q: &[f32],
-    keys: impl Fn(usize) -> &'a [f32],
-    values: impl Fn(usize) -> &'a [f32],
-    pos: usize,
-    scores: &mut [f32],
-) {
+pub fn attention_head<'a>(out: &mut [f32], q: &[f32], keys: impl Fn(usize) -> &'a [f32], values: impl Fn(usize) -> &'a [f32], pos: usize, scores: &mut [f32]) {
     let head_size = q.len();
     let scores = &mut scores[..=pos];
     let norm = (head_size as f32).sqrt();

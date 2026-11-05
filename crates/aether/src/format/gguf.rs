@@ -336,12 +336,8 @@ impl Writer {
     /// Writes the file. `data(i)` returns tensor `i`'s bytes, which must be
     /// exactly as many as its type and dimensions take.
     pub fn write(&self, out: &mut impl Write, mut data: impl FnMut(usize) -> io::Result<Vec<u8>>) -> io::Result<()> {
-        let align = self
-            .metadata
-            .iter()
-            .find(|(k, _)| k == "general.alignment")
-            .map(|(_, e)| u32::from_le_bytes(e[4..8].try_into().unwrap()) as usize)
-            .unwrap_or(32);
+        let align =
+            self.metadata.iter().find(|(k, _)| k == "general.alignment").map(|(_, e)| u32::from_le_bytes(e[4..8].try_into().unwrap()) as usize).unwrap_or(32);
         let pad = |n: usize| n.div_ceil(align) * align;
         let mut head = b"GGUF".to_vec();
         head.extend(3u32.to_le_bytes());

@@ -9,8 +9,13 @@ publish = false
 [dependencies]
 aether = { path = "../crates/aether", package = "aether-infer" }
 
+# vk_bandwidth names Vulkan flags itself; the rest go through the library.
+[dependencies.ash]
+version = "0.38"
+optional = true
+
 [features]
-vulkan = ["aether/vulkan"]
+vulkan = ["aether/vulkan", "dep:ash"]
 hexagon = ["aether/hexagon"]
 
 [[example]]

@@ -21,17 +21,14 @@ use std::str::FromStr;
 /// removed.
 pub fn read_trimmed(path: impl AsRef<Path>) -> io::Result<String> {
     let path = path.as_ref();
-    fs::read_to_string(path)
-        .map(|s| s.trim().to_string())
-        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+    fs::read_to_string(path).map(|s| s.trim().to_string()).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
 }
 
 /// The file's contents parsed as a number.
 pub fn read_num<T: FromStr>(path: impl AsRef<Path>) -> io::Result<T> {
     let path = path.as_ref();
     let s = read_trimmed(path)?;
-    s.parse()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("{}: not a number: {s:?}", path.display())))
+    s.parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("{}: not a number: {s:?}", path.display())))
 }
 
 fn cpufreq(cpu: usize, file: &str) -> PathBuf {

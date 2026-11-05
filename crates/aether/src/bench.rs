@@ -58,11 +58,7 @@ impl Stats {
 
         let n = ns.len();
         // With an even count there is no middle value; use the mean of the middle two.
-        let median = if n % 2 == 1 {
-            ns[n / 2]
-        } else {
-            (ns[n / 2 - 1] + ns[n / 2]) / 2.0
-        };
+        let median = if n % 2 == 1 { ns[n / 2] } else { (ns[n / 2 - 1] + ns[n / 2]) / 2.0 };
         Stats {
             runs: n,
             min: ns[0], // sorted ascending: the first element is the fastest run

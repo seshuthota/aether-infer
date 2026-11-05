@@ -18,8 +18,8 @@
 
 use crate::kernels::hexagon::{Dsp, DspFormat, MAX_FEW, Result, Shared, repack_qx};
 use crate::model::transformer::Weights;
-use crate::weight::Weight;
 use crate::model::{Config, RopeLayout};
+use crate::weight::Weight;
 
 fn format(w: &Weight, what: &str) -> Result<DspFormat> {
     DspFormat::of(w).ok_or_else(|| format!("{what} is {}, the DSP path needs Q4_0, Q5_0, Q8_0, Q4_K or Q6_K", w.format_name()))
@@ -276,7 +276,23 @@ impl DspModel {
         desc[d::BATCH] = b as u32;
         dsp.model_load(&desc)?;
         let (x_at, rot_at, logits_at, prof_at) = (desc[d::X] as usize, desc[d::ROT] as usize, desc[d::LOGITS] as usize, desc[d::PROF] as usize);
-        Ok(DspModel { config, weights, _w: w, state, x_at, rot_at, logits_at, batch: b, all_logits, hmx_prefill, prof_at, threads, dma: DMA_ALL, next: 0, last_us: 0 })
+        Ok(DspModel {
+            config,
+            weights,
+            _w: w,
+            state,
+            x_at,
+            rot_at,
+            logits_at,
+            batch: b,
+            all_logits,
+            hmx_prefill,
+            prof_at,
+            threads,
+            dma: DMA_ALL,
+            next: 0,
+            last_us: 0,
+        })
     }
 
     /// Runs `token` at position `pos` and returns the logits for the next

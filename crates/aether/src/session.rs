@@ -79,7 +79,13 @@ impl Text {
         match self {
             Text::Llama2c(_) => Vec::new(),
             Text::Hf { tok, .. } => tok.token_bytes(id),
-            Text::Gemma4 { tok, bos, .. } => if id == *bos { Vec::new() } else { tok.token_bytes(id) },
+            Text::Gemma4 { tok, bos, .. } => {
+                if id == *bos {
+                    Vec::new()
+                } else {
+                    tok.token_bytes(id)
+                }
+            }
         }
     }
 
@@ -249,7 +255,14 @@ impl Session {
 
     /// [`Session::open`], quantizing with an importance matrix (see
     /// [`Weights::convert`](crate::model::transformer::Weights::convert)).
-    pub fn open_imatrix(path: &Path, l2c_tokenizer: Option<&Path>, max_seq: usize, format: Format, imatrix: Option<&Imatrix>, cores: Option<&[usize]>) -> io::Result<Session> {
+    pub fn open_imatrix(
+        path: &Path,
+        l2c_tokenizer: Option<&Path>,
+        max_seq: usize,
+        format: Format,
+        imatrix: Option<&Imatrix>,
+        cores: Option<&[usize]>,
+    ) -> io::Result<Session> {
         let (config, weights, text) = if path.extension().is_some_and(|e| e == "gguf") {
             let (config, weights, g) = gguf::load(path, max_seq)?;
             (config, weights, Text::from_gguf(&g)?)
@@ -345,7 +358,15 @@ impl Session {
     /// order, and on quantized models that moves them by up to ~0.6
     /// (results/phase-6.md, "Prompt lookup decoding"), so a greedy run can
     /// fork from plain greedy decoding where two tokens are that close.
-    pub fn generate_lookup(&mut self, prompt: &str, sampler: &mut Sampler, steps: usize, k: usize, ngram: usize, emit: impl FnMut(&[u8]) -> bool) -> (Stats, Lookup) {
+    pub fn generate_lookup(
+        &mut self,
+        prompt: &str,
+        sampler: &mut Sampler,
+        steps: usize,
+        k: usize,
+        ngram: usize,
+        emit: impl FnMut(&[u8]) -> bool,
+    ) -> (Stats, Lookup) {
         let k = k.min(crate::model::transformer::MAX_DRAFT - 1);
         self.generate_speculative(prompt, sampler, steps, k, |_, hist, max| lookup_draft(hist, ngram, k.min(max)).to_vec(), emit)
     }
@@ -357,7 +378,15 @@ impl Session {
     /// guesses only decide how much work is skipped; which tokens come out
     /// is decided by the target, so greedy text is the target's greedy text
     /// (under its batched numbers) and sampled text keeps its distribution.
-    pub fn generate_draft(&mut self, draft: &mut Drafter, prompt: &str, sampler: &mut Sampler, steps: usize, k: usize, emit: impl FnMut(&[u8]) -> bool) -> (Stats, Lookup) {
+    pub fn generate_draft(
+        &mut self,
+        draft: &mut Drafter,
+        prompt: &str,
+        sampler: &mut Sampler,
+        steps: usize,
+        k: usize,
+        emit: impl FnMut(&[u8]) -> bool,
+    ) -> (Stats, Lookup) {
         let k = k.min(crate::model::transformer::MAX_DRAFT - 1);
         assert_eq!(draft.model.config.vocab_size, self.model.config.vocab_size, "draft and target models need the same vocabulary");
         assert!(draft.model.config.seq_len >= steps.min(self.model.config.seq_len), "draft model's context is too short");
@@ -385,7 +414,15 @@ impl Session {
     /// adapts it); the target model is passed so a draft model can borrow
     /// its thread pool.
     #[allow(clippy::too_many_arguments)]
-    fn generate_speculative(&mut self, prompt: &str, sampler: &mut Sampler, steps: usize, k: usize, mut propose: impl FnMut(&mut Transformer, &[usize], usize) -> Vec<usize>, mut emit: impl FnMut(&[u8]) -> bool) -> (Stats, Lookup) {
+    fn generate_speculative(
+        &mut self,
+        prompt: &str,
+        sampler: &mut Sampler,
+        steps: usize,
+        k: usize,
+        mut propose: impl FnMut(&mut Transformer, &[usize], usize) -> Vec<usize>,
+        mut emit: impl FnMut(&[u8]) -> bool,
+    ) -> (Stats, Lookup) {
         let steps = steps.min(self.model.config.seq_len);
         let mut hist = self.text.encode(prompt);
         let (mut stats, mut look) = (Stats::default(), Lookup::default());
@@ -618,7 +655,15 @@ impl GpuSession {
     /// ([`crate::model::gpu::GpuModel::forward_few`]; x in 8 bits where the
     /// GPU has int8 dot products). Greedy text is plain GPU decoding's up
     /// to near ties; sampled text keeps the sampler's distribution.
-    pub fn generate_lookup(&mut self, prompt: &str, sampler: &mut Sampler, steps: usize, k: usize, ngram: usize, mut emit: impl FnMut(&[u8]) -> bool) -> (Stats, Lookup) {
+    pub fn generate_lookup(
+        &mut self,
+        prompt: &str,
+        sampler: &mut Sampler,
+        steps: usize,
+        k: usize,
+        ngram: usize,
+        mut emit: impl FnMut(&[u8]) -> bool,
+    ) -> (Stats, Lookup) {
         let steps = steps.min(self.model.config().seq_len);
         let k = k.min(self.model.few().saturating_sub(1));
         let mut hist = self.text.encode(prompt);
@@ -770,7 +815,15 @@ impl DspSession {
     /// whose products are those of the decode step. Greedy text is the
     /// DSP's greedy text up to near-ties (the products add in another
     /// order); sampled text keeps the sampler's distribution.
-    pub fn generate_lookup(&mut self, prompt: &str, sampler: &mut Sampler, steps: usize, k: usize, ngram: usize, mut emit: impl FnMut(&[u8]) -> bool) -> (Stats, Lookup) {
+    pub fn generate_lookup(
+        &mut self,
+        prompt: &str,
+        sampler: &mut Sampler,
+        steps: usize,
+        k: usize,
+        ngram: usize,
+        mut emit: impl FnMut(&[u8]) -> bool,
+    ) -> (Stats, Lookup) {
         let steps = steps.min(self.model.config.seq_len);
         let k = k.min(crate::kernels::hexagon::MAX_FEW - 1);
         let mut hist = self.text.encode(prompt);
@@ -982,7 +1035,11 @@ mod tests {
         let theirs = (0..s.model.config.vocab_size).find(|&t| s.text.piece(0, t) == spec[d]).unwrap();
         let scale = l.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         let gap = (l[ours] - l[theirs]) / scale;
-        println!("{look:?}: fork at token {d} ({:?} vs {:?}), gap {gap:.2e} of max |logit|", String::from_utf8_lossy(&plain[d]), String::from_utf8_lossy(&spec[d]));
+        println!(
+            "{look:?}: fork at token {d} ({:?} vs {:?}), gap {gap:.2e} of max |logit|",
+            String::from_utf8_lossy(&plain[d]),
+            String::from_utf8_lossy(&spec[d])
+        );
         // The index is incidental (K2's Q8_K rounding moved it from 8 to 7
         // with a 4.6e-4 gap); the gap is what says the fork is a near tie.
         assert!(gap < 2e-2, "fork at token {d}, gap {gap:.2e}");

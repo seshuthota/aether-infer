@@ -15,7 +15,10 @@
 //! two rows × two tokens per instruction, in tiles of four rows × four
 //! tokens.
 
-use crate::quant::{BlockQ4_0, BlockQ4_0x4, BlockQ4_K, BlockQ4_Kx4, BlockQ5_0, BlockQ5_0x4, BlockQ6_K, BlockQ6_Kx4, BlockQ8_0, BlockQ8_0x4, BlockQ8_K, QK, f16_to_f32, q4_k_scales_mins};
+use crate::quant::{
+    BlockQ4_0, BlockQ4_0x4, BlockQ4_K, BlockQ4_Kx4, BlockQ5_0, BlockQ5_0x4, BlockQ6_K, BlockQ6_Kx4, BlockQ8_0, BlockQ8_0x4, BlockQ8_K, QK, f16_to_f32,
+    q4_k_scales_mins,
+};
 use std::arch::aarch64::*;
 
 /// 8 int8 → two float32x4.
@@ -602,10 +605,22 @@ pub unsafe fn dot4_q6_k_q8_k_x4(group: &[BlockQ6_Kx4], x: &[BlockQ8_K]) -> [f32;
                         let s = 8 * n + $t;
                         let xa = vld1q_s8(xb.qs.as_ptr().add(16 * s));
                         let mut s16 = vdupq_n_s32(0);
-                        { let $j = 0; s16 = vdotq_laneq_s32::<0>(s16, vreinterpretq_s8_u8($q), xa); }
-                        { let $j = 1; s16 = vdotq_laneq_s32::<1>(s16, vreinterpretq_s8_u8($q), xa); }
-                        { let $j = 2; s16 = vdotq_laneq_s32::<2>(s16, vreinterpretq_s8_u8($q), xa); }
-                        { let $j = 3; s16 = vdotq_laneq_s32::<3>(s16, vreinterpretq_s8_u8($q), xa); }
+                        {
+                            let $j = 0;
+                            s16 = vdotq_laneq_s32::<0>(s16, vreinterpretq_s8_u8($q), xa);
+                        }
+                        {
+                            let $j = 1;
+                            s16 = vdotq_laneq_s32::<1>(s16, vreinterpretq_s8_u8($q), xa);
+                        }
+                        {
+                            let $j = 2;
+                            s16 = vdotq_laneq_s32::<2>(s16, vreinterpretq_s8_u8($q), xa);
+                        }
+                        {
+                            let $j = 3;
+                            s16 = vdotq_laneq_s32::<3>(s16, vreinterpretq_s8_u8($q), xa);
+                        }
                         sumi = vmlaq_s32(sumi, s16, i8x4_to_s32(&g.scales[s * 4..]));
                     }};
                 }
@@ -675,7 +690,6 @@ fn zip8(a: int8x16_t, b: int8x16_t) -> (int8x16_t, int8x16_t) {
         (vreinterpretq_s8_s64(vzip1q_s64(a, b)), vreinterpretq_s8_s64(vzip2q_s64(a, b)))
     }
 }
-
 
 /// The activations of two tokens, one 32-value block, arranged for `smmla`:
 /// 8 values of the first token, then the same 8 of the second, four times

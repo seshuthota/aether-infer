@@ -104,7 +104,17 @@ fn main() {
     let (mut gpu, mut times, mut dsp) = (false, false, false);
     let (mut temp, mut top_p, mut top_k, mut seed, mut steps, mut prompt) = (1.0f32, 0.9f32, 0usize, 0u64, 256usize, String::new());
     while let Some(flag) = args.next() {
-        if flag == "--kl" || flag == "--chat" || flag == "--gpu" || flag == "--times" || flag == "--dsp" || flag == "--lookup-fixed" || flag == "--no-think" || flag == "--think" || flag == "--hide-think" || flag == "--ple-q8" {
+        if flag == "--kl"
+            || flag == "--chat"
+            || flag == "--gpu"
+            || flag == "--times"
+            || flag == "--dsp"
+            || flag == "--lookup-fixed"
+            || flag == "--no-think"
+            || flag == "--think"
+            || flag == "--hide-think"
+            || flag == "--ple-q8"
+        {
             match flag.as_str() {
                 "--lookup-fixed" => fixed = true,
                 "--kl" => kl = true,
@@ -122,9 +132,18 @@ fn main() {
         let val = args.next().unwrap_or_else(|| usage());
         match flag.as_str() {
             "-z" => tok_path = val.into(),
-            "-t" => { temp = val.parse().unwrap_or_else(|_| usage()); temp_set = true; }
-            "-p" => { top_p = val.parse().unwrap_or_else(|_| usage()); top_p_set = true; }
-            "-k" => { top_k = val.parse().unwrap_or_else(|_| usage()); top_k_set = true; }
+            "-t" => {
+                temp = val.parse().unwrap_or_else(|_| usage());
+                temp_set = true;
+            }
+            "-p" => {
+                top_p = val.parse().unwrap_or_else(|_| usage());
+                top_p_set = true;
+            }
+            "-k" => {
+                top_k = val.parse().unwrap_or_else(|_| usage());
+                top_k_set = true;
+            }
             "-s" => seed = val.parse().unwrap_or_else(|_| usage()),
             "-n" => steps = val.parse().unwrap_or_else(|_| usage()),
             "-i" => prompt = val,
@@ -176,9 +195,15 @@ fn main() {
     eprintln!("weights: {}, {:.1} MB", session.model.weights.format_name(), session.model.weights.bytes() as f64 / 1e6);
     session.lookup_fixed = fixed;
     if session.text.is_lfm3() {
-        if !temp_set { temp = 0.1; }
-        if !top_p_set { top_p = 1.0; }
-        if !top_k_set { top_k = 50; }
+        if !temp_set {
+            temp = 0.1;
+        }
+        if !top_p_set {
+            top_p = 1.0;
+        }
+        if !top_k_set {
+            top_k = 50;
+        }
     }
     let mut sampler = Sampler::new(temp, top_p, top_k, seed);
     if chat {
@@ -238,15 +263,33 @@ fn peak_rss() -> String {
 /// `--ppl` mode: perplexity (and with `--kl`, KL divergence against the f32
 /// model) over a text file, printed like llama-perplexity.
 #[allow(clippy::too_many_arguments)]
-fn score(model_path: &Path, tok_path: &Path, file: &Path, format: Format, imatrix: Option<&Imatrix>, ctx: usize, chunks: usize, base: Option<PathBuf>, cores: Option<Vec<usize>>) {
-    let open = |p: &Path, f: Format, im: Option<&Imatrix>, c: Option<&[usize]>| Session::open_imatrix(p, Some(tok_path), ctx, f, im, c).unwrap_or_else(|e| fail(p, e));
+fn score(
+    model_path: &Path,
+    tok_path: &Path,
+    file: &Path,
+    format: Format,
+    imatrix: Option<&Imatrix>,
+    ctx: usize,
+    chunks: usize,
+    base: Option<PathBuf>,
+    cores: Option<Vec<usize>>,
+) {
+    let open =
+        |p: &Path, f: Format, im: Option<&Imatrix>, c: Option<&[usize]>| Session::open_imatrix(p, Some(tok_path), ctx, f, im, c).unwrap_or_else(|e| fail(p, e));
     let Session { mut model, text, .. } = open(model_path, format, imatrix, cores.as_deref());
     let kl = base.is_some();
     let mut base = base.map(|b| open(&b, Format::F32, None, None).model);
     let raw = std::fs::read_to_string(file).unwrap_or_else(|e| fail(file, e));
     let t0 = Instant::now();
     let tokens = text.encode(&raw);
-    eprintln!("{}: {} tokens (tokenized in {:.0} ms), weights {} {:.1} MB", file.display(), tokens.len(), t0.elapsed().as_secs_f64() * 1e3, model.weights.format_name(), model.weights.bytes() as f64 / 1e6);
+    eprintln!(
+        "{}: {} tokens (tokenized in {:.0} ms), weights {} {:.1} MB",
+        file.display(),
+        tokens.len(),
+        t0.elapsed().as_secs_f64() * 1e3,
+        model.weights.format_name(),
+        model.weights.bytes() as f64 / 1e6
+    );
     let t1 = Instant::now();
     let s = aether::eval::perplexity(&mut model, base.as_mut(), &tokens, text.chunk_bos(), ctx, chunks, |i, s| {
         eprint!("[{i}]{:.4},", s.ppl());
@@ -267,7 +310,8 @@ fn score(model_path: &Path, tok_path: &Path, file: &Path, format: Format, imatri
 fn score_vs_base(model_path: &Path, tok_path: &Path, file: &Path, format: Format, chunks: usize, base_path: &Path, ple_q8: bool, cores: Option<Vec<usize>>) {
     let mut base = aether::eval::BaseFile::open(base_path).unwrap_or_else(|e| fail(base_path, e));
     let ctx = base.n_ctx;
-    let Session { mut model, text, .. } = Session::open_imatrix(model_path, Some(tok_path), ctx, format, None, cores.as_deref()).unwrap_or_else(|e| fail(model_path, e));
+    let Session { mut model, text, .. } =
+        Session::open_imatrix(model_path, Some(tok_path), ctx, format, None, cores.as_deref()).unwrap_or_else(|e| fail(model_path, e));
     let n = base.n_chunk.min(chunks) * ctx;
     let raw = std::fs::read_to_string(file).unwrap_or_else(|e| fail(file, e));
     let ours = text.encode(&raw);
@@ -283,10 +327,22 @@ fn score_vs_base(model_path: &Path, tok_path: &Path, file: &Path, format: Format
         let c = model.config.clone();
         model.weights.ple_to_q8_0(&c);
     }
-    eprintln!("{}: {} chunks of {ctx}, tokens equal to the base file's; weights {} {:.1} MB", base_path.display(), n / ctx, model.weights.format_name(), model.weights.bytes() as f64 / 1e6);
+    eprintln!(
+        "{}: {} chunks of {ctx}, tokens equal to the base file's; weights {} {:.1} MB",
+        base_path.display(),
+        n / ctx,
+        model.weights.format_name(),
+        model.weights.bytes() as f64 / 1e6
+    );
     let t1 = Instant::now();
-    let s = aether::eval::perplexity_vs_base(&mut base, text.chunk_bos(), chunks, |c, first| model.forward_batch_logits(c, 0, first).to_vec(), |i, s| eprint!("[{i}]{:.4},", s.ppl()))
-        .unwrap_or_else(|e| fail(base_path, e));
+    let s = aether::eval::perplexity_vs_base(
+        &mut base,
+        text.chunk_bos(),
+        chunks,
+        |c, first| model.forward_batch_logits(c, 0, first).to_vec(),
+        |i, s| eprint!("[{i}]{:.4},", s.ppl()),
+    )
+    .unwrap_or_else(|e| fail(base_path, e));
     eprintln!();
     println!("Final estimate: PPL = {:.4} +/- {:.5}  ({} tokens scored in {:.1} s)", s.ppl(), s.ppl_err(), s.count, t1.elapsed().as_secs_f64());
     println!("PPL(base file) = {:.4}, PPL(Q)/PPL(base) = {:.6}", s.ppl_base(), s.ppl() / s.ppl_base());
@@ -299,7 +355,16 @@ fn score_vs_base(model_path: &Path, tok_path: &Path, file: &Path, format: Format
 /// `--gpu`. `chat`: the prompt goes into the model family's chat template
 /// (with the system turn and the thinking switch), as on the CPU.
 #[allow(clippy::too_many_arguments)]
-fn generate_gpu(path: &Path, prompt: &str, chat: Option<(Option<&str>, Option<bool>)>, mut sampler: Sampler, steps: usize, cores: Option<&[usize]>, times: bool, (lookup, ngram, fixed): (usize, usize, bool)) {
+fn generate_gpu(
+    path: &Path,
+    prompt: &str,
+    chat: Option<(Option<&str>, Option<bool>)>,
+    mut sampler: Sampler,
+    steps: usize,
+    cores: Option<&[usize]>,
+    times: bool,
+    (lookup, ngram, fixed): (usize, usize, bool),
+) {
     let s = match cores {
         Some(c) => aether::session::GpuSession::open_hybrid(path, steps, c),
         None => aether::session::GpuSession::open(path, steps),
@@ -344,7 +409,15 @@ fn generate_gpu(path: &Path, prompt: &str, chat: Option<(Option<&str>, Option<bo
     }
     let rate = |n: usize, t: Duration| n as f64 / t.as_secs_f64();
     let how = if s.cpu.is_some() { "on the CPU" } else { "on the GPU" };
-    eprintln!("prefill ({how}): {} tokens in {:.1} ms ({:.1} tok/s) | decode: {} tokens in {:.1} ms ({:.1} tok/s)", st.prefill_tokens, st.prefill.as_secs_f64() * 1e3, rate(st.prefill_tokens, st.prefill), st.decode_tokens, st.decode.as_secs_f64() * 1e3, rate(st.decode_tokens, st.decode));
+    eprintln!(
+        "prefill ({how}): {} tokens in {:.1} ms ({:.1} tok/s) | decode: {} tokens in {:.1} ms ({:.1} tok/s)",
+        st.prefill_tokens,
+        st.prefill.as_secs_f64() * 1e3,
+        rate(st.prefill_tokens, st.prefill),
+        st.decode_tokens,
+        st.decode.as_secs_f64() * 1e3,
+        rate(st.decode_tokens, st.decode)
+    );
 }
 
 /// `--dsp`: the prompt in batches on the DSP's HMX, then one DSP decode
@@ -372,7 +445,15 @@ fn generate_dsp(path: &Path, prompt: &str, mut sampler: Sampler, steps: usize, (
     };
     writeln!(out).unwrap();
     let rate = |n: usize, t: Duration| n as f64 / t.as_secs_f64();
-    eprintln!("prefill (DSP): {} tokens in {:.1} ms ({:.1} tok/s) | decode: {} tokens in {:.1} ms ({:.1} tok/s)", st.prefill_tokens, st.prefill.as_secs_f64() * 1e3, rate(st.prefill_tokens, st.prefill), st.decode_tokens, st.decode.as_secs_f64() * 1e3, rate(st.decode_tokens, st.decode));
+    eprintln!(
+        "prefill (DSP): {} tokens in {:.1} ms ({:.1} tok/s) | decode: {} tokens in {:.1} ms ({:.1} tok/s)",
+        st.prefill_tokens,
+        st.prefill.as_secs_f64() * 1e3,
+        rate(st.prefill_tokens, st.prefill),
+        st.decode_tokens,
+        st.decode.as_secs_f64() * 1e3,
+        rate(st.decode_tokens, st.decode)
+    );
 }
 
 #[cfg(not(feature = "hexagon"))]
@@ -388,7 +469,9 @@ fn generate_gpu(_: &Path, _: &str, _: Option<(Option<&str>, Option<bool>)>, _: S
 }
 
 fn usage() -> ! {
-    eprintln!("usage: aether (MODEL.bin | HF_MODEL_DIR) [-z tokenizer.bin] [-t temp] [-p top_p] [-k top_k] [-s seed] [-n steps] [-i prompt] [-c cores] [-q f32|q8_0|q4_0|q5_0] [--imatrix FILE]");
+    eprintln!(
+        "usage: aether (MODEL.bin | HF_MODEL_DIR) [-z tokenizer.bin] [-t temp] [-p top_p] [-k top_k] [-s seed] [-n steps] [-i prompt] [-c cores] [-q f32|q8_0|q4_0|q5_0] [--imatrix FILE]"
+    );
     std::process::exit(2)
 }
 

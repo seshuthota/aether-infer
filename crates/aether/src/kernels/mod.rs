@@ -5,13 +5,13 @@
 //! On AArch64 the hot ops dispatch to `neon`; elsewhere (the x86 host that
 //! runs `cargo test` without a phone) they fall back to `scalar`.
 
+#[cfg(feature = "hexagon")]
+pub mod hexagon;
 #[cfg(target_arch = "aarch64")]
 pub mod neon;
 #[cfg(target_arch = "aarch64")]
 pub mod neon_quant;
 pub mod scalar;
-#[cfg(feature = "hexagon")]
-pub mod hexagon;
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
 
@@ -110,14 +110,7 @@ pub fn matmul_batch(out: &mut [f32], x: &[f32], w: &[f32], t: usize) {
 /// Attention of one query head over positions `0..=pos` (see
 /// [`scalar::attention_head`] for the contract).
 #[inline]
-pub fn attention_head<'a>(
-    out: &mut [f32],
-    q: &[f32],
-    keys: impl Fn(usize) -> &'a [f32],
-    values: impl Fn(usize) -> &'a [f32],
-    pos: usize,
-    scores: &mut [f32],
-) {
+pub fn attention_head<'a>(out: &mut [f32], q: &[f32], keys: impl Fn(usize) -> &'a [f32], values: impl Fn(usize) -> &'a [f32], pos: usize, scores: &mut [f32]) {
     #[cfg(target_arch = "aarch64")]
     neon::attention_head(out, q, keys, values, pos, scores);
     #[cfg(not(target_arch = "aarch64"))]
@@ -458,7 +451,9 @@ fn unpack_k4(w: &Weight, rows: [usize; 4], nb: usize) -> Vec<neon_quant::KBlock4
                         }
                     }
                     let (d, dmin) = (f16_to_f32(g.d[r]), f16_to_f32(g.dmin[r]));
-                    fill(o, r, |j| (neon_quant::q4_k_sub(&blk, j), (d * g.scales[j * 4 + r] as f32, d * g.scales[j * 4 + r] as f32, -(dmin * g.mins[j * 4 + r] as f32))));
+                    fill(o, r, |j| {
+                        (neon_quant::q4_k_sub(&blk, j), (d * g.scales[j * 4 + r] as f32, d * g.scales[j * 4 + r] as f32, -(dmin * g.mins[j * 4 + r] as f32)))
+                    });
                 }
                 Weight::Q6_Kx4(b) => {
                     let g = &b[rows[0] / 4 * nk + k];
@@ -535,7 +530,17 @@ unsafe fn quant_rows_mmla(out: SharedOut, d: usize, r: std::ops::Range<usize>, w
 #[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-unsafe fn tile<const P: usize>(out: SharedOut, d: usize, w: &Weight, kb: Option<&[neon_quant::KBlock4]>, rows: [usize; 4], p: usize, xp: &[neon_quant::PairQ8], nb: usize, t: usize) {
+unsafe fn tile<const P: usize>(
+    out: SharedOut,
+    d: usize,
+    w: &Weight,
+    kb: Option<&[neon_quant::KBlock4]>,
+    rows: [usize; 4],
+    p: usize,
+    xp: &[neon_quant::PairQ8],
+    nb: usize,
+    t: usize,
+) {
     let ps: [usize; P] = std::array::from_fn(|k| p + k);
     let v = match kb {
         // SAFETY: callers check has_mmla; every pair slice has nb entries,
@@ -563,7 +568,17 @@ unsafe fn tile<const P: usize>(out: SharedOut, d: usize, w: &Weight, kb: Option<
 /// # Safety
 /// `out` must be valid for `t·d` floats and no other thread may write
 /// rows `r` of it during the call.
-unsafe fn quant_rows(out: SharedOut, d: usize, r: std::ops::Range<usize>, w: &Weight, n: usize, xq: &[BlockQ8_0], xd: &[f32], xk: Option<&[BlockQ8_K]>, t: usize) {
+unsafe fn quant_rows(
+    out: SharedOut,
+    d: usize,
+    r: std::ops::Range<usize>,
+    w: &Weight,
+    n: usize,
+    xq: &[BlockQ8_0],
+    xd: &[f32],
+    xk: Option<&[BlockQ8_K]>,
+    t: usize,
+) {
     let nb = n / QK;
     let nbk = n / QK_K;
     let fast = has_dot4();
@@ -625,7 +640,9 @@ pub fn linear_batch_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w:
         let xk = needs_q8_k(w).then(|| quantize_q8_k_activations(pool, x, t));
         match pool.filter(|p| p.threads() > 1) {
             // SAFETY: each thread writes only its own rows of `out`.
-            Some(p) => p.for_blocks(d, crate::pool::block_size(d, p.threads(), ROW_BLOCK), &|r| unsafe { quant_rows(o, d, r, w, n, &xq, &xd, xk.as_deref(), t) }),
+            Some(p) => {
+                p.for_blocks(d, crate::pool::block_size(d, p.threads(), ROW_BLOCK), &|r| unsafe { quant_rows(o, d, r, w, n, &xq, &xd, xk.as_deref(), t) })
+            }
             // SAFETY: single thread, all rows.
             None => unsafe { quant_rows(o, d, 0..d, w, n, &xq, &xd, xk.as_deref(), t) },
         }
@@ -719,11 +736,8 @@ mod tests {
     /// Every `testdata/kernels/<prefix>*` case directory.
     fn cases(prefix: &str) -> Vec<std::path::PathBuf> {
         let Some(root) = golden("kernels") else { return Vec::new() };
-        let mut v: Vec<_> = std::fs::read_dir(root)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with(prefix))
-            .collect();
+        let mut v: Vec<_> =
+            std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path()).filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with(prefix)).collect();
         v.sort();
         v
     }
@@ -735,10 +749,7 @@ mod tests {
     /// The one-head `attention_<n>x<hs>` cases (not the GPU prompt's
     /// `attention_causal_*` ones, which share the prefix).
     fn attention_cases() -> Vec<std::path::PathBuf> {
-        cases("attention_")
-            .into_iter()
-            .filter(|p| !p.file_name().unwrap().to_str().unwrap().starts_with("attention_causal_"))
-            .collect()
+        cases("attention_").into_iter().filter(|p| !p.file_name().unwrap().to_str().unwrap().starts_with("attention_causal_")).collect()
     }
 
     /// Runs `f` on every matmul case and checks it against numpy (float64
@@ -922,7 +933,10 @@ mod tests {
                 #[cfg(not(target_arch = "aarch64"))]
                 let prefill_q8_0 = false;
                 let bytes = |name: &str| std::fs::read(dir.join(format!("w_{name}.bin"))).unwrap();
-                for (name, w) in [("q4_k", Weight::Q4_K(Store::Owned(blocks_from_bytes(&bytes("q4_k"))))), ("q6_k", Weight::Q6_K(Store::Owned(blocks_from_bytes(&bytes("q6_k")))))] {
+                for (name, w) in [
+                    ("q4_k", Weight::Q4_K(Store::Owned(blocks_from_bytes(&bytes("q4_k"))))),
+                    ("q6_k", Weight::Q6_K(Store::Owned(blocks_from_bytes(&bytes("q6_k"))))),
+                ] {
                     let want = arr(&dir, &format!("out_{name}_{}", if prefill_q8_0 { "b" } else { "k" }));
                     let want_one = arr(&dir, &format!("out_{name}_k"));
                     let d = want.len() / t;
@@ -1012,10 +1026,8 @@ mod tests {
             let n = k.len() / hs;
             let bound = 2e-6 * ((hs as f32).sqrt() + (n as f32).sqrt()).max(4.0);
             type Head = for<'a> fn(&mut [f32], &[f32], &dyn Fn(usize) -> &'a [f32], &dyn Fn(usize) -> &'a [f32], usize, &mut [f32]);
-            let fs: [(&str, Head); 2] = [
-                ("dispatched", |o, q, k, v, p, s| attention_head(o, q, k, v, p, s)),
-                ("scalar", |o, q, k, v, p, s| scalar::attention_head(o, q, k, v, p, s)),
-            ];
+            let fs: [(&str, Head); 2] =
+                [("dispatched", |o, q, k, v, p, s| attention_head(o, q, k, v, p, s)), ("scalar", |o, q, k, v, p, s| scalar::attention_head(o, q, k, v, p, s))];
             for (label, f) in fs {
                 let (mut out, mut scores) = (vec![f32::NAN; hs], vec![f32::NAN; n + 3]);
                 f(&mut out, &q, &|t| &k[t * hs..(t + 1) * hs], &|t| &v[t * hs..(t + 1) * hs], n - 1, &mut scores);

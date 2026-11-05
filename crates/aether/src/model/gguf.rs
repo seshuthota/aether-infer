@@ -120,7 +120,21 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
         sandwich_norm: lfm3 || gemma4,
         head_dims: if gemma4 { (0..n_layers).map(|l| if is_sliding(l) { head_dim_swa } else { head_dim }).collect() } else { Vec::new() },
         hidden_dims: if ffn.iter().any(|&f| f != ffn[0]) { ffn.clone() } else { Vec::new() },
-        kv_source: if shared > 0 { (0..n_layers).map(|l| if l < kv_from { l } else if is_sliding(l) { kv_from - 2 } else { kv_from - 1 }).collect() } else { Vec::new() },
+        kv_source: if shared > 0 {
+            (0..n_layers)
+                .map(|l| {
+                    if l < kv_from {
+                        l
+                    } else if is_sliding(l) {
+                        kv_from - 2
+                    } else {
+                        kv_from - 1
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
         attn_scale: if gemma4 { Some(1.0) } else { None },
         embed_scale: if gemma4 { (dim as f32).sqrt() } else { 1.0 },
         logit_softcap: key("final_logit_softcapping").and_then(Value::as_f64).map(|v| v as f32).filter(|&v| v > 0.0),
@@ -265,11 +279,11 @@ fn widen(bytes: &[u8], ty: GgmlType, n: usize) -> AlignedBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::safetensors::SafeTensors;
+    use crate::model::Observer;
     use crate::model::Transformer;
     use crate::model::reference::check_against_transformers;
     use crate::testutil::{host_golden, max_errors};
-    use crate::format::safetensors::SafeTensors;
-    use crate::model::Observer;
     use std::collections::HashMap;
 
     fn model(rel: &str) -> Option<Transformer> {
@@ -301,7 +315,6 @@ mod tests {
         assert!(a.gate.is_some());
         assert!(w.layers[0].post_attn_norm.is_some() && w.layers[0].post_ffn_norm.is_some());
     }
-
 
     #[derive(Default)]
     struct Collect(HashMap<(String, i32, usize), Vec<f32>>);
@@ -361,7 +374,9 @@ mod tests {
                     let mut best = (usize::MAX, f32::INFINITY);
                     for ll in 0..c.n_layers {
                         let (_, r) = max_errors(got, &ref_row(&st, &format!("L{ll}.resid_ffn"), pos, c.dim));
-                        if r < best.1 { best = (ll, r); }
+                        if r < best.1 {
+                            best = (ll, r);
+                        }
                     }
                     println!("L{l} pos{pos} rel {rel:.3e}; best HF layer {:?}; got {:?} want {:?}", best, &got[..4], &want[..4]);
                 }
@@ -389,7 +404,6 @@ mod tests {
         println!("LFM3: 29 short + 9 long logits, every layer tap and 16 greedy tokens match HF");
     }
 
-
     /// Gemma 4 E2B's shapes, from both files: per-layer head sizes and FFN
     /// widths, shared KV (the Q4_K_M file's unused K/V in layers 15–34
     /// ignored), partial RoPE on full layers, and the per-layer embedding
@@ -406,7 +420,17 @@ mod tests {
                 assert_eq!(c.window(l), if is_full { None } else { Some(512) }, "layer {l}");
                 assert_eq!(c.head_dim_of(l), if is_full { 512 } else { 256 }, "layer {l}");
                 assert_eq!(c.hidden_of(l), if l < 15 { 6144 } else { 12288 }, "layer {l}");
-                assert_eq!(c.kv_source_of(l), if l < 15 { l } else if is_full { 14 } else { 13 }, "layer {l}");
+                assert_eq!(
+                    c.kv_source_of(l),
+                    if l < 15 {
+                        l
+                    } else if is_full {
+                        14
+                    } else {
+                        13
+                    },
+                    "layer {l}"
+                );
                 assert_eq!(c.rope(l).pairs, if is_full { 64 } else { 128 }, "layer {l}");
                 assert_eq!(c.rope(l).theta, if is_full { 1e6 } else { 1e4 }, "layer {l}");
                 let a = w.layers[l].attention().unwrap();

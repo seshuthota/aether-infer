@@ -6,7 +6,9 @@
 
 use crate::aligned::AlignedBuf;
 use crate::format::mmap::Mmap;
-use crate::quant::{self, BlockQ4_0, BlockQ4_0x4, BlockQ4_K, BlockQ4_Kx4, BlockQ5_0, BlockQ5_0x4, BlockQ5_K, BlockQ6_K, BlockQ6_Kx4, BlockQ8_0, BlockQ8_0x4, QK, QK_K};
+use crate::quant::{
+    self, BlockQ4_0, BlockQ4_0x4, BlockQ4_K, BlockQ4_Kx4, BlockQ5_0, BlockQ5_0x4, BlockQ5_K, BlockQ6_K, BlockQ6_Kx4, BlockQ8_0, BlockQ8_0x4, QK, QK_K,
+};
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::sync::Arc;

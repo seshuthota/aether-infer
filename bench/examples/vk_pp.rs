@@ -55,8 +55,16 @@ fn main() {
     let seq = depths.iter().max().unwrap() + lengths.iter().max().unwrap();
     let (config, weights, _) = aether::model::gguf::load(path, seq).unwrap();
     let gpu = Gpu::new().unwrap();
-    let mut m = GpuModel::with(&gpu, config, weights, Options { f16_gemm, profile, attn_per_token, attn_chunked, batch: batch.unwrap_or(0), ..Options::default() }).unwrap_or_else(|e| panic!("{e}"));
-    let attention = if attn_per_token { "per token" } else if attn_chunked { "chunked" } else { "flash" };
+    let mut m =
+        GpuModel::with(&gpu, config, weights, Options { f16_gemm, profile, attn_per_token, attn_chunked, batch: batch.unwrap_or(0), ..Options::default() })
+            .unwrap_or_else(|e| panic!("{e}"));
+    let attention = if attn_per_token {
+        "per token"
+    } else if attn_chunked {
+        "chunked"
+    } else {
+        "flash"
+    };
     println!("# {path} on {} | batches of {}, {} | attention {attention} | mean of {reps} runs", gpu.info.name, m.batch, m.gemm_shader());
     println!("test,tok_per_s,ms");
     for &depth in &depths {

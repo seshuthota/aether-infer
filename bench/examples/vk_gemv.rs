@@ -22,7 +22,15 @@ fn main() {
     let pool = ThreadPool::new(&[2, 3, 4, 5, 6, 7]).unwrap();
     println!("# {} | CPU: cores 2-7", gpu.info.name);
     println!("shape,rows,cols,q4_0_bytes,{}cpu_us,cpu_gbps", rs.map(|r| format!("gpu_R{r}_us,gpu_R{r}_gbps,")).concat());
-    for (d, n, what) in [(896, 896, "wq/wo"), (128, 896, "wk/wv"), (1152, 896, "q+k+v"), (4864, 896, "gate/up"), (9728, 896, "gate+up"), (896, 4864, "down"), (151936, 896, "classifier")] {
+    for (d, n, what) in [
+        (896, 896, "wq/wo"),
+        (128, 896, "wk/wv"),
+        (1152, 896, "q+k+v"),
+        (4864, 896, "gate/up"),
+        (9728, 896, "gate+up"),
+        (896, 4864, "down"),
+        (151936, 896, "classifier"),
+    ] {
         let mut w = AlignedBuf::zeros(d * n);
         for (i, v) in w.iter_mut().enumerate() {
             *v = ((i * 7 % 13) as f32 - 6.0) * 0.01;
@@ -50,7 +58,18 @@ fn main() {
 
         // The same, one dispatch per submit (as a model's step submits one
         // dispatch of each matrix), with the CPU idle in between.
-        let k1 = &ks[rs.iter().position(|&r| r == if d < 4096 { 4 } else if d < 65536 { 8 } else { 16 }).unwrap()];
+        let k1 = &ks[rs
+            .iter()
+            .position(|&r| {
+                r == if d < 4096 {
+                    4
+                } else if d < 65536 {
+                    8
+                } else {
+                    16
+                }
+            })
+            .unwrap()];
         let mut single: Vec<f64> = (0..50).map(|_| gpu.q4_0_gemv(k1, &m, &xb, &out, 1).unwrap()).collect();
         single.sort_by(|a, b| a.partial_cmp(b).unwrap());
         eprintln!("# {what}: one dispatch per submit {:.1} us (median of 50)", single[25] * 1e6);

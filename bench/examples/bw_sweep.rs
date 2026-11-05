@@ -211,8 +211,7 @@ fn print_conditions(a: &Args, threads: &[Vec<usize>]) {
         );
     }
     // CPU sensors only: the phone also has PMIC zones that idle above 50 °C.
-    let temps: Vec<i64> =
-        sysfs::thermal_zones().iter().filter(|z| z.kind.starts_with("cpu")).filter_map(|z| z.temp_millic().ok()).collect();
+    let temps: Vec<i64> = sysfs::thermal_zones().iter().filter(|z| z.kind.starts_with("cpu")).filter_map(|z| z.temp_millic().ok()).collect();
     if let Some(max) = temps.iter().max() {
         println!("# start: hottest CPU zone {:.1} °C ({} CPU zones)", *max as f64 / 1000.0, temps.len());
     }

@@ -430,11 +430,8 @@ impl Tokenizer {
         let mut rest = text;
         loop {
             // Earliest added token in `rest` (the longest one at that position).
-            let hit = self
-                .added
-                .iter()
-                .filter_map(|(s, id)| rest.find(s.as_str()).map(|p| (p, s.len(), *id)))
-                .min_by_key(|&(p, len, _)| (p, std::cmp::Reverse(len)));
+            let hit =
+                self.added.iter().filter_map(|(s, id)| rest.find(s.as_str()).map(|p| (p, s.len(), *id))).min_by_key(|&(p, len, _)| (p, std::cmp::Reverse(len)));
             match hit {
                 Some((p, len, id)) => {
                     self.encode_plain(&rest[..p], &mut out);
@@ -623,12 +620,9 @@ mod tests {
                 Tokenizer::load(p).unwrap()
             }
         };
-        let (Some(t), Some(c), Some(e), Some(d)) = (
-            golden(tokenizer).map(load),
-            golden(&format!("{dir}/corpus.txt")),
-            golden(&format!("{dir}/encoded.txt")),
-            golden(&format!("{dir}/decoded.txt")),
-        ) else {
+        let (Some(t), Some(c), Some(e), Some(d)) =
+            (golden(tokenizer).map(load), golden(&format!("{dir}/corpus.txt")), golden(&format!("{dir}/encoded.txt")), golden(&format!("{dir}/decoded.txt")))
+        else {
             return;
         };
         let (corpus, enc, dec) = (std::fs::read_to_string(c).unwrap(), std::fs::read_to_string(e).unwrap(), std::fs::read_to_string(d).unwrap());
