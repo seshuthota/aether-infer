@@ -25,21 +25,30 @@ cargo build --release
 ./target/release/aether qwen2.5-0.5b-q4_0.gguf --ppl wikitext.txt --ctx 512
 ```
 
-From Rust (this module is the current low-level one; the `Model` /
-`Backend` API lands next):
+From Rust:
 
 ```rust
-use aether::model::sampler::Sampler;
-use aether::session::Session;
-use aether::weight::Format;
-use std::path::Path;
+use aether::{Backend, GenerateOptions, LoadOptions, Model};
 
-let mut session = Session::open(Path::new("qwen2.5-0.5b-q4_0.gguf"), None, 512, Format::F32, None)?;
-let mut sampler = Sampler::new(0.0, 1.0, 0, 42);           // greedy
-let stats = session.generate("Why is the sky blue?", &mut sampler, 128, false,
-    |piece: &[u8]| { print!("{}", String::from_utf8_lossy(piece)); true });
-eprintln!("\n{:.1} tok/s", stats.decode_tokens as f64 / stats.decode.as_secs_f64());
+fn main() -> Result<(), aether::Error> {
+    let model = Model::load("qwen2.5-0.5b-q4_0.gguf", &LoadOptions {
+        backend: Backend::Cpu { cores: Some(vec![2, 3, 4, 5, 6, 7]) },
+        context: 4096,
+        ..Default::default()
+    })?;
+    let mut session = model.session();
+    let stats = session.generate("Why is the sky blue?", &GenerateOptions {
+        chat: true, temperature: Some(0.0), max_tokens: 128, ..Default::default()
+    }, |piece| { print!("{}", String::from_utf8_lossy(piece)); true })?;
+    eprintln!("\n{:.1} tok/s", stats.decode_tokens as f64 / stats.decode.as_secs_f64());
+    Ok(())
+}
 ```
+
+`Backend::Gpu`, `Backend::GpuWithCpuPrompt { cores }` and `Backend::Dsp`
+select the other backends; a build without their feature returns an
+`ErrorKind::Unsupported` error. `emit` receives bytes, not text, because a
+character can be split across tokens.
 
 ## Models
 

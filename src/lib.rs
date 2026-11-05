@@ -1,4 +1,5 @@
 pub mod aligned;
+pub mod api;
 pub mod bench;
 pub mod chat;
 pub mod eval;
@@ -15,6 +16,9 @@ pub mod sys;
 pub mod tensor;
 pub mod tokenizer;
 pub mod weight;
+
+// The public entry points: `use aether::Model`.
+pub use api::{Backend, Error, ErrorKind, GenerateOptions, LoadOptions, Model, Session, Stats};
 
 #[cfg(test)]
 pub(crate) mod testutil;

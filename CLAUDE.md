@@ -8,7 +8,7 @@ Aether is a from-scratch LLM inference engine in Rust, aimed at Snapdragon Andro
 
 **Current state (2026-11-05):** the engine has built and verified Phases 0–8 of the plan (`../Aether/From_Scratch_Android_Inference_Engine_Plan.md`; llama2.c, SmolLM2 and Qwen2.5 models; f32/f16/bf16/Q8_0/Q4_0; GGUF; NEON + threads; C ABI and an Android app) and the later phases (K-quants and imatrix, i8mm, flash-decoding, speculative decoding, Vulkan GPU, Hexagon NPU), all merged. Since then: LFM3-1.7B (hybrid conv/attention) and K-quant decode are merged; Gemma 4 E2B is verified on the PC on the CPU and the GPU (Vulkan), with its DSP element-wise kernels checked on the simulator, and waits for the phone (`plans/gemma4-phone-checks.md`; plan and status: `plans/gemma4-close.md`). Open work is optimization and the KV-cache plan (`plans/kv-cache.md`).
 
-The restructure into a public library (workspace layout, `Model` / `Backend` / `Session` API, C ABI crate, CLI crate, docs) is planned in the learning repo (`../Aether/plans/open-source-library.md`); this repo's paths stay as they are until that plan's move commit (R1), so work here does not need to know the future layout.
+The restructure into a public library (workspace layout, `Model` / `Backend` / `Session` API, C ABI crate, CLI crate, docs) is planned in the learning repo (`../Aether/plans/open-source-library.md`); this repo's paths stay as they are until that plan's move commit (R1), so work here does not need to know the future layout. `src/api.rs` holds the new `Model` / `Backend` / `Session` / `Error` API over the existing session types; the CLI and the C ABI move onto it at R2.
 
 ## Target phone
 
