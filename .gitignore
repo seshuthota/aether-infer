@@ -8,13 +8,13 @@
 # local secrets
 .env
 
-# Host-side reference tooling (regenerated, never committed)
-/tools/.venv/
+# Host-side reference tooling (regenerated, never committed).
+# No trailing slash on the venv: it is a symlink here, and a
+# trailing-slash rule only matches a real directory.
+/tools/.venv
 /third_party/
 /hostdata/
 
 # Local junk
 __pycache__/
 nohup.out
-/3b1b-explainer-skill.zip
-/tools/.venv
