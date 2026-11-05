@@ -16,14 +16,40 @@ pub fn testdata() -> PathBuf {
 /// `testdata/<rel>` if it exists. Tests that need large regenerated goldens
 /// call this and skip (with a message) when they are missing, instead of
 /// failing on a fresh checkout.
+///
+/// CI sets `AETHER_REQUIRED_GOLDENS` to the testdata it fetched (the paths'
+/// comma-separated prefixes, or `all`), which turns a missing golden under
+/// them into a failure: the job cannot pass by checking nothing. A check
+/// that is extra to the test's subject uses [`optional_golden`] instead, so
+/// the job does not depend on a model it did not fetch.
 pub fn golden(rel: &str) -> Option<PathBuf> {
     let p = testdata().join(rel);
     if p.exists() {
         Some(p)
+    } else if required(rel) {
+        panic!("{} is missing and AETHER_REQUIRED_GOLDENS names it (generate it with tools/)", p.display());
     } else {
         eprintln!("SKIP: {} missing (see tools/ to regenerate)", p.display());
         None
     }
+}
+
+/// `testdata/<rel>` if it exists, never a failure: for a check that is extra
+/// to what the test is about, and may be skipped even under
+/// `AETHER_REQUIRED_GOLDENS`.
+pub fn optional_golden(rel: &str) -> Option<PathBuf> {
+    let p = testdata().join(rel);
+    if p.exists() {
+        Some(p)
+    } else {
+        eprintln!("SKIP: {} missing (optional; see tools/)", p.display());
+        None
+    }
+}
+
+fn required(rel: &str) -> bool {
+    let Ok(list) = std::env::var("AETHER_REQUIRED_GOLDENS") else { return false };
+    list.split(',').map(str::trim).any(|path| path == "all" || (!path.is_empty() && rel.starts_with(path)))
 }
 
 /// `hostdata/<rel>` if it exists: large reference files that only host

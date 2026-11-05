@@ -53,6 +53,16 @@ First public version, `0.1.0`.
   `examples/c/smoke.c` for the C ABI. A logits example waits for the
   low-level layer.
 
+### Testing
+
+- Goldens from `tools/` (llama2.c, numpy, Hugging Face `transformers` /
+  `tokenizers`, llama.cpp); the large ones are regenerated, not committed.
+- CI on the host: `cargo test` with stories15M, the kernel references and
+  the NFC cases, run with `AETHER_REQUIRED_GOLDENS` so a missing golden
+  fails instead of skipping; `cargo clippy`; and an `aarch64-linux-android`
+  check. The phone suite and the big-model checks are the release
+  checklist, run from `scripts/` and `bench/`.
+
 ### Not yet
 
 - Issue templates and `docs/` come with the restructure plan's R3 step.

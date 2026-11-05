@@ -484,15 +484,15 @@ fn validate(opts: &GenerateOptions) -> Result<(), Error> {
     if opts.max_tokens == 0 {
         return Err(Error::invalid("max_tokens must be at least one token"));
     }
-    if let Some(t) = opts.temperature {
-        if !t.is_finite() || t < 0.0 {
-            return Err(Error::invalid(format!("temperature must be finite and >= 0, not {t}")));
-        }
+    if let Some(t) = opts.temperature
+        && (!t.is_finite() || t < 0.0)
+    {
+        return Err(Error::invalid(format!("temperature must be finite and >= 0, not {t}")));
     }
-    if let Some(p) = opts.top_p {
-        if !(0.0..=1.0).contains(&p) {
-            return Err(Error::invalid(format!("top_p must be between 0 and 1, not {p}")));
-        }
+    if let Some(p) = opts.top_p
+        && !(0.0..=1.0).contains(&p)
+    {
+        return Err(Error::invalid(format!("top_p must be between 0 and 1, not {p}")));
     }
     Ok(())
 }
@@ -503,10 +503,10 @@ fn validate_cores(cores: &[usize]) -> Result<(), Error> {
     if cores.is_empty() {
         return Err(Error::invalid("cores must name at least one core"));
     }
-    if let Ok(online) = crate::sys::affinity::online_cpus() {
-        if let Some(&bad) = cores.iter().find(|c| !online.contains(c)) {
-            return Err(Error::invalid(format!("core {bad} is not online; the online cores are {}", core_ranges(&online))));
-        }
+    if let Ok(online) = crate::sys::affinity::online_cpus()
+        && let Some(&bad) = cores.iter().find(|c| !online.contains(c))
+    {
+        return Err(Error::invalid(format!("core {bad} is not online; the online cores are {}", core_ranges(&online))));
     }
     Ok(())
 }
@@ -568,7 +568,7 @@ fn detokenize(text: &Text, tokens: &[u32]) -> Result<Vec<u8>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::golden;
+    use crate::testutil::{golden, optional_golden};
 
     fn stories() -> Option<PathBuf> {
         golden("models/stories15M/stories15M.bin")
@@ -629,7 +629,7 @@ mod tests {
         assert_eq!(load(LoadOptions { backend: Backend::Cpu { cores: Some(Vec::new()) }, ..Default::default() }), Some(ErrorKind::InvalidInput));
         let bad_core = crate::sys::affinity::online_cpus().map_or(4096, |c| c.iter().max().unwrap() + 1);
         assert_eq!(load(LoadOptions { backend: Backend::Cpu { cores: Some(vec![bad_core]) }, ..Default::default() }), Some(ErrorKind::InvalidInput));
-        if let Some(draft) = golden("gguf/smollm2-135m-q4_0.gguf") {
+        if let Some(draft) = optional_golden("gguf/smollm2-135m-q4_0.gguf") {
             assert_eq!(load(LoadOptions { draft: Some(draft), ..Default::default() }), Some(ErrorKind::InvalidInput));
         }
 

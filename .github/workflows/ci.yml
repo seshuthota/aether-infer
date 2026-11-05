@@ -1,0 +1,81 @@
+# The host's checks on a fresh clone: the small models end to end, clippy,
+# and the Android cross-compile. The phone suite and the big-model checks
+# (Qwen, LFM3, Gemma 4 against llama.cpp) are the release checklist, run
+# from scripts/ and bench/ on the phones, not here.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: tests (x86, small models)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      # The goldens are regenerated, not committed (see tools/): stories15M
+      # and its dumps from llama2.c at the pinned commit, the kernel
+      # references from numpy, the NFC cases from Python's unicodedata.
+      - name: Goldens
+        run: |
+          tools/fetch_models.sh stories15m
+          git clone --quiet https://github.com/karpathy/llama2.c third_party/llama2.c
+          git -C third_party/llama2.c checkout --quiet 350e04f
+          python3 -m venv tools/.venv
+          tools/.venv/bin/pip install --quiet numpy
+          tools/stories15m_goldens.sh
+          tools/.venv/bin/python -I tools/gen_kernels.py testdata/kernels
+          tools/.venv/bin/python -I tools/gen_nfc_tests.py testdata/unicode/nfc.json
+
+      # A test whose golden is missing prints SKIP and passes, which on a
+      # fresh clone means the job could check nothing. `AETHER_REQUIRED_GOLDENS`
+      # names the testdata the job fetched (comma-separated prefixes); a
+      # missing golden under any of them fails the test instead.
+      - name: Tests
+        env:
+          AETHER_REQUIRED_GOLDENS: models/stories15M,stories15M,kernels,unicode
+        run: cargo test
+
+  clippy:
+    name: clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # Not `-D warnings` yet: the tree has warnings from before the split
+      # (too many arguments, manual range contains, chunks_exact and so on),
+      # and R1 fixes them together with the rustfmt commit, after tonight's
+      # phone patches are applied. Until then this step fails on clippy
+      # errors and keeps the warnings in the log.
+      - run: cargo clippy --all-targets
+
+  android:
+    name: aarch64-linux-android (check)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      # `cargo check` needs no linker, only the target's std, so no NDK here.
+      # The `vulkan` and `hexagon` builds need glslc and the Hexagon SDK
+      # (build.rs): those are the phone checks, not this job.
+      - run: cargo check --target aarch64-linux-android --all-targets

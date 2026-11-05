@@ -60,6 +60,11 @@ cargo test --release --features vulkan,hexagon --lib gemma4_matches_transformers
 - Run the BF16 test on its own, and never beside another Gemma job: the
   models are big.
 - Doc-tests run on the host, not the phone.
+- A test whose golden is missing prints `SKIP` and passes. CI sets
+  `AETHER_REQUIRED_GOLDENS` to the testdata it fetched (comma-separated
+  prefixes of the paths under `testdata/`, or `all`), and a missing golden
+  under one of them fails instead, so the job cannot pass by checking
+  nothing.
 
 On the phone (iQOO 13, over adb), `.cargo/config.toml` sets the NDK linker
 and `scripts/adb-run.sh` as the runner:
