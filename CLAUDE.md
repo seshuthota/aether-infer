@@ -1,0 +1,55 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project
+
+Aether is a from-scratch LLM inference engine in Rust, aimed at Snapdragon Android phones first: CPU (NEON / i8mm), Adreno (Vulkan) and Hexagon (HVX / HMX) in one library. Inference code is written by hand, per architecture, on purpose; there is no ggml equivalent. Models are checked against external references at every step and the measured numbers are published.
+
+**Current state (2026-11-05):** the engine has built and verified Phases 0–8 of the plan (llama2.c, SmolLM2 and Qwen2.5 models; f32/f16/bf16/Q8_0/Q4_0; GGUF; NEON + threads; C ABI and an Android app) and the later phases (K-quants and imatrix, i8mm, flash-decoding, speculative decoding, Vulkan GPU, Hexagon NPU), all merged. Since then: LFM3-1.7B (hybrid conv/attention) and K-quant decode are merged; Gemma 4 E2B is verified on the PC on the CPU and the GPU (Vulkan), with its DSP element-wise kernels checked on the simulator, and waits for the phone (`plans/gemma4-phone-checks.md`; plan and status: `plans/gemma4-close.md`). Open work is optimization and the KV-cache plan (`plans/kv-cache.md`).
+
+The restructure into a public library (workspace layout, `Model` / `Backend` / `Session` API, C ABI crate, CLI crate, docs) is planned in the learning repo (`../Aether/plans/open-source-library.md`); this repo's paths stay as they are until that plan's move commit (R1), so work here does not need to know the future layout.
+
+## Target phone
+
+iQOO 13, Snapdragon 8 Elite (SM8750), connected over adb. Cores 0–5 are 3.53 GHz performance cores, cores 6–7 are 4.32 GHz prime cores (all Oryon; no efficiency cores). CPU features include dotprod, i8mm, bf16, fp16; no SVE.
+
+## Commands
+
+```
+cargo test                                                    # on the host (PC)
+cargo test --release --target aarch64-linux-android          # on the phone, via the runner
+cargo test --release --target aarch64-linux-android --lib tensor::   # one module / one test: pass a name filter
+cargo run --release --target aarch64-linux-android --example bench_sum
+cargo build --release --features vulkan,hexagon               # the full build
+```
+
+- `.cargo/config.toml` sets the NDK clang (`aarch64-linux-android31-clang`, i.e. min Android 12) as linker and `scripts/adb-run.sh` as runner. It is **gitignored** (absolute, machine-specific linker path); a new setup copies `.cargo/config.toml.example` and edits the path.
+- The runner pushes the binary to `/data/local/tmp/aether/`, runs it with `adb shell`, deletes it, and returns the exit code. `/sdcard` cannot execute binaries.
+- Always benchmark with `--release` (the release profile keeps debug symbols for `simpleperf`). Doc-tests run on the host, not the phone.
+- Benchmarks: use `aether::bench::bench` and wrap inputs/results in `black_box`; the compiler otherwise collapses repeated pure calls (observed: 10 identical sums ran as 1).
+- Build features: default is CPU only; `vulkan` needs `glslc` at build time (PATH or the NDK's) and a Vulkan loader at run time; `hexagon` needs the Hexagon SDK and `qaic` (`build.rs`).
+- One phone and one runner: `scripts/adb-run.sh` serializes runs. Check the SoC temperature before trusting a benchmark; another session may just have heated it.
+
+## PC memory
+
+The full test suite and the big models do not fit comfortably in the PC's RAM beside anything else:
+- run the full suite with `--test-threads=1`;
+- run the BF16 test on its own;
+- never run a Gemma job beside another Gemma job (tests, `vk_ppl`, `dsp_ppl`).
+
+## Correctness
+
+Correctness comes from **external references only**: numpy / PyTorch for kernels, llama2.c for stories15M, HF `transformers` / `tokenizers` for SmolLM2 / Qwen / LFM3 / Gemma, llama.cpp for quantization formats and for perplexity / KL, and `llama-bench` for speed. Never write a second implementation of our own as a test oracle. `tools/` holds the host-side generators for the golden data; `testdata/` holds the goldens (large files are regenerated, not committed); `hostdata/` holds host-only data (imatrix, non-golden models); both are gitignored.
+
+## Rules
+
+- **Engine code is written from scratch.** No code is copied from llama.cpp or any other inference engine; other engines are references to check numbers against, never sources. Formats (GGUF) and interfaces (CLI flags) are followed from their descriptions, which is fine.
+- **Mobile constraints drive design:** memory bandwidth, small shared RAM, thermals, energy per token, heterogeneous cores, and a phone that is often memory-bound before it is compute-bound.
+- **No `cargo fmt` yet.** The code keeps its current hand-formatted style (long one-line signatures, aligned where it helps). A `rustfmt.toml` and one reformat commit come with the plan's R1 move; until then, comments and new code follow the surrounding style.
+- **Results:** each run's raw numbers and its conditions (cores, thermal state, power) are committed in the learning repo (`../Aether/results/`) next to the plan they belong to, since `results/` was not carried into this repo. Small, reproducible runs are preferred over one long sweep.
+- Commits end with the user's attribution lines; no `perf.data`, binaries, `.venv` or `__pycache__` in them.
+
+## Layout
+
+Today: `src/` (library, `pub mod`s: formats, tokenizers, models, kernels, sessions), `examples/` (experiments and benchmarks, including `bench_suite`), `shaders/` and `dsp/` (built by `build.rs`), `include/aether.h` + `src/ffi.rs` (the C ABI), `android/` (the sample app), `tools/` (Python reference generators), `scripts/` (phone runner and benchmark scripts), `plans/` (the engine's own plans: Gemma 4, KV cache, flash attention, K-quant decode, LFM3). The workspace layout in the open-source plan (`crates/aether`, `crates/aether-capi`, `crates/aether-cli`, `bench/`, `docs/`) is a later move commit, not the layout today.
