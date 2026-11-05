@@ -46,7 +46,7 @@ Correctness comes from **external references only**: numpy / PyTorch for kernels
 
 - **Engine code is written from scratch.** No code is copied from llama.cpp or any other inference engine; other engines are references to check numbers against, never sources. Formats (GGUF) and interfaces (CLI flags) are followed from their descriptions, which is fine.
 - **Mobile constraints drive design:** memory bandwidth, small shared RAM, thermals, energy per token, heterogeneous cores, and a phone that is often memory-bound before it is compute-bound.
-- **No `cargo fmt` yet.** The code keeps its current hand-formatted style (long one-line signatures, aligned where it helps). A `rustfmt.toml` and one reformat commit come with the plan's R1 move; until then, comments and new code follow the surrounding style.
+- **No `cargo fmt` yet.** The code keeps its current hand-formatted style (long one-line signatures, aligned where it helps). `rustfmt.toml` describes it (max width 160, small heuristics at max) but the tree is not reformatted until R1's `cargo fmt` commit; until then, don't run it over existing files, and comments and new code follow the surrounding style.
 - **Results:** each run's raw numbers and its conditions (cores, thermal state, power) are committed in the learning repo (`../Aether/results/`) next to the plan they belong to, since `results/` was not carried into this repo. Small, reproducible runs are preferred over one long sweep.
 - Commits end with the user's attribution lines; no `perf.data`, binaries, `.venv` or `__pycache__` in them.
 

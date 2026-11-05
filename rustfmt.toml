@@ -1,0 +1,13 @@
+# Aether's formatting: the hand-written style the code already uses — long
+# one-line signatures, calls and struct literals. max_width 160, and the
+# small heuristics at their maximum so a struct literal or a call that fits
+# on one 160-column line stays on one line.
+#
+# Chosen at L5 of the restructure plan (plans/open-source-library.md in the
+# learning repo, section 5). The tree is not formatted yet: R1's move commit
+# is followed by one `cargo fmt` commit, and CI runs `cargo fmt --check`
+# from then on. Until that commit, don't run `cargo fmt` over the existing
+# files; new code follows the surrounding style.
+max_width = 160
+use_small_heuristics = "Max"
+edition = "2024"

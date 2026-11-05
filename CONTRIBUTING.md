@@ -93,8 +93,11 @@ with the numbers.
 ## Style
 
 The code keeps its hand-formatted style: long one-line signatures, aligned
-where it helps. There is no `cargo fmt` yet; a `rustfmt.toml` and one
-reformat commit come with the workspace move.
+where it helps. `rustfmt.toml` describes it (`max_width` 160,
+`use_small_heuristics = "Max"`); the existing files are formatted in one
+commit with the workspace move, and CI checks `cargo fmt --check` from then
+on. Until then, write new code in the surrounding style rather than running
+`cargo fmt` over a file.
 
 ## License
 
