@@ -142,7 +142,7 @@ the PC and either refuses or is checked by step 3).
 
 ## 6. The GPU on the phone (B6)
 
-On the Adreno 830, through `examples/vk_gemma.rs` (PPL/KL against
+On the Adreno 830, through `bench/examples/vk_gemma.rs` (PPL/KL against
 llama.cpp's BF16 base file; `hostdata/gemma4/kl-base-bf16.bin` must be
 pushed, 1 GB):
 

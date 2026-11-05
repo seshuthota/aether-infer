@@ -26,7 +26,7 @@ conditions() {
 ours() { # name, args...
   local name=$1; shift
   wait_cool; adb shell input keyevent KEYCODE_WAKEUP
-  { conditions; cargo run -q --release --target aarch64-linux-android --example bench_suite -- "$@" 2>&1 | grep -v pushed; } > "$OUT/$name.txt"
+  { conditions; cargo run -q --release --target aarch64-linux-android -p aether-bench --example bench_suite -- "$@" 2>&1 | grep -v pushed; } > "$OUT/$name.txt"
   echo ">>> $name"; grep -E '^(pp|tg|ttft)|RSS|sustained|energy' "$OUT/$name.txt"
 }
 theirs() { # name, mask, model, args...

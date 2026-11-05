@@ -1636,7 +1636,7 @@ mod tests {
         if !gpu.info.int_dot {
             return;
         }
-        let py = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/.venv/bin/python");
+        let py = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/.venv/bin/python");
         let gguf_py = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join("llama.cpp/gguf-py");
         assert!(py.exists() && gguf_py.join("gguf/quants.py").exists(), "needs tools/.venv and ~/llama.cpp/gguf-py");
         let script = "import sys\nsys.path.insert(0, sys.argv[1])\nimport numpy as np\nfrom gguf import GGMLQuantizationType as T\nfrom gguf.quants import dequantize, Q8_0\nmode = sys.argv[2]\nif mode == 'quant':\n    rows, cols, glu = int(sys.argv[4]), int(sys.argv[5]), sys.argv[6] == '1'\n    x = np.fromfile(sys.argv[3], dtype='<f4').reshape(rows, -1)\n    if glu:\n        g, u = x[:, :cols], x[:, cols:]\n        x = (g / (np.float32(1) + np.exp(-g)) * u).astype(np.float32)\n    b = Q8_0.quantize_blocks(x.reshape(-1, 32))\n    b[:, 2:].tofile(sys.argv[7])\n    b[:, :2].copy().view(np.float16).astype(np.float32).tofile(sys.argv[8])\nelse:\n    typ = {'q4_0': T.Q4_0, 'q5_0': T.Q5_0, 'q8_0': T.Q8_0, 'q4_k': T.Q4_K, 'q6_k': T.Q6_K}[sys.argv[3]]\n    rows, cols = int(sys.argv[4]), int(sys.argv[5])\n    w = dequantize(np.fromfile(sys.argv[6], dtype=np.uint8).reshape(rows, -1), typ).astype(np.float64)\n    x = np.fromfile(sys.argv[7], dtype='<f4').astype(np.float64).reshape(-1, cols)\n    (x @ w.T).astype(np.float32).tofile(sys.argv[8])\n";

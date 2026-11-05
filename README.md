@@ -59,15 +59,16 @@ Three runnable examples, and the experiments and benchmarks the numbers in
 this repository came from:
 
 ```
-cargo run --release --example generate -- testdata/models/stories15M/stories15M.bin "Once upon a time"
-cargo run --release --example chat -- testdata/models/Qwen2.5-0.5B-Instruct "Why is the sky blue?" [--gpu | --dsp] [--cores 2-7]
-cc -O2 -Iinclude examples/c/smoke.c -Ltarget/release -laether -o smoke
+cargo run --release -p aether-infer --example generate -- testdata/models/stories15M/stories15M.bin "Once upon a time"
+cargo run --release -p aether-infer --example chat -- testdata/models/Qwen2.5-0.5B-Instruct "Why is the sky blue?" [--gpu | --dsp] [--cores 2-7]
+cc -O2 -Icrates/aether-capi/include crates/aether-capi/examples/c/smoke.c -Ltarget/release -laether -o smoke
 LD_LIBRARY_PATH=target/release ./smoke testdata/models/stories15M/stories15M.bin "Once upon a time"
 ```
 
 `generate` is greedy decoding with the reply streamed out; `chat` sets the
 family's chat template and a system message, and takes the backend as an
-option; `examples/c/smoke.c` is the same engine through `include/aether.h`.
+option; `crates/aether-capi/examples/c/smoke.c` is the same engine through
+`crates/aether-capi/include/aether.h`.
 `--gpu` and `--dsp` want a GGUF (`tools/fetch_models.sh gguf` makes the
 Q4_0 and Q8_0 files with llama.cpp's tools); the CPU path loads the
 Hugging Face checkpoint above as it is. A logits example waits for the
@@ -128,15 +129,23 @@ OpenCL, and the DSP both ways.
 
 ## Repository
 
-- `src/` — the library: `format`, `tokenizer`, `model`, `session` and
-  `kernels`; `src/api.rs` is the public `Model` / `Backend` / `Session`
-  API; `src/ffi.rs` + `include/aether.h` are the C ABI.
-- `examples/` — the three user-facing examples above, and the experiments
-  and benchmarks behind the published numbers (`bench_suite` among them).
-- `shaders/`, `dsp/` — Vulkan and Hexagon kernels, built by `build.rs`.
-- `android/` — the sample app.
+A small Cargo workspace:
+
+- `crates/aether/` — the library (`src/`, with `shaders/` and `dsp/` built by
+  its `build.rs`): `format`, `tokenizer`, `model`, `session` and `kernels`;
+  `src/api.rs` is the public `Model` / `Backend` / `Session` API, and
+  `examples/` holds the `generate` and `chat` examples above.
+- `crates/aether-capi/` — the C ABI (`src/lib.rs`, `include/aether.h`), built
+  as `libaether.so`.
+- `crates/aether-cli/` — the `aether`, `aether-quantize` and `aether-imatrix`
+  binaries.
+- `bench/` — the micro-benchmarks and llama.cpp comparisons behind the
+  published numbers (`bench_suite` among them), as examples of the
+  `aether-bench` package.
+- `android/` — the sample chat app (Kotlin + a JNI shim) on top of
+  `libaether.so`.
 - `tools/` — the Python reference generators that produce the goldens.
-- `scripts/` — the phone runner and benchmark scripts.
+- `scripts/` — the phone runner and the session scripts.
 - `plans/` — the engine's own plans.
 
 This is the engine half of a two-part project: how it was built, step by

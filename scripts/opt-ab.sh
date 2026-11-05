@@ -81,46 +81,46 @@ echo "# $(date -Iseconds) on battery, starting"
 adb shell input keyevent KEYCODE_WAKEUP
 ( while :; do sleep 60; ANDROID_SERIAL=$(cat "$OUT/.serial") adb shell taskset 1 input keyevent KEYCODE_SHIFT_LEFT >/dev/null 2>&1; done ) &
 KEEPALIVE=$!; trap 'kill $KEEPALIVE 2>/dev/null' EXIT
-cargo build -q --release --target aarch64-linux-android --features $FEAT --bin aether --example vk_pp --example vk_decode
+cargo build -q --release --target aarch64-linux-android --features $FEAT -p aether-cli --bin aether -p aether-bench --example vk_pp -p aether-bench --example vk_decode
 
 for stage in "${STAGES[@]}"; do case $stage in
 prompt)
   for r in $(seq 1 "$ROUNDS"); do for q in q4_0 q4_k_m; do for v in $(order $r tile attn1); do
     a=; [ $v = attn1 ] && a=attn1
-    run "prompt-$q-$v-r$r" --example vk_pp -- $QWEN-$q.gguf $a 5
+    run "prompt-$q-$v-r$r" -p aether-bench --example vk_pp -- $QWEN-$q.gguf $a 5
   done; done; done ;;
 decode)
   for r in $(seq 1 "$ROUNDS"); do for q in q4_0 q4_k_m; do for v in $(order $r q8 f32); do
     a=; [ $v = f32 ] && a=f32
-    run "decode-$q-$v-r$r" --example vk_decode -- $QWEN-$q.gguf plain $a
+    run "decode-$q-$v-r$r" -p aether-bench --example vk_decode -- $QWEN-$q.gguf plain $a
   done; done; done ;;
 flash)
   # Round 1's `chunked` arm at each depth is step 26's baseline (the prompt
   # path before flash); the pair is step 27.
   for r in $(seq 1 "$ROUNDS"); do for q in q4_0 q4_k_m; do for v in $(order $r flash chunked); do
     a=; [ $v = chunked ] && a=chunked
-    run "flash-$q-$v-r$r" --example vk_pp -- $QWEN-$q.gguf $a depth 0 depth 1024 depth 2048 depth 4096 3
+    run "flash-$q-$v-r$r" -p aether-bench --example vk_pp -- $QWEN-$q.gguf $a depth 0 depth 1024 depth 2048 depth 4096 3
   done; done; done
   for q in q4_0 q4_k_m; do for v in flash chunked; do
     a=; [ $v = chunked ] && a=chunked
-    run "flash-$q-$v-profile" --example vk_pp -- $QWEN-$q.gguf profile $a depth 0 depth 1024 depth 2048 depth 4096 1
+    run "flash-$q-$v-profile" -p aether-bench --example vk_pp -- $QWEN-$q.gguf profile $a depth 0 depth 1024 depth 2048 depth 4096 1
   done; done ;;
 flash-batch)
   for r in $(seq 1 "$ROUNDS"); do for q in q4_0 q4_k_m; do
     if [ $((r % 2)) = 1 ]; then bs=(128 256); else bs=(256 128); fi
     for b in "${bs[@]}"; do
-      run "flash-batch$b-$q-r$r" --example vk_pp -- $QWEN-$q.gguf batch $b depth 0 depth 1024 depth 2048 depth 4096 3
+      run "flash-batch$b-$q-r$r" -p aether-bench --example vk_pp -- $QWEN-$q.gguf batch $b depth 0 depth 1024 depth 2048 depth 4096 3
     done
   done; done
   for q in q4_0 q4_k_m; do for b in 128 256; do
-    run "flash-batch$b-$q-profile" --example vk_pp -- $QWEN-$q.gguf profile batch $b depth 0 depth 1024 depth 2048 depth 4096 1
+    run "flash-batch$b-$q-profile" -p aether-bench --example vk_pp -- $QWEN-$q.gguf profile batch $b depth 0 depth 1024 depth 2048 depth 4096 1
   done; done ;;
 lookup)
   for r in $(seq 1 "$ROUNDS"); do for e in cpu gpu dsp; do for q in q4_0 q4_k_m; do for p in code prose story; do
     case $e in cpu) eng="-c 2-7";; gpu) eng="--gpu";; dsp) eng="--dsp";; esac
     for v in $(order $r adaptive fixed plain); do
       case $v in adaptive) l="--lookup 4";; fixed) l="--lookup 4 --lookup-fixed";; plain) l=;; esac
-      run "lookup-$e-$q-$p-$v-r$r" --bin aether -- $QWEN-$q.gguf $eng --chat -t 0 -n 512 $l -i "$(cat $PROMPTS/prompt-$p.txt)"
+      run "lookup-$e-$q-$p-$v-r$r" -p aether-cli --bin aether -- $QWEN-$q.gguf $eng --chat -t 0 -n 512 $l -i "$(cat $PROMPTS/prompt-$p.txt)"
     done
   done; done; done; done ;;
 esac; done

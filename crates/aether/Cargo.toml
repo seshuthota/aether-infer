@@ -1,0 +1,30 @@
+[package]
+name = "aether-infer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "LLM inference from scratch for Snapdragon phones: CPU (NEON/i8mm), Adreno (Vulkan) and Hexagon (HVX/HMX) in one engine"
+readme = "../../README.md"
+
+[lib]
+# The package is aether-infer; the crate stays `aether`, so code reads
+# `use aether::Model`.
+name = "aether"
+# rlib only: the C ABI lives in crates/aether-capi, so Rust users don't build
+# a cdylib and the ABI changes only with intent.
+crate-type = ["rlib"]
+
+[dependencies]
+libc = "0.2.191"
+
+# The Vulkan compute path (Adreno GPU) is optional: `--features vulkan`.
+# `ash` is only Vulkan's C API as Rust declarations (it loads libvulkan.so at
+# run time); the kernels are ours, in shaders/.
+[features]
+vulkan = ["dep:ash"]
+# The Hexagon DSP (NPU) through FastRPC; needs the Hexagon SDK to build (build.rs).
+hexagon = []
+
+[dependencies.ash]
+version = "0.38"
+optional = true

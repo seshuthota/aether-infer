@@ -19,8 +19,8 @@ iQOO 13, Snapdragon 8 Elite (SM8750), connected over adb. Cores 0–5 are 3.53 G
 ```
 cargo test                                                    # on the host (PC)
 cargo test --release --target aarch64-linux-android          # on the phone, via the runner
-cargo test --release --target aarch64-linux-android --lib tensor::   # one module / one test: pass a name filter
-cargo run --release --target aarch64-linux-android --example bench_sum
+cargo test --release --target aarch64-linux-android -p aether-infer --lib tensor::   # one module / one test: pass a name filter
+cargo run --release --target aarch64-linux-android -p aether-bench --example bench_sum
 cargo build --release --features vulkan,hexagon               # the full build
 ```
 
@@ -52,4 +52,4 @@ Correctness comes from **external references only**: numpy / PyTorch for kernels
 
 ## Layout
 
-Today: `src/` (library, `pub mod`s: formats, tokenizers, models, kernels, sessions), `examples/` (experiments and benchmarks, including `bench_suite`), `shaders/` and `dsp/` (built by `build.rs`), `include/aether.h` + `src/ffi.rs` (the C ABI), `android/` (the sample app), `tools/` (Python reference generators), `scripts/` (phone runner and benchmark scripts), `plans/` (the engine's own plans: Gemma 4, KV cache, flash attention, K-quant decode, LFM3). The workspace layout in the open-source plan (`crates/aether`, `crates/aether-capi`, `crates/aether-cli`, `bench/`, `docs/`) is a later move commit, not the layout today.
+A Cargo workspace: `crates/aether/` (the library, `pub mod`s: formats, tokenizers, models, kernels, sessions; `shaders/` and `dsp/` built by its `build.rs`; `examples/generate.rs` and `examples/chat.rs`), `crates/aether-capi/` (the C ABI: `src/lib.rs` + `include/aether.h`, `libaether.so`), `crates/aether-cli/` (`aether`, `aether-quantize`, `aether-imatrix`), `bench/` (the experiments and micro-benchmarks, including `bench_suite`, as examples of the `aether-bench` package), `android/` (the sample app), `tools/` (Python reference generators), `scripts/` (phone runner and session scripts), `plans/` (the engine's own plans: Gemma 4, KV cache, flash attention, K-quant decode, LFM3). `docs/` comes with R3 of the restructure plan.

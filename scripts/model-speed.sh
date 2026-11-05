@@ -35,7 +35,7 @@ run() { # label, model args...
   wait_cool
   adb shell input keyevent KEYCODE_WAKEUP
   local line
-  line=$(cargo run -q --release --target aarch64-linux-android -- "$@" 2>&1 >/dev/null | grep -E '^prefill' || echo "FAILED")
+  line=$(cargo run -q --release --target aarch64-linux-android -p aether-cli -- "$@" 2>&1 >/dev/null | grep -E '^prefill' || echo "FAILED")
   echo "$label | $line" | tee -a "$OUT"
 }
 

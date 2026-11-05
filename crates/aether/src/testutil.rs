@@ -9,7 +9,7 @@ use std::path::PathBuf;
 pub fn testdata() -> PathBuf {
     match std::env::var_os("AETHER_TESTDATA") {
         Some(p) => PathBuf::from(p),
-        None => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata"),
+        None => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join("testdata"),
     }
 }
 

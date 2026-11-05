@@ -5,7 +5,7 @@
 
 Writes corpus.txt (0x1E-separated), encoded.txt (one id list per line,
 without the BOS the model adds) and decoded.txt (0x1E-separated), the format
-`src/tokenizer/spm_bpe.rs` checks, as `gen_lfm3_tokenizer.py` does for LFM3.
+`crates/aether/src/tokenizer/spm_bpe.rs` checks, as `gen_lfm3_tokenizer.py` does for LFM3.
 """
 
 import random

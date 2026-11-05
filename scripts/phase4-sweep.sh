@@ -51,7 +51,7 @@ run() { # name, bench_suite args...
   wait_cool; adb shell input keyevent KEYCODE_WAKEUP
   local before after
   before=$(irq_totals)
-  { conditions; cargo run -q --release --target aarch64-linux-android --example bench_suite -- "$@" 2>&1 | grep -v pushed || echo "FAILED"; } > "$OUT/$name.txt"
+  { conditions; cargo run -q --release --target aarch64-linux-android -p aether-bench --example bench_suite -- "$@" 2>&1 | grep -v pushed || echo "FAILED"; } > "$OUT/$name.txt"
   after=$(irq_totals)
   irq_delta "$name" "$before" "$after"
   echo ">>> $name: $(grep -E '^(pp|tg)' "$OUT/$name.txt" | tr '\n' ' ')$(grep -E 'energy per token' "$OUT/$name.txt" || true)"
@@ -62,7 +62,7 @@ run() { # name, bench_suite args...
 KEEPALIVE=$!; trap 'kill $KEEPALIVE 2>/dev/null' EXIT
 
 echo "run,cpu0,cpu1,cpu2,cpu3,cpu4,cpu5,cpu6,cpu7" > "$OUT/interrupts.csv"
-cargo build -q --release --target aarch64-linux-android --example bench_suite --example pool_handoff
+cargo build -q --release --target aarch64-linux-android -p aether-bench --example bench_suite -p aether-bench --example pool_handoff
 
 # Interrupts with nothing of ours running, as the baseline for the hypothesis
 # that Android sends most of them to cores 0-1.
@@ -71,7 +71,7 @@ b=$(irq_totals); sleep 60; irq_delta "idle-60s" "$b" "$(irq_totals)"
 
 # The cost of handing out one job, the floor under every parallel op.
 { conditions; for c in 6-7 4-7 2-7 0-7; do wait_cool
-    cargo run -q --release --target aarch64-linux-android --example pool_handoff -- "$c" 2>&1 | grep -v pushed || echo "FAILED $c"
+    cargo run -q --release --target aarch64-linux-android -p aether-bench --example pool_handoff -- "$c" 2>&1 | grep -v pushed || echo "FAILED $c"
   done; } > "$OUT/pool-handoff.txt"
 grep -v '^#' "$OUT/pool-handoff.txt"
 

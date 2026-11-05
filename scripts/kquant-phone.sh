@@ -89,23 +89,28 @@ cleanup() {
 # first, so the cooling and the recorded conditions are those of the run.
 # NAME.txt gets the conditions, then the output. A failed run is noted and the
 # session goes on. FEATURES (cargo features) applies to both.
-run() { # name rev cmd what args... (cmd: run|test, what: --example X|--bin X|--lib)
-  local name=$1 rev=$2 cmd=$3 dir; shift 3
+run() { # name rev cmd [-p PKG] target args... (target: --example X | --bin X | --lib)
+  local name=$1 rev=$2 cmd=$3 dir pkg; shift 3
+  # Which member of the workspace the target lives in; `-p` overrides.
+  pkg=aether-bench
+  [ "${1:-}" = --lib ] && pkg=aether-infer
+  [ "${1:-}" = --bin ] && pkg=aether-cli
+  [ "${1:-}" = -p ] && { pkg=$2; shift 2; }
   local what=("$1"); [ "$1" = --lib ] || { what+=("$2"); shift; }; shift
   dir=$(tree "$rev")
   local feat=(); [ -n "$FEATURES" ] && feat=(--features "$FEATURES")
   local build=(build); [ "$cmd" = test ] && build=(test --no-run)
-  (cd "$dir" && cargo "${build[@]}" -q --release --target aarch64-linux-android "${feat[@]}" "${what[@]}")
+  (cd "$dir" && cargo "${build[@]}" -q --release --target aarch64-linux-android "${feat[@]}" -p "$pkg" "${what[@]}")
   wait_cool; wake
   { conditions "$rev $FEATURES"
     (cd "$dir" && cargo "$cmd" -q --release --target aarch64-linux-android "${feat[@]}" "${what[@]}" "$@" 2>&1 | { grep -v pushed || true; })
   } > "$OUT/$name.txt" || echo "!!! $name failed (see $OUT/$name.txt)"
   echo ">>> $name"
 }
-kbench() { local n=$1 r=$2; shift 2; run "$n" "$r" run --example kquant_bench -- "$LFM" "$@"; }
-suite() { local n=$1 r=$2; shift 2; run "$n" "$r" run --example bench_suite -- "$LFM" -c "$CORES" --pp 64,128,512 --tg 64 --reps 3 --json --monitor "$@"; }
+kbench() { local n=$1 r=$2; shift 2; run "$n" "$r" run -p aether-bench --example kquant_bench -- "$LFM" "$@"; }
+suite() { local n=$1 r=$2; shift 2; run "$n" "$r" run -p aether-bench --example bench_suite -- "$LFM" -c "$CORES" --pp 64,128,512 --tg 64 --reps 3 --json --monitor "$@"; }
 ppl() { # name rev model ctx chunks
-  run "$1" "$2" run --bin aether -- "$3" --ppl "$WIKI" --ctx "$4" --chunks "$5" -c "$CORES"
+  run "$1" "$2" run -p aether-cli --bin aether -- "$3" --ppl "$WIKI" --ctx "$4" --chunks "$5" -c "$CORES"
 }
 ktest() { run "$1" "$2" test --lib k_quant; }
 
@@ -113,7 +118,7 @@ ktest() { run "$1" "$2" test --lib k_quant; }
 # for report_html.py (the instruction-level listing of the K-quant kernels).
 profile() { # name rev
   local name=$1 rev=$2 dir; dir=$(tree "$rev")
-  (cd "$dir" && cargo build -q --release --target aarch64-linux-android --bin aether) || { echo "!!! $name: build failed"; return; }
+  (cd "$dir" && cargo build -q --release --target aarch64-linux-android -p aether-cli --bin aether) || { echo "!!! $name: build failed"; return; }
   adb push "$CARGO_TARGET_DIR/aarch64-linux-android/release/aether" "$REMOTE/aether" >/dev/null
   adb push --sync "$IMPL/testdata/gguf/LFM3-1.7B-Q4_K_M.gguf" "$REMOTE/testdata/gguf/" >/dev/null
   wait_cool; wake
@@ -147,11 +152,11 @@ FEATURES=
 
 if has k0; then
   kbench k0-bench 25bed76
-  run k0-ceiling-1 25bed76 run --example bw_sweep -- \
+  run k0-ceiling-1 25bed76 run -p aether-bench --example bw_sweep -- \
     --kernel read --cores 7 --min-kb 32 --max-mb 1024 --steps 4 --target-mb 512 --samples 7
-  run k0-ceiling-6 25bed76 run --example bw_sweep -- \
+  run k0-ceiling-6 25bed76 run -p aether-bench --example bw_sweep -- \
     --kernel read --cores 2-7 --parallel --min-kb 32 --max-mb 1024 --steps 4 --target-mb 512 --samples 7
-  run k0-sustained 25bed76 run --example bw_sustained -- \
+  run k0-sustained 25bed76 run -p aether-bench --example bw_sustained -- \
     --cores 2-7 --parallel --seconds 30 --size-mb 1024
   suite k0-tg64 25bed76
 fi

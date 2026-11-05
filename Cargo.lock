@@ -3,6 +3,27 @@
 version = 4
 
 [[package]]
+name = "aether-bench"
+version = "0.1.0"
+dependencies = [
+ "aether-infer",
+]
+
+[[package]]
+name = "aether-capi"
+version = "0.1.0"
+dependencies = [
+ "aether-infer",
+]
+
+[[package]]
+name = "aether-cli"
+version = "0.1.0"
+dependencies = [
+ "aether-infer",
+]
+
+[[package]]
 name = "aether-infer"
 version = "0.1.0"
 dependencies = [

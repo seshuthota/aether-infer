@@ -40,7 +40,7 @@ conditions() {
 ours() { # name, model, extra...
   local name=$1 model=$2; shift 2
   wait_cool; wake
-  { conditions; cargo run -q --release --target aarch64-linux-android --example bench_suite -- "testdata/gguf/$model.gguf" -c 2-7 --pp 64,128,512 --tg 64 --reps 3 --json --monitor "$@" 2>&1 | grep -v pushed; } > "$OUT/$name.txt"
+  { conditions; cargo run -q --release --target aarch64-linux-android -p aether-bench --example bench_suite -- "testdata/gguf/$model.gguf" -c 2-7 --pp 64,128,512 --tg 64 --reps 3 --json --monitor "$@" 2>&1 | grep -v pushed; } > "$OUT/$name.txt"
   echo ">>> $name"
 }
 theirs() { # name, model, extra...

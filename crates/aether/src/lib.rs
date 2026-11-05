@@ -3,7 +3,7 @@ pub mod api;
 pub mod bench;
 pub mod chat;
 pub mod eval;
-pub mod ffi;
+
 pub mod format;
 pub mod kernels;
 pub mod membench;

@@ -58,7 +58,7 @@ run() { # name, command...
 
 # NEW: the build under test (default: this tree's, built now).
 if [ -z "${NEW:-}" ]; then
-  cargo build -q --release --target aarch64-linux-android --example bench_suite
+  cargo build -q --release --target aarch64-linux-android -p aether-bench --example bench_suite
   NEW=target/aarch64-linux-android/release/examples/bench_suite
 fi
 adb push "$LLAMA_BENCH" $REMOTE/llama-bench >/dev/null

@@ -33,7 +33,7 @@ conditions() {
   adb shell dumpsys battery | grep -E 'powered: true|status:|level' | sed 's/^ */# /' | tr -d '\r' || true
 }
 
-cargo build -q --release --target aarch64-linux-android --features "vulkan hexagon" --example bench_suite
+cargo build -q --release --target aarch64-linux-android --features "vulkan hexagon" -p aether-bench --example bench_suite
 # Keep the screen on (screen-off lowers the clock caps); see phase1-runs.sh.
 ( while :; do sleep 60; adb shell taskset 1 input keyevent KEYCODE_SHIFT_LEFT >/dev/null 2>&1; done ) &
 KEEPALIVE=$!; trap 'kill $KEEPALIVE 2>/dev/null' EXIT
@@ -44,7 +44,7 @@ for m in "${MODELS[@]}"; do
     extra=(); [ $b = cpu ] && extra=(-c 2-7)
     name="$(basename "$m" .gguf)-$b"
     wait_cool; adb shell input keyevent KEYCODE_WAKEUP
-    { conditions; cargo run -q --release --target aarch64-linux-android --features "vulkan hexagon" --example bench_suite -- "$m" --backend $b "${extra[@]}" "${FLAGS[@]}" 2>&1 | grep -v pushed; } > "$OUT/$name.txt"
+    { conditions; cargo run -q --release --target aarch64-linux-android --features "vulkan hexagon" -p aether-bench --example bench_suite -- "$m" --backend $b "${extra[@]}" "${FLAGS[@]}" 2>&1 | grep -v pushed; } > "$OUT/$name.txt"
     echo ">>> $name"; grep -E '^(pp|tg|ttft)|RSS|sustained|energy' "$OUT/$name.txt" || tail -3 "$OUT/$name.txt"
   done
 done

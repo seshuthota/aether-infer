@@ -8,9 +8,9 @@ Kotlin (MainActivity, Aether.kt)
   │  external fun nativeGenerate(...)          JNI
   ▼
 libaether_jni.so   app/src/main/cpp/aether_jni.c   byte[] ⇄ char*, callbacks
-  │  aether_generate(...)                      C ABI, include/aether.h
+  │  aether_generate(...)                      C ABI, crates/aether-capi/include/aether.h
   ▼
-libaether.so       the Rust engine (src/ffi.rs)
+libaether.so       the Rust engine (crates/aether-capi)
 ```
 
 ## Build and install

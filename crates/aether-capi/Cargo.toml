@@ -1,0 +1,19 @@
+[package]
+name = "aether-capi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The C ABI of Aether: libaether.so and include/aether.h"
+publish = false
+
+[lib]
+# Keeps the soname the app, the docs and the scripts name: libaether.so.
+name = "aether"
+crate-type = ["cdylib"]
+
+[dependencies]
+aether = { path = "../aether", package = "aether-infer" }
+
+[features]
+vulkan = ["aether/vulkan"]
+hexagon = ["aether/hexagon"]

@@ -40,7 +40,7 @@ data_sources { config { name: "linux.sys_stats" sys_stats_config { cpufreq_perio
 data_sources { config { name: "android.power" android_power_config { battery_poll_ms: 1000 battery_counters: BATTERY_COUNTER_CAPACITY_PERCENT battery_counters: BATTERY_COUNTER_CURRENT } } }
 EOF
 
-cargo run -q --release --target aarch64-linux-android --example bench_suite -- "$@" --json --monitor 2>&1 \
+cargo run -q --release --target aarch64-linux-android -p aether-bench --example bench_suite -- "$@" --json --monitor 2>&1 \
   | grep -v pushed | tee "$OUT.txt" || true
 
 # Stop the trace (flushes the buffer to the file), then pull it.

@@ -1,105 +1,15 @@
-[package]
-name = "aether-infer"
+[workspace]
+resolver = "3"
+members = ["crates/aether", "crates/aether-capi", "crates/aether-cli", "bench"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-description = "LLM inference from scratch for Snapdragon phones: CPU (NEON/i8mm), Adreno (Vulkan) and Hexagon (HVX/HMX) in one engine"
 license = "MIT OR Apache-2.0"
-readme = "README.md"
 
-[lib]
-# The package is aether-infer; the crate stays `aether`, so code reads
-# `use aether::...`.
-name = "aether"
-# rlib for the aether binary, examples and tests; cdylib = libaether.so for
-# C callers (include/aether.h) such as the Android app's JNI shim.
-crate-type = ["rlib", "cdylib"]
-
-[[bin]]
-# The package's name is aether-infer; the CLI stays `aether`, as the
-# scripts and the docs call it.
-name = "aether"
-path = "src/main.rs"
-
-[dependencies]
-libc = "0.2.191"
-
+# The release profile keeps debug symbols for simpleperf; the fat LTO and one
+# codegen unit are for the phone. Profiles belong to the workspace root.
 [profile.release]
-debug = true        # keep symbols so simpleperf can show function names
-lto = "fat"         # optimize across the whole program
-codegen-units = 1   # one unit: slower build, better optimization
-
-# The Vulkan compute path (Adreno GPU, IMPLEMENTATION.md L.3) is optional:
-# `--features vulkan`. `ash` is only Vulkan's C API as Rust declarations
-# (it loads libvulkan.so at run time); the kernels are ours, in shaders/.
-[features]
-vulkan = ["dep:ash"]
-# The Hexagon DSP (NPU) through FastRPC; needs the Hexagon SDK to build (build.rs).
-hexagon = []
-
-[dependencies.ash]
-version = "0.38"
-optional = true
-
-[[example]]
-name = "dsp_hello"
-required-features = ["hexagon"]
-
-[[example]]
-name = "dsp_bandwidth"
-required-features = ["hexagon"]
-
-[[example]]
-name = "dsp_gemv"
-required-features = ["hexagon"]
-
-[[example]]
-name = "dsp_ppl"
-required-features = ["hexagon"]
-
-[[example]]
-name = "dsp_gemm"
-required-features = ["hexagon"]
-
-[[example]]
-name = "vk_bandwidth"
-required-features = ["vulkan"]
-
-[[example]]
-name = "vk_gemv"
-required-features = ["vulkan"]
-
-[[example]]
-name = "vk_gemv_n"
-required-features = ["vulkan"]
-
-[[example]]
-name = "vk_gemm"
-required-features = ["vulkan"]
-
-[[example]]
-name = "vk_ppl"
-required-features = ["vulkan"]
-
-[[example]]
-name = "vk_pp"
-required-features = ["vulkan"]
-
-[[example]]
-name = "vk_few"
-required-features = ["vulkan"]
-
-[[example]]
-name = "vk_decode"
-required-features = ["vulkan"]
-
-[[example]]
-name = "vk_prefill"
-required-features = ["vulkan"]
-
-[[example]]
-name = "vk_gemma"
-required-features = ["vulkan"]
-
-[[example]]
-name = "gemma_window"
-required-features = ["vulkan"]
+debug = true
+lto = "fat"
+codegen-units = 1

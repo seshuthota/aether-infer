@@ -1,8 +1,8 @@
-"""Generates src/tokenizer/unicode_tables.rs: code-point ranges of Unicode
+"""Generates crates/aether/src/tokenizer/unicode_tables.rs: code-point ranges of Unicode
 general category L (letters: Lu, Ll, Lt, Lm, Lo), i.e. regex `\\p{L}`, and
 the data for NFC normalization (Qwen's tokenizer normalizes to NFC).
 
-    tools/.venv/bin/python -I tools/gen_unicode_tables.py src/tokenizer/unicode_tables.rs
+    tools/.venv/bin/python -I tools/gen_unicode_tables.py crates/aether/src/tokenizer/unicode_tables.rs
 
 Rust's standard library has `char::is_numeric` (= `\\p{N}`) and
 `char::is_whitespace` (= the White_Space property, `\\s`), but nothing equal

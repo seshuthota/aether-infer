@@ -24,7 +24,7 @@ adb shell input keyevent KEYCODE_WAKEUP
 ( while :; do sleep 60; adb shell taskset 8 input keyevent KEYCODE_SHIFT_LEFT >/dev/null 2>&1; done ) &
 trap 'kill $! 2>/dev/null' EXIT
 
-ours() { cargo run -q --release --target aarch64-linux-android --features vulkan --example vk_pp -- "testdata/gguf/$1.gguf" ${2:-} 5 2>&1 | grep -v pushed; }
+ours() { cargo run -q --release --target aarch64-linux-android --features vulkan -p aether-bench --example vk_pp -- "testdata/gguf/$1.gguf" ${2:-} 5 2>&1 | grep -v pushed; }
 llama() { flock /tmp/aether-phone.lock adb shell "cd $REMOTE && LD_LIBRARY_PATH=$OCL/lib $OCL/bin/llama-bench -m testdata/gguf/$1.gguf -p 64,128,256,512 -n 0 -ngl 99 --mmap 0 -r 5" 2>&1 | grep -E '^\|' ; }
 
 run() {

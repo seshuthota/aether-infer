@@ -52,7 +52,7 @@ On the PC (the full suite does not fit in RAM beside anything else):
 
 ```
 cargo test --release --features vulkan,hexagon -- --skip gemma4_matches_transformers --test-threads=1
-cargo test --release --features vulkan,hexagon --lib gemma4_matches_transformers -- --test-threads=1   # that one alone
+cargo test --release --features vulkan,hexagon -p aether-infer --lib gemma4_matches_transformers -- --test-threads=1   # that one alone
 ```
 
 - `--features vulkan` needs `glslc` at build time and a Vulkan loader at
@@ -71,8 +71,8 @@ and `scripts/adb-run.sh` as the runner:
 
 ```
 cargo test --release --target aarch64-linux-android
-cargo test --release --target aarch64-linux-android --lib tensor::   # one module
-cargo run --release --target aarch64-linux-android --example bench_sum
+cargo test --release --target aarch64-linux-android -p aether-infer --lib tensor::   # one module
+cargo run --release --target aarch64-linux-android -p aether-bench --example bench_sum
 ```
 
 The runner pushes each binary to `/data/local/tmp/aether/`, runs it and
@@ -85,7 +85,7 @@ it.
 Always `--release` (the release profile keeps debug symbols for
 `simpleperf`). Use `aether::bench::bench` and wrap inputs and results in
 `black_box`: the compiler otherwise collapses repeated pure calls (ten
-identical sums once ran as one). `examples/bench_suite.rs` is the suite
+identical sums once ran as one). `bench/examples/bench_suite.rs` is the suite
 used for the published numbers; small, reproducible runs on a cooled phone
 beat one long sweep. Report the conditions (cores, temperature, commit)
 with the numbers.

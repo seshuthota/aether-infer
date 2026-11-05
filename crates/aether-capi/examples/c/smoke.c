@@ -1,4 +1,4 @@
-/* Calls the engine through include/aether.h exactly as an app would.
+/* Calls the engine through crates/aether-capi/include/aether.h exactly as an app would.
  *   cc -O2 -Iinclude examples/c/smoke.c -Ltarget/release -laether -o smoke
  *   LD_LIBRARY_PATH=target/release ./smoke MODEL "prompt" [cores] */
 #include <stdio.h>

@@ -1,6 +1,6 @@
 //! A C ABI for the engine, so other languages can load a model and stream
 //! generated text (the Android app calls it through a small JNI shim).
-//! The header is `include/aether.h`.
+//! The header is `crates/aether-capi/include/aether.h`.
 //!
 //! Rules every function here follows, because C cannot see Rust's:
 //!
@@ -13,9 +13,9 @@
 //! - **Borrowed strings**: C strings passed in must be NUL-terminated UTF-8
 //!   and are only read during the call.
 
-use crate::model::sampler::Sampler;
-use crate::session::Session;
-use crate::weight::Format;
+use aether::model::sampler::Sampler;
+use aether::session::Session;
+use aether::weight::Format;
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -37,9 +37,9 @@ pub struct AetherSession {
 enum Engine {
     Cpu(Session),
     #[cfg(feature = "vulkan")]
-    Gpu(Box<crate::session::GpuSession>),
+    Gpu(Box<aether::session::GpuSession>),
     #[cfg(feature = "hexagon")]
-    Dsp(Box<crate::session::DspSession>),
+    Dsp(Box<aether::session::DspSession>),
 }
 
 impl AetherSession {
@@ -116,7 +116,7 @@ unsafe fn cores_arg(cores: *const c_char) -> Result<Option<Vec<usize>>, c_int> {
     // SAFETY: caller's contract.
     match unsafe { str_arg(cores, "cores") }? {
         "" => Ok(None),
-        c => crate::sys::affinity::parse_cpu_list(c).map(Some).map_err(|e| {
+        c => aether::sys::affinity::parse_cpu_list(c).map(Some).map_err(|e| {
             set_error(e);
             AETHER_ERR_ARGUMENT
         }),
@@ -274,8 +274,8 @@ pub unsafe extern "C" fn aether_open_gpu(path: *const c_char, cores: *const c_ch
         };
         #[cfg(feature = "vulkan")]
         let opened = match &cores {
-            Some(c) => crate::session::GpuSession::open_prefer_hybrid(Path::new(path), max_seq as usize, c),
-            None => crate::session::GpuSession::open(Path::new(path), max_seq as usize),
+            Some(c) => aether::session::GpuSession::open_prefer_hybrid(Path::new(path), max_seq as usize, c),
+            None => aether::session::GpuSession::open(Path::new(path), max_seq as usize),
         };
         #[cfg(feature = "vulkan")]
         match opened {
@@ -328,7 +328,7 @@ pub unsafe extern "C" fn aether_open_dsp(path: *const c_char, dir: *const c_char
             Err(code) => return code,
         };
         #[cfg(feature = "hexagon")]
-        match crate::session::DspSession::open(Path::new(path), max_seq as usize, Path::new(dir), 6) {
+        match aether::session::DspSession::open(Path::new(path), max_seq as usize, Path::new(dir), 6) {
             Ok(d) => {
                 // SAFETY: `out` is non-null and writable (caller's contract).
                 unsafe { *out = AetherSession::new(Engine::Dsp(Box::new(d))) };
@@ -415,6 +415,12 @@ pub unsafe extern "C" fn aether_close(session: *mut AetherSession) {
         AETHER_OK
     });
 }
+
+// The library's test helpers, compiled into this crate for its tests only:
+// `golden` finds testdata at the workspace root (`../..`).
+#[cfg(test)]
+#[path = "../../aether/src/testutil.rs"]
+mod testutil;
 
 #[cfg(test)]
 mod tests {

@@ -1,0 +1,26 @@
+[package]
+name = "aether-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Aether's command-line tools: generate, chat, quantize, imatrix, perplexity"
+publish = false
+
+[[bin]]
+name = "aether"
+path = "src/main.rs"
+
+[[bin]]
+name = "aether-quantize"
+path = "src/bin/aether-quantize.rs"
+
+[[bin]]
+name = "aether-imatrix"
+path = "src/bin/aether-imatrix.rs"
+
+[dependencies]
+aether = { path = "../aether", package = "aether-infer" }
+
+[features]
+vulkan = ["aether/vulkan"]
+hexagon = ["aether/hexagon"]

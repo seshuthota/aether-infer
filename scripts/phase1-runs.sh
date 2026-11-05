@@ -15,7 +15,7 @@ cd "$(dirname "$0")/.."
 OUT=results/phase-1/raw
 mkdir -p "$OUT"
 COOL_C=${COOL_C:-44}   # this phone idles at ~41 °C on its CPU zones
-RUN=(cargo run -q --release --target aarch64-linux-android --example)
+RUN=\(cargo run -q --release --target aarch64-linux-android -p aether-bench --example\)
 
 # Waits until every readable CPU thermal zone is below COOL_C degrees.
 wait_cool() {

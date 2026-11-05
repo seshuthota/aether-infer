@@ -4,7 +4,7 @@
         testdata/models/LFM3-1.7B/tokenizer.json testdata/lfm3
 
 Writes corpus.txt (0x1E-separated), encoded.txt (one id list per line) and
-decoded.txt (0x1E-separated), the format `src/tokenizer/bytelevel.rs`
+decoded.txt (0x1E-separated), the format `crates/aether/src/tokenizer/bytelevel.rs`
 checks.
 """
 

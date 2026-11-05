@@ -42,7 +42,7 @@ conditions() {
 ours() { # name, bench_suite args...
   local name=$1; shift
   wait_cool; adb shell input keyevent KEYCODE_WAKEUP
-  { conditions; cargo run -q --release --target aarch64-linux-android --example bench_suite -- "$@" --monitor 2>&1 | grep -v pushed || echo "FAILED"; } > "$OUT/$name.txt"
+  { conditions; cargo run -q --release --target aarch64-linux-android -p aether-bench --example bench_suite -- "$@" --monitor 2>&1 | grep -v pushed || echo "FAILED"; } > "$OUT/$name.txt"
   echo ">>> $name: $(grep -E '^(pp|tg)[0-9]' "$OUT/$name.txt" | cut -d, -f1,2 | tr '\n' ' ')$(grep -E 'peak RSS|energy|J/token' "$OUT/$name.txt" | tr '\n' ' ')"
 }
 theirs() { # name, mask, threads, model
@@ -55,7 +55,7 @@ theirs() { # name, mask, threads, model
 adb shell input keyevent KEYCODE_WAKEUP
 ( while :; do sleep 60; adb shell taskset 1 input keyevent KEYCODE_SHIFT_LEFT >/dev/null 2>&1; done ) &
 KEEPALIVE=$!; trap 'kill $KEEPALIVE 2>/dev/null' EXIT
-cargo build -q --release --target aarch64-linux-android --example bench_suite
+cargo build -q --release --target aarch64-linux-android -p aether-bench --example bench_suite
 
 for stage in "${STAGES[@]}"; do case $stage in
 energy)

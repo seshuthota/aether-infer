@@ -1,0 +1,78 @@
+[package]
+name = "aether-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Aether's micro-benchmarks and llama.cpp comparisons"
+publish = false
+
+[dependencies]
+aether = { path = "../crates/aether", package = "aether-infer" }
+
+[features]
+vulkan = ["aether/vulkan"]
+hexagon = ["aether/hexagon"]
+
+[[example]]
+name = "dsp_hello"
+required-features = ["hexagon"]
+
+[[example]]
+name = "dsp_bandwidth"
+required-features = ["hexagon"]
+
+[[example]]
+name = "dsp_gemv"
+required-features = ["hexagon"]
+
+[[example]]
+name = "dsp_ppl"
+required-features = ["hexagon"]
+
+[[example]]
+name = "dsp_gemm"
+required-features = ["hexagon"]
+
+[[example]]
+name = "vk_bandwidth"
+required-features = ["vulkan"]
+
+[[example]]
+name = "vk_gemv"
+required-features = ["vulkan"]
+
+[[example]]
+name = "vk_gemv_n"
+required-features = ["vulkan"]
+
+[[example]]
+name = "vk_gemm"
+required-features = ["vulkan"]
+
+[[example]]
+name = "vk_ppl"
+required-features = ["vulkan"]
+
+[[example]]
+name = "vk_pp"
+required-features = ["vulkan"]
+
+[[example]]
+name = "vk_few"
+required-features = ["vulkan"]
+
+[[example]]
+name = "vk_decode"
+required-features = ["vulkan"]
+
+[[example]]
+name = "vk_prefill"
+required-features = ["vulkan"]
+
+[[example]]
+name = "vk_gemma"
+required-features = ["vulkan"]
+
+[[example]]
+name = "gemma_window"
+required-features = ["vulkan"]

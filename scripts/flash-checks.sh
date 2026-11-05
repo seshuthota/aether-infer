@@ -52,7 +52,7 @@ conditions() {
 run() { # name, cargo-run args after `--`
   local name=$1; shift
   wait_cool; adb shell input keyevent KEYCODE_WAKEUP
-  { conditions; cargo run -q --release $PHONE --features vulkan "$@" 2>&1 | grep -v pushed || echo "FAILED"; } > "$OUT/$name.txt"
+  { conditions; cargo run -q --release $PHONE -p aether-bench --features vulkan "$@" 2>&1 | grep -v pushed || echo "FAILED"; } > "$OUT/$name.txt"
   if grep -q FAILED "$OUT/$name.txt"; then
     echo ">>> $name: FAILED"
   else
@@ -76,7 +76,7 @@ adb shell input keyevent KEYCODE_WAKEUP
 for stage in "${STAGES[@]}"; do case $stage in
 tests)
   wait_cool; adb shell input keyevent KEYCODE_WAKEUP
-  { conditions; cargo test -q --release $PHONE --features vulkan,hexagon 2>&1 | grep -v pushed || echo "FAILED"; } > "$OUT/vk-tests-flash-phone.txt"
+  { conditions; cargo test -q --release $PHONE -p aether-infer --features vulkan,hexagon 2>&1 | grep -v pushed || echo "FAILED"; } > "$OUT/vk-tests-flash-phone.txt"
   grep -E '^test result|FAILED' "$OUT/vk-tests-flash-phone.txt" | tail -3 ;;
 kld)
   base f32-smollm2-135m.gguf hostdata/gguf/smollm2-135m-f32.gguf

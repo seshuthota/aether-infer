@@ -689,7 +689,7 @@ mod tests {
     #[test]
     fn sim_f16_kv_convert_matches_numpy() {
         let Some(run) = sim_program("f16cvt") else { return };
-        let py = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/.venv/bin/python");
+        let py = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/.venv/bin/python");
         assert!(py.exists(), "numpy venv is missing at {}", py.display());
         let mut vals = vec![
             0.0f32, 1.0, -1.0, 0.5, -0.5, 0.1, -0.1, 3.14159265, 100.0, -100.0, 65504.0, 65520.0, -65504.0, -65520.0,
@@ -833,7 +833,7 @@ mod tests {
         use crate::weight::Weight;
         let (Some(root), Some(root_k)) = (crate::testutil::golden("quant_batch"), crate::testutil::golden("quant_k")) else { return };
         let Some(run) = sim_program("hmx_tiles") else { return };
-        let py = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/.venv/bin/python");
+        let py = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/.venv/bin/python");
         let home = std::env::var("HOME").unwrap();
         let gguf_py = std::path::PathBuf::from(&home).join("llama.cpp/gguf-py");
         assert!(py.exists(), "numpy venv is missing at {}", py.display());
