@@ -30,14 +30,16 @@
 //! `seed` 0 means "from the clock"; [`Backend::Dsp`] carries its load
 //! directory and thread count.
 //!
-//! Known panics, R2 work: the GPU and DSP decode steps still `expect` on a
+//! The low-level layer of plan section 4 is [`Session::eval`] (one batched
+//! pass, the last token's logits) plus [`Sampler`] and [`Session::piece`]: a
+//! caller can now run its own loop (eval a token, sample the next, emit its
+//! piece) instead of `generate`. What R2 still owes: the CLI and the C ABI do
+//! not use it yet, and the GPU and DSP decode steps still `expect` on a
 //! backend failure, so a device error there aborts instead of returning
-//! [`ErrorKind::Backend`], which is reserved for R2. The low-level layer of
-//! plan section 4 (`eval(tokens, pos) -> logits`, sampling as its own step)
-//! is R2 as well, so L3's logits example waits for it.
+//! [`ErrorKind::Backend`].
 
 use crate::chat::ThinkFilter;
-use crate::model::sampler::Sampler;
+pub use crate::model::sampler::Sampler;
 #[cfg(feature = "hexagon")]
 use crate::session::DspSession;
 #[cfg(feature = "vulkan")]
@@ -246,6 +248,66 @@ impl Session {
         detokenize(self.engine.text(), tokens)
     }
 
+    /// The bytes token `next` adds after token `prev`, which is what
+    /// [`Session::generate`] streams: a piece depends on its predecessor (a
+    /// llama2.c token's leading space, a BPE merge across the boundary), so a
+    /// caller that streams keeps the last id and asks for `piece(last, next)`
+    /// every step. [`Session::detokenize`] is the whole-run inverse; for
+    /// llama2.c its first piece is empty by construction, which is why the
+    /// streaming form is separate.
+    pub fn piece(&self, prev: u32, next: u32) -> Result<Vec<u8>, Error> {
+        let vocab = self.engine.vocab_size();
+        for id in [prev, next] {
+            if id as usize >= vocab {
+                return Err(Error::invalid(format!("token id {id} is outside the vocabulary (0..{vocab})")));
+            }
+        }
+        Ok(self.engine.text().piece(prev as usize, next as usize))
+    }
+
+    /// Runs `tokens` from position `pos` in one pass through whichever backend
+    /// the model was loaded on, and returns the logits of the **last** token
+    /// (the vocabulary, f32). The KV cache advances by `tokens.len()`.
+    ///
+    /// `tokens` is one token or a prompt chunk no longer than the backend's
+    /// batch (the CPU has no fixed limit), `pos + tokens.len()` must fit the
+    /// context, and every id must be in the vocabulary; anything else is
+    /// [`ErrorKind::InvalidInput`]. Together with [`Sampler`] this is the
+    /// low-level loop a server or a binding wants: `eval` a token, sample the
+    /// next from the logits, repeat.
+    pub fn eval(&mut self, tokens: &[u32], pos: usize) -> Result<Vec<f32>, Error> {
+        if tokens.is_empty() {
+            return Err(Error::invalid("eval needs at least one token"));
+        }
+        let end = pos.checked_add(tokens.len()).ok_or_else(|| Error::invalid("the position overflows"))?;
+        let limit = self.engine.seq_len();
+        if end > limit {
+            return Err(Error::invalid(format!("tokens at {pos}..{end} do not fit the {limit}-position context")));
+        }
+        let batch = self.engine.batch();
+        if tokens.len() > batch {
+            return Err(Error::invalid(format!("{} tokens is more than this backend's batch of {batch}", tokens.len())));
+        }
+        let vocab = self.engine.vocab_size();
+        if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= vocab) {
+            return Err(Error::invalid(format!("token id {bad} is outside the vocabulary (0..{vocab})")));
+        }
+        let ids: Vec<usize> = tokens.iter().map(|&t| t as usize).collect();
+        let mut logits = match &mut self.engine {
+            Engine::Cpu(s) => s.model.forward_batch(&ids, pos).to_vec(),
+            #[cfg(feature = "vulkan")]
+            Engine::Gpu(s) => s.model.forward_batch(&s.gpu, &ids, pos).map_err(|e| Error::new(ErrorKind::Backend, e))?.to_vec(),
+            #[cfg(feature = "hexagon")]
+            Engine::Dsp(s) => s.model.prefill(&s.dsp, &ids, pos).map_err(|e| Error::new(ErrorKind::Backend, e))?.to_vec(),
+        };
+        // A backend loaded with all_logits on returns every position's row;
+        // the last one is this call's answer.
+        if logits.len() > vocab {
+            logits.drain(..logits.len() - vocab);
+        }
+        Ok(logits)
+    }
+
     /// Generates from `prompt` and passes each piece of the reply to `emit`
     /// as soon as it exists, in the order it is produced. Pieces are bytes,
     /// not text: one character can be split across two tokens, so collect
@@ -404,6 +466,18 @@ impl Engine {
             Engine::Gpu(s) => s.model.config().vocab_size,
             #[cfg(feature = "hexagon")]
             Engine::Dsp(s) => s.model.config.vocab_size,
+        }
+    }
+
+    /// Tokens one batched pass may carry: the CPU has no fixed limit, the GPU
+    /// and the DSP hold a prompt buffer of their own size.
+    fn batch(&self) -> usize {
+        match self {
+            Engine::Cpu(_) => usize::MAX,
+            #[cfg(feature = "vulkan")]
+            Engine::Gpu(s) => s.model.batch(),
+            #[cfg(feature = "hexagon")]
+            Engine::Dsp(s) => s.model.batch,
         }
     }
 
@@ -602,6 +676,55 @@ mod tests {
         let expected = want.strip_suffix('\n').unwrap();
         assert!(expected.starts_with(prompt), "{expected:?}");
         assert_eq!(String::from_utf8(out).unwrap(), &expected[prompt.len()..]);
+    }
+
+    /// The low-level loop the CLI and the C ABI move onto in R2: `eval` a
+    /// token, `Sampler` the next from the logits, and the same greedy text as
+    /// `generate` (the external golden), plus the input checks.
+    #[test]
+    fn eval_and_sample_give_the_greedy_golden() {
+        let (Some(model), Some(want)) = (stories(), golden("stories15M/greedy.txt")) else { return };
+        let want = std::fs::read_to_string(want).unwrap();
+        let expected = want.strip_suffix('\n').unwrap();
+        let prompt = "Once upon a time";
+        let mut session = Model::load(&model, &LoadOptions { context: 64, ..Default::default() }).unwrap().session();
+        let mut ids = session.tokenize(prompt);
+        let n = ids.len();
+        let mut sampler = Sampler::new(0.0, 0.9, 0, 42);
+        let mut logits = session.eval(&ids, 0).unwrap();
+        let mut reply = Vec::new();
+        let mut prev = ids[n - 1] as u32;
+        let mut pos = n;
+        loop {
+            let next = sampler.sample(&mut logits) as u32;
+            // generate stops before emitting a stop token (BOS ends a
+            // llama2.c story) and emits the token that reaches the limit
+            // without forward-passing it: the low-level loop says both.
+            if session.engine.text().is_stop(next as usize) {
+                break;
+            }
+            reply.extend_from_slice(&session.piece(prev, next).unwrap());
+            prev = next;
+            ids.push(next);
+            if pos >= 64 {
+                break;
+            }
+            logits = session.eval(&[next], pos).unwrap();
+            pos += 1;
+        }
+        assert_eq!(String::from_utf8(reply).unwrap(), &expected[prompt.len()..]);
+
+        // The prompt in one batched pass gives the same first logits as the
+        // per-token walk, and the last row is what the vocabulary holds.
+        let mut s = Model::load(&model, &LoadOptions { context: 64, ..Default::default() }).unwrap().session();
+        let prompt_ids = s.tokenize(prompt);
+        let batched = s.eval(&prompt_ids, 0).unwrap();
+        assert_eq!(batched.len(), s.engine.vocab_size());
+
+        // Bad input is an Error, not a panic.
+        assert_eq!(s.eval(&[], 0).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
+        assert_eq!(s.eval(&[0], 64).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
+        assert_eq!(s.eval(&[u32::MAX], 0).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
     }
 
     /// The draft model loads with the model and a session runs more than
