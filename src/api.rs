@@ -22,6 +22,19 @@
 //! `session::GpuSession`, `session::DspSession`) stay public for now; R2
 //! rebuilds the CLI and the C ABI on this module and makes them
 //! `pub(crate)`.
+//!
+//! Deliberate shapes: [`Model::session`] consumes the model (the backends
+//! own their weights, so one model makes one session at a time); the
+//! sampling fields are `Option`, where `None` is the family's default;
+//! `emit` takes bytes, not `&str`, because a character can span tokens;
+//! `seed` 0 means "from the clock"; [`Backend::Dsp`] carries its load
+//! directory and thread count.
+//!
+//! Known panics, R2 work: the GPU and DSP decode steps still `expect` on a
+//! backend failure, so a device error there aborts instead of returning
+//! [`ErrorKind::Backend`], which is reserved for R2. The low-level layer of
+//! plan section 4 (`eval(tokens, pos) -> logits`, sampling as its own step)
+//! is R2 as well, so L3's logits example waits for it.
 
 use crate::chat::ThinkFilter;
 use crate::model::sampler::Sampler;
@@ -39,6 +52,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub use crate::session::Stats;
 
 /// What went wrong, at the level the API promises to distinguish.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
     /// The arguments cannot produce a session (a zero context, no cores
@@ -76,11 +90,14 @@ impl Error {
     }
 
     fn load(path: &Path, e: io::Error) -> Error {
+        // The input was wrong (a bad core list, an impossible request), not
+        // the file.
+        let kind = if e.kind() == io::ErrorKind::InvalidInput { ErrorKind::InvalidInput } else { ErrorKind::Load };
         // Some loader errors (a bad magic, a missing tool) already name the
         // file; don't show it twice.
         let message = e.to_string();
         let shown = path.display().to_string();
-        if message.contains(&shown) { Error::new(ErrorKind::Load, message) } else { Error::new(ErrorKind::Load, format!("{shown}: {message}")) }
+        if message.contains(&shown) { Error::new(kind, message) } else { Error::new(kind, format!("{shown}: {message}")) }
     }
 
     fn invalid(message: impl Into<String>) -> Error {
@@ -146,18 +163,23 @@ pub struct LoadOptions {
     /// A llama.cpp importance matrix (a GGUF) to quantize with the CPU
     /// backend, as `llama-quantize --imatrix` does.
     pub imatrix: Option<PathBuf>,
+    /// A draft model for speculative decoding, with the same vocabulary as
+    /// the model (CPU backend only). It is loaded once with the model and
+    /// reused by every [`Session::generate`] that sets
+    /// [`GenerateOptions::draft_k`].
+    pub draft: Option<PathBuf>,
 }
 
 impl Default for LoadOptions {
     fn default() -> LoadOptions {
-        LoadOptions { backend: Backend::default(), context: 4096, format: Format::F32, l2c_tokenizer: None, imatrix: None }
+        LoadOptions { backend: Backend::default(), context: 4096, format: Format::F32, l2c_tokenizer: None, imatrix: None, draft: None }
     }
 }
 
 /// A model loaded on one backend, ready to make sessions of.
 pub struct Model {
     engine: Engine,
-    format: Format,
+    draft: Option<Drafter>,
 }
 
 impl Model {
@@ -168,7 +190,22 @@ impl Model {
         if opts.context == 0 {
             return Err(Error::invalid("context must be at least one position"));
         }
-        Ok(Model { engine: load_engine(path, opts)?, format: opts.format })
+        if opts.draft.is_some() && !matches!(opts.backend, Backend::Cpu { .. }) {
+            return Err(Error::unsupported("a draft model runs on the cpu backend only"));
+        }
+        let engine = load_engine(path, opts)?;
+        let draft = match &opts.draft {
+            None => None,
+            Some(p) => {
+                let d = CpuSession::open(p, None, opts.context, opts.format, None).map_err(|e| Error::load(p, e))?;
+                let (target, draft) = (engine.vocab_size(), d.model.config.vocab_size);
+                if draft != target {
+                    return Err(Error::invalid(format!("the draft model's vocabulary has {draft} tokens, the model's {target}")));
+                }
+                Some(Drafter::new(d))
+            }
+        };
+        Ok(Model { engine, draft })
     }
 
     /// The token ids for `text`, with whatever start token the family adds
@@ -178,23 +215,24 @@ impl Model {
     }
 
     /// The bytes those tokens stand for: the inverse of [`Model::tokenize`]
-    /// for the text the tokenizer can carry.
-    pub fn detokenize(&self, tokens: &[u32]) -> Vec<u8> {
+    /// for the text the tokenizer can carry. An id outside the vocabulary
+    /// is [`ErrorKind::InvalidInput`].
+    pub fn detokenize(&self, tokens: &[u32]) -> Result<Vec<u8>, Error> {
         detokenize(self.engine.text(), tokens)
     }
 
     /// A session over this model. The model moves into it: one model, one
     /// session at a time, which is what the backends hold anyway.
     pub fn session(self) -> Session {
-        Session { engine: self.engine, format: self.format }
+        Session { engine: self.engine, draft: self.draft }
     }
 }
 
 /// A model with a KV cache, generating text.
 pub struct Session {
     engine: Engine,
-    /// The CPU format a draft model converts to as well.
-    format: Format,
+    /// The draft model from [`LoadOptions::draft`], loaded once.
+    draft: Option<Drafter>,
 }
 
 impl Session {
@@ -204,7 +242,7 @@ impl Session {
     }
 
     /// As [`Model::detokenize`].
-    pub fn detokenize(&self, tokens: &[u32]) -> Vec<u8> {
+    pub fn detokenize(&self, tokens: &[u32]) -> Result<Vec<u8>, Error> {
         detokenize(self.engine.text(), tokens)
     }
 
@@ -214,17 +252,12 @@ impl Session {
     /// bytes and decode at the end (or use a lossy decoder that keeps its
     /// partial state). `emit` returning `false` stops the generation.
     ///
-    /// A stop token, [`GenerateOptions::max_tokens`] positions, or the end
-    /// of the context ends it first.
+    /// A stop token, [`GenerateOptions::max_tokens`] reply tokens, or the
+    /// end of the context ends it first.
     pub fn generate(&mut self, prompt: &str, opts: &GenerateOptions, mut emit: impl FnMut(&[u8]) -> bool) -> Result<Stats, Error> {
-        if opts.max_tokens == 0 {
-            return Err(Error::invalid("max_tokens must be at least one position"));
-        }
-        if opts.lookup > 0 && opts.draft.is_some() {
+        validate(opts)?;
+        if opts.lookup > 0 && self.draft.is_some() {
             return Err(Error::invalid("lookup and a draft model cannot be used together"));
-        }
-        if opts.draft.is_some() && !matches!(self.engine, Engine::Cpu(_)) {
-            return Err(Error::unsupported("a draft model runs on the cpu backend only"));
         }
         let text = self.engine.text();
         let mut sampler = sampler(text, opts);
@@ -232,6 +265,20 @@ impl Session {
             false => prompt.to_string(),
             true => text.chat_prompt(opts.system.as_deref(), prompt, opts.thinking.unwrap_or(text.thinks_by_default())),
         };
+        // `max_tokens` counts the reply, not the prompt: the prompt's own
+        // positions come first, and the run is capped at the context.
+        let n_prompt = text.encode(&prompt).len();
+        let limit = self.engine.seq_len();
+        if n_prompt >= limit {
+            return Err(Error::invalid(format!("the prompt needs {n_prompt} positions, the context holds {limit}")));
+        }
+        let positions = (n_prompt + opts.max_tokens).min(limit);
+        if let Some(d) = &self.draft {
+            let draft_limit = d.model.config.seq_len;
+            if positions > draft_limit {
+                return Err(Error::invalid(format!("the draft model's context is {draft_limit} positions, the run needs {positions}")));
+            }
+        }
         // The thinking-span filter is always in the path; with hide_think
         // off it passes everything through.
         let (open, close) = text.think_tags();
@@ -242,29 +289,28 @@ impl Session {
         filter.feed(prompt.as_bytes());
         let mut write = |piece: &[u8]| emit(&filter.feed(piece));
         let stats = match &mut self.engine {
-            Engine::Cpu(s) => match &opts.draft {
-                Some(path) => {
-                    let draft = CpuSession::open(path, None, opts.max_tokens, self.format, None).map_err(|e| Error::load(path, e))?;
-                    let (stats, _) = s.generate_draft(&mut Drafter::new(draft), &prompt, &mut sampler, opts.max_tokens, opts.draft_k, &mut write);
-                    stats
+            Engine::Cpu(s) => {
+                let k = opts.draft_k;
+                match &mut self.draft {
+                    Some(d) => s.generate_draft(d, &prompt, &mut sampler, positions, k, &mut write).0,
+                    None if opts.lookup > 0 => s.generate_lookup(&prompt, &mut sampler, positions, opts.lookup, opts.ngram, &mut write).0,
+                    None => s.generate(&prompt, &mut sampler, positions, false, &mut write),
                 }
-                None if opts.lookup > 0 => s.generate_lookup(&prompt, &mut sampler, opts.max_tokens, opts.lookup, opts.ngram, &mut write).0,
-                None => s.generate(&prompt, &mut sampler, opts.max_tokens, false, &mut write),
-            },
+            }
             #[cfg(feature = "vulkan")]
             Engine::Gpu(s) => {
                 if opts.lookup > 0 {
-                    s.generate_lookup(&prompt, &mut sampler, opts.max_tokens, opts.lookup, opts.ngram, &mut write).0
+                    s.generate_lookup(&prompt, &mut sampler, positions, opts.lookup, opts.ngram, &mut write).0
                 } else {
-                    s.generate(&prompt, &mut sampler, opts.max_tokens, &mut write)
+                    s.generate(&prompt, &mut sampler, positions, &mut write)
                 }
             }
             #[cfg(feature = "hexagon")]
             Engine::Dsp(s) => {
                 if opts.lookup > 0 {
-                    s.generate_lookup(&prompt, &mut sampler, opts.max_tokens, opts.lookup, opts.ngram, &mut write).0
+                    s.generate_lookup(&prompt, &mut sampler, positions, opts.lookup, opts.ngram, &mut write).0
                 } else {
-                    s.generate(&prompt, &mut sampler, opts.max_tokens, &mut write)
+                    s.generate(&prompt, &mut sampler, positions, &mut write)
                 }
             }
         };
@@ -296,8 +342,9 @@ pub struct GenerateOptions {
     pub top_k: Option<usize>,
     /// The sampler's seed; 0 takes one from the clock.
     pub seed: u64,
-    /// Positions to run, prompt included (the CLI's `-n`), capped at the
-    /// context length.
+    /// How many tokens the reply may add, prompt excluded (the CLI's `-n`
+    /// counts the prompt too). The run is capped at the context; a prompt
+    /// that does not fit returns [`ErrorKind::InvalidInput`].
     pub max_tokens: usize,
     /// Keep a reasoning span out of what `emit` receives.
     pub hide_think: bool,
@@ -307,10 +354,8 @@ pub struct GenerateOptions {
     pub lookup: usize,
     /// Tokens the lookup compares (default 2).
     pub ngram: usize,
-    /// Speculative decoding with a draft model of the same vocabulary (CPU
-    /// backend only).
-    pub draft: Option<PathBuf>,
-    /// Draft tokens proposed per pass (default 4).
+    /// Draft tokens proposed per pass when [`LoadOptions::draft`] is set
+    /// (default 4).
     pub draft_k: usize,
 }
 
@@ -328,7 +373,6 @@ impl Default for GenerateOptions {
             hide_think: false,
             lookup: 0,
             ngram: 2,
-            draft: None,
             draft_k: 4,
         }
     }
@@ -343,6 +387,26 @@ enum Engine {
 }
 
 impl Engine {
+    fn seq_len(&self) -> usize {
+        match self {
+            Engine::Cpu(s) => s.model.config.seq_len,
+            #[cfg(feature = "vulkan")]
+            Engine::Gpu(s) => s.model.config().seq_len,
+            #[cfg(feature = "hexagon")]
+            Engine::Dsp(s) => s.model.config.seq_len,
+        }
+    }
+
+    fn vocab_size(&self) -> usize {
+        match self {
+            Engine::Cpu(s) => s.model.config.vocab_size,
+            #[cfg(feature = "vulkan")]
+            Engine::Gpu(s) => s.model.config().vocab_size,
+            #[cfg(feature = "hexagon")]
+            Engine::Dsp(s) => s.model.config.vocab_size,
+        }
+    }
+
     fn text(&self) -> &Text {
         match self {
             Engine::Cpu(s) => &s.text,
@@ -357,6 +421,9 @@ impl Engine {
 fn load_engine(path: &Path, opts: &LoadOptions) -> Result<Engine, Error> {
     match &opts.backend {
         Backend::Cpu { cores } => {
+            if let Some(c) = cores {
+                validate_cores(c)?;
+            }
             let imatrix = match &opts.imatrix {
                 Some(p) => Some(crate::format::imatrix::Imatrix::open(p).map_err(|e| Error::load(p, e))?),
                 None => None,
@@ -367,9 +434,7 @@ fn load_engine(path: &Path, opts: &LoadOptions) -> Result<Engine, Error> {
         }
         Backend::Gpu => gpu(path, opts, None),
         Backend::GpuWithCpuPrompt { cores } => {
-            if cores.is_empty() {
-                return Err(Error::invalid("GpuWithCpuPrompt needs at least one core"));
-            }
+            validate_cores(cores)?;
             gpu(path, opts, Some(cores))
         }
         Backend::Dsp { dir, threads } => {
@@ -415,6 +480,57 @@ fn dsp(_: &Path, _: &LoadOptions, _: Option<&Path>, _: u32) -> Result<Engine, Er
     Err(Error::unsupported("the dsp backend needs a build with the `hexagon` feature"))
 }
 
+fn validate(opts: &GenerateOptions) -> Result<(), Error> {
+    if opts.max_tokens == 0 {
+        return Err(Error::invalid("max_tokens must be at least one token"));
+    }
+    if let Some(t) = opts.temperature {
+        if !t.is_finite() || t < 0.0 {
+            return Err(Error::invalid(format!("temperature must be finite and >= 0, not {t}")));
+        }
+    }
+    if let Some(p) = opts.top_p {
+        if !(0.0..=1.0).contains(&p) {
+            return Err(Error::invalid(format!("top_p must be between 0 and 1, not {p}")));
+        }
+    }
+    Ok(())
+}
+
+/// A non-empty core list, and every core online. The kernel would refuse an
+/// offline core with EINVAL; naming the core is more useful.
+fn validate_cores(cores: &[usize]) -> Result<(), Error> {
+    if cores.is_empty() {
+        return Err(Error::invalid("cores must name at least one core"));
+    }
+    if let Ok(online) = crate::sys::affinity::online_cpus() {
+        if let Some(&bad) = cores.iter().find(|c| !online.contains(c)) {
+            return Err(Error::invalid(format!("core {bad} is not online; the online cores are {}", core_ranges(&online))));
+        }
+    }
+    Ok(())
+}
+
+/// `[0, 1, 2, 5]` as `0-2,5`, the kernel's CPU-list syntax.
+fn core_ranges(cores: &[usize]) -> String {
+    let mut out = Vec::new();
+    let mut cores = cores.to_vec();
+    cores.sort_unstable();
+    cores.dedup();
+    let mut i = 0;
+    while i < cores.len() {
+        let start = cores[i];
+        let mut end = start;
+        while i + 1 < cores.len() && cores[i + 1] == end + 1 {
+            i += 1;
+            end = cores[i];
+        }
+        out.push(if start == end { format!("{start}") } else { format!("{start}-{end}") });
+        i += 1;
+    }
+    out.join(",")
+}
+
 fn sampler(text: &Text, opts: &GenerateOptions) -> Sampler {
     let lfm3 = text.is_lfm3();
     let temperature = opts.temperature.unwrap_or(if lfm3 { 0.1 } else { 1.0 });
@@ -431,7 +547,11 @@ fn tokenize(text: &Text, prompt: &str) -> Vec<u32> {
     text.encode(prompt).into_iter().map(|t| t as u32).collect()
 }
 
-fn detokenize(text: &Text, tokens: &[u32]) -> Vec<u8> {
+fn detokenize(text: &Text, tokens: &[u32]) -> Result<Vec<u8>, Error> {
+    let vocab = text.vocab_size();
+    if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= vocab) {
+        return Err(Error::invalid(format!("token id {bad} is outside the vocabulary (0..{vocab})")));
+    }
     let mut out = Vec::new();
     let mut ids = tokens.iter().map(|&t| t as usize);
     if let Some(first) = ids.next() {
@@ -442,5 +562,95 @@ fn detokenize(text: &Text, tokens: &[u32]) -> Vec<u8> {
             prev = id;
         }
     }
-    out
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::golden;
+
+    fn stories() -> Option<PathBuf> {
+        golden("models/stories15M/stories15M.bin")
+    }
+
+    /// One greedy run through the API, `positions` prompt + reply tokens,
+    /// as llama2.c's `run -n positions` counts them.
+    fn greedy_reply(session: &mut Session, prompt: &str, positions: usize) -> Vec<u8> {
+        let n = session.tokenize(prompt).len();
+        let mut out = Vec::new();
+        session
+            .generate(prompt, &GenerateOptions { temperature: Some(0.0), top_p: Some(0.9), max_tokens: positions - n, ..Default::default() }, |b| {
+                out.extend_from_slice(b);
+                true
+            })
+            .unwrap();
+        out
+    }
+
+    /// The API's greedy text is the external golden's (llama2.c's own run),
+    /// and the tokenizer round-trips the prompt.
+    #[test]
+    fn greedy_text_matches_the_llama2c_golden() {
+        let (Some(model), Some(want)) = (stories(), golden("stories15M/greedy.txt")) else { return };
+        let want = std::fs::read_to_string(want).unwrap();
+        let model = Model::load(&model, &LoadOptions { context: 64, ..Default::default() }).unwrap();
+        let mut session = model.session();
+        let prompt = "Once upon a time";
+        assert_eq!(session.detokenize(&session.tokenize(prompt)).unwrap(), prompt.as_bytes());
+        let out = greedy_reply(&mut session, prompt, 64);
+        let expected = want.strip_suffix('\n').unwrap();
+        assert!(expected.starts_with(prompt), "{expected:?}");
+        assert_eq!(String::from_utf8(out).unwrap(), &expected[prompt.len()..]);
+    }
+
+    /// The draft model loads with the model and a session runs more than
+    /// once with it (it used to be reopened on every generate call).
+    #[test]
+    fn a_draft_model_loads_once_and_runs_twice() {
+        let (Some(model), Some(want)) = (stories(), golden("stories15M/greedy.txt")) else { return };
+        let want = std::fs::read_to_string(want).unwrap();
+        let expected = want.strip_suffix('\n').unwrap();
+        let prompt = "Once upon a time";
+        let model = Model::load(&model, &LoadOptions { context: 64, draft: Some(model.clone()), ..Default::default() }).unwrap();
+        let mut session = model.session();
+        for _ in 0..2 {
+            let out = greedy_reply(&mut session, prompt, 64);
+            assert_eq!(String::from_utf8(out).unwrap(), &expected[prompt.len()..]);
+        }
+    }
+
+    /// Bad input returns an error of the right kind, not a panic.
+    #[test]
+    fn bad_input_returns_an_error() {
+        let Some(model) = stories() else { return };
+        let load = |opts: LoadOptions| Model::load(&model, &opts).err().map(|e| e.kind());
+        assert_eq!(load(LoadOptions { context: 0, ..Default::default() }), Some(ErrorKind::InvalidInput));
+        assert_eq!(load(LoadOptions { backend: Backend::Cpu { cores: Some(Vec::new()) }, ..Default::default() }), Some(ErrorKind::InvalidInput));
+        let bad_core = crate::sys::affinity::online_cpus().map_or(4096, |c| c.iter().max().unwrap() + 1);
+        assert_eq!(load(LoadOptions { backend: Backend::Cpu { cores: Some(vec![bad_core]) }, ..Default::default() }), Some(ErrorKind::InvalidInput));
+        if let Some(draft) = golden("gguf/smollm2-135m-q4_0.gguf") {
+            assert_eq!(load(LoadOptions { draft: Some(draft), ..Default::default() }), Some(ErrorKind::InvalidInput));
+        }
+
+        let mut session = Model::load(&model, &LoadOptions { context: 64, ..Default::default() }).unwrap().session();
+        {
+            let mut run = |opts: GenerateOptions| session.generate("Once upon a time", &opts, |_| true).err().map(|e| e.kind());
+            assert_eq!(run(GenerateOptions { max_tokens: 0, ..Default::default() }), Some(ErrorKind::InvalidInput));
+            assert_eq!(run(GenerateOptions { temperature: Some(f32::NAN), ..Default::default() }), Some(ErrorKind::InvalidInput));
+            assert_eq!(run(GenerateOptions { temperature: Some(-0.5), ..Default::default() }), Some(ErrorKind::InvalidInput));
+            assert_eq!(run(GenerateOptions { top_p: Some(f32::NAN), ..Default::default() }), Some(ErrorKind::InvalidInput));
+            assert_eq!(run(GenerateOptions { top_p: Some(1.5), ..Default::default() }), Some(ErrorKind::InvalidInput));
+        }
+        assert_eq!(session.detokenize(&[u32::MAX]).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
+
+        // A prompt longer than the context, and a file that is no model.
+        let mut short = Model::load(&model, &LoadOptions { context: 4, ..Default::default() }).unwrap().session();
+        assert_eq!(
+            short.generate("Once upon a time", &GenerateOptions { max_tokens: 1, ..Default::default() }, |_| true).err().map(|e| e.kind()),
+            Some(ErrorKind::InvalidInput)
+        );
+        let text = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        assert_eq!(Model::load(&text, &LoadOptions::default()).err().map(|e| e.kind()), Some(ErrorKind::Load));
+    }
 }

@@ -94,6 +94,15 @@ impl Text {
         }
     }
 
+    /// How many token ids the vocabulary has; a larger id is bad input.
+    pub fn vocab_size(&self) -> usize {
+        match self {
+            Text::Llama2c(t) => t.vocab_size(),
+            Text::Hf { tok, .. } => tok.vocab_size(),
+            Text::Gemma4 { tok, .. } => tok.vocab_size(),
+        }
+    }
+
     pub fn is_stop(&self, id: usize) -> bool {
         match self {
             Text::Llama2c(_) => id == l2c_tok::BOS,

@@ -19,6 +19,7 @@ pub mod weight;
 
 // The public entry points: `use aether::Model`.
 pub use api::{Backend, Error, ErrorKind, GenerateOptions, LoadOptions, Model, Session, Stats};
+pub use weight::Format;
 
 #[cfg(test)]
 pub(crate) mod testutil;

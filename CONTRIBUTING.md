@@ -40,8 +40,8 @@ and a forward pass. The order that has worked:
    KL divergence against a f32 reference; then greedy text at
    temperature 0. Publish the numbers the way the existing plans do.
 6. **Only then** the fast paths: NEON/i8mm, Vulkan, Hexagon. Each is
-   optional and checked against the scalar path with goldens, not against
-   itself.
+   optional and checked against the same external goldens as the scalar
+   path, never against the scalar code as an oracle.
 
 Keep the goldens regenerable (`tools/`, `testdata/`) rather than committed
 where the files are large. `testdata/` and `hostdata/` are gitignored.
@@ -51,7 +51,8 @@ where the files are large. `testdata/` and `hostdata/` are gitignored.
 On the PC (the full suite does not fit in RAM beside anything else):
 
 ```
-cargo test --release --features vulkan,hexagon -- --test-threads=1
+cargo test --release --features vulkan,hexagon -- --skip gemma4_matches_transformers --test-threads=1
+cargo test --release --features vulkan,hexagon --lib gemma4_matches_transformers -- --test-threads=1   # that one alone
 ```
 
 - `--features vulkan` needs `glslc` at build time and a Vulkan loader at
@@ -93,6 +94,9 @@ reformat commit come with the workspace move.
 ## License
 
 Contributions are accepted under the project's terms, MIT OR Apache-2.0,
-at the user's option (the Rust ecosystem's default). By opening a pull
+at your option (the Rust ecosystem's default). Unless you explicitly state
+otherwise, any contribution intentionally submitted for inclusion in the
+work by you, as defined in the Apache-2.0 license, shall be dual licensed
+as above, without any additional terms or conditions. By opening a pull
 request you confirm you wrote the code and can license it this way, and
 that it is not copied from another engine.

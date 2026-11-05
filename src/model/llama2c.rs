@@ -45,6 +45,29 @@ pub fn load(path: impl AsRef<Path>) -> io::Result<(Config, Weights)> {
     if h.iter().enumerate().any(|(i, &v)| v == 0 || (v < 0 && i != 5)) {
         return Err(bad(format!("bad header {h:?}")));
     }
+    // The header's geometry against the file's length before anything is
+    // allocated: a file that is not a model (a stray text file) gives huge
+    // counts, and building the layer list from them aborts on the
+    // allocation instead of returning an error.
+    if (bytes.len() - 28) % 4 != 0 {
+        return Err(bad("the payload is not a whole number of f32 values".into()));
+    }
+    let f = |i: usize| h[i].unsigned_abs() as u128;
+    let (dim_u, hidden_u, layers_u, n_heads_u, n_kv_u, vocab_u, seq_u) = (f(0), f(1), f(2), f(3), f(4), f(5), f(6));
+    if dim_u % n_heads_u != 0 {
+        return Err(bad(format!("dim {dim_u} is not a multiple of n_heads {n_heads_u}")));
+    }
+    let head_u = dim_u / n_heads_u;
+    let kv_u = head_u * n_kv_u;
+    let per_layer = 2 * dim_u + 2 * dim_u * dim_u + 2 * kv_u * dim_u + 3 * hidden_u * dim_u;
+    let mut need = vocab_u * dim_u + layers_u * per_layer + dim_u + seq_u * head_u;
+    if h[5] < 0 {
+        need += vocab_u * dim_u; // its own classifier
+    }
+    let have = (bytes.len() - 28) as u128 / 4;
+    if need > have {
+        return Err(bad(format!("the header needs {need} f32 values, the file has {have}")));
+    }
     let shared = h[5] > 0;
     let dim = h[0] as usize;
     let n_heads = h[3] as usize;

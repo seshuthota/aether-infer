@@ -15,8 +15,11 @@ come later.
 
 ## Quick start
 
-Built and run on the phone or the PC (a model and its tokenizer are not
-shipped; the docs say which Hugging Face files to fetch):
+Built and run on the phone or the PC. Model files are not shipped:
+`tools/fetch_models.sh qwen2.5` fetches Qwen2.5-0.5B-Instruct from
+Hugging Face (`Qwen/Qwen2.5-0.5B-Instruct`) and makes the GGUF with
+llama.cpp's converter; `tools/fetch_models.sh stories15m` fetches
+stories15M and its `tokenizer.bin` from llama2.c's repository.
 
 ```
 cargo build --release
@@ -81,10 +84,14 @@ orders (tok/s, round 1 / round 2):
 | Aether, Hexagon DSP | **755** (241 tok, HMX) | **123** |
 | llama.cpp, Hexagon NPU | 330 / 327 (256 tok) | 74.5 / 74.0 |
 
-Where llama.cpp is faster, it is faster: its Adreno prefill reads the
-activations as an f16 image and is ~5× ours. Its CPU prefill was ahead at
-64-token prompts in round 1. Everything else above is ours: CPU decode 11–17 %
-faster, GPU decode ~2× llama.cpp's OpenCL, and the DSP both ways.
+Where llama.cpp is faster, it is faster: its Adreno prefill reached 1,387
+tok/s at 256 tokens. Our row is the f32 prompt pass of that run; the f16
+prompt pass measured after it reaches 812 tok/s at 128 tokens, which puts
+the gap at about 1.7×, not 5×
+([`results/phase-l3.md`, step 11](https://github.com/seshuthota/Aether/blob/main/results/phase-l3.md)).
+Its CPU prefill was ahead at 64-token prompts in round 1. Everything else
+above is ours: CPU decode 11–17 % faster, GPU decode ~2× llama.cpp's
+OpenCL, and the DSP both ways.
 
 ## What is verified
 
@@ -101,8 +108,9 @@ faster, GPU decode ~2× llama.cpp's OpenCL, and the DSP both ways.
 
 ## Repository
 
-- `src/` — the library: `formats`, `tokenizers`, `models`, `kernels`,
-  `sessions`; `src/ffi.rs` + `include/aether.h` are the C ABI.
+- `src/` — the library: `format`, `tokenizer`, `model`, `session` and
+  `kernels`; `src/api.rs` is the public `Model` / `Backend` / `Session`
+  API; `src/ffi.rs` + `include/aether.h` are the C ABI.
 - `examples/` — experiments and benchmarks, including `bench_suite`.
 - `shaders/`, `dsp/` — Vulkan and Hexagon kernels, built by `build.rs`.
 - `android/` — the sample app.

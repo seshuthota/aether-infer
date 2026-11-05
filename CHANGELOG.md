@@ -48,3 +48,10 @@ First public version, `0.1.0`.
   lookup and draft-model decoding.
 - C ABI (`libaether.so`, `include/aether.h`) and an Android sample app
   (CPU, GPU, DSP).
+
+### Not yet
+
+- Issue templates and `docs/` come with the restructure plan's R3 step.
+- The low-level layer (`eval(tokens, pos) -> logits`, sampling as its own
+  step) and the C ABI on top of the Rust API come with R2; `ErrorKind::Backend`
+  is not returned before then.
