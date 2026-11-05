@@ -1,0 +1,98 @@
+# Contributing
+
+Thanks for looking. Aether is one person's engine, so the fastest path for
+a patch is: say what you measured, and how you measured it.
+
+## The two rules
+
+1. **Correctness comes from external references only.** Every kernel and
+   every model step is checked against something outside this repository:
+   numpy or PyTorch for kernels, Hugging Face `transformers` and
+   `tokenizers` for models and tokenizers, and llama.cpp for quantization
+   formats, perplexity and KL divergence. Never write a second
+   implementation of our own as a test oracle.
+2. **The engine code is written from scratch.** No code is copied from
+   llama.cpp or any other inference engine. Formats (GGUF) and interfaces
+   (CLI flags) are followed from their descriptions, which is fine; other
+   engines are references to check numbers against, never sources.
+
+## How to add a model
+
+A model family brings three things: a config, a tokenizer/chat template,
+and a forward pass. The order that has worked:
+
+1. **Read the reference.** Load the model with `transformers` and dump
+   per-layer activations and logits for a few tokens (`tools/hf_dump.py`
+   is the pattern; `hf_dump_lfm3.py` and `hf_dump_gemma4.py` are the
+   model-specific versions).
+2. **Load it.** Add the config/tensor mapping to `src/model/` (GGUF
+   metadata, Hugging Face `config.json` + safetensors, or llama2.c `.bin`),
+   keeping every shape and name from the reference.
+3. **Tokenize it.** The tokenizer is part of correctness: byte-level BPE,
+   SentencePiece-style BPE, NFC normalization and the chat template all
+   come from the model's own `tokenizer.json` / `tokenizer_config.json`.
+   Compare token ids with Hugging Face `tokenizers` on a corpus.
+4. **Match the logits.** With the reference's weights, logits should agree
+   to ~1e-6 relative (f32) at every step: after embedding, each layer's
+   norm and attention and MLP, and the final head. Add a golden generated
+   by `tools/` and a test in the module, or match the reference text.
+5. **Score it.** Perplexity on wikitext-2 against `llama-perplexity`, and
+   KL divergence against a f32 reference; then greedy text at
+   temperature 0. Publish the numbers the way the existing plans do.
+6. **Only then** the fast paths: NEON/i8mm, Vulkan, Hexagon. Each is
+   optional and checked against the scalar path with goldens, not against
+   itself.
+
+Keep the goldens regenerable (`tools/`, `testdata/`) rather than committed
+where the files are large. `testdata/` and `hostdata/` are gitignored.
+
+## Running the tests
+
+On the PC (the full suite does not fit in RAM beside anything else):
+
+```
+cargo test --release --features vulkan,hexagon -- --test-threads=1
+```
+
+- `--features vulkan` needs `glslc` at build time and a Vulkan loader at
+  run time; `--features hexagon` needs the Hexagon SDK and `qaic`.
+- Run the BF16 test on its own, and never beside another Gemma job: the
+  models are big.
+- Doc-tests run on the host, not the phone.
+
+On the phone (iQOO 13, over adb), `.cargo/config.toml` sets the NDK linker
+and `scripts/adb-run.sh` as the runner:
+
+```
+cargo test --release --target aarch64-linux-android
+cargo test --release --target aarch64-linux-android --lib tensor::   # one module
+cargo run --release --target aarch64-linux-android --example bench_sum
+```
+
+The runner pushes each binary to `/data/local/tmp/aether/`, runs it and
+deletes it; it serializes runs, so one phone is enough. Check the SoC
+temperature before trusting a benchmark; another run may just have heated
+it.
+
+## Benchmarks
+
+Always `--release` (the release profile keeps debug symbols for
+`simpleperf`). Use `aether::bench::bench` and wrap inputs and results in
+`black_box`: the compiler otherwise collapses repeated pure calls (ten
+identical sums once ran as one). `examples/bench_suite.rs` is the suite
+used for the published numbers; small, reproducible runs on a cooled phone
+beat one long sweep. Report the conditions (cores, temperature, commit)
+with the numbers.
+
+## Style
+
+The code keeps its hand-formatted style: long one-line signatures, aligned
+where it helps. There is no `cargo fmt` yet; a `rustfmt.toml` and one
+reformat commit come with the workspace move.
+
+## License
+
+Contributions are accepted under the project's terms, MIT OR Apache-2.0,
+at the user's option (the Rust ecosystem's default). By opening a pull
+request you confirm you wrote the code and can license it this way, and
+that it is not copied from another engine.

@@ -1,12 +1,24 @@
 [package]
-name = "aether"
+name = "aether-infer"
 version = "0.1.0"
 edition = "2024"
+description = "LLM inference from scratch for Snapdragon phones: CPU (NEON/i8mm), Adreno (Vulkan) and Hexagon (HVX/HMX) in one engine"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
 
 [lib]
+# The package is aether-infer; the crate stays `aether`, so code reads
+# `use aether::...`.
+name = "aether"
 # rlib for the aether binary, examples and tests; cdylib = libaether.so for
 # C callers (include/aether.h) such as the Android app's JNI shim.
 crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+# The package's name is aether-infer; the CLI stays `aether`, as the
+# scripts and the docs call it.
+name = "aether"
+path = "src/main.rs"
 
 [dependencies]
 libc = "0.2.191"
@@ -82,4 +94,12 @@ required-features = ["vulkan"]
 
 [[example]]
 name = "vk_prefill"
+required-features = ["vulkan"]
+
+[[example]]
+name = "vk_gemma"
+required-features = ["vulkan"]
+
+[[example]]
+name = "gemma_window"
 required-features = ["vulkan"]
