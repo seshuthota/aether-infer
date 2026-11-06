@@ -1,0 +1,214 @@
+# A `v*` tag (v0.1.0, ...) builds the release and opens it as a DRAFT on
+# GitHub: nothing is public until a person reads the draft and presses
+# Publish. crates.io is not touched here; `cargo publish -p aether-infer`
+# is run by hand after the draft is checked (docs/releasing.md).
+#
+# What it checks and builds, in order:
+#   1. the tag names the workspace version, and CHANGELOG.md has its section;
+#   2. CI (ci.yml): tests with the small models, rustfmt, clippy, Android clippy;
+#   3. `cargo publish --dry-run` for the library;
+#   4. the CLI and the C ABI for Android arm64, Linux arm64 and Linux x86-64
+#      (all with `vulkan`), and the Android AAR;
+#   5. SHA256SUMS, a build provenance attestation, the draft release with the
+#      CHANGELOG section as its notes.
+#
+# No `hexagon` build: it needs the Hexagon SDK, and shipping a prebuilt
+# libaether_dsp.so waits for a read of the SDK's redistribution terms. The
+# release notes say how to build it. The phone checks are not here either:
+# they are the release checklist, run before the tag (docs/releasing.md).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: tag, version and changelog agree
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 \
+            | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "aether-infer"))')
+          tag="${GITHUB_REF_NAME}"
+          if [ "$tag" != "v$version" ]; then
+            echo "::error::tag $tag does not match the workspace version $version"; exit 1
+          fi
+          # The notes are the CHANGELOG section headed `## <version>`.
+          awk -v v="$version" '
+            $0 ~ "^## " { if (on) exit; if (index($0, "## " v) == 1) { on = 1; next } }
+            on { print }
+          ' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then
+            echo "::error::CHANGELOG.md has no '## $version' section"; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notes
+          path: notes.md
+
+  ci:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  publish-dry-run:
+    name: cargo publish --dry-run
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo publish --dry-run -p aether-infer
+
+  build:
+    name: build (${{ matrix.name }})
+    needs: version
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The main target: adb and Termux on Snapdragon phones.
+          - name: android-arm64
+            os: ubuntu-latest
+            target: aarch64-linux-android
+          # Raspberry Pi 5, Graviton, Snapdragon X laptops on Linux.
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          # Scalar kernels only on x86: correct, and slow.
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      # glslc compiles the shaders (build.rs): the NDK's on the x86 runners,
+      # Ubuntu's package on the arm64 one (no NDK there).
+      - name: Toolchain (NDK)
+        if: runner.arch == 'X64'
+        run: |
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+          bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "NDK_BIN=$bin" >> "$GITHUB_ENV"
+          # The same linker as .cargo/config.toml.example (min Android 12).
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android31-clang" >> "$GITHUB_ENV"
+      - name: Toolchain (glslc)
+        if: runner.arch != 'X64'
+        run: sudo apt-get update -q && sudo apt-get install -y -q glslc
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }} -p aether-cli -p aether-capi --features aether-cli/vulkan,aether-capi/vulkan
+
+      - name: Package
+        run: |
+          name="aether-$VERSION-${{ matrix.name }}"
+          src="target/${{ matrix.target }}/release"
+          mkdir -p "dist/$name/bin" "dist/$name/lib" "dist/$name/include"
+          strip=strip
+          if [ "${{ matrix.target }}" = aarch64-linux-android ]; then strip="$NDK_BIN/llvm-strip"; fi
+          # The release profile keeps debug symbols (for simpleperf); the
+          # downloads don't need them.
+          for b in aether aether-quantize aether-imatrix; do
+            "$strip" --strip-debug -o "dist/$name/bin/$b" "$src/$b"
+          done
+          "$strip" --strip-debug -o "dist/$name/lib/libaether.so" "$src/libaether.so"
+          cp crates/aether-capi/include/aether.h "dist/$name/include/"
+          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE LICENSE-UNICODE "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.name }}
+          path: dist/*.tar.gz
+
+  aar:
+    name: build (android AAR)
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aar
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      # scripts/android-native.sh reads the NDK clang from .cargo/config.toml,
+      # as on the PC; Gradle reads the SDK from android/local.properties.
+      - name: Engine and JNI shim
+        run: |
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          mkdir -p .cargo
+          printf '[target.aarch64-linux-android]\nlinker = "%s"\n' \
+            "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang" > .cargo/config.toml
+          FEATURES=vulkan scripts/android-native.sh
+      - name: AAR
+        run: |
+          echo "sdk.dir=$ANDROID_HOME" > android/local.properties
+          (cd android && ./gradlew --no-daemon :aether:assembleRelease)
+          mkdir -p dist
+          cp android/aether/build/outputs/aar/aether-release.aar "dist/aether-$VERSION-android-arm64.aar"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-aar
+          path: dist/*.aar
+
+  release:
+    name: draft release
+    needs: [version, ci, publish-dry-run, build, aar]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: build-*
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: notes
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
+      # A draft: a person reads it, checks the files, and publishes.
+      - name: Draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "Aether ${{ needs.version.outputs.version }}" --notes-file notes.md

@@ -11,8 +11,24 @@ against an external reference (PyTorch, Hugging Face `transformers` /
 on the PC and on an iQOO 13 (Snapdragon 8 Elite); the public Rust API is
 still 0.x and will move around until 1.0. The C ABI
 (`crates/aether-capi/include/aether.h`) is the surface meant to stay
-stable. Prebuilt releases and crates.io come
-later; `android/aether` builds an AAR from source.
+stable.
+
+## Install
+
+The library is the crate `aether-infer`; the code imports it as `aether`:
+
+```toml
+[dependencies]
+aether-infer = "0.1"                                     # CPU
+# aether-infer = { version = "0.1", features = ["vulkan"] }   # + Adreno / Vulkan GPU, needs glslc to build
+```
+
+Rust 1.98 or newer. Each release on GitHub also carries the CLI with
+`libaether.so` and `aether.h` for Android arm64, Linux arm64 and Linux
+x86-64 (built with `vulkan`), the Android library as an `.aar`, and
+`SHA256SUMS`. The Hexagon DSP backend is built from source with your own
+Hexagon SDK (`docs/backends.md`). On x86 the kernels are scalar: correct,
+and slow.
 
 ## Quick start
 

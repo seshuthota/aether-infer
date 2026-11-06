@@ -5,9 +5,35 @@ the engine out of its learning journal (2026-11-05). The C ABI
 (`crates/aether-capi/include/aether.h`) is the stable surface; the Rust API stays 0.x and may
 change between minor versions.
 
-## Unreleased
+## 0.1.0 (unreleased)
 
-First public version, `0.1.0`.
+First public version. The library is the crate `aether-infer` (imported as
+`aether`); the downloads are the CLI and `libaether.so` + `aether.h` for
+Android arm64, Linux arm64 and Linux x86-64, built with `vulkan`, and the
+Android library as an `.aar`. The Hexagon DSP backend is built from source
+with your own Hexagon SDK (`docs/backends.md`); no prebuilt DSP module is
+shipped, so the downloads' DSP option (`--dsp`, `aether_open_dsp`, the
+AAR's DSP backend) returns an "unsupported" error.
+
+### Measured
+
+iQOO 13 (Snapdragon 8 Elite), Qwen2.5-0.5B Q4_0, against llama.cpp
+`d00685831` on the same phone, cooled below 40 °C, two rounds in opposite
+orders (tok/s, round 1 / round 2):
+
+| | prefill | decode |
+| --- | --- | --- |
+| Aether, CPU (6 threads) | 973 / 852 (256 tok) | **192 / 194** |
+| llama.cpp, CPU (6 threads) | 937 / 843 (256 tok) | 172 / 166 |
+| Aether, Adreno GPU | 267 / 240 (345 tok) | **106.5 / 101.6** |
+| Aether, CPU prompt + GPU decode | 876 / 804 (345 tok) | 109.9 / 106.0 |
+| llama.cpp, Adreno GPU (OpenCL) | **1387 / 1216** (256 tok) | 58 / 49 |
+| Aether, Hexagon DSP | **755** (241 tok, HMX) | **123** |
+| llama.cpp, Hexagon NPU | 330 / 327 (256 tok) | 74.5 / 74.0 |
+
+llama.cpp's Adreno prefill is ahead (about 1.7× against our f16 prompt
+pass); the raw runs and their conditions are in the learning repository's
+`results/` (<https://github.com/seshuthota/Aether/tree/main/results>).
 
 ### Models
 
@@ -74,6 +100,18 @@ First public version, `0.1.0`.
   reasons in the root `Cargo.toml`. The phone suite and the big-model checks are the release
   checklist, run from `scripts/` and `bench/`.
 
+### Packaging
+
+- crates.io metadata for `aether-infer`: repository, docs.rs (the CPU
+  build), keywords, the license files in the package. Minimum Rust 1.98,
+  the first stable release with the NEON dot-product intrinsics the arm64
+  kernels use (the host alone builds on 1.88).
+- `release.yml`: a `v*` tag runs CI and `cargo publish --dry-run`, builds
+  the tarballs and the AAR, writes `SHA256SUMS` and a build provenance
+  attestation, and opens a draft release with this section as its notes.
+  `docs/releasing.md` is the checklist around it (the phone checks, the
+  publish).
+
 ### Docs
 
 - `docs/`: getting started, backends (requirements, Hexagon signing),
@@ -82,6 +120,10 @@ First public version, `0.1.0`.
 ### Not yet
 
 - KV cache save / restore in the API.
+- `--features vulkan` from crates.io needs `glslc` at build time (the
+  shaders are compiled by `build.rs`); shipping compiled SPIR-V is planned.
+- The CLI on crates.io (`cargo install`); for now it is in the downloads,
+  or built from the repository.
 - The AAR on a phone: `android/aether` builds it and the sample app builds
   on it, but neither has run on a device since the move.
 - The phone checks of the restructure (REVIEW 3: `dsp_ppl` and the app

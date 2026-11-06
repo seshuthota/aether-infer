@@ -5,8 +5,11 @@
 name: CI
 
 on:
+  # Branches only: a `v*` tag runs these jobs through release.yml.
   push:
+    branches: ["**"]
   pull_request:
+  workflow_call:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
