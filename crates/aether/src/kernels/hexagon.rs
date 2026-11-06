@@ -921,16 +921,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut dirs: Vec<_> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).collect();
         dirs.sort();
-        let file = |name: &str, v: &[f32]| {
-            let p = dir.join(name);
-            std::fs::write(&p, v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
-            p.to_str().unwrap().to_string()
-        };
-        let out = dir.join("out.bin");
-        let (mut tested, mut windows, mut big, mut worst) = (0, 0, 0, 0.0f32);
+        // (name, case dir, (heads, kv heads, head size, first position, tokens, positions, window))
+        let mut cases = Vec::new();
         for d in &dirs {
             let name = d.file_name().unwrap().to_str().unwrap().to_string();
-            // (heads, kv heads, head size, first position, tokens, positions, window)
             let case = if let Some(rest) = name.strip_prefix("attention_causal_") {
                 let (shape, tail) = rest.split_once("_p").unwrap();
                 let (pos0, nt) = tail.split_once("_t").unwrap();
@@ -943,34 +937,57 @@ mod tests {
             } else {
                 continue;
             };
-            let (nh, nkv, hs, pos0, nt, npos, window) = case;
             // Whole f16 vectors only; the longest contexts are left to the
             // phone (the simulator takes minutes over them).
-            if !hs.is_multiple_of(64) || npos > 1100 {
-                continue;
+            if case.2 % 64 == 0 && case.5 <= 1100 {
+                cases.push((name, d.clone(), case));
             }
-            let arr = |n: &str| crate::testutil::read_npy(&d.join(format!("{n}.npy"))).1;
-            let (q, k, v, want) = (arr("q"), arr("k"), arr("v"), arr("out"));
-            let vmax = v.iter().fold(0.0f32, |m, x| m.max(x.abs()));
-            let (qf, kf, vf) = (file("q.bin", &q), file("k.bin", &k), file("v.bin", &v));
-            let o = out.to_str().unwrap();
-            for block in [64, if hs >= 512 { 128 } else { 256 }] {
-                let a = [nt, nh, nkv, hs, pos0, npos, window, block].map(|x| x.to_string());
-                let mut args = vec![qf.as_str(), kf.as_str(), vf.as_str(), o];
-                args.extend(a.iter().map(String::as_str));
-                run(&args);
-                let got: Vec<f32> = std::fs::read(&out).unwrap().as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
-                let n = nt * nh * hs;
-                for (path, part) in [("DDR", &got[..n]), ("blocks", &got[n..])] {
-                    let (abs, _) = crate::testutil::max_errors(part, &want);
-                    assert!(abs <= 4.0 * 2f32.powi(-11) * vmax, "{name}, {path}, block {block}: abs {abs:.2e}, {:.2e} of max |v|", abs / vmax);
-                    worst = worst.max(abs / vmax);
-                }
-            }
-            tested += 1;
-            windows += usize::from(window > 0);
-            big += usize::from(hs >= 256);
         }
+        // One simulator per case takes 3-30 s; run several at once.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let worst = std::sync::Mutex::new(0.0f32);
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+        std::thread::scope(|sc| {
+            for _ in 0..threads {
+                sc.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((name, d, (nh, nkv, hs, pos0, nt, npos, window))) = cases.get(i) else { break };
+                        let sub = dir.join(name);
+                        std::fs::create_dir_all(&sub).unwrap();
+                        let file = |n: &str, v: &[f32]| {
+                            let p = sub.join(n);
+                            std::fs::write(&p, v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+                            p.to_str().unwrap().to_string()
+                        };
+                        let arr = |n: &str| crate::testutil::read_npy(&d.join(format!("{n}.npy"))).1;
+                        let (q, k, v, want) = (arr("q"), arr("k"), arr("v"), arr("out"));
+                        let vmax = v.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+                        let (qf, kf, vf) = (file("q.bin", &q), file("k.bin", &k), file("v.bin", &v));
+                        let out = sub.join("out.bin");
+                        let o = out.to_str().unwrap();
+                        for block in [64, if *hs >= 512 { 128 } else { 256 }] {
+                            let a = [*nt, *nh, *nkv, *hs, *pos0, *npos, *window, block].map(|x| x.to_string());
+                            let mut args = vec![qf.as_str(), kf.as_str(), vf.as_str(), o];
+                            args.extend(a.iter().map(String::as_str));
+                            run(&args);
+                            let got: Vec<f32> = std::fs::read(&out).unwrap().as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+                            let n = nt * nh * hs;
+                            for (path, part) in [("DDR", &got[..n]), ("blocks", &got[n..])] {
+                                let (abs, _) = crate::testutil::max_errors(part, &want);
+                                assert!(abs <= 4.0 * 2f32.powi(-11) * vmax, "{name}, {path}, block {block}: abs {abs:.2e}, {:.2e} of max |v|", abs / vmax);
+                                let mut w = worst.lock().unwrap();
+                                *w = w.max(abs / vmax);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let tested = cases.len();
+        let windows = cases.iter().filter(|c| c.2.6 > 0).count();
+        let big = cases.iter().filter(|c| c.2.2 >= 256).count();
+        let worst = worst.into_inner().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         println!("gemma attention on the simulator: {tested} cases ({windows} windowed, {big} at head size 256 / 512), worst {worst:.2e} of max |v|");
         assert!(tested >= 40 && windows >= 16 && big >= 10, "only {tested} cases, {windows} windowed, {big} large");

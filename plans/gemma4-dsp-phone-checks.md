@@ -173,3 +173,12 @@ prompt 124–157 tok/s on our CPU path) and our own CPU / GPU.
 - `plans/gemma4-close.md` status table: C1, C2, C4–C7.
 - Then merge `gemma4-dsp` into `main` (after the `aether serve` branch, or
   before; they share no files except possibly `CHANGELOG.md`).
+
+## Results on the PC (2026-11-06)
+
+- `sim_gemma_attention_matches_numpy`: 78 cases (16 windowed, 10 at head
+  size 256 / 512), each from DDR and by blocks of 64 and 256 (128 at
+  head size 512): worst 3.87e-4 of max |v|, bound 1.95e-3 (4 f16 ulps).
+  Contexts past 1100 positions are left to the phone (step 4).
+- `gemma4_layout`: Q4_0 weights 1543 MB, Q4_K_M 1754 MB, state 104 MB
+  at 4096 positions.
