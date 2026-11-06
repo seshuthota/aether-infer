@@ -13,39 +13,24 @@
 //! - **Borrowed strings**: C strings passed in must be NUL-terminated UTF-8
 //!   and are only read during the call.
 
-use aether::model::sampler::Sampler;
-use aether::session::Session;
-use aether::weight::Format;
+use aether::{Backend, Error, ErrorKind, GenerateOptions, LoadOptions, Model, Session};
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
+use std::path::PathBuf;
 
 pub const AETHER_OK: c_int = 0;
 pub const AETHER_ERR_ARGUMENT: c_int = 1;
 pub const AETHER_ERR_LOAD: c_int = 2;
 pub const AETHER_ERR_PANIC: c_int = 3;
+pub const AETHER_ERR_BACKEND: c_int = 4;
 
-/// What C holds: a loaded model on the CPU or the GPU, and the prompt
-/// lookup settings (`aether_set_lookup`; draft length 0 = off).
+/// What C holds: a session of the Rust API ([`aether::Session`]) and the
+/// prompt lookup settings (`aether_set_lookup`; draft length 0 = off).
 pub struct AetherSession {
-    engine: Engine,
+    session: Session,
     lookup_k: usize,
     lookup_ngram: usize,
-}
-
-enum Engine {
-    Cpu(Session),
-    #[cfg(feature = "vulkan")]
-    Gpu(Box<aether::session::GpuSession>),
-    #[cfg(feature = "hexagon")]
-    Dsp(Box<aether::session::DspSession>),
-}
-
-impl AetherSession {
-    fn new(engine: Engine) -> *mut AetherSession {
-        Box::into_raw(Box::new(AetherSession { engine, lookup_k: 0, lookup_ngram: 2 }))
-    }
 }
 
 /// Timings of one `aether_generate` call (milliseconds).
@@ -70,6 +55,19 @@ thread_local! {
 fn set_error(msg: impl Into<Vec<u8>>) {
     let msg = CString::new(msg).unwrap_or_else(|_| CString::new("error message contained NUL").unwrap());
     LAST_ERROR.with(|e| *e.borrow_mut() = msg);
+}
+
+/// Records `e` as the last error and returns its code: bad arguments are
+/// `AETHER_ERR_ARGUMENT`, a device failure while running
+/// `AETHER_ERR_BACKEND`, and anything else (a file, a format, a build
+/// without the feature) `AETHER_ERR_LOAD`.
+fn error_code(e: &Error) -> c_int {
+    set_error(e.message());
+    match e.kind() {
+        ErrorKind::InvalidInput => AETHER_ERR_ARGUMENT,
+        ErrorKind::Backend => AETHER_ERR_BACKEND,
+        _ => AETHER_ERR_LOAD,
+    }
 }
 
 /// Runs `body`, converting a panic into `AETHER_ERR_PANIC`.
@@ -98,11 +96,49 @@ unsafe fn str_arg<'a>(s: *const c_char, what: &str) -> Result<&'a str, c_int> {
     })
 }
 
+/// # Safety
+/// `session` must be null or a live handle from an `aether_open*` call that
+/// no other thread is using.
+unsafe fn session_arg<'a>(session: *mut AetherSession) -> Result<&'a mut AetherSession, c_int> {
+    if session.is_null() {
+        set_error("session is null");
+        return Err(AETHER_ERR_ARGUMENT);
+    }
+    // SAFETY: caller's contract.
+    Ok(unsafe { &mut *session })
+}
+
+/// `buf`/`cap` as a writable slice, checking it is long enough for `need`.
+///
+/// # Safety
+/// `buf` must be null or point to `cap` writable elements.
+unsafe fn out_slice<'a, T>(buf: *mut T, cap: usize, need: usize, what: &str) -> Result<&'a mut [T], c_int> {
+    if cap < need {
+        set_error(format!("{what} holds {cap}, {need} are needed"));
+        return Err(AETHER_ERR_ARGUMENT);
+    }
+    if need == 0 {
+        return Ok(&mut []);
+    }
+    if buf.is_null() {
+        set_error(format!("{what} is null"));
+        return Err(AETHER_ERR_ARGUMENT);
+    }
+    // SAFETY: non-null, `cap` >= `need` writable elements (caller's contract).
+    Ok(unsafe { std::slice::from_raw_parts_mut(buf, need) })
+}
+
 /// Message describing the last error on this thread ("" if none). Valid
 /// until the next aether call on this thread.
 #[unsafe(no_mangle)]
 pub extern "C" fn aether_last_error() -> *const c_char {
     LAST_ERROR.with(|e| e.borrow().as_ptr())
+}
+
+/// The library's version ("0.1.0"), a static string.
+#[unsafe(no_mangle)]
+pub extern "C" fn aether_version() -> *const c_char {
+    concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
 }
 
 /// `cores` of `aether_open`/`aether_open_gpu`: null or "" is None.
@@ -116,10 +152,43 @@ unsafe fn cores_arg(cores: *const c_char) -> Result<Option<Vec<usize>>, c_int> {
     // SAFETY: caller's contract.
     match unsafe { str_arg(cores, "cores") }? {
         "" => Ok(None),
-        c => aether::sys::affinity::parse_cpu_list(c).map(Some).map_err(|e| {
+        c => aether::parse_cpu_list(c).map(Some).map_err(|e| {
             set_error(e);
             AETHER_ERR_ARGUMENT
         }),
+    }
+}
+
+/// Loads `path` on `backend` (with a fallback to try when the first is
+/// unsupported) and stores the handle in `*out`.
+///
+/// # Safety
+/// `path` must be null or NUL-terminated; `out` null or writable.
+unsafe fn open(path: *const c_char, out: *mut *mut AetherSession, max_seq: u32, backend: Backend, fallback: Option<Backend>) -> c_int {
+    if out.is_null() {
+        set_error("out is null");
+        return AETHER_ERR_ARGUMENT;
+    }
+    // SAFETY: caller's contract.
+    let path = match unsafe { str_arg(path, "path") } {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    let load = |backend| Model::load(path, &LoadOptions { backend, context: max_seq as usize, ..Default::default() });
+    let mut model = load(backend);
+    if let (Err(e), Some(b)) = (&model, fallback)
+        && e.kind() == ErrorKind::Unsupported
+    {
+        model = load(b);
+    }
+    match model {
+        Ok(m) => {
+            let s = AetherSession { session: m.session(), lookup_k: 0, lookup_ngram: 2 };
+            // SAFETY: `out` is non-null and writable (caller's contract).
+            unsafe { *out = Box::into_raw(Box::new(s)) };
+            AETHER_OK
+        }
+        Err(e) => error_code(&e),
     }
 }
 
@@ -134,40 +203,22 @@ unsafe fn cores_arg(cores: *const c_char) -> Result<Option<Vec<usize>>, c_int> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aether_open(path: *const c_char, cores: *const c_char, max_seq: u32, out: *mut *mut AetherSession) -> c_int {
     guard(|| {
-        if out.is_null() {
-            set_error("out is null");
-            return AETHER_ERR_ARGUMENT;
-        }
-        // SAFETY: caller's contract.
-        let path = match unsafe { str_arg(path, "path") } {
-            Ok(p) => p,
-            Err(code) => return code,
-        };
         // SAFETY: caller's contract.
         let cores = match unsafe { cores_arg(cores) } {
             Ok(c) => c,
             Err(code) => return code,
         };
-        match Session::open(Path::new(path), None, max_seq as usize, Format::F32, cores.as_deref()) {
-            Ok(s) => {
-                // SAFETY: `out` is non-null and writable (caller's contract).
-                unsafe { *out = AetherSession::new(Engine::Cpu(s)) };
-                AETHER_OK
-            }
-            Err(e) => {
-                set_error(format!("{path}: {e}"));
-                AETHER_ERR_LOAD
-            }
-        }
+        // SAFETY: caller's contract.
+        unsafe { open(path, out, max_seq, Backend::Cpu { cores }, None) }
     })
 }
 
 /// Generates a reply to `prompt`, calling `on_text` with each piece as soon
-/// as it is decoded. `chat` non-zero wraps the prompt in the ChatML template
-/// (instruct models). `temperature` 0 is greedy; `top_p` in (0, 1) enables
-/// nucleus sampling; `seed` fixes the random choices. Stops at the model's
-/// end token, after `max_tokens` new tokens, or when `on_text` returns 0.
-/// `stats` may be null.
+/// as it is decoded. `chat` non-zero wraps the prompt in the model's chat
+/// template. `temperature` 0 is greedy; `top_p` in (0, 1) enables nucleus
+/// sampling; `seed` fixes the random choices (0 is taken as 1). Stops at the
+/// model's end token, after `max_tokens` new tokens, or when `on_text`
+/// returns 0. `stats` may be null.
 ///
 /// # Safety
 /// `session` must come from `aether_open` and not be closed; `prompt` must
@@ -187,45 +238,37 @@ pub unsafe extern "C" fn aether_generate(
     stats: *mut AetherStats,
 ) -> c_int {
     guard(|| {
-        if session.is_null() {
-            set_error("session is null");
-            return AETHER_ERR_ARGUMENT;
-        }
-        // SAFETY: a live handle from aether_open (caller's contract); the
-        // caller does not use it from another thread during this call.
-        let AetherSession { engine, lookup_k, lookup_ngram } = unsafe { &mut *session };
+        // SAFETY: caller's contract.
+        let AetherSession { session, lookup_k, lookup_ngram } = match unsafe { session_arg(session) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
         // SAFETY: caller's contract.
         let prompt = match unsafe { str_arg(prompt, "prompt") } {
             Ok(p) => p,
             Err(code) => return code,
         };
-        let (tok, seq_len) = match engine {
-            Engine::Cpu(s) => (&s.text, s.model.config.seq_len),
-            #[cfg(feature = "vulkan")]
-            Engine::Gpu(g) => (&g.text, g.model.config().seq_len),
-            #[cfg(feature = "hexagon")]
-            Engine::Dsp(d) => (&d.text, d.model.config.seq_len),
+        let opts = GenerateOptions {
+            chat: chat != 0,
+            temperature: Some(temperature),
+            top_p: Some(top_p),
+            top_k: Some(0),
+            seed: seed.max(1),
+            max_tokens: max_tokens as usize,
+            lookup: *lookup_k,
+            ngram: *lookup_ngram,
+            ..Default::default()
         };
-        let text = if chat != 0 { tok.chat_prompt(None, prompt, tok.thinks_by_default()) } else { prompt.to_string() };
-        let prompt_len = tok.encode(&text).len();
-        let steps = prompt_len + max_tokens as usize;
-        if steps > seq_len {
-            set_error(format!("prompt ({prompt_len} tokens) + max_tokens ({max_tokens}) exceeds the context ({seq_len})"));
+        // The C ABI promises the whole reply fits: a request past the
+        // context is an error, not a shorter reply.
+        let (prompt_len, context) = (session.prompt_len(prompt, &opts), session.context());
+        if prompt_len + max_tokens as usize > context {
+            set_error(format!("prompt ({prompt_len} tokens) + max_tokens ({max_tokens}) exceeds the context ({context})"));
             return AETHER_ERR_ARGUMENT;
         }
-        let mut sampler = Sampler::new(temperature, top_p, 0, seed.max(1));
-        let emit = |piece: &[u8]| on_text(piece.as_ptr(), piece.len(), user) != 0;
-        let st = match engine {
-            Engine::Cpu(s) if *lookup_k > 0 => s.generate_lookup(&text, &mut sampler, steps, *lookup_k, *lookup_ngram, emit).0,
-            Engine::Cpu(s) => s.generate(&text, &mut sampler, steps, false, emit),
-            #[cfg(feature = "vulkan")]
-            Engine::Gpu(g) if *lookup_k > 0 => g.generate_lookup(&text, &mut sampler, steps, *lookup_k, *lookup_ngram, emit).0,
-            #[cfg(feature = "vulkan")]
-            Engine::Gpu(g) => g.generate(&text, &mut sampler, steps, emit),
-            #[cfg(feature = "hexagon")]
-            Engine::Dsp(d) if *lookup_k > 0 => d.generate_lookup(&text, &mut sampler, steps, *lookup_k, *lookup_ngram, emit).0,
-            #[cfg(feature = "hexagon")]
-            Engine::Dsp(d) => d.generate(&text, &mut sampler, steps, emit),
+        let st = match session.generate(prompt, &opts, |piece| on_text(piece.as_ptr(), piece.len(), user) != 0) {
+            Ok(st) => st,
+            Err(e) => return error_code(&e),
         };
         if !stats.is_null() {
             // SAFETY: non-null and writable (caller's contract).
@@ -258,42 +301,15 @@ pub unsafe extern "C" fn aether_generate(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aether_open_gpu(path: *const c_char, cores: *const c_char, max_seq: u32, out: *mut *mut AetherSession) -> c_int {
     guard(|| {
-        if out.is_null() {
-            set_error("out is null");
-            return AETHER_ERR_ARGUMENT;
-        }
-        // SAFETY: caller's contract.
-        let path = match unsafe { str_arg(path, "path") } {
-            Ok(p) => p,
-            Err(code) => return code,
-        };
         // SAFETY: caller's contract.
         let cores = match unsafe { cores_arg(cores) } {
             Ok(c) => c,
             Err(code) => return code,
         };
-        #[cfg(feature = "vulkan")]
-        let opened = match &cores {
-            Some(c) => aether::session::GpuSession::open_prefer_hybrid(Path::new(path), max_seq as usize, c),
-            None => aether::session::GpuSession::open(Path::new(path), max_seq as usize),
-        };
-        #[cfg(feature = "vulkan")]
-        match opened {
-            Ok(g) => {
-                // SAFETY: `out` is non-null and writable (caller's contract).
-                unsafe { *out = AetherSession::new(Engine::Gpu(Box::new(g))) };
-                AETHER_OK
-            }
-            Err(e) => {
-                set_error(format!("{path}: {e}"));
-                AETHER_ERR_LOAD
-            }
-        }
-        #[cfg(not(feature = "vulkan"))]
-        {
-            let _ = (max_seq, cores);
-            set_error(format!("{path}: this library was built without the GPU (vulkan) feature"));
-            AETHER_ERR_LOAD
+        // SAFETY: caller's contract.
+        match cores {
+            Some(cores) => unsafe { open(path, out, max_seq, Backend::GpuWithCpuPrompt { cores }, Some(Backend::Gpu)) },
+            None => unsafe { open(path, out, max_seq, Backend::Gpu, None) },
         }
     })
 }
@@ -313,64 +329,40 @@ pub unsafe extern "C" fn aether_open_gpu(path: *const c_char, cores: *const c_ch
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aether_open_dsp(path: *const c_char, dir: *const c_char, max_seq: u32, out: *mut *mut AetherSession) -> c_int {
     guard(|| {
-        if out.is_null() {
-            set_error("out is null");
-            return AETHER_ERR_ARGUMENT;
-        }
-        // SAFETY: caller's contract.
-        let path = match unsafe { str_arg(path, "path") } {
-            Ok(p) => p,
-            Err(code) => return code,
-        };
         // SAFETY: caller's contract.
         let dir = match unsafe { str_arg(dir, "dir") } {
-            Ok(d) => d,
+            Ok(d) => PathBuf::from(d),
             Err(code) => return code,
         };
-        #[cfg(feature = "hexagon")]
-        match aether::session::DspSession::open(Path::new(path), max_seq as usize, Path::new(dir), 6) {
-            Ok(d) => {
-                // SAFETY: `out` is non-null and writable (caller's contract).
-                unsafe { *out = AetherSession::new(Engine::Dsp(Box::new(d))) };
-                AETHER_OK
-            }
-            Err(e) => {
-                set_error(format!("{path}: {e}"));
-                AETHER_ERR_LOAD
-            }
-        }
-        #[cfg(not(feature = "hexagon"))]
-        {
-            let _ = (max_seq, dir);
-            set_error(format!("{path}: this library was built without the DSP (hexagon) feature"));
-            AETHER_ERR_LOAD
-        }
+        // SAFETY: caller's contract.
+        unsafe { open(path, out, max_seq, Backend::Dsp { dir: Some(dir), threads: 6 }, None) }
     })
 }
 
 /// Turns prompt lookup decoding on for later `aether_generate` calls:
 /// after each token, up to `k` draft tokens are copied from the last
 /// earlier place where the last `ngram` tokens occurred, and checked in one
-/// batched pass (`Session::generate_lookup`). Faster when the reply repeats
-/// the prompt (code edits, quoting); the output keeps the sampler's
-/// distribution. `k` = 0 turns it off; `ngram` must be at least 1. The DSP
-/// and the GPU check up to 7 drafts in one few-token pass
-/// (`DspSession::generate_lookup`, `GpuSession::generate_lookup`). On the
-/// GPU the pass rounds x to 8 bits, so the greedy text may part from
-/// plain decoding's at a near tie, as the CPU's batched pass does
-/// (results/phase-l3.md, step 14).
+/// batched pass. Faster when the reply repeats the prompt (code edits,
+/// quoting); the output keeps the sampler's distribution. `k` = 0 turns it
+/// off; `ngram` must be at least 1. The DSP and the GPU check up to 7
+/// drafts in one few-token pass. On the GPU the pass rounds x to 8 bits, so
+/// the greedy text may part from plain decoding's at a near tie, as the
+/// CPU's batched pass does (results/phase-l3.md, step 14).
 ///
 /// # Safety
 /// `session` must come from `aether_open` and not be closed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aether_set_lookup(session: *mut AetherSession, k: u32, ngram: u32) -> c_int {
     guard(|| {
-        if session.is_null() || ngram == 0 {
-            set_error(if session.is_null() { "session is null" } else { "ngram must be at least 1" });
+        // SAFETY: caller's contract.
+        let s = match unsafe { session_arg(session) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        if ngram == 0 {
+            set_error("ngram must be at least 1");
             return AETHER_ERR_ARGUMENT;
         }
-        // SAFETY: a live handle from aether_open (caller's contract).
-        let s = unsafe { &mut *session };
         (s.lookup_k, s.lookup_ngram) = (k as usize, ngram as usize);
         AETHER_OK
     })
@@ -386,17 +378,136 @@ pub unsafe extern "C" fn aether_set_lookup(session: *mut AetherSession, k: u32, 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aether_prompt_on_cpu(session: *const AetherSession) -> c_int {
     guard(|| {
-        if session.is_null() {
-            set_error("session is null");
+        // SAFETY: caller's contract (only read).
+        match unsafe { session_arg(session.cast_mut()) } {
+            Ok(s) => s.session.prompt_on_cpu().into(),
+            Err(code) => code,
+        }
+    })
+}
+
+/// Tokens in the model's vocabulary: the number of floats `aether_eval`
+/// writes. 0 for null.
+///
+/// # Safety
+/// `session` must be null or come from `aether_open` and not be closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_vocab_size(session: *const AetherSession) -> u32 {
+    // SAFETY: caller's contract (only read).
+    let n = catch_unwind(AssertUnwindSafe(|| unsafe { session.as_ref() }.map_or(0, |s| s.session.vocab_size())));
+    n.unwrap_or(0) as u32
+}
+
+/// The token ids of `text` (with the start token the model family adds).
+/// Always stores the count in `*n_tokens`; writes the ids to `tokens` only
+/// if `cap` is large enough, else returns `AETHER_ERR_ARGUMENT` (call again
+/// with `cap` = `*n_tokens`).
+///
+/// # Safety
+/// `session` as in `aether_generate`; `text` NUL-terminated; `tokens` null
+/// or `cap` writable ids; `n_tokens` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_tokenize(session: *mut AetherSession, text: *const c_char, tokens: *mut u32, cap: usize, n_tokens: *mut usize) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let (s, text) = match unsafe { (session_arg(session), str_arg(text, "text")) } {
+            (Ok(s), Ok(t)) => (s, t),
+            (Err(code), _) | (_, Err(code)) => return code,
+        };
+        if n_tokens.is_null() {
+            set_error("n_tokens is null");
             return AETHER_ERR_ARGUMENT;
         }
-        // SAFETY: a live handle from aether_open (caller's contract).
-        match unsafe { &(*session).engine } {
-            Engine::Cpu(_) => 1,
-            #[cfg(feature = "vulkan")]
-            Engine::Gpu(g) => g.cpu.is_some().into(),
-            #[cfg(feature = "hexagon")]
-            Engine::Dsp(_) => 0,
+        let ids = s.session.tokenize(text);
+        // SAFETY: non-null and writable (caller's contract).
+        unsafe { *n_tokens = ids.len() };
+        // SAFETY: caller's contract.
+        match unsafe { out_slice(tokens, cap, ids.len(), "tokens") } {
+            Ok(out) => {
+                out.copy_from_slice(&ids);
+                AETHER_OK
+            }
+            Err(code) => code,
+        }
+    })
+}
+
+/// The bytes `tokens` stand for (UTF-8, not NUL-terminated), as
+/// `aether_tokenize`'s inverse. Sizes as in `aether_tokenize`: `*n_bytes`
+/// always gets the length. An id outside the vocabulary is
+/// `AETHER_ERR_ARGUMENT`.
+///
+/// # Safety
+/// `session` as in `aether_generate`; `tokens` null or `n` ids; `buf` null
+/// or `cap` writable bytes; `n_bytes` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_detokenize(session: *mut AetherSession, tokens: *const u32, n: usize, buf: *mut u8, cap: usize, n_bytes: *mut usize) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let s = match unsafe { session_arg(session) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        if n_bytes.is_null() || (tokens.is_null() && n > 0) {
+            set_error(if n_bytes.is_null() { "n_bytes is null" } else { "tokens is null" });
+            return AETHER_ERR_ARGUMENT;
+        }
+        // SAFETY: `n` readable ids (caller's contract).
+        let ids = if n == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(tokens, n) } };
+        let bytes = match s.session.detokenize(ids) {
+            Ok(b) => b,
+            Err(e) => return error_code(&e),
+        };
+        // SAFETY: non-null and writable (caller's contract).
+        unsafe { *n_bytes = bytes.len() };
+        // SAFETY: caller's contract.
+        match unsafe { out_slice(buf, cap, bytes.len(), "buf") } {
+            Ok(out) => {
+                out.copy_from_slice(&bytes);
+                AETHER_OK
+            }
+            Err(code) => code,
+        }
+    })
+}
+
+/// Runs `n` tokens from position `pos` in one pass and writes the logits of
+/// the last one (`aether_vocab_size` floats) to `logits`: the low-level step
+/// for a caller's own sampling loop. Positions run in order: `pos` may not
+/// skip past the positions already run, and a model with conv layers or a
+/// sliding window (LFM3, Gemma 4) cannot step back except to 0. `n` is at
+/// most the backend's batch on the GPU and the DSP. `aether_generate`
+/// starts over at 0.
+///
+/// # Safety
+/// `session` as in `aether_generate`; `tokens` `n` ids; `logits` `cap`
+/// writable floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_eval(session: *mut AetherSession, tokens: *const u32, n: usize, pos: u32, logits: *mut f32, cap: usize) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let s = match unsafe { session_arg(session) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        if tokens.is_null() || n == 0 {
+            set_error("eval needs at least one token");
+            return AETHER_ERR_ARGUMENT;
+        }
+        let vocab = s.session.vocab_size();
+        // SAFETY: caller's contract.
+        let out = match unsafe { out_slice(logits, cap, vocab, "logits") } {
+            Ok(o) => o,
+            Err(code) => return code,
+        };
+        // SAFETY: `n` readable ids (caller's contract).
+        let ids = unsafe { std::slice::from_raw_parts(tokens, n) };
+        match s.session.eval(ids, pos as usize) {
+            Ok(l) => {
+                out.copy_from_slice(&l);
+                AETHER_OK
+            }
+            Err(e) => error_code(&e),
         }
     })
 }
@@ -409,7 +520,7 @@ pub unsafe extern "C" fn aether_prompt_on_cpu(session: *const AetherSession) -> 
 pub unsafe extern "C" fn aether_close(session: *mut AetherSession) {
     let _ = guard(|| {
         if !session.is_null() {
-            // SAFETY: created by Box::into_raw in aether_open, freed once.
+            // SAFETY: created by Box::into_raw in `open`, freed once.
             drop(unsafe { Box::from_raw(session) });
         }
         AETHER_OK
@@ -464,6 +575,57 @@ mod tests {
             assert_eq!(aether_open(bad.as_ptr(), std::ptr::null(), 256, &mut s2), AETHER_ERR_LOAD);
             assert!(CStr::from_ptr(aether_last_error()).to_str().unwrap().contains("nonexistent"));
             assert_eq!(aether_generate(s, std::ptr::null(), 0, 0.0, 0.9, 8, 1, collect, std::ptr::null_mut(), std::ptr::null_mut()), AETHER_ERR_ARGUMENT);
+            aether_close(s);
+        }
+    }
+
+    /// The low-level calls as C would make them: tokenize the prompt, eval
+    /// it, argmax, eval each new token, detokenize; the same greedy text as
+    /// llama2.c's. Plus their size and order checks.
+    #[test]
+    fn c_abi_tokenize_eval_detokenize() {
+        let Some(model) = golden("models/stories15M/stories15M.bin") else { return };
+        let want = std::fs::read_to_string(golden("stories15M/greedy.txt").unwrap()).unwrap();
+        let path = CString::new(model.to_str().unwrap()).unwrap();
+        let mut s: *mut AetherSession = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(CStr::from_ptr(aether_version()).to_str().unwrap(), env!("CARGO_PKG_VERSION"));
+            assert_eq!(aether_open(path.as_ptr(), std::ptr::null(), 64, &mut s), AETHER_OK);
+            let vocab = aether_vocab_size(s) as usize;
+            assert_eq!(vocab, 32000);
+            let prompt = c"Once upon a time";
+            let mut n = 0usize;
+            // Too small a buffer: the count comes back, nothing is written.
+            assert_eq!(aether_tokenize(s, prompt.as_ptr(), std::ptr::null_mut(), 0, &mut n), AETHER_ERR_ARGUMENT);
+            let mut ids = vec![0u32; n];
+            assert_eq!(aether_tokenize(s, prompt.as_ptr(), ids.as_mut_ptr(), n, &mut n), AETHER_OK);
+            let mut logits = vec![0f32; vocab];
+            assert_eq!(aether_eval(s, ids.as_ptr(), ids.len(), 0, logits.as_mut_ptr(), vocab - 1), AETHER_ERR_ARGUMENT);
+            assert_eq!(aether_eval(s, ids.as_ptr(), ids.len(), 0, logits.as_mut_ptr(), vocab), AETHER_OK);
+            let argmax = |l: &[f32]| (0..l.len()).max_by(|&a, &b| l[a].total_cmp(&l[b])).unwrap() as u32;
+            // llama2.c ends a story at BOS (1); `run -n 64` runs 64 positions
+            // and prints the token the last one predicts.
+            loop {
+                let next = argmax(&logits);
+                if next == 1 {
+                    break;
+                }
+                ids.push(next);
+                if ids.len() > 64 {
+                    break;
+                }
+                assert_eq!(aether_eval(s, &next, 1, (ids.len() - 1) as u32, logits.as_mut_ptr(), vocab), AETHER_OK);
+            }
+            let mut len = 0usize;
+            assert_eq!(aether_detokenize(s, ids.as_ptr(), ids.len(), std::ptr::null_mut(), 0, &mut len), AETHER_ERR_ARGUMENT);
+            let mut text = vec![0u8; len];
+            assert_eq!(aether_detokenize(s, ids.as_ptr(), ids.len(), text.as_mut_ptr(), len, &mut len), AETHER_OK);
+            assert_eq!(std::str::from_utf8(&text).unwrap(), want.trim_end());
+            // A gap, and an id outside the vocabulary.
+            assert_eq!(aether_eval(s, ids.as_ptr(), 1, 70, logits.as_mut_ptr(), vocab), AETHER_ERR_ARGUMENT);
+            let bad = [u32::MAX];
+            assert_eq!(aether_detokenize(s, bad.as_ptr(), 1, text.as_mut_ptr(), text.len(), &mut len), AETHER_ERR_ARGUMENT);
+            assert!(CStr::from_ptr(aether_last_error()).to_str().unwrap().contains("vocabulary"));
             aether_close(s);
         }
     }

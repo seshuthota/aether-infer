@@ -299,6 +299,17 @@ impl Session {
         detokenize(self.engine.text(), tokens)
     }
 
+    /// Positions the KV cache holds: [`LoadOptions::context`], capped at the
+    /// model's own sequence length.
+    pub fn context(&self) -> usize {
+        self.engine.seq_len()
+    }
+
+    /// Tokens in the vocabulary: the length of [`Session::eval`]'s logits.
+    pub fn vocab_size(&self) -> usize {
+        self.engine.vocab_size()
+    }
+
     /// As [`Model::summary`].
     pub fn summary(&self) -> String {
         summary(&self.engine, self.draft.as_ref())
