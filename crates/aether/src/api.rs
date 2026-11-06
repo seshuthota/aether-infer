@@ -226,7 +226,7 @@ impl Model {
     /// A session over this model. The model moves into it: one model, one
     /// session at a time, which is what the backends hold anyway.
     pub fn session(self) -> Session {
-        Session { engine: self.engine, draft: self.draft }
+        Session { engine: self.engine, draft: self.draft, filled: 0 }
     }
 }
 
@@ -235,6 +235,9 @@ pub struct Session {
     engine: Engine,
     /// The draft model from [`LoadOptions::draft`], loaded once.
     draft: Option<Drafter>,
+    /// Positions `0..filled` hold the tokens [`Session::eval`] has run; the
+    /// next eval may start at most here. [`Session::generate`] resets it to 0.
+    filled: usize,
 }
 
 impl Session {
@@ -271,7 +274,11 @@ impl Session {
     ///
     /// `tokens` is one token or a prompt chunk no longer than the backend's
     /// batch (the CPU has no fixed limit), `pos + tokens.len()` must fit the
-    /// context, and every id must be in the vocabulary; anything else is
+    /// context, and every id must be in the vocabulary. `pos` may not leave a
+    /// gap after the positions already filled; it may step back (to re-run
+    /// from an earlier point) only on models whose whole state is the KV
+    /// cache, and LFM3 (conv layers) and Gemma 4 (sliding-window rings) can
+    /// only continue or restart at 0. Anything else is
     /// [`ErrorKind::InvalidInput`]. Together with [`Sampler`] this is the
     /// low-level loop a server or a binding wants: `eval` a token, sample the
     /// next from the logits, repeat.
@@ -292,6 +299,22 @@ impl Session {
         if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= vocab) {
             return Err(Error::invalid(format!("token id {bad} is outside the vocabulary (0..{vocab})")));
         }
+        // A gap would read KV entries nobody wrote. Stepping back is fine
+        // where the state is only the KV cache (later entries are simply
+        // overwritten), but not where it also carries a running state: LFM3's
+        // conv layers hold the last tokens' inputs, and Gemma 4's sliding
+        // layers keep a ring of the last positions only. Those restart at 0.
+        let filled = self.filled;
+        if pos > filled {
+            return Err(Error::invalid(format!("position {pos} leaves a gap: positions 0..{filled} are filled, so eval may start at {filled} at most")));
+        }
+        if pos != 0 && pos < filled && !self.engine.can_rewind() {
+            return Err(Error::invalid(format!(
+                "this model keeps a running state (conv layers or a sliding-window ring) and cannot step back from {filled} to {pos}; continue at {filled} or restart at 0"
+            )));
+        }
+        // Until the pass succeeds, nothing past `pos` is trusted.
+        self.filled = pos;
         let ids: Vec<usize> = tokens.iter().map(|&t| t as usize).collect();
         let mut logits = match &mut self.engine {
             Engine::Cpu(s) => s.model.forward_batch(&ids, pos).to_vec(),
@@ -305,6 +328,7 @@ impl Session {
         if logits.len() > vocab {
             logits.drain(..logits.len() - vocab);
         }
+        self.filled = end;
         Ok(logits)
     }
 
@@ -349,6 +373,10 @@ impl Session {
         // (LFM3 ends the assistant turn with `<think>`), so the filter has
         // to see it, as the CLI's prompt echo does.
         filter.feed(prompt.as_bytes());
+        // generate runs from position 0 and leaves the cache in a state of
+        // its own (rejected drafts, rolled-back conv layers): a later eval
+        // starts over at 0.
+        self.filled = 0;
         let mut write = |piece: &[u8]| emit(&filter.feed(piece));
         let stats = match &mut self.engine {
             Engine::Cpu(s) => {
@@ -467,6 +495,19 @@ impl Engine {
             #[cfg(feature = "hexagon")]
             Engine::Dsp(s) => s.model.config.vocab_size,
         }
+    }
+
+    /// Whether a pass may start before the last filled position: true when
+    /// the KV cache is the whole state, and it is a plain array.
+    fn can_rewind(&self) -> bool {
+        let c = match self {
+            Engine::Cpu(s) => &s.model.config,
+            #[cfg(feature = "vulkan")]
+            Engine::Gpu(s) => s.model.config(),
+            #[cfg(feature = "hexagon")]
+            Engine::Dsp(s) => &s.model.config,
+        };
+        !c.has_conv() && !c.has_window()
     }
 
     /// Tokens one batched pass may carry: the CPU has no fixed limit, the GPU
@@ -721,10 +762,35 @@ mod tests {
         let batched = s.eval(&prompt_ids, 0).unwrap();
         assert_eq!(batched.len(), s.engine.vocab_size());
 
+        // Stepping back on an attention-only model re-runs a position: the
+        // KV cache is the whole state, so the logits come out as before.
+        let next = s.eval(&[1], prompt_ids.len()).unwrap();
+        let again = s.eval(&prompt_ids[prompt_ids.len() - 1..], prompt_ids.len() - 1).unwrap();
+        assert_eq!(again, batched);
+        assert_eq!(s.eval(&[1], prompt_ids.len()).unwrap(), next);
+        // A gap would read KV entries nobody wrote.
+        assert_eq!(s.eval(&[1], prompt_ids.len() + 2).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
+
         // Bad input is an Error, not a panic.
         assert_eq!(s.eval(&[], 0).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
         assert_eq!(s.eval(&[0], 64).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
         assert_eq!(s.eval(&[u32::MAX], 0).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
+    }
+
+    /// LFM3's conv layers carry the last tokens' inputs, so stepping back
+    /// would give wrong logits: eval refuses it, and continuing or restarting
+    /// at 0 still works (restarting gives the first run's logits again).
+    #[test]
+    fn eval_refuses_to_step_back_a_conv_model() {
+        let Some(model) = optional_golden("gguf/LFM3-1.7B-QAD-Q4_0.gguf") else { return };
+        let mut s = Model::load(&model, &LoadOptions { context: 32, ..Default::default() }).unwrap().session();
+        let ids = s.tokenize("The sky is");
+        let first = s.eval(&ids, 0).unwrap();
+        s.eval(&[ids[0]], ids.len()).unwrap();
+        let back = s.eval(&[ids[ids.len() - 1]], ids.len() - 1);
+        assert_eq!(back.err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
+        s.eval(&[ids[0]], ids.len() + 1).unwrap();
+        assert_eq!(s.eval(&ids, 0).unwrap(), first);
     }
 
     /// The draft model loads with the model and a session runs more than
