@@ -40,10 +40,17 @@ stories15M and its `tokenizer.bin` from llama2.c's repository.
 
 ```
 cargo build --release
-./target/release/aether qwen2.5-0.5b-q4_0.gguf --chat -i "Why is the sky blue?" -t 0 -n 128 -c 2-7
+./target/release/aether run -m qwen2.5-0.5b-q4_0.gguf -cnv -p "Why is the sky blue?" --temp 0 -n 128 -t 6
+./target/release/aether bench -m qwen2.5-0.5b-q4_0.gguf -p 256 -n 128 -t 6
+./target/release/aether perplexity -m qwen2.5-0.5b-q4_0.gguf -f wiki.test.raw -c 512
 ./target/release/aether stories15M.bin -i "Once upon a time" -n 256
-./target/release/aether qwen2.5-0.5b-q4_0.gguf --ppl wikitext.txt --ctx 512
 ```
+
+The subcommands take llama.cpp's flags (`aether run` as
+`llama-completion`, `bench` as `llama-bench`, `perplexity`, `quantize`,
+`imatrix`), so a llama.cpp command line carries over by its name:
+[docs/llama-cpp-migration.md](docs/llama-cpp-migration.md) has the pairs
+and the differences. The bare `aether MODEL` form keeps llama2.c's flags.
 
 From Rust:
 
@@ -158,8 +165,9 @@ A small Cargo workspace:
   examples above.
 - `crates/aether-capi/` — the C ABI (`src/lib.rs`, `include/aether.h`), built
   as `libaether.so`.
-- `crates/aether-cli/` — the `aether`, `aether-quantize` and `aether-imatrix`
-  binaries.
+- `crates/aether-cli/` — the `aether` binary (`run`, `bench`, `perplexity`,
+  `quantize`, `imatrix` with llama.cpp's flags, and the llama2.c-style bare
+  form), and the older `aether-quantize` and `aether-imatrix`.
 - `bench/` — the micro-benchmarks and llama.cpp comparisons behind the
   published numbers (`bench_suite` among them), as examples of the
   `aether-bench` package.
@@ -167,7 +175,8 @@ A small Cargo workspace:
   `libaether.so`.
 - `tools/` — the Python reference generators that produce the goldens.
 - `scripts/` — the phone runner and the session scripts.
-- `docs/` — getting started, backends, architecture, the C API, benchmarks.
+- `docs/` — getting started, moving from llama.cpp, backends, architecture,
+  the C API, benchmarks.
 - `plans/` — the engine's own plans.
 
 This is the engine half of a two-part project: how it was built, step by

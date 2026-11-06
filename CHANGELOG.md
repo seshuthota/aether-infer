@@ -5,6 +5,32 @@ the engine out of its learning journal (2026-11-05). The C ABI
 (`crates/aether-capi/include/aether.h`) is the stable surface; the Rust API stays 0.x and may
 change between minor versions.
 
+## Unreleased
+
+- `aether run`, `bench`, `perplexity`, `quantize` and `imatrix`: the
+  `aether` binary's subcommands, with the flags of `llama-completion`,
+  `llama-bench`, `llama-perplexity`, `llama-quantize` and `llama-imatrix`
+  (`docs/llama-cpp-migration.md`). `aether bench` writes llama-bench's
+  Markdown, CSV, JSON and JSONL columns. The bare `aether MODEL` form keeps
+  its llama2.c flags; `aether-quantize` and `aether-imatrix` stay for one
+  release.
+- `bench/compare.sh` and `bench/compare.py`: the comparison with llama.cpp
+  by the method in `docs/benchmarks.md` (rounds in opposite order,
+  cool-down, medians with min–max from JSON); `bench/migrate-check.sh`.
+- `Session::eval` with one token takes the decode step (as `generate`
+  does), so a caller's own loop decodes at generate's speed on the GPU and
+  the DSP; `Session::batch` gives the most tokens one `eval` takes.
+- For serving (plan P4): a `Model` is a shared, `Send + Sync` handle and
+  `Model::session(&self)` makes any number of CPU sessions on one copy of
+  the weights (GPU / DSP: one at a time); `Session::chat` with
+  `Message` / `Role` renders whole conversations (ChatML, LFM3, Gemma 4,
+  matching HF `apply_chat_template`); a session reuses the KV cache of
+  the prompt and reply before; `GenerateOptions::stop`, `min_p` and
+  `penalties` (llama.cpp's repeat / frequency / presence); `Stats` gains
+  `finish`, `reply_tokens` and `reused_tokens`; `Model::is_eog` /
+  `eog_tokens`. `max_tokens` is now the exact number of reply tokens (it
+  was one more).
+
 ## 0.1.0 (unreleased)
 
 First public version. The library is the crate `aether-infer` (imported as
@@ -83,16 +109,6 @@ pass); the raw runs and their conditions are in the learning repository's
   a bad file and a GPU / DSP failure while running return one instead of
   panicking. The engine's modules are internal (the `internals` feature
   opens them for the workspace's tools, with no stability promise).
-- For serving (plan P4): a `Model` is a shared, `Send + Sync` handle and
-  `Model::session(&self)` makes any number of CPU sessions on one copy of
-  the weights (GPU / DSP: one at a time); `Session::chat` with
-  `Message` / `Role` renders whole conversations (ChatML, LFM3, Gemma 4,
-  matching HF `apply_chat_template`); a session reuses the KV cache of
-  the prompt and reply before; `GenerateOptions::stop`, `min_p` and
-  `penalties` (llama.cpp's repeat / frequency / presence); `Stats` gains
-  `finish`, `reply_tokens` and `reused_tokens`; `Model::is_eog` /
-  `eog_tokens`. `max_tokens` is now the exact number of reply tokens (it
-  was one more).
 - CLI and C ABI both run on that API. C ABI (`libaether.so`,
   `crates/aether-capi/include/aether.h`): open on CPU / GPU / DSP,
   generate, prompt lookup, plus `aether_version`, `aether_tokenize`,

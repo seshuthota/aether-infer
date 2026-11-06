@@ -377,6 +377,22 @@ concepts and fit the learning track's pace; the rest are engineering.
 | P8 | **(learning)** x86 kernels (AVX2, then AVX-512 VNNI) for the quant formats, run-time detected like the NEON ones | Kernel goldens against numpy; `aether bench` against `llama-bench` on the same x86 machine | v0.5+ |
 | P9 | **(learning)** KV snapshots / state save and load (`plans/kv-cache.md`), then `aether_state_*`; GGUF Jinja templates; grammar / JSON mode | Per item | Later |
 
+Progress (2026-11-06, branch `p2-cli`, PC only, no phone):
+- P2: `aether bench` (llama-bench's flags, procedure, md / csv / json /
+  jsonl columns) and `aether perplexity` (llama-perplexity's flags and
+  output; KL from its base file) done; `bench/compare.sh` /
+  `bench/compare.py` and the section 7 method in `docs/benchmarks.md`
+  written. Left: the matrix's "Next" column, measured on the phone(s);
+  writing a `--kl-divergence-base` file ourselves.
+- P3: `aether run`, `aether quantize`, `aether imatrix` with llama.cpp's
+  flags and `docs/llama-cpp-migration.md` done; `bench/migrate-check.sh`
+  (5.4) run on the PC against llama.cpp `d02b4c0d6`: quantized files
+  byte-equal, perplexity within 0.1 %, greedy text equal on 5 of 8 prompts
+  (the rest part at near-ties after 56–142 characters; the scalar x86 path
+  against llama.cpp's). Left: the same on the phone; interactive `-cnv`,
+  min-p and the penalties (P4); removing `aether-quantize` /
+  `aether-imatrix` a release later.
+
 Notes on the order:
 - P1–P3 need no new engine features and make Aether easy to try and to
   compare on the hardware it is good at. They are what "try it in minutes"

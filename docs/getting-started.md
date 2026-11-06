@@ -34,6 +34,31 @@ llama.cpp's `convert_hf_to_gguf.py` output, or a file from Hugging Face.
 
 ## The CLI
 
+The subcommands take llama.cpp's flags:
+
+```
+aether run -m MODEL -p PROMPT [-n N] [-c CTX] [-t THREADS] [--temp T] [-cnv] [-ngl 99] …
+aether bench -m MODEL [-p 512] [-n 128] [-d 0] [-r 5] [-t THREADS] [-o md|csv|json|jsonl]
+aether perplexity -m MODEL -f TEXT [-c 512] [--chunks N] [--kl-divergence-base F --kl-divergence]
+aether quantize [--imatrix FILE] [--pure] IN.gguf OUT.gguf Q8_0|Q4_0|Q5_0|Q4_K_M
+aether imatrix -m MODEL -f TEXT -o OUT.gguf [-c 512] [--chunks N]
+```
+
+`aether <command> --help` lists each command's flags, and
+[Moving from llama.cpp](llama-cpp-migration.md) puts them next to
+llama.cpp's commands. Examples:
+
+```
+aether run -m qwen2.5-0.5b-q4_0.gguf -p "The capital of France is" -n 64 --temp 0 -t 6
+aether run -m qwen2.5-0.5b-q4_0.gguf -cnv -p "Why is the sky blue?" -ngl 99
+aether bench -m qwen2.5-0.5b-q4_0.gguf -p 64,256 -n 128 -d 0,512 -t 6 -o json
+aether perplexity -m qwen2.5-0.5b-q4_0.gguf -f wiki.test.raw -c 512 --chunks 4
+```
+
+The older form, `aether MODEL [flags]`, follows llama2.c's `run` instead
+(`-t` the temperature, `-p` top-p, `-c` the cores, `-i` the prompt, `-n`
+positions counting the prompt), so the two can be compared run for run:
+
 ```
 aether MODEL [-i PROMPT] [-n POSITIONS] [-t TEMP] [-p TOP_P] [-k TOP_K] [-s SEED]
              [-c CORES] [--chat] [--gpu] [--dsp] [--lookup K] [--draft MODEL] …
@@ -42,9 +67,7 @@ aether-quantize [--imatrix FILE] IN.gguf OUT.gguf q8_0|q4_0|q5_0|q4_k_m
 aether-imatrix MODEL.gguf TEXT OUT.gguf [CTX] [CHUNKS]
 ```
 
-Flags follow llama2.c's `run` (`-n` counts positions, prompt included) so
-the two can be compared run for run; `crates/aether-cli/src/main.rs` lists
-them all. Examples:
+`crates/aether-cli/src/main.rs` lists its flags. Examples:
 
 ```
 aether stories15M.bin -i "Once upon a time" -t 0 -n 256

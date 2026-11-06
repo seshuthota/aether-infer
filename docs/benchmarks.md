@@ -19,6 +19,103 @@ Where llama.cpp is faster, it is said: its Adreno prefill is ahead. The
 f16 prompt pass measured later reaches 812 tok/s at 128 tokens, so the gap
 is about 1.7× (`results/phase-l3.md`, step 11, in the journal repository).
 
+## Rerunning the comparison
+
+The method below is the one every published comparison follows, so a
+stranger with the same device can rerun it and get the same picture.
+`aether bench` takes llama-bench's flags and writes its columns, so the two
+engines run the same command line (`docs/llama-cpp-migration.md`).
+
+### Same everything, recorded
+
+- **The same file** for both engines, its SHA-256 in the results, quantized
+  with llama.cpp's tools (`tools/fetch_models.sh`), so the format is not
+  ours to tune.
+- **The same build care:** llama.cpp at a recorded commit, built with its
+  recommended flags for the target (its `-DGGML_*` options listed); Aether
+  at a tag or commit (`build_commit` in the JSON), `--release`.
+- **The same cores and threads:** pinned for both, `-t 6 -C 0xfc` (cores
+  2–7 on the Snapdragon 8 Elite) in both commands; the same backend class
+  (CPU against CPU, Adreno against Adreno, Hexagon against Hexagon).
+- **Conditions:** the SoC below 40 °C before each run, the battery level
+  and whether it charges, screen off, airplane mode; on a desktop, the CPU
+  governor and whether anything else runs.
+
+### What is measured
+
+| Measure | How | Why |
+| --- | --- | --- |
+| Prefill tok/s | `-p 64,256,512,2048` | Short and long prompts stress different code |
+| Decode tok/s | `-n 128` at `-d 0,512,2048` | Decode slows as the KV cache grows; one depth hides it |
+| Time to first token | Through the servers, once `aether serve` exists (plan P5) | What a chat user feels |
+| Peak memory | `/proc/<pid>/status` VmHWM (`aether run` prints it) | Phones have little RAM |
+| Energy per token | Battery current × voltage over the run (`monitor.rs`) | The phone's real budget |
+| Quality, same file | `perplexity` on wikitext-2 (fixed chunks), and KL against llama.cpp's f16 / bf16 logits (`--kl-divergence-base`) | Speed bought with wrong math does not count |
+
+### Repeats and reporting
+
+- At least 5 repetitions per test (`-r 5`), in two rounds with the engines
+  in opposite order, cooling before each run. Report the median and the
+  min–max, not the best run.
+- A test where llama.cpp is faster is reported the same way and said in
+  words (as above for the Adreno prefill).
+- Every run writes JSON (`-o json`, both engines); the tables in the
+  README, these docs and the release notes are made from the JSON by
+  `bench/compare.py`, and the JSON goes to the journal repository's
+  `results/` with the conditions.
+
+### The scripts
+
+`bench/compare.sh` does all of the above for one device: two rounds in
+opposite order, a cool-down before every run (it waits until the hottest
+thermal zone is below `COOL_C`), the conditions written next to the JSON,
+then the table:
+
+```bash
+LLAMA_BENCH=~/llama.cpp/build/bin/llama-bench AETHER=target/release/aether ARGS="-p 64,256,512 -n 128 -d 0,512 -r 5 -t 6" bench/compare.sh results/compare-pc model-q4_0.gguf
+```
+
+On the phone, the commands are given as adb runs them, the models as paths
+on the phone (push the binaries and the files first):
+
+```bash
+LLAMA_BENCH="adb shell LD_LIBRARY_PATH=/data/local/tmp/llama /data/local/tmp/llama/llama-bench" \
+AETHER="adb shell /data/local/tmp/aether/aether" \
+TEMP_CMD="adb shell 'cat /sys/class/thermal/thermal_zone*/temp'" \
+ARGS="-p 64,256,512,2048 -n 128 -d 0,512,2048 -r 5 -t 6" LLAMA_ARGS="-C 0xfc" AETHER_ARGS="-C 0xfc" \
+  bench/compare.sh results/compare-iqoo13 /data/local/tmp/qwen2.5-0.5b-q4_0.gguf
+```
+
+For the GPU, add `-ngl 99` to both (llama.cpp's OpenCL build on the
+Adreno, Aether's Vulkan); for the DSP, `-dev HTP0` to llama-bench and
+`-dev dsp` to aether. `bench/compare.py` alone turns any set of JSON files
+into the table:
+
+```bash
+bench/compare.py llama.cpp:r1-llama.json aether:r1-aether.json aether:r2-aether.json llama.cpp:r2-llama.json
+```
+
+It matches records on the model file's name, the backend class (CPU, GPU,
+NPU), the thread count and the test, pools the samples of each engine's
+rounds, and prints the median with the min–max and Aether's median over
+llama.cpp's.
+
+### The matrix
+
+| | Measured | Next | Later |
+| --- | --- | --- | --- |
+| Devices | iQOO 13 (Snapdragon 8 Elite) | A second Snapdragon phone (8 Gen 2 or 3) | An x86 desktop (after AVX2 kernels), a Snapdragon X laptop |
+| Models | Qwen2.5-0.5B Q4_0 | + Q4_K_M, SmolLM2-360M, LFM3-1.7B, Gemma 4 E2B | The new families of plan P7 |
+| Backends | CPU, Adreno, Hexagon | Same | — |
+
+The "Next" column has not been measured with this method yet (it needs
+the phone). Contributed rows are welcome and are marked as such; the
+conditions file `compare.sh` writes is what a row needs.
+
+On x86, Aether runs its scalar kernels (no AVX2 yet), so a desktop
+comparison today shows llama.cpp many times faster; that row waits for the
+x86 kernels.
+
 ## How runs are taken
 
 - `--release` always (the release profile keeps debug symbols for
@@ -29,9 +126,12 @@ is about 1.7× (`results/phase-l3.md`, step 11, in the journal repository).
 - Short, repeated runs in alternating order rather than one long sweep;
   inputs and results wrapped in `black_box` (the compiler otherwise merges
   repeated pure calls).
-- `bench/` holds the programs: `bench_suite` (prefill / decode per
-  backend), the kernel and bandwidth micro-benchmarks, and the
-  perplexity runs (`vk_ppl`, `dsp_ppl`). `scripts/` holds the session
+- `aether bench` and `aether perplexity` are the user-facing tools (CPU,
+  GPU and DSP for speed; the CPU for perplexity). `bench/` holds the rest:
+  `bench_suite` (prefill / decode per backend), the kernel and bandwidth
+  micro-benchmarks, the GPU and DSP perplexity runs (`vk_ppl`, `dsp_ppl`)
+  and the comparison scripts (`compare.sh`, `compare.py`,
+  `migrate-check.sh`). `scripts/` holds the session
   scripts that run them on the phone and against llama.cpp.
 
 ## Raw data

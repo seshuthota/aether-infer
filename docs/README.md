@@ -1,10 +1,11 @@
 # Aether docs
 
 - [Getting started](getting-started.md): build, fetch a model, run the CLI, call the library from Rust.
+- [Moving from llama.cpp](llama-cpp-migration.md): the `aether run` / `bench` / `perplexity` / `quantize` / `imatrix` commands with llama.cpp's flags, side by side with llama.cpp's, and where the engines differ.
 - [Backends](backends.md): CPU, Adreno GPU (Vulkan), Hexagon DSP; what each needs and which phones they run on.
 - [Architecture](architecture.md): how a request goes from `Model::load` to a kernel, and where each part lives.
 - [C API](c-api.md): `libaether.so` and `aether.h`, for apps and bindings.
-- [Benchmarks](benchmarks.md): the measured numbers, how they were taken, and where the raw data is.
+- [Benchmarks](benchmarks.md): the measured numbers, the method for rerunning the comparison with llama.cpp (`bench/compare.sh`), and where the raw data is.
 - [Releasing](releasing.md): the checklist for a release: the phone checks, the tag, the draft release, `cargo publish`.
 
 How the engine was built, concept by concept with the measurements, is the
