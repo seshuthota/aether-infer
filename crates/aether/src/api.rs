@@ -305,6 +305,12 @@ impl Session {
         self.engine.seq_len()
     }
 
+    /// The most tokens one [`Session::eval`] call takes: the GPU's and the
+    /// DSP's prompt batch; on the CPU there is no fixed limit.
+    pub fn batch(&self) -> usize {
+        self.engine.batch()
+    }
+
     /// Tokens in the vocabulary: the length of [`Session::eval`]'s logits.
     pub fn vocab_size(&self) -> usize {
         self.engine.vocab_size()
@@ -399,12 +405,20 @@ impl Session {
         // Until the pass succeeds, nothing past `pos` is trusted.
         self.filled = pos;
         let ids: Vec<usize> = tokens.iter().map(|&t| t as usize).collect();
-        let mut logits = match &mut self.engine {
-            Engine::Cpu(s) => s.model.forward_batch(&ids, pos).to_vec(),
+        // One token takes the decode step, as `generate` does after the
+        // prompt: on the GPU and the DSP the batch path for one token is much
+        // slower, and a caller's own loop should decode at generate's speed.
+        let mut logits = match (&mut self.engine, &ids[..]) {
+            (Engine::Cpu(s), &[t]) => s.model.forward(t, pos).to_vec(),
+            (Engine::Cpu(s), _) => s.model.forward_batch(&ids, pos).to_vec(),
             #[cfg(feature = "vulkan")]
-            Engine::Gpu(s) => s.model.forward_batch(&s.gpu, &ids, pos).map_err(Error::backend)?.to_vec(),
+            (Engine::Gpu(s), &[t]) => s.model.forward(&s.gpu, t, pos).map_err(Error::backend)?.to_vec(),
+            #[cfg(feature = "vulkan")]
+            (Engine::Gpu(s), _) => s.model.forward_batch(&s.gpu, &ids, pos).map_err(Error::backend)?.to_vec(),
             #[cfg(feature = "hexagon")]
-            Engine::Dsp(s) => s.model.prefill(&s.dsp, &ids, pos).map_err(Error::backend)?.to_vec(),
+            (Engine::Dsp(s), &[t]) => s.model.forward(&s.dsp, t, pos).map_err(Error::backend)?.to_vec(),
+            #[cfg(feature = "hexagon")]
+            (Engine::Dsp(s), _) => s.model.prefill(&s.dsp, &ids, pos).map_err(Error::backend)?.to_vec(),
         };
         // A backend loaded with all_logits on returns every position's row;
         // the last one is this call's answer.
