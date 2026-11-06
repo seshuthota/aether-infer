@@ -1,6 +1,8 @@
 package dev.aether.chat
 
 import android.app.Activity
+import dev.aether.Aether
+import dev.aether.Utf8Stream
 import android.os.Bundle
 import android.text.InputType
 import android.view.Gravity

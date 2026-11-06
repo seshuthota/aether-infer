@@ -1,12 +1,12 @@
-package dev.aether.chat
+package dev.aether
 
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
 
 /**
- * A loaded model: the engine's C interface (include/aether.h) through the
- * JNI shim in src/main/cpp/aether_jni.c. Use one instance from one thread
+ * A loaded model: the engine's C interface (crates/aether-capi/include/aether.h)
+ * through the JNI shim in src/main/cpp/aether_jni.c. Use one instance from one thread
  * at a time; the engine pins the thread that opens it to the fastest core,
  * so open and generate on the same thread.
  */

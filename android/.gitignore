@@ -3,4 +3,5 @@
 build/
 local.properties
 # Built by scripts/android-native.sh
+aether/src/main/jniLibs/
 app/src/main/jniLibs/

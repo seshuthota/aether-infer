@@ -1,4 +1,4 @@
-/* JNI shim: exposes include/aether.h to dev.aether.chat.Aether.
+/* JNI shim: exposes crates/aether-capi/include/aether.h to dev.aether.Aether.
  *
  * Strings arrive as byte[] of UTF-8 (Kotlin's String.toByteArray()), not
  * jstring: JNI's GetStringUTFChars gives "modified UTF-8", which encodes
@@ -25,7 +25,7 @@ static void throw_error(JNIEnv *env) {
 }
 
 JNIEXPORT jlong JNICALL
-Java_dev_aether_chat_Aether_nativeOpen(JNIEnv *env, jclass cls, jbyteArray path, jbyteArray cores, jint max_seq) {
+Java_dev_aether_Aether_nativeOpen(JNIEnv *env, jclass cls, jbyteArray path, jbyteArray cores, jint max_seq) {
     (void)cls;
     char *p = cstr(env, path), *c = cstr(env, cores);
     AetherSession *s = NULL;
@@ -40,7 +40,7 @@ Java_dev_aether_chat_Aether_nativeOpen(JNIEnv *env, jclass cls, jbyteArray path,
 }
 
 JNIEXPORT jlong JNICALL
-Java_dev_aether_chat_Aether_nativeOpenGpu(JNIEnv *env, jclass cls, jbyteArray path, jbyteArray cores, jint max_seq) {
+Java_dev_aether_Aether_nativeOpenGpu(JNIEnv *env, jclass cls, jbyteArray path, jbyteArray cores, jint max_seq) {
     (void)cls;
     char *p = cstr(env, path), *c = cstr(env, cores);
     AetherSession *s = NULL;
@@ -55,7 +55,7 @@ Java_dev_aether_chat_Aether_nativeOpenGpu(JNIEnv *env, jclass cls, jbyteArray pa
 }
 
 JNIEXPORT jlong JNICALL
-Java_dev_aether_chat_Aether_nativeOpenDsp(JNIEnv *env, jclass cls, jbyteArray path, jbyteArray dir, jint max_seq) {
+Java_dev_aether_Aether_nativeOpenDsp(JNIEnv *env, jclass cls, jbyteArray path, jbyteArray dir, jint max_seq) {
     (void)cls;
     char *p = cstr(env, path), *d = cstr(env, dir);
     AetherSession *s = NULL;
@@ -91,7 +91,7 @@ static int on_text(const uint8_t *bytes, size_t len, void *user) {
 
 /* Returns {prefill tokens, prefill ms, decode tokens, decode ms}. */
 JNIEXPORT jdoubleArray JNICALL
-Java_dev_aether_chat_Aether_nativeGenerate(JNIEnv *env, jclass cls, jlong handle, jbyteArray prompt, jboolean chat,
+Java_dev_aether_Aether_nativeGenerate(JNIEnv *env, jclass cls, jlong handle, jbyteArray prompt, jboolean chat,
                                            jfloat temperature, jfloat top_p, jint max_tokens, jlong seed, jobject target) {
     (void)cls;
     jclass tc = (*env)->GetObjectClass(env, target);
@@ -113,20 +113,20 @@ Java_dev_aether_chat_Aether_nativeGenerate(JNIEnv *env, jclass cls, jlong handle
 }
 
 JNIEXPORT void JNICALL
-Java_dev_aether_chat_Aether_nativeSetLookup(JNIEnv *env, jclass cls, jlong handle, jint k, jint ngram) {
+Java_dev_aether_Aether_nativeSetLookup(JNIEnv *env, jclass cls, jlong handle, jint k, jint ngram) {
     (void)cls;
     if (aether_set_lookup((AetherSession *)(intptr_t)handle, (uint32_t)k, (uint32_t)ngram) != AETHER_OK) throw_error(env);
 }
 
 JNIEXPORT jboolean JNICALL
-Java_dev_aether_chat_Aether_nativePromptOnCpu(JNIEnv *env, jclass cls, jlong handle) {
+Java_dev_aether_Aether_nativePromptOnCpu(JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
     (void)cls;
     return aether_prompt_on_cpu((const AetherSession *)(intptr_t)handle) == 1;
 }
 
 JNIEXPORT void JNICALL
-Java_dev_aether_chat_Aether_nativeClose(JNIEnv *env, jclass cls, jlong handle) {
+Java_dev_aether_Aether_nativeClose(JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
     (void)cls;
     aether_close((AetherSession *)(intptr_t)handle);

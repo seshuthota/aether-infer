@@ -1,13 +1,23 @@
-# Aether Chat (Android demo)
+# Aether on Android
 
-A one-screen app that runs the engine on the phone: pick a `.gguf` model,
-type a prompt, watch the reply stream in with prefill and decode speeds.
+Two Gradle modules:
+
+- **`aether/`, the library (an AAR):** the Kotlin class `dev.aether.Aether`
+  (open on the CPU, the GPU or the DSP, generate with a streaming callback,
+  prompt lookup), `Utf8Stream` for pieces that end inside a character, the
+  JNI shim, and `libaether.so`. An app depends on the module, or on the AAR
+  it builds (`aether/build/outputs/aar/aether-release.aar`).
+- **`app/`, a sample chat app on it:** pick a `.gguf` model, type a prompt,
+  watch the reply stream in with prefill and decode speeds.
 
 ```
-Kotlin (MainActivity, Aether.kt)
+Kotlin (MainActivity)                          app/
+  │  Aether.open(...).generate(...)
+  ▼
+dev.aether.Aether  (Aether.kt)                 aether/  (the AAR)
   │  external fun nativeGenerate(...)          JNI
   ▼
-libaether_jni.so   app/src/main/cpp/aether_jni.c   byte[] ⇄ char*, callbacks
+libaether_jni.so   src/main/cpp/aether_jni.c   byte[] ⇄ char*, callbacks
   │  aether_generate(...)                      C ABI, crates/aether-capi/include/aether.h
   ▼
 libaether.so       the Rust engine (crates/aether-capi)
@@ -19,9 +29,13 @@ From the repository root (needs the NDK linker set in `.cargo/config.toml`
 and `sdk.dir` in `android/local.properties`):
 
 ```
-scripts/android-native.sh                    # engine + JNI shim → jniLibs/
+scripts/android-native.sh                    # engine + JNI shim → aether/src/main/jniLibs/
+(cd android && ./gradlew :aether:assembleRelease)   # the AAR alone
 (cd android && ./gradlew installDebug)       # build the APK, install over adb
 ```
+
+`FEATURES=vulkan scripts/android-native.sh` builds without the DSP (no
+Hexagon SDK needed).
 
 ## Put a model on the phone
 

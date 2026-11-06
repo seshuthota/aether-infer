@@ -14,4 +14,5 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "AetherChat"
+include(":aether")
 include(":app")

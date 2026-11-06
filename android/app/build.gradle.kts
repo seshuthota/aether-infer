@@ -23,8 +23,7 @@ android {
         }
     }
 
-    // libaether.so and libaether_jni.so are built by scripts/android-native.sh
-    // into src/main/jniLibs/arm64-v8a/.
+    // The native libraries come from the :aether library (its jniLibs).
     packaging {
         jniLibs {
             useLegacyPackaging = false
@@ -32,4 +31,10 @@ android {
             keepDebugSymbols += "**/*.so"
         }
     }
+}
+
+dependencies {
+    // The engine as an Android library. To build against the AAR file alone
+    // instead: implementation(files("../aether/build/outputs/aar/aether-release.aar")).
+    implementation(project(":aether"))
 }

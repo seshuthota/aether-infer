@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- The DSP path dlopens the vendor's FastRPC library; an app may
+             load a vendor library only if it declares it (Android 12+).
+             Merged into the app's manifest. -->
+        <uses-native-library
+            android:name="libcdsprpc.so"
+            android:required="false" />
+    </application>
+</manifest>

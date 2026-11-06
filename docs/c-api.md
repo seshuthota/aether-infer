@@ -52,4 +52,4 @@ cannot step back except to 0. `aether_generate` starts over at 0.
 - `crates/aether-capi/examples/c/smoke.c`: open, generate, print the stats.
 - `crates/aether-capi/examples/c/logits.c`: a greedy loop of one's own with
   `aether_tokenize`, `aether_eval` and `aether_detokenize`.
-- `android/app/src/main/cpp/aether_jni.c`: the JNI shim the Android app uses.
+- `android/aether/`: the Android library (AAR): `dev.aether.Aether` in Kotlin and its JNI shim, `src/main/cpp/aether_jni.c`.
