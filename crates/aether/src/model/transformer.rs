@@ -24,6 +24,7 @@ use crate::kernels as k;
 use crate::pool::{SharedOut, ThreadPool, par_chunks_mut};
 use crate::weight::{Format, Weight};
 use std::io;
+use std::sync::Arc;
 
 /// Attention weights of one layer. Matrices are row-major `[out, in]`, in
 /// any storage format; norm gains and biases are always f32.
@@ -666,7 +667,9 @@ impl Batch {
 
 pub struct Transformer {
     pub config: Config,
-    pub weights: Weights,
+    /// Shared by every [`Transformer::share`] of this model: the weights are
+    /// read-only during a pass, so many KV caches can run on one copy.
+    pub weights: Arc<Weights>,
     state: State,
     batch: Batch,
     /// Threads for the matrix products; `None` runs them on the caller.
@@ -678,6 +681,19 @@ impl Transformer {
     /// [`k::repack_weights`]), quantized matrices are repacked here, once.
     pub fn new(config: Config, weights: Weights) -> Transformer {
         let weights = if k::repack_weights() { weights.repack(&config) } else { weights };
+        Transformer::on(config, Arc::new(weights))
+    }
+
+    /// Another model over the same weights, with a KV cache and scratch of
+    /// its own and no thread pool: one more conversation for the memory of
+    /// its cache alone.
+    pub fn share(&self) -> Transformer {
+        Transformer::on(self.config.clone(), Arc::clone(&self.weights))
+    }
+
+    /// The model's state (KV cache, conv state, scratch) around `weights`,
+    /// which are already in their run-time layout.
+    pub fn on(config: Config, weights: Arc<Weights>) -> Transformer {
         let c = &config;
         let mut cache_off = Vec::with_capacity(c.n_layers);
         let mut cache_rows = Vec::with_capacity(c.n_layers);

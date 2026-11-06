@@ -83,6 +83,16 @@ pass); the raw runs and their conditions are in the learning repository's
   a bad file and a GPU / DSP failure while running return one instead of
   panicking. The engine's modules are internal (the `internals` feature
   opens them for the workspace's tools, with no stability promise).
+- For serving (plan P4): a `Model` is a shared, `Send + Sync` handle and
+  `Model::session(&self)` makes any number of CPU sessions on one copy of
+  the weights (GPU / DSP: one at a time); `Session::chat` with
+  `Message` / `Role` renders whole conversations (ChatML, LFM3, Gemma 4,
+  matching HF `apply_chat_template`); a session reuses the KV cache of
+  the prompt and reply before; `GenerateOptions::stop`, `min_p` and
+  `penalties` (llama.cpp's repeat / frequency / presence); `Stats` gains
+  `finish`, `reply_tokens` and `reused_tokens`; `Model::is_eog` /
+  `eog_tokens`. `max_tokens` is now the exact number of reply tokens (it
+  was one more).
 - CLI and C ABI both run on that API. C ABI (`libaether.so`,
   `crates/aether-capi/include/aether.h`): open on CPU / GPU / DSP,
   generate, prompt lookup, plus `aether_version`, `aether_tokenize`,

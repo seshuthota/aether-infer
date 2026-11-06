@@ -13,6 +13,7 @@ use crate::tokenizer::{bytelevel, llama2c as l2c_tok, spm_bpe};
 use crate::weight::Format;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How a model family turns text into tokens and back, and which tokens
@@ -134,6 +135,25 @@ impl Text {
         }
     }
 
+    /// A conversation in this model family's chat template, ready for the
+    /// assistant's next message; `None` for llama2.c, which has none.
+    pub fn render_chat(&self, messages: &[crate::chat::Message], thinking: bool) -> Option<String> {
+        Some(match self {
+            Text::Llama2c(_) => return None,
+            Text::Hf { lfm3: true, .. } => crate::chat::lfm3_messages(messages, thinking),
+            Text::Gemma4 { .. } => crate::chat::gemma4_messages(messages, thinking),
+            Text::Hf { .. } => crate::chat::chatml_messages(messages, crate::chat::QWEN_DEFAULT_SYSTEM),
+        })
+    }
+
+    /// The tokens [`Text::is_stop`] accepts.
+    pub fn stop_tokens(&self) -> Vec<usize> {
+        match self {
+            Text::Llama2c(_) => vec![l2c_tok::BOS],
+            Text::Hf { stops, .. } | Text::Gemma4 { stops, .. } => stops.clone(),
+        }
+    }
+
     /// The prompt for a one-turn chat, in this model family's template.
     pub fn chat_prompt(&self, system: Option<&str>, user: &str, thinking: bool) -> String {
         match self {
@@ -239,7 +259,7 @@ impl DraftLen {
 
 pub struct Session {
     pub model: Transformer,
-    pub text: Text,
+    pub text: Arc<Text>,
     /// Lookup and draft-model decoding check the `k` tokens asked for every
     /// time, instead of adapting the length ([`DraftLen`]).
     pub lookup_fixed: bool,
@@ -288,7 +308,7 @@ impl Session {
             // One thread per core; the calling thread becomes the first.
             model.set_pool(ThreadPool::new(cores)?);
         }
-        Ok(Session { model, text, lookup_fixed: false })
+        Ok(Session { model, text: Arc::new(text), lookup_fixed: false })
     }
 
     /// Generates from `prompt` for at most `steps` positions (prompt
@@ -495,7 +515,12 @@ impl Drafter {
     /// threads, borrowed for each proposal, so it should be opened without
     /// cores of its own: two pools spinning on the same cores would fight.
     pub fn new(session: Session) -> Drafter {
-        Drafter { model: session.model, fed: Vec::new() }
+        Drafter::on(session.model)
+    }
+
+    /// A drafter around a model already built (on shared weights).
+    pub fn on(model: Transformer) -> Drafter {
+        Drafter { model, fed: Vec::new() }
     }
 
     /// Up to `k` greedy tokens to follow `hist`. Cache entries past the
@@ -536,13 +561,22 @@ pub struct GpuSession {
     // Declared before `gpu`: its buffers must be freed while the device lives.
     pub model: crate::model::gpu::GpuNet,
     pub gpu: crate::kernels::vulkan::Gpu,
-    pub text: Text,
+    pub text: Arc<Text>,
     /// With [`GpuSession::open_hybrid`]: the CPU model that runs the
     /// prompt (batched), whose KV cache is then copied to the GPU.
     pub cpu: Option<Transformer>,
     /// As [`Session::lookup_fixed`].
     pub lookup_fixed: bool,
 }
+
+// SAFETY: a GpuSession owns every Vulkan object it uses (the device, its
+// queue and command pool, the buffers and their CPU mappings) and shares none
+// with another value, so moving it to another thread moves all of them.
+// Vulkan asks only that one object is not used from two threads at once,
+// which `&mut self` on every call that records or submits work ensures. It
+// is not `Sync`.
+#[cfg(feature = "vulkan")]
+unsafe impl Send for GpuSession {}
 
 #[cfg(feature = "vulkan")]
 impl GpuSession {
@@ -555,7 +589,7 @@ impl GpuSession {
         let text = Text::from_gguf(&g)?;
         let gpu = crate::kernels::vulkan::Gpu::new().map_err(io::Error::other)?;
         let model = crate::model::gpu::GpuNet::with(&gpu, config, weights, opt).map_err(io::Error::other)?;
-        Ok(GpuSession { model, gpu, text, cpu: None, lookup_fixed: false })
+        Ok(GpuSession { model, gpu, text: Arc::new(text), cpu: None, lookup_fixed: false })
     }
 
     /// [`GpuSession::open`] plus a CPU copy of the model on `cores` for the
@@ -598,10 +632,43 @@ impl GpuSession {
         Ok(s)
     }
 
+    /// Runs `tokens` from position `start` (the KV cache holds 0..start)
+    /// and returns the last token's logits: from 0 on the CPU model if
+    /// there is one (batched, then its KV cache is copied to the GPU),
+    /// otherwise batched on the GPU. The CPU model's cache holds only its
+    /// own prompts, so with a CPU model a pass from `start` > 0 takes the
+    /// GPU's decode step per token (the GPU's batched pass is not built
+    /// then); [`GpuSession::hybrid`] tells callers to restart at 0 for
+    /// long ones.
+    pub fn prefill(&mut self, tokens: &[usize], start: usize) -> Result<Vec<f32>, String> {
+        if let Some(cpu) = &mut self.cpu {
+            if start == 0 {
+                let logits = cpu.forward_batch(tokens, 0).to_vec();
+                let (k, v) = cpu.kv_cache();
+                self.model.load_kv(k, v, cpu.config.seq_len, tokens.len())?;
+                return Ok(logits);
+            }
+            let mut logits = Vec::new();
+            for (i, &t) in tokens.iter().enumerate() {
+                logits = self.model.forward(&self.gpu, t, start + i)?.to_vec();
+            }
+            return Ok(logits);
+        }
+        let b = self.model.batch();
+        let mut logits = Vec::new();
+        for (i, part) in tokens.chunks(b).enumerate() {
+            logits = self.model.forward_batch(&self.gpu, part, start + i * b)?.to_vec();
+        }
+        Ok(logits)
+    }
+
     /// As [`Session::generate`] without echoing the prompt. The prompt runs
     /// on the CPU model if there is one (batched, then its KV cache is
     /// copied to the GPU), otherwise batched on the GPU
     /// ([`crate::model::gpu::GpuModel::forward_batch`]).
+    /// (The API's own loop, `api::Session::plain`, runs on [`GpuSession::prefill`]
+    /// and the decode step; this one stays as the tests' plain reference.)
+    #[cfg(test)]
     pub fn generate(&mut self, prompt: &str, sampler: &mut Sampler, steps: usize, mut emit: impl FnMut(&[u8]) -> bool) -> Result<Stats, String> {
         let steps = steps.min(self.model.config().seq_len);
         let tokens = self.text.encode(prompt);
@@ -633,22 +700,13 @@ impl GpuSession {
         Ok(stats)
     }
 
-    /// Runs the prompt from position 0 on the CPU model if there is one
-    /// (batched, then its KV cache is copied to the GPU), otherwise
-    /// batched on the GPU; returns the last token's logits.
     fn prompt(&mut self, tokens: &[usize]) -> Result<Vec<f32>, String> {
-        if let Some(cpu) = &mut self.cpu {
-            let logits = cpu.forward_batch(tokens, 0).to_vec();
-            let (k, v) = cpu.kv_cache();
-            self.model.load_kv(k, v, cpu.config.seq_len, tokens.len())?;
-            return Ok(logits);
-        }
-        let b = self.model.batch();
-        let mut logits = Vec::new();
-        for (i, part) in tokens.chunks(b).enumerate() {
-            logits = self.model.forward_batch(&self.gpu, part, i * b)?.to_vec();
-        }
-        Ok(logits)
+        self.prefill(tokens, 0)
+    }
+
+    /// Whether prompts run on a CPU copy of the model.
+    pub fn hybrid(&self) -> bool {
+        self.cpu.is_some()
     }
 
     /// Prompt lookup decoding as [`Session::generate_lookup`]: up to `k`
@@ -737,10 +795,19 @@ pub struct DspSession {
     // DSP session lives.
     pub model: crate::model::dsp::DspModel,
     pub dsp: crate::kernels::hexagon::Dsp,
-    pub text: Text,
+    pub text: Arc<Text>,
     /// As [`Session::lookup_fixed`].
     pub lookup_fixed: bool,
 }
+
+// SAFETY: a DspSession owns its FastRPC handle and its shared buffers (ION /
+// rpcmem memory mapped into the whole process), and shares none with another
+// value; FastRPC handles may be invoked from any thread of the process.
+// Moving the session moves all of them; `&mut self` on every call keeps one
+// thread at a time. It is not `Sync`. (Not yet run on the phone across
+// threads.)
+#[cfg(feature = "hexagon")]
+unsafe impl Send for DspSession {}
 
 #[cfg(feature = "hexagon")]
 impl DspSession {
@@ -757,10 +824,13 @@ impl DspSession {
         let dsp = crate::kernels::hexagon::Dsp::open(dir).map_err(io::Error::other)?;
         let batch = Self::BATCH.min(config.seq_len);
         let model = crate::model::dsp::DspModel::new(&dsp, config, weights, threads, batch, false).map_err(io::Error::other)?;
-        Ok(DspSession { model, dsp, text, lookup_fixed: false })
+        Ok(DspSession { model, dsp, text: Arc::new(text), lookup_fixed: false })
     }
 
     /// As [`Session::generate`] without echoing the prompt.
+    /// (The API's own loop, `api::Session::plain`, runs on [`DspSession::prefill`]
+    /// and the decode step; this one stays as the tests' plain reference.)
+    #[cfg(test)]
     pub fn generate(&mut self, prompt: &str, sampler: &mut Sampler, steps: usize, mut emit: impl FnMut(&[u8]) -> bool) -> Result<Stats, String> {
         let steps = steps.min(self.model.config.seq_len);
         let tokens = self.text.encode(prompt);
@@ -791,23 +861,27 @@ impl DspSession {
         Ok(stats)
     }
 
-    /// Runs the prompt from position 0 in prefills of up to
-    /// [`DspSession::BATCH`] tokens, or, when a matrix has no HMX
-    /// dequantizer, in few-token passes of 8; returns the last token's
-    /// logits.
     fn prompt(&mut self, tokens: &[usize]) -> Result<Vec<f32>, String> {
+        self.prefill(tokens, 0)
+    }
+
+    /// Runs `tokens` from position `start` (the KV cache holds 0..start) in
+    /// prefills of up to [`DspSession::BATCH`] tokens, or, when a matrix has
+    /// no HMX dequantizer, in few-token passes of 8; returns the last
+    /// token's logits.
+    pub fn prefill(&mut self, tokens: &[usize], start: usize) -> Result<Vec<f32>, String> {
         let (b, vocab) = (self.model.batch, self.model.config.vocab_size);
         let mut logits = Vec::new();
         if !self.model.hmx_prefill {
             let f = crate::kernels::hexagon::MAX_FEW;
             for (i, part) in tokens.chunks(f).enumerate() {
-                let rows = self.model.few(&self.dsp, part, i * f)?;
+                let rows = self.model.few(&self.dsp, part, start + i * f)?;
                 logits = rows[rows.len() - vocab..].to_vec();
             }
             return Ok(logits);
         }
         for (i, part) in tokens.chunks(b).enumerate() {
-            logits = self.model.prefill(&self.dsp, part, i * b)?.to_vec();
+            logits = self.model.prefill(&self.dsp, part, start + i * b)?.to_vec();
         }
         Ok(logits)
     }

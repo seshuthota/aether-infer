@@ -15,7 +15,9 @@ for the workspace's own tools and benchmarks, with no stability promise.
 
 - **`api.rs`: the public API.** `Model::load(path, &LoadOptions)` opens the
   file on one `Backend` and checks the inputs; `model.session()` gives a
-  `Session` with a KV cache. `Session::generate` renders the chat template,
+  `Session` with a KV cache. A `Model` is a shared handle: on the CPU any
+  number of sessions run on one copy of the weights (`Transformer::share`),
+  the GPU and the DSP make one session at a time. `Session::generate` renders the chat template,
   runs the prompt, samples and streams pieces; `Session::eval` is one
   batched pass for callers with their own loop. All errors are
   `aether::Error`.

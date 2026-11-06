@@ -56,7 +56,7 @@ fn main() -> Result<(), aether::Error> {
         context: 4096,
         ..Default::default()
     })?;
-    let mut session = model.session();
+    let mut session = model.session()?;
     let stats = session.generate("Why is the sky blue?", &GenerateOptions {
         chat: true, temperature: Some(0.0), max_tokens: 128, ..Default::default()
     }, |piece| { print!("{}", String::from_utf8_lossy(piece)); true })?;

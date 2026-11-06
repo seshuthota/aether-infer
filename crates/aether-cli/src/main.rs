@@ -192,7 +192,7 @@ fn main() {
     let load = LoadOptions { backend, context: steps, format, l2c_tokenizer: Some(tok_path), imatrix: imatrix_path, draft: draft_path };
     let model = Model::load(&model_path, &load).unwrap_or_else(|e| die(e));
     eprintln!("{}", model.summary());
-    let mut session = model.session();
+    let mut session = model.session().unwrap_or_else(|e| die(e));
     let opts = GenerateOptions {
         chat,
         system,
@@ -211,6 +211,7 @@ fn main() {
         ngram,
         lookup_fixed: fixed,
         draft_k,
+        ..Default::default()
     };
     let mut out = std::io::stdout().lock();
     // --times: the time between emitted pieces (one decode step plus
@@ -324,7 +325,7 @@ fn score_vs_base(model_path: &Path, tok_path: &Path, file: &Path, format: Format
     assert_eq!(base.n_vocab, model.config.vocab_size, "vocabulary size");
     if ple_q8 {
         let c = model.config.clone();
-        model.weights.ple_to_q8_0(&c);
+        std::sync::Arc::get_mut(&mut model.weights).expect("a freshly opened model owns its weights").ple_to_q8_0(&c);
     }
     eprintln!(
         "{}: {} chunks of {ctx}, tokens equal to the base file's; weights {} {:.1} MB",
