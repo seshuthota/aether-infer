@@ -56,7 +56,7 @@ fn required(rel: &str) -> bool {
 /// tests use (f32 GGUF conversions), kept out of `testdata/` so the cargo
 /// runner does not copy them to the phone.
 pub fn host_golden(rel: &str) -> Option<PathBuf> {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("hostdata").join(rel);
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join("hostdata").join(rel);
     if p.exists() && std::env::var_os("AETHER_TESTDATA").is_none() {
         Some(p)
     } else {
