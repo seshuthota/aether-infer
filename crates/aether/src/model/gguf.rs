@@ -87,6 +87,10 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
         return Err(bad(format!("feed_forward_length {ffn:?} for {n_layers} layers")));
     }
     let conv_width = key("shortconv.l_cache").and_then(Value::as_u64).map(|v| v as usize).unwrap_or(7);
+    // The conv state keeps the last 6 inputs, so the kernel is 1..=7 wide.
+    if lfm3 && !(1..=7).contains(&conv_width) {
+        return Err(bad(format!("shortconv.l_cache {conv_width}: the short convolution supports widths 1 to 7")));
+    }
     let layers = (0..n_layers)
         .map(|l| {
             let is_conv = lfm3 && kv_arr.as_ref().is_some_and(|a| a.get(l).copied().unwrap_or(0) == 0);
@@ -219,7 +223,10 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
                 }),
                 crate::model::config::LayerKind::Conv { width } => Mixer::Conv(ConvWeights {
                     in_proj: matrix(&format!("{p}.shortconv.in_proj.weight"), 3 * dim, dim)?,
-                    conv: matrix(&format!("{p}.shortconv.conv.weight"), dim, width)?,
+                    conv: match matrix(&format!("{p}.shortconv.conv.weight"), dim, width)? {
+                        w @ Weight::F32(_) => w,
+                        _ => return Err(bad(format!("{p}.shortconv.conv.weight: the short-conv kernel must be F32, F16 or BF16"))),
+                    },
                     out_proj: matrix(&format!("{p}.shortconv.out_proj.weight"), dim, dim)?,
                 }),
             };
