@@ -1,6 +1,20 @@
 //! `aether`: generate text with a llama2.c model file, a Hugging Face
 //! checkpoint directory (llama / qwen2), or a GGUF file.
 //!
+//! Two forms. The subcommands take llama.cpp's flags, so a llama.cpp
+//! command line carries over (`docs/llama-cpp-migration.md`):
+//!
+//!   aether run -m MODEL -p PROMPT ...        as llama-completion / llama-cli -no-cnv
+//!   aether bench -m MODEL -p 512 -n 128 ...  as llama-bench (same columns, -o md|csv|json|jsonl)
+//!   aether perplexity -m MODEL -f TEXT ...   as llama-perplexity
+//!   aether quantize IN OUT TYPE ...          as llama-quantize
+//!   aether imatrix -m MODEL -f TEXT -o OUT   as llama-imatrix
+//!
+//! The bare form below keeps llama2.c's `run` flags (the learning track's
+//! comparisons with llama2.c use it); `-t`, `-p`, `-c`, `-i` and `-n` mean
+//! different things in the two forms. A model file whose name is a
+//! subcommand's is given as `./run`.
+//!
 //!   aether stories15M.bin -i "Once upon a time" -n 256
 //!   aether SmolLM2-135M/ -i "The capital of France is" -t 0
 //!   aether qwen2.5-0.5b-q4_0.gguf --chat -i "Why is the sky blue?" -c 2-7
@@ -75,15 +89,56 @@
 //! in one batched pass) and decode (one forward pass per token), measured
 //! separately.
 
+mod args;
+mod bench;
+mod perplexity;
+mod quantize;
+mod run;
+
 use aether::format::imatrix::Imatrix;
 use aether::session::Session;
 use aether::{Backend, Format, GenerateOptions, LoadOptions, Model};
+use args::Kind;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 fn main() {
-    let mut args = std::env::args().skip(1);
+    let mut all = std::env::args().skip(1);
+    let first = all.next();
+    let rest = |all: std::iter::Skip<std::env::Args>| all.collect::<Vec<String>>();
+    match first.as_deref() {
+        Some("run") => run::main(rest(all)),
+        Some("bench") => bench::main(rest(all)),
+        Some("perplexity") => perplexity::main(rest(all)),
+        Some("quantize") => quantize::main(rest(all)),
+        Some("imatrix") => quantize::imatrix(rest(all)),
+        Some("-h" | "--help") => help(),
+        None => {
+            help();
+            std::process::exit(2)
+        }
+        Some(_) => legacy(first.into_iter().chain(all)),
+    }
+}
+
+fn help() {
+    eprintln!(
+        "usage:
+  aether run -m MODEL -p PROMPT [flags]         generate (llama-completion's flags)
+  aether bench -m MODEL [-p 512] [-n 128] ...   speed (llama-bench's flags and columns)
+  aether perplexity -m MODEL -f TEXT [flags]    perplexity, KL (llama-perplexity's flags)
+  aether quantize [--imatrix F] IN OUT TYPE     quantize a GGUF (llama-quantize's)
+  aether imatrix -m MODEL -f TEXT -o OUT        importance matrix (llama-imatrix's)
+  aether MODEL [-i PROMPT] [-t temp] ...        the llama2.c-style form (its flags: see main.rs)
+
+`aether <command> --help` lists a command's flags."
+    );
+}
+
+/// The bare `aether MODEL [flags]` form, with llama2.c's flags.
+fn legacy(args: impl Iterator<Item = String>) {
+    let mut args = args.into_iter();
     let model_path = PathBuf::from(args.next().unwrap_or_else(|| usage()));
     let mut tok_path = model_path.with_file_name("tokenizer.bin");
     let mut cores = None;
@@ -234,13 +289,24 @@ fn main() {
         eprintln!("token ms: {}", ms.iter().map(|m| format!("{m:.1}")).collect::<Vec<_>>().join(" "));
     }
 
+    let kind = match (dsp, gpu) {
+        (true, _) => Kind::Dsp,
+        (false, true) => Kind::Gpu,
+        (false, false) => Kind::Cpu,
+    };
+    print_stats(&stats, &session, kind);
+}
+
+/// The timing line on stderr: prefill (the whole prompt in one batched pass)
+/// and decode (one forward pass per token), measured separately.
+pub(crate) fn print_stats(stats: &aether::Stats, session: &aether::Session, kind: Kind) {
     let rate = |n: usize, t: Duration| n as f64 / t.as_secs_f64();
     let (np, n_dec) = (stats.prefill_tokens, stats.decode_tokens);
-    let how = match (dsp, gpu) {
-        (true, _) => " (DSP)",
-        (false, true) if session.prompt_on_cpu() => " (on the CPU)",
-        (false, true) => " (on the GPU)",
-        (false, false) => "",
+    let how = match kind {
+        Kind::Dsp => " (DSP)",
+        Kind::Gpu if session.prompt_on_cpu() => " (on the CPU)",
+        Kind::Gpu => " (on the GPU)",
+        Kind::Cpu => "",
     };
     eprint!("prefill{how}: {np} tokens in {:.1} ms ({:.1} tok/s)", stats.prefill.as_secs_f64() * 1e3, rate(np, stats.prefill));
     if n_dec > 0 {
@@ -252,7 +318,7 @@ fn main() {
 /// The process's peak resident memory (`VmHWM` in /proc/self/status): how
 /// much RAM the run actually held at its worst moment. Memory-mapped weight
 /// pages count while resident, but the kernel can drop them again.
-fn peak_rss() -> String {
+pub(crate) fn peak_rss() -> String {
     std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:")).map(|l| l["VmHWM:".len()..].trim().to_string()))
@@ -350,17 +416,17 @@ fn score_vs_base(model_path: &Path, tok_path: &Path, file: &Path, format: Format
 
 fn usage() -> ! {
     eprintln!(
-        "usage: aether (MODEL.bin | HF_MODEL_DIR) [-z tokenizer.bin] [-t temp] [-p top_p] [-k top_k] [-s seed] [-n steps] [-i prompt] [-c cores] [-q f32|q8_0|q4_0|q5_0] [--imatrix FILE]"
+        "usage: aether run|bench|perplexity|quantize|imatrix ... (llama.cpp's flags; aether --help)\n   or: aether (MODEL.bin | HF_MODEL_DIR) [-z tokenizer.bin] [-t temp] [-p top_p] [-k top_k] [-s seed] [-n steps] [-i prompt] [-c cores] [-q f32|q8_0|q4_0|q5_0] [--imatrix FILE]"
     );
     std::process::exit(2)
 }
 
-fn die(e: aether::Error) -> ! {
+pub(crate) fn die(e: aether::Error) -> ! {
     eprintln!("{}", e.message());
     std::process::exit(1)
 }
 
-fn fail(path: &Path, e: std::io::Error) -> ! {
+pub(crate) fn fail(path: &Path, e: std::io::Error) -> ! {
     eprintln!("{}: {e}", path.display());
     std::process::exit(1)
 }
