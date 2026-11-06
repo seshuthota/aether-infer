@@ -25,7 +25,7 @@ fn main() -> Result<(), aether::Error> {
         Backend::Cpu { cores: cores(&args)? }
     };
     let model = Model::load(path, &LoadOptions { backend, context: 4096, ..Default::default() })?;
-    let mut session = model.session();
+    let mut session = model.session()?;
     let mut out = Print::default();
     let stats = session.generate(
         prompt,

@@ -10,7 +10,7 @@
 //!     context: 4096,
 //!     ..Default::default()
 //! })?;
-//! let mut session = model.session();
+//! let mut session = model.session()?;
 //! session.generate("Why is the sky blue?", &GenerateOptions {
 //!     chat: true, temperature: Some(0.7), max_tokens: 256, ..Default::default()
 //! }, |piece| { print!("{}", String::from_utf8_lossy(piece)); true })?;
@@ -24,8 +24,9 @@
 //! (public only with the unstable `internals` feature, for the workspace's
 //! tools and benchmarks).
 //!
-//! Deliberate shapes: [`Model::session`] consumes the model (the backends
-//! own their weights, so one model makes one session at a time); the
+//! Deliberate shapes: a [`Model`] is a shared handle and
+//! [`Model::session`] borrows it, so sessions on the CPU share one copy of
+//! the weights (the GPU and the DSP make one session at a time); the
 //! sampling fields are `Option`, where `None` is the family's default;
 //! `emit` takes bytes, not `&str`, because a character can span tokens;
 //! `seed` 0 means "from the clock"; [`Backend::Dsp`] carries its load
@@ -39,7 +40,11 @@
 //! cache save / restore is not here yet.
 
 use crate::chat::ThinkFilter;
+use crate::model::Transformer;
+use crate::model::config::Config;
 pub use crate::model::sampler::Sampler;
+use crate::model::transformer::Weights;
+use crate::pool::ThreadPool;
 #[cfg(feature = "hexagon")]
 use crate::session::DspSession;
 #[cfg(feature = "vulkan")]
@@ -48,7 +53,9 @@ use crate::session::{Drafter, Lookup, Session as CpuSession, Text};
 use crate::weight::Format;
 use std::fmt;
 use std::io;
+use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// What one [`Session::generate`] call did, and how long it took.
@@ -221,7 +228,40 @@ impl Default for LoadOptions {
 }
 
 /// A model loaded on one backend, ready to make sessions of.
+///
+/// A `Model` is a handle: cloning it is cheap, and every clone and every
+/// [`Session`] made from it share one copy of the weights. It is `Send` and
+/// `Sync`, so a server can keep one and make a session per conversation on
+/// any thread.
+#[derive(Clone)]
 pub struct Model {
+    shared: Arc<Shared>,
+}
+
+/// What every session of a model shares.
+struct Shared {
+    text: Arc<Text>,
+    summary: String,
+    seq_len: usize,
+    vocab_size: usize,
+    /// On the CPU, the parts a new session is built from: its own KV cache
+    /// and threads around these weights.
+    cpu: Option<CpuParts>,
+    /// The engine loaded with the model, or one a dropped session left,
+    /// ready for the next session. The GPU and the DSP have only the one;
+    /// on the CPU it saves allocating a KV cache again.
+    idle: Mutex<Option<Idle>>,
+}
+
+struct CpuParts {
+    config: Config,
+    weights: Arc<Weights>,
+    cores: Option<Vec<usize>>,
+    /// The draft model's, likewise.
+    draft: Option<(Config, Arc<Weights>)>,
+}
+
+struct Idle {
     engine: Engine,
     draft: Option<Drafter>,
 }
@@ -249,43 +289,102 @@ impl Model {
                 Some(Drafter::new(d))
             }
         };
-        Ok(Model { engine, draft })
+        let cpu = match (&engine, &opts.backend) {
+            (Engine::Cpu(s), Backend::Cpu { cores }) => {
+                let parts = |m: &Transformer| (m.config.clone(), Arc::clone(&m.weights));
+                let (config, weights) = parts(&s.model);
+                Some(CpuParts { config, weights, cores: cores.clone(), draft: draft.as_ref().map(|d| parts(&d.model)) })
+            }
+            _ => None,
+        };
+        let shared = Shared {
+            text: Arc::clone(engine.text_arc()),
+            summary: summary(&engine, draft.as_ref()),
+            seq_len: engine.seq_len(),
+            vocab_size: engine.vocab_size(),
+            cpu,
+            idle: Mutex::new(Some(Idle { engine, draft })),
+        };
+        Ok(Model { shared: Arc::new(shared) })
     }
 
     /// The token ids for `text`, with whatever start token the family adds
     /// (BOS for llama2.c and Gemma 4, none for the byte-level BPE models).
     pub fn tokenize(&self, text: &str) -> Vec<u32> {
-        tokenize(self.engine.text(), text)
+        tokenize(&self.shared.text, text)
     }
 
     /// The bytes those tokens stand for: the inverse of [`Model::tokenize`]
     /// for the text the tokenizer can carry. An id outside the vocabulary
     /// is [`ErrorKind::InvalidInput`].
     pub fn detokenize(&self, tokens: &[u32]) -> Result<Vec<u8>, Error> {
-        detokenize(self.engine.text(), tokens)
+        detokenize(&self.shared.text, tokens)
     }
 
     /// What was loaded, one line per part, for a log or a status line: the
     /// weights' format and size on the CPU, the GPU's name, the draft model.
     pub fn summary(&self) -> String {
-        summary(&self.engine, self.draft.as_ref())
+        self.shared.summary.clone()
     }
 
-    /// A session over this model. The model moves into it: one model, one
-    /// session at a time, which is what the backends hold anyway.
-    pub fn session(self) -> Session {
-        Session { engine: self.engine, draft: self.draft, filled: 0 }
+    /// Positions a session's KV cache holds: [`LoadOptions::context`],
+    /// capped at the model's own sequence length.
+    pub fn context(&self) -> usize {
+        self.shared.seq_len
+    }
+
+    /// Tokens in the vocabulary.
+    pub fn vocab_size(&self) -> usize {
+        self.shared.vocab_size
+    }
+
+    /// A new session: a KV cache of its own over this model's weights.
+    ///
+    /// On [`Backend::Cpu`] there can be any number at once, each costing its
+    /// KV cache (and, with `cores`, a thread pool on those cores: sessions
+    /// that run at the same time share the cores). The GPU and the DSP hold
+    /// one model state on the device, so they make one session at a time; a
+    /// second while the first is alive is [`ErrorKind::Unsupported`]. A
+    /// dropped session's state goes back to the model for the next one.
+    pub fn session(&self) -> Result<Session, Error> {
+        let idle = self.shared.idle.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Idle { engine, draft } = match (idle, &self.shared.cpu) {
+            (Some(idle), _) => idle,
+            (None, Some(cpu)) => {
+                let mut model = Transformer::on(cpu.config.clone(), Arc::clone(&cpu.weights));
+                if let Some(cores) = &cpu.cores {
+                    model.set_pool(ThreadPool::new(cores).map_err(|e| Error::new(ErrorKind::Backend, format!("the session's threads: {e}")))?);
+                }
+                let engine = Engine::Cpu(CpuSession { model, text: Arc::clone(&self.shared.text), lookup_fixed: false });
+                Idle { engine, draft: cpu.draft.as_ref().map(|(c, w)| Drafter::on(Transformer::on(c.clone(), Arc::clone(w)))) }
+            }
+            (None, None) => return Err(Error::unsupported("this backend runs one session at a time; drop the other session first")),
+        };
+        Ok(Session { shared: Arc::clone(&self.shared), engine: ManuallyDrop::new(engine), draft, filled: 0 })
     }
 }
 
 /// A model with a KV cache, generating text.
 pub struct Session {
-    engine: Engine,
+    shared: Arc<Shared>,
+    /// Taken back by the model when the session is dropped.
+    engine: ManuallyDrop<Engine>,
     /// The draft model from [`LoadOptions::draft`], loaded once.
     draft: Option<Drafter>,
     /// Positions `0..filled` hold the tokens [`Session::eval`] has run; the
     /// next eval may start at most here. [`Session::generate`] resets it to 0.
     filled: usize,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // SAFETY: `engine` is not used after this, and drop runs once.
+        let engine = unsafe { ManuallyDrop::take(&mut self.engine) };
+        let mut idle = self.shared.idle.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.is_none() {
+            *idle = Some(Idle { engine, draft: self.draft.take() });
+        }
+    }
 }
 
 impl Session {
@@ -312,13 +411,28 @@ impl Session {
 
     /// As [`Model::summary`].
     pub fn summary(&self) -> String {
-        summary(&self.engine, self.draft.as_ref())
+        self.shared.summary.clone()
+    }
+
+    #[cfg(test)]
+    fn cpu_weights(&self) -> &Arc<Weights> {
+        match &*self.engine {
+            Engine::Cpu(s) => &s.model.weights,
+            #[allow(unreachable_patterns)]
+            _ => panic!("not a cpu session"),
+        }
+    }
+
+    /// The model this session runs on (a handle to the same weights), to
+    /// make more sessions of.
+    pub fn model(&self) -> Model {
+        Model { shared: Arc::clone(&self.shared) }
     }
 
     /// Whether prompts run on the CPU: always on [`Backend::Cpu`], and on
     /// [`Backend::GpuWithCpuPrompt`]; not on the GPU or the DSP alone.
     pub fn prompt_on_cpu(&self) -> bool {
-        match &self.engine {
+        match &*self.engine {
             Engine::Cpu(_) => true,
             #[cfg(feature = "vulkan")]
             Engine::Gpu(s) => s.cpu.is_some(),
@@ -399,7 +513,7 @@ impl Session {
         // Until the pass succeeds, nothing past `pos` is trusted.
         self.filled = pos;
         let ids: Vec<usize> = tokens.iter().map(|&t| t as usize).collect();
-        let mut logits = match &mut self.engine {
+        let mut logits = match &mut *self.engine {
             Engine::Cpu(s) => s.model.forward_batch(&ids, pos).to_vec(),
             #[cfg(feature = "vulkan")]
             Engine::Gpu(s) => s.model.forward_batch(&s.gpu, &ids, pos).map_err(Error::backend)?.to_vec(),
@@ -465,7 +579,7 @@ impl Session {
         // starts over at 0.
         self.filled = 0;
         let mut write = |piece: &[u8]| emit(&filter.feed(piece));
-        let stats = match &mut self.engine {
+        let stats = match &mut *self.engine {
             Engine::Cpu(s) => {
                 s.lookup_fixed = opts.lookup_fixed;
                 let k = opts.draft_k;
@@ -622,6 +736,10 @@ impl Engine {
     }
 
     fn text(&self) -> &Text {
+        self.text_arc()
+    }
+
+    fn text_arc(&self) -> &Arc<Text> {
         match self {
             Engine::Cpu(s) => &s.text,
             #[cfg(feature = "vulkan")]
@@ -834,7 +952,7 @@ mod tests {
         let (Some(model), Some(want)) = (stories(), golden("stories15M/greedy.txt")) else { return };
         let want = std::fs::read_to_string(want).unwrap();
         let model = Model::load(&model, &LoadOptions { context: 64, ..Default::default() }).unwrap();
-        let mut session = model.session();
+        let mut session = model.session().unwrap();
         let prompt = "Once upon a time";
         assert_eq!(session.detokenize(&session.tokenize(prompt)).unwrap(), prompt.as_bytes());
         let out = greedy_reply(&mut session, prompt, 64);
@@ -852,7 +970,7 @@ mod tests {
         let want = std::fs::read_to_string(want).unwrap();
         let expected = want.strip_suffix('\n').unwrap();
         let prompt = "Once upon a time";
-        let mut session = Model::load(&model, &LoadOptions { context: 64, ..Default::default() }).unwrap().session();
+        let mut session = Model::load(&model, &LoadOptions { context: 64, ..Default::default() }).unwrap().session().unwrap();
         let mut ids = session.tokenize(prompt);
         let n = ids.len();
         let mut sampler = Sampler::new(0.0, 0.9, 0, 42).unwrap();
@@ -881,7 +999,7 @@ mod tests {
 
         // The prompt in one batched pass gives the same first logits as the
         // per-token walk, and the last row is what the vocabulary holds.
-        let mut s = Model::load(&model, &LoadOptions { context: 64, ..Default::default() }).unwrap().session();
+        let mut s = Model::load(&model, &LoadOptions { context: 64, ..Default::default() }).unwrap().session().unwrap();
         let prompt_ids = s.tokenize(prompt);
         let batched = s.eval(&prompt_ids, 0).unwrap();
         assert_eq!(batched.len(), s.engine.vocab_size());
@@ -907,7 +1025,7 @@ mod tests {
     #[test]
     fn eval_refuses_to_step_back_a_conv_model() {
         let Some(model) = optional_golden("gguf/LFM3-1.7B-QAD-Q4_0.gguf") else { return };
-        let mut s = Model::load(&model, &LoadOptions { context: 32, ..Default::default() }).unwrap().session();
+        let mut s = Model::load(&model, &LoadOptions { context: 32, ..Default::default() }).unwrap().session().unwrap();
         let ids = s.tokenize("The sky is");
         let first = s.eval(&ids, 0).unwrap();
         s.eval(&[ids[0]], ids.len()).unwrap();
@@ -926,11 +1044,99 @@ mod tests {
         let expected = want.strip_suffix('\n').unwrap();
         let prompt = "Once upon a time";
         let model = Model::load(&model, &LoadOptions { context: 64, draft: Some(model.clone()), ..Default::default() }).unwrap();
-        let mut session = model.session();
+        let mut session = model.session().unwrap();
         for _ in 0..2 {
             let out = greedy_reply(&mut session, prompt, 64);
             assert_eq!(String::from_utf8(out).unwrap(), &expected[prompt.len()..]);
         }
+    }
+
+    /// A server keeps the model on one thread and runs sessions on others.
+    #[test]
+    fn model_and_session_cross_threads() {
+        fn send_sync<T: Send + Sync>() {}
+        fn send<T: Send>() {}
+        send_sync::<Model>();
+        send::<Session>();
+    }
+
+    /// Two sessions on one model (one copy of the weights) give the
+    /// external golden's greedy text, one after the other, interleaved
+    /// step by step, and on two threads at once; a dropped session's state
+    /// is reused by the next.
+    #[test]
+    fn sessions_share_one_model() {
+        let (Some(path), Some(want)) = (stories(), golden("stories15M/greedy.txt")) else { return };
+        let want = std::fs::read_to_string(want).unwrap();
+        let expected = &want.strip_suffix('\n').unwrap()["Once upon a time".len()..];
+        let model = Model::load(&path, &LoadOptions { context: 64, ..Default::default() }).unwrap();
+        let (mut a, mut b) = (model.session().unwrap(), model.session().unwrap());
+        assert!(Arc::ptr_eq(a.cpu_weights(), b.cpu_weights()));
+        assert_eq!(String::from_utf8(greedy_reply(&mut a, "Once upon a time", 64)).unwrap(), expected);
+        assert_eq!(String::from_utf8(greedy_reply(&mut b, "Once upon a time", 64)).unwrap(), expected);
+
+        // Interleaved: each session's KV cache is its own.
+        let prompt = a.tokenize("Once upon a time");
+        let mut sampler = Sampler::new(0.0, 0.9, 0, 1).unwrap();
+        let mut la = a.eval(&prompt, 0).unwrap();
+        b.eval(&prompt[..2], 0).unwrap();
+        let mut lb = b.eval(&prompt[2..], 2).unwrap();
+        let mut text = [Vec::new(), Vec::new()];
+        let mut prev = [*prompt.last().unwrap(); 2];
+        for pos in prompt.len()..48 {
+            for (i, (s, l)) in [(&mut a, &mut la), (&mut b, &mut lb)].into_iter().enumerate() {
+                let next = sampler.sample(l).unwrap() as u32;
+                text[i].extend(s.piece(prev[i], next).unwrap());
+                prev[i] = next;
+                *l = s.eval(&[next], pos).unwrap();
+            }
+        }
+        assert_eq!(text[0], text[1]);
+        assert!(expected.as_bytes().starts_with(&text[0]), "{:?}", String::from_utf8_lossy(&text[0]));
+
+        // Two threads at once.
+        drop((a, b));
+        let outs: Vec<Vec<u8>> = std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..2)
+                .map(|_| {
+                    let m = model.clone();
+                    scope.spawn(move || greedy_reply(&mut m.session().unwrap(), "Once upon a time", 64))
+                })
+                .collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        for out in outs {
+            assert_eq!(String::from_utf8(out).unwrap(), expected);
+        }
+    }
+
+    /// The GPU holds one model state: one session at a time, and a dropped
+    /// session's state serves the next.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn gpu_makes_one_session_at_a_time() {
+        let Some(path) = optional_golden("gguf/qwen2.5-0.5b-q4_0.gguf") else { return };
+        let Ok(model) = Model::load(&path, &LoadOptions { backend: Backend::Gpu, context: 64, ..Default::default() }) else { return };
+        let mut a = model.session().unwrap();
+        assert_eq!(model.session().err().map(|e| e.kind()), Some(ErrorKind::Unsupported));
+        let opts = GenerateOptions { temperature: Some(0.0), max_tokens: 16, ..Default::default() };
+        let mut first = Vec::new();
+        a.generate("The capital of France is", &opts, |p| {
+            first.extend_from_slice(p);
+            true
+        })
+        .unwrap();
+        drop(a);
+        let mut again = Vec::new();
+        model
+            .session()
+            .unwrap()
+            .generate("The capital of France is", &opts, |p| {
+                again.extend_from_slice(p);
+                true
+            })
+            .unwrap();
+        assert_eq!(first, again);
     }
 
     /// Bad input returns an error of the right kind, not a panic.
@@ -946,7 +1152,7 @@ mod tests {
             assert_eq!(load(LoadOptions { draft: Some(draft), ..Default::default() }), Some(ErrorKind::InvalidInput));
         }
 
-        let mut session = Model::load(&model, &LoadOptions { context: 64, ..Default::default() }).unwrap().session();
+        let mut session = Model::load(&model, &LoadOptions { context: 64, ..Default::default() }).unwrap().session().unwrap();
         {
             let mut run = |opts: GenerateOptions| session.generate("Once upon a time", &opts, |_| true).err().map(|e| e.kind());
             assert_eq!(run(GenerateOptions { max_tokens: 0, ..Default::default() }), Some(ErrorKind::InvalidInput));
@@ -958,7 +1164,7 @@ mod tests {
         assert_eq!(session.detokenize(&[u32::MAX]).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
 
         // A prompt longer than the context, and a file that is no model.
-        let mut short = Model::load(&model, &LoadOptions { context: 4, ..Default::default() }).unwrap().session();
+        let mut short = Model::load(&model, &LoadOptions { context: 4, ..Default::default() }).unwrap().session().unwrap();
         assert_eq!(
             short.generate("Once upon a time", &GenerateOptions { max_tokens: 1, ..Default::default() }, |_| true).err().map(|e| e.kind()),
             Some(ErrorKind::InvalidInput)

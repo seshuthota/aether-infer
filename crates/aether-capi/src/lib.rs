@@ -183,7 +183,11 @@ unsafe fn open(path: *const c_char, out: *mut *mut AetherSession, max_seq: u32, 
     }
     match model {
         Ok(m) => {
-            let s = AetherSession { session: m.session(), lookup_k: 0, lookup_ngram: 2 };
+            let session = match m.session() {
+                Ok(s) => s,
+                Err(e) => return error_code(&e),
+            };
+            let s = AetherSession { session, lookup_k: 0, lookup_ngram: 2 };
             // SAFETY: `out` is non-null and writable (caller's contract).
             unsafe { *out = Box::into_raw(Box::new(s)) };
             AETHER_OK

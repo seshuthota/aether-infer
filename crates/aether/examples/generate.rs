@@ -14,7 +14,7 @@ fn main() -> Result<(), aether::Error> {
         std::process::exit(2);
     };
     let model = Model::load(path, &LoadOptions { context: 512, ..Default::default() })?;
-    let mut session = model.session();
+    let mut session = model.session()?;
     print!("{prompt}");
     let _ = std::io::stdout().flush();
     let mut out = Print::default();

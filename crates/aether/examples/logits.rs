@@ -15,7 +15,7 @@ fn main() -> Result<(), aether::Error> {
         std::process::exit(2);
     };
     let steps: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(8);
-    let mut session = Model::load(path, &LoadOptions { context: 512, ..Default::default() })?.session();
+    let mut session = Model::load(path, &LoadOptions { context: 512, ..Default::default() })?.session()?;
 
     // The prompt in one batched pass: the logits are those after its last
     // token, a score for every token in the vocabulary.
