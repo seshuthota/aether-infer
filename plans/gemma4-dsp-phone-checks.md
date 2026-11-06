@@ -155,6 +155,8 @@ Cooled, caps recorded, alternated, two rounds, as B7. llama.cpp's Hexagon
 build on the phone cannot load Gemma 4 (S0, 2026-11-05), so the reference
 is llama.cpp's CPU (`llama-bench`, the step 8 numbers: decode 36.4 tok/s,
 prompt 124–157 tok/s on our CPU path) and our own CPU / GPU.
+  (Correction after the run: those are *our* CPU's numbers; llama.cpp's
+  CPU gave 29.4 decode, 87.6–92.8 prompt.)
 
 - Decode tg64 at depth 0 and 512 (`dsp_gemma`'s speed line; for depth,
   `dsp_ppl MODEL depth 0,512,2048` works on Gemma too).
@@ -182,3 +184,15 @@ prompt 124–157 tok/s on our CPU path) and our own CPU / GPU.
   Contexts past 1100 positions are left to the phone (step 4).
 - `gemma4_layout`: Q4_0 weights 1543 MB, Q4_K_M 1754 MB, state 104 MB
   at 4096 positions.
+
+## Results on the phone (2026-11-06)
+
+All steps passed; the numbers and their reading are in
+`../Aether/results/phase-gemma4.md`, "DSP on the phone", raw files in
+`../Aether/results/phase-gemma4/raw/dsp/`. In short: existing models to
+the digit; Q4_0 24.4392 / KL 0.3318 (DDR), 43.7280 / 0.3430 over 4
+chunks; Q4_K_M 139.33 / 0.1711; few-token pass = decode to the digit;
+HMX 24.4521 / 0.3387; the window check flat; greedy splits at measured
+near-ties (`dsp_gemma … split`); peak PSS 2.05 GB; decode 24.1–24.9 tok/s,
+prompt 193 tok/s at 128. Streamed vs DDR moved chunk 1's PPL by 0.9 %
+(summation order through Q8_0), not the 1e-4 guessed in step 3.

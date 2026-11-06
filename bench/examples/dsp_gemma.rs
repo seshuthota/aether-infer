@@ -18,6 +18,14 @@
 //! the CPU path's. A window one position off, or a shared layer reading the
 //! wrong cache, shows as a jump from position 512 on.
 //!
+//!   dsp_gemma MODEL.gguf split PROMPT_FILE TEXT_A TEXT_B [THREADS]
+//!
+//! `split` measures where two greedy continuations of one prompt part
+//! (e.g. the DSP's and the CPU's from `aether run --temp 0`): at the first
+//! token where prompt + A and prompt + B differ, the logits of both tokens
+//! from the CPU path, the DSP's decode step and its HMX prompt pass over
+//! the shared prefix. A near-tie is a gap smaller than the paths' shift.
+//!
 //! AETHER_DSP_STREAM=0 reads every layer's cache from DDR instead of
 //! streaming long contexts through VTCM (the two must agree). The numbers
 //! compare with `aether --ppl FILE --kl-base KLBASE` (the CPU path), with
@@ -108,10 +116,57 @@ fn window(path: PathBuf, raw: &str, threads: u32) {
     }
 }
 
+fn split(path: PathBuf, prompt: &str, a: &str, b: &str, threads: u32) {
+    let Session { mut model, text, .. } = Session::open(&path, None, 2048, Format::F32, None).unwrap();
+    let (ta, tb) = (text.encode(&format!("{prompt}{a}")), text.encode(&format!("{prompt}{b}")));
+    let at = ta.iter().zip(&tb).position(|(x, y)| x != y).expect("the texts tokenize the same");
+    let (x, y) = (ta[at], tb[at]);
+    let show = |name: &str, l: &[f32]| {
+        let top = aether::kernels::argmax(l);
+        println!("{name:16} A {:9.4}  B {:9.4}  A - B {:+.4}  top {top} {:?}", l[x], l[y], l[x] - l[y], String::from_utf8_lossy(&text.piece(0, top)));
+    };
+    println!(
+        "# {} split at token {at} (prompt {} tokens): A {:?} | B {:?}",
+        path.display(),
+        text.encode(prompt).len(),
+        String::from_utf8_lossy(&text.piece(0, x)),
+        String::from_utf8_lossy(&text.piece(0, y))
+    );
+    let mut l = Vec::new();
+    for (p, &t) in ta[..at].iter().enumerate() {
+        l = model.forward(t, p).to_vec();
+    }
+    show("CPU decode", &l);
+    drop(model);
+    let (config, weights, _) = aether::model::gguf::load(&path, 2048).unwrap();
+    let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+    let dsp = Dsp::open(&dir).unwrap_or_else(|e| panic!("{e}"));
+    let mut m = DspModel::new(&dsp, config, weights, threads, 128, true).unwrap_or_else(|e| panic!("{e}"));
+    for (p, &t) in ta[..at].iter().enumerate() {
+        l = m.forward(&dsp, t, p).unwrap().to_vec();
+    }
+    show("DSP decode", &l);
+    let vocab = m.config.vocab_size;
+    let mut p = 0;
+    while p < at {
+        let n = m.batch.min(at - p);
+        let all = m.prefill(&dsp, &ta[p..p + n], p).unwrap();
+        l = all[(n - 1) * vocab..n * vocab].to_vec();
+        p += n;
+    }
+    show("DSP HMX prompt", &l);
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let path = PathBuf::from(args.next().expect("usage: dsp_gemma MODEL.gguf KLBASE [CHUNKS] [decode|batch|few] [THREADS] | MODEL.gguf window TEXT [THREADS]"));
     let second = args.next().expect("KLBASE or window");
+    if second == "split" {
+        let read = |a: Option<String>| std::fs::read_to_string(a.expect("PROMPT_FILE TEXT_A TEXT_B")).unwrap();
+        let (prompt, a, b) = (read(args.next()), read(args.next()), read(args.next()));
+        split(path, &prompt, &a, &b, args.next().map_or(6, |v| v.parse().unwrap()));
+        return;
+    }
     if second == "window" {
         let raw = std::fs::read_to_string(args.next().expect("TEXT")).unwrap();
         window(path, &raw, args.next().map_or(6, |v| v.parse().unwrap()));
