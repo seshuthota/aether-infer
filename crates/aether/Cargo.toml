@@ -24,6 +24,9 @@ libc = "0.2.191"
 vulkan = ["dep:ash"]
 # The Hexagon DSP (NPU) through FastRPC; needs the Hexagon SDK to build (build.rs).
 hexagon = []
+# The engine's modules made public for the workspace's tools and benchmarks;
+# no stability promise (see src/lib.rs).
+internals = []
 
 [dependencies.ash]
 version = "0.38"

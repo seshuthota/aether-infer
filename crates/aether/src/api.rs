@@ -18,10 +18,11 @@
 //! # }
 //! ```
 //!
-//! The three existing session types (`session::Session`,
-//! `session::GpuSession`, `session::DspSession`) stay public for now; R2
-//! rebuilds the CLI and the C ABI on this module and makes them
-//! `pub(crate)`.
+//! This module is the library's public surface: the CLI's generation, the C
+//! ABI (`crates/aether-capi`) and the examples all run on it. The engine's
+//! session types, kernels, formats and models underneath are `pub(crate)`
+//! (public only with the unstable `internals` feature, for the workspace's
+//! tools and benchmarks).
 //!
 //! Deliberate shapes: [`Model::session`] consumes the model (the backends
 //! own their weights, so one model makes one session at a time); the
@@ -32,11 +33,10 @@
 //!
 //! The low-level layer of plan section 4 is [`Session::eval`] (one batched
 //! pass, the last token's logits) plus [`Sampler`] and [`Session::piece`]: a
-//! caller can now run its own loop (eval a token, sample the next, emit its
-//! piece) instead of `generate`. What R2 still owes: the CLI and the C ABI do
-//! not use it yet, and the GPU and DSP decode steps still `expect` on a
-//! backend failure, so a device error there aborts instead of returning
-//! [`ErrorKind::Backend`].
+//! caller can run its own loop (eval a token, sample the next, emit its
+//! piece) instead of `generate`. A device error on the GPU or the DSP, in
+//! `eval` or in `generate`, is [`ErrorKind::Backend`], not an abort. KV
+//! cache save / restore is not here yet.
 
 use crate::chat::ThinkFilter;
 pub use crate::model::sampler::Sampler;

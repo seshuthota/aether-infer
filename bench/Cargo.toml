@@ -7,7 +7,7 @@ description = "Aether's micro-benchmarks and llama.cpp comparisons"
 publish = false
 
 [dependencies]
-aether = { path = "../crates/aether", package = "aether-infer" }
+aether = { path = "../crates/aether", package = "aether-infer", features = ["internals"] }
 
 # vk_bandwidth names Vulkan flags itself; the rest go through the library.
 [dependencies.ash]

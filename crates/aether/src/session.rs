@@ -1087,12 +1087,15 @@ mod tests {
         s.generate(prompt, &mut Sampler::new(0.0, 0.9, 0, 1), 96, |b| {
             plain.extend_from_slice(b);
             true
-        });
+        })
+        .unwrap();
         let mut looked = Vec::new();
-        let (stats, look) = s.generate_lookup(prompt, &mut Sampler::new(0.0, 0.9, 0, 1), 96, 4, 2, |b| {
-            looked.extend_from_slice(b);
-            true
-        });
+        let (stats, look) = s
+            .generate_lookup(prompt, &mut Sampler::new(0.0, 0.9, 0, 1), 96, 4, 2, |b| {
+                looked.extend_from_slice(b);
+                true
+            })
+            .unwrap();
         assert_eq!(String::from_utf8_lossy(&looked), String::from_utf8_lossy(&plain));
         assert_eq!(stats.prefill_tokens + stats.decode_tokens, 96);
         assert!(look.drafted > 0 && look.accepted > 0, "{look:?}");
@@ -1117,12 +1120,15 @@ mod tests {
         s.generate(prompt, &mut Sampler::new(0.0, 0.9, 0, 1), 96, |b| {
             plain.extend_from_slice(b);
             true
-        });
+        })
+        .unwrap();
         let mut looked = Vec::new();
-        let (stats, look) = s.generate_lookup(prompt, &mut Sampler::new(0.0, 0.9, 0, 1), 96, 4, 2, |b| {
-            looked.extend_from_slice(b);
-            true
-        });
+        let (stats, look) = s
+            .generate_lookup(prompt, &mut Sampler::new(0.0, 0.9, 0, 1), 96, 4, 2, |b| {
+                looked.extend_from_slice(b);
+                true
+            })
+            .unwrap();
         assert_eq!(String::from_utf8_lossy(&looked), String::from_utf8_lossy(&plain));
         assert_eq!(stats.prefill_tokens + stats.decode_tokens, 96);
         assert!(look.drafted > 0 && look.accepted > 0, "{look:?}");

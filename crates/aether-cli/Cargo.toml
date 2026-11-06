@@ -19,7 +19,7 @@ name = "aether-imatrix"
 path = "src/bin/aether-imatrix.rs"
 
 [dependencies]
-aether = { path = "../aether", package = "aether-infer" }
+aether = { path = "../aether", package = "aether-infer", features = ["internals"] }
 
 [features]
 vulkan = ["aether/vulkan"]
