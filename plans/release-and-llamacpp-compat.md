@@ -11,8 +11,7 @@ people can try in minutes and swap in for llama.cpp with little work.
 **How to read it:** section 1 says what the current plan already covers,
 section 2 lists what stands between today's code and "swap in for
 llama.cpp", sections 3–7 are the five pieces asked for, section 8 orders
-them into steps after R5, and section 9 lists the decisions that are
-seshu's to make.
+them into steps after R5, and section 9 records seshu's decisions.
 
 The project's rules hold throughout: engine code from scratch, no code
 copied from llama.cpp or any engine, correctness from external references
@@ -85,7 +84,7 @@ A `release.yml` workflow, run on a `v*` tag, builds and uploads:
 | --- | --- | --- | --- |
 | `aarch64-linux-android` | `vulkan` | `aether-<v>-android-arm64.tar.gz`: `aether`, `aether-quantize`, `libaether.so`, `aether.h` | For adb and Termux; the main target |
 | `aarch64-linux-android` | — | `aether-<v>-android-arm64.aar` | The R4 AAR |
-| `aarch64-apple-darwin` | — (Vulkan via MoltenVK later) | `.tar.gz` | Only after the Apple Silicon check (8, step P1) |
+| `aarch64-apple-darwin` | — (Vulkan via MoltenVK later) | `.tar.gz` | Not for now (decision 9.5): no Mac to test on |
 | `aarch64-unknown-linux-gnu` | `vulkan` | `.tar.gz` | Raspberry Pi 5, Graviton, Snapdragon X laptops on Linux |
 | `x86_64-unknown-linux-gnu` | `vulkan` | `.tar.gz` | Marked "scalar CPU, slow" until x86 kernels exist |
 
@@ -123,7 +122,7 @@ enough to read before running, and the README says so.
 ### 3.4 Homebrew
 
 A tap, `seshuthota/homebrew-aether`, with a formula that installs the
-release tarball (macOS arm64 and Linux). Only once the Apple Silicon build
+release tarball, Linux only for now (decision 9.5); macOS arm64 once the Apple Silicon build
 is verified; a tap needs no review, `homebrew-core` can come later if
 people use it.
 
@@ -353,7 +352,7 @@ one a stranger can rerun and get the same picture.
 
 | | Now | Next | Later |
 | --- | --- | --- | --- |
-| Devices | iQOO 13 (8 Elite) | A second Snapdragon phone (8 Gen 2 or 3), an Apple Silicon Mac | x86 desktop (after AVX2 kernels), Snapdragon X laptop |
+| Devices | iQOO 13 (8 Elite) | A second Snapdragon phone (8 Gen 2 or 3) | x86 desktop (after AVX2 kernels), Snapdragon X laptop, an Apple Silicon Mac |
 | Models | Qwen2.5-0.5B Q4_0 | + Q4_K_M, SmolLM2-360M, LFM3-1.7B, Gemma 4 E2B | The new families of step P7 |
 | Backends | CPU, Adreno, Hexagon | Same | Metal / MoltenVK, if built |
 
@@ -368,7 +367,7 @@ concepts and fit the learning track's pace; the rest are engineering.
 
 | Step | What | Check | Release |
 | --- | --- | --- | --- |
-| P1 | Release pipeline: `release.yml` for the targets of 3.1 (Apple Silicon built and run on a Mac first, or left out), `SHA256SUMS`, attestations; compiled SPIR-V in the crate; `aether-infer-cli` on crates.io; `install.sh` | A clean container (and Termux on the phone) runs the README quick start from the release alone, and from `cargo install` | v0.2 |
+| P1 | Release pipeline: `release.yml` for the targets of 3.1 (no macOS for now), `SHA256SUMS`, attestations; compiled SPIR-V in the crate; `aether-infer-cli` on crates.io; `install.sh` | A clean container (and Termux on the phone) runs the README quick start from the release alone, and from `cargo install` | v0.2 |
 | P2 | `aether bench` and `aether perplexity` with llama.cpp's flags and output; `bench/compare.sh` / `compare.py`; the section 7 method in `docs/benchmarks.md`; the matrix's "Next" column measured | Same columns as `llama-bench -o json`; the published table regenerates from JSON | v0.2 |
 | P3 | `aether run` and `aether quantize` / `imatrix` with llama.cpp's flags; `docs/llama-cpp-migration.md` | The migration script (5.4) gives the same greedy text as llama.cpp's commands | v0.2 |
 | P4 | Library for serving: shared-weight sessions, multi-turn chat rendering per family, prefix reuse, stop strings, penalties, min-p, EOG query | Multi-turn renders equal HF `apply_chat_template`; penalties match llama.cpp's sampler on fixed logits; two sessions on one model give the same greedy text as one each | v0.3 |
@@ -390,23 +389,22 @@ Notes on the order:
 - Each step's README and `docs/` claims are checked against its measured
   results before the release, as REVIEW 5 does for v0.1.
 
-## 9. Decisions for seshu
+## 9. Decisions (taken 2026-11-06, seshu: "go with your suggestions, no mac test for now")
 
-1. **CLI flags (5.2):** subcommands with llama.cpp's flags, and the bare
-   `aether <model>` form keeps llama2.c's? (Recommended. The alternative,
-   switching the bare form to llama.cpp's flags, breaks the learning
-   track's llama2.c comparisons and every script in `scripts/`.)
+1. **CLI flags (5.2):** subcommands (`run`, `serve`, `perplexity`,
+   `bench`, `quantize`, `imatrix`) take llama.cpp's flags; the bare
+   `aether <model>` form keeps llama2.c's, so the learning track's
+   comparisons and `scripts/` keep working.
 2. **No `llama.h`-named shim (6):** shapes like `llama.h`, our own names,
-   and a mapping table. (Recommended; it keeps decision 5 of the current
-   plan.)
+   and a mapping table in the docs. Keeps decision 5 of
+   `open-source-library.md`.
 3. **The server's HTTP layer (4.3):** a small existing crate (for example
-   `tiny_http`, or `hyper` if streaming needs it) rather than one written
-   from scratch. (Recommended; the from-scratch rule is for the engine.)
-4. **Where the effort goes after P1–P3:** the server and C API (P4–P6)
-   first, or wider models and x86 (P7–P8) first. (Recommended: the server
-   first for the "swap in" goal, with P7 started as the next learning
-   phase in parallel.)
-5. **Apple Silicon:** build, measure and release it in P1 if a Mac is
-   available; otherwise leave macOS out of releases until one is.
+   `tiny_http`, or `hyper` if streaming needs it). The from-scratch rule
+   is for the engine.
+4. **Order after P1–P3:** the server and C API (P4–P6) first, with P7
+   (wider models) started as the next learning phase in parallel.
+5. **Apple Silicon: not tested for now.** macOS is left out of releases,
+   the Homebrew formula is Linux-only, and the Mac drops out of the
+   benchmark matrix, until a Mac is available to build and measure on.
 6. **Python (3.5):** PyO3 bindings shaped like the Rust API, after C API
-   v2. Or skip PyPI until someone asks.
+   v2.
