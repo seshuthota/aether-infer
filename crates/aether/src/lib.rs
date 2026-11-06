@@ -18,7 +18,8 @@ pub mod tokenizer;
 pub mod weight;
 
 // The public entry points: `use aether::Model`.
-pub use api::{Backend, Error, ErrorKind, GenerateOptions, LoadOptions, Model, Sampler, Session, Stats};
+pub use api::{Backend, Error, ErrorKind, GenerateOptions, LoadOptions, Model, Sampler, Session, Speculative, Stats};
+pub use sys::affinity::parse_cpu_list;
 pub use weight::Format;
 
 #[cfg(test)]

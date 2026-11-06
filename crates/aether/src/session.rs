@@ -586,7 +586,10 @@ impl GpuSession {
                 drop(weights);
                 return GpuSession::open(path, max_seq);
             }
-            return Err(io::Error::other("Gemma 4 on the GPU runs its prompt on the GPU; a CPU prefill (cores) is not supported yet"));
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Gemma 4 on the GPU runs its prompt on the GPU; a CPU prefill (cores) is not supported yet",
+            ));
         }
         let mut s = GpuSession::open_with(path, max_seq, crate::model::gpu::Options { f32_gemm: true, ..Default::default() })?;
         let mut cpu = Transformer::new(config, weights);
@@ -599,13 +602,13 @@ impl GpuSession {
     /// on the CPU model if there is one (batched, then its KV cache is
     /// copied to the GPU), otherwise batched on the GPU
     /// ([`crate::model::gpu::GpuModel::forward_batch`]).
-    pub fn generate(&mut self, prompt: &str, sampler: &mut Sampler, steps: usize, mut emit: impl FnMut(&[u8]) -> bool) -> Stats {
+    pub fn generate(&mut self, prompt: &str, sampler: &mut Sampler, steps: usize, mut emit: impl FnMut(&[u8]) -> bool) -> Result<Stats, String> {
         let steps = steps.min(self.model.config().seq_len);
         let tokens = self.text.encode(prompt);
         let np = tokens.len().min(steps);
         let mut stats = Stats { prefill_tokens: np, ..Stats::default() };
         let t0 = Instant::now();
-        let mut logits = self.prompt(&tokens[..np]);
+        let mut logits = self.prompt(&tokens[..np])?;
         stats.prefill = t0.elapsed();
         let (t1, mut pos, mut token) = (Instant::now(), np, tokens[np - 1]);
         // Greedy decoding takes the GPU's argmax instead of reading the
@@ -617,7 +620,7 @@ impl GpuSession {
                 break;
             }
             token = next;
-            let l = self.model.forward(&self.gpu, token, pos).expect("GPU step");
+            let l = self.model.forward(&self.gpu, token, pos)?;
             if sampler.temperature == 0.0 {
                 gpu_next = Some(self.model.greedy());
             } else {
@@ -627,25 +630,25 @@ impl GpuSession {
         }
         stats.decode = t1.elapsed();
         stats.decode_tokens = pos - np;
-        stats
+        Ok(stats)
     }
 
     /// Runs the prompt from position 0 on the CPU model if there is one
     /// (batched, then its KV cache is copied to the GPU), otherwise
     /// batched on the GPU; returns the last token's logits.
-    fn prompt(&mut self, tokens: &[usize]) -> Vec<f32> {
+    fn prompt(&mut self, tokens: &[usize]) -> Result<Vec<f32>, String> {
         if let Some(cpu) = &mut self.cpu {
             let logits = cpu.forward_batch(tokens, 0).to_vec();
             let (k, v) = cpu.kv_cache();
-            self.model.load_kv(k, v, cpu.config.seq_len, tokens.len()).expect("KV cache to the GPU");
-            return logits;
+            self.model.load_kv(k, v, cpu.config.seq_len, tokens.len())?;
+            return Ok(logits);
         }
         let b = self.model.batch();
         let mut logits = Vec::new();
         for (i, part) in tokens.chunks(b).enumerate() {
-            logits = self.model.forward_batch(&self.gpu, part, i * b).expect("GPU prompt pass").to_vec();
+            logits = self.model.forward_batch(&self.gpu, part, i * b)?.to_vec();
         }
-        logits
+        Ok(logits)
     }
 
     /// Prompt lookup decoding as [`Session::generate_lookup`]: up to `k`
@@ -663,7 +666,7 @@ impl GpuSession {
         k: usize,
         ngram: usize,
         mut emit: impl FnMut(&[u8]) -> bool,
-    ) -> (Stats, Lookup) {
+    ) -> Result<(Stats, Lookup), String> {
         let steps = steps.min(self.model.config().seq_len);
         let k = k.min(self.model.few().saturating_sub(1));
         let mut hist = self.text.encode(prompt);
@@ -671,7 +674,7 @@ impl GpuSession {
         let mut len = DraftLen::new(k);
         let np = hist.len().min(steps);
         let t0 = Instant::now();
-        let mut next = sampler.sample(&mut self.prompt(&hist[..np]));
+        let mut next = sampler.sample(&mut self.prompt(&hist[..np])?);
         stats.prefill = t0.elapsed();
         stats.prefill_tokens = np;
         let t1 = Instant::now();
@@ -687,12 +690,12 @@ impl GpuSession {
                 let allow = if self.lookup_fixed { k } else { len.allow() };
                 let draft = lookup_draft(&hist, ngram, allow.min(steps - pos - 1)).to_vec();
                 if draft.is_empty() {
-                    next = sampler.sample(&mut self.model.forward(&self.gpu, next, pos).expect("GPU step").to_vec());
+                    next = sampler.sample(&mut self.model.forward(&self.gpu, next, pos)?.to_vec());
                     pos += 1;
                     continue;
                 }
                 let input: Vec<usize> = std::iter::once(next).chain(draft.iter().copied()).collect();
-                let mut rows = self.model.forward_few(&self.gpu, &input, pos).expect("GPU check").to_vec();
+                let mut rows = self.model.forward_few(&self.gpu, &input, pos)?.to_vec();
                 look.passes += 1;
                 look.drafted += draft.len();
                 pos += 1;
@@ -719,7 +722,7 @@ impl GpuSession {
         }
         stats.decode = t1.elapsed();
         stats.decode_tokens = pos - np;
-        (stats, look)
+        Ok((stats, look))
     }
 }
 
@@ -758,13 +761,13 @@ impl DspSession {
     }
 
     /// As [`Session::generate`] without echoing the prompt.
-    pub fn generate(&mut self, prompt: &str, sampler: &mut Sampler, steps: usize, mut emit: impl FnMut(&[u8]) -> bool) -> Stats {
+    pub fn generate(&mut self, prompt: &str, sampler: &mut Sampler, steps: usize, mut emit: impl FnMut(&[u8]) -> bool) -> Result<Stats, String> {
         let steps = steps.min(self.model.config.seq_len);
         let tokens = self.text.encode(prompt);
         let np = tokens.len().min(steps);
         let mut stats = Stats { prefill_tokens: np, ..Stats::default() };
         let t0 = Instant::now();
-        let mut logits = self.prompt(&tokens[..np]);
+        let mut logits = self.prompt(&tokens[..np])?;
         stats.prefill = t0.elapsed();
         let (t1, mut pos, mut token) = (Instant::now(), np, tokens[np - 1]);
         // Greedy decoding takes the DSP's argmax instead of reading the logits.
@@ -775,7 +778,7 @@ impl DspSession {
                 break;
             }
             token = next;
-            let l = self.model.forward(&self.dsp, token, pos).expect("DSP step");
+            let l = self.model.forward(&self.dsp, token, pos)?;
             if sampler.temperature == 0.0 {
                 dsp_next = Some(self.model.greedy());
             } else {
@@ -785,28 +788,28 @@ impl DspSession {
         }
         stats.decode = t1.elapsed();
         stats.decode_tokens = pos - np;
-        stats
+        Ok(stats)
     }
 
     /// Runs the prompt from position 0 in prefills of up to
     /// [`DspSession::BATCH`] tokens, or, when a matrix has no HMX
     /// dequantizer, in few-token passes of 8; returns the last token's
     /// logits.
-    fn prompt(&mut self, tokens: &[usize]) -> Vec<f32> {
+    fn prompt(&mut self, tokens: &[usize]) -> Result<Vec<f32>, String> {
         let (b, vocab) = (self.model.batch, self.model.config.vocab_size);
         let mut logits = Vec::new();
         if !self.model.hmx_prefill {
             let f = crate::kernels::hexagon::MAX_FEW;
             for (i, part) in tokens.chunks(f).enumerate() {
-                let rows = self.model.few(&self.dsp, part, i * f).expect("DSP prompt pass");
+                let rows = self.model.few(&self.dsp, part, i * f)?;
                 logits = rows[rows.len() - vocab..].to_vec();
             }
-            return logits;
+            return Ok(logits);
         }
         for (i, part) in tokens.chunks(b).enumerate() {
-            logits = self.model.prefill(&self.dsp, part, i * b).expect("DSP prefill").to_vec();
+            logits = self.model.prefill(&self.dsp, part, i * b)?.to_vec();
         }
-        logits
+        Ok(logits)
     }
 
     /// Prompt lookup decoding as [`Session::generate_lookup`]: up to `k`
@@ -823,7 +826,7 @@ impl DspSession {
         k: usize,
         ngram: usize,
         mut emit: impl FnMut(&[u8]) -> bool,
-    ) -> (Stats, Lookup) {
+    ) -> Result<(Stats, Lookup), String> {
         let steps = steps.min(self.model.config.seq_len);
         let k = k.min(crate::kernels::hexagon::MAX_FEW - 1);
         let mut hist = self.text.encode(prompt);
@@ -831,7 +834,7 @@ impl DspSession {
         let mut len = DraftLen::new(k);
         let np = hist.len().min(steps);
         let t0 = Instant::now();
-        let mut next = sampler.sample(&mut self.prompt(&hist[..np]));
+        let mut next = sampler.sample(&mut self.prompt(&hist[..np])?);
         stats.prefill = t0.elapsed();
         stats.prefill_tokens = np;
         let t1 = Instant::now();
@@ -847,12 +850,12 @@ impl DspSession {
                 let allow = if self.lookup_fixed { k } else { len.allow() };
                 let draft = lookup_draft(&hist, ngram, allow.min(steps - pos - 1)).to_vec();
                 if draft.is_empty() {
-                    next = sampler.sample(&mut self.model.forward(&self.dsp, next, pos).expect("DSP step").to_vec());
+                    next = sampler.sample(&mut self.model.forward(&self.dsp, next, pos)?.to_vec());
                     pos += 1;
                     continue;
                 }
                 let input: Vec<usize> = std::iter::once(next).chain(draft.iter().copied()).collect();
-                let mut rows = self.model.few(&self.dsp, &input, pos).expect("DSP check").to_vec();
+                let mut rows = self.model.few(&self.dsp, &input, pos)?.to_vec();
                 look.passes += 1;
                 look.drafted += draft.len();
                 pos += 1;
@@ -879,7 +882,7 @@ impl DspSession {
         }
         stats.decode = t1.elapsed();
         stats.decode_tokens = pos - np;
-        (stats, look)
+        Ok((stats, look))
     }
 }
 

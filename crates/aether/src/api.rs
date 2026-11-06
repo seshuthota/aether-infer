@@ -44,14 +44,47 @@ pub use crate::model::sampler::Sampler;
 use crate::session::DspSession;
 #[cfg(feature = "vulkan")]
 use crate::session::GpuSession;
-use crate::session::{Drafter, Session as CpuSession, Text};
+use crate::session::{Drafter, Lookup, Session as CpuSession, Text};
 use crate::weight::Format;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub use crate::session::Stats;
+/// What one [`Session::generate`] call did, and how long it took.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Stats {
+    /// Prompt tokens processed in the batched prefill.
+    pub prefill_tokens: usize,
+    pub prefill: Duration,
+    /// Forward passes after the prefill (one per generated token after the
+    /// first; the first comes from the prefill's logits).
+    pub decode_tokens: usize,
+    pub decode: Duration,
+    /// With [`GenerateOptions::lookup`] or a draft model: the checking
+    /// passes and how many proposed tokens the model accepted.
+    pub speculative: Option<Speculative>,
+}
+
+/// Counts of a speculative run (prompt lookup or a draft model).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Speculative {
+    /// Batched checking passes (each also yields one certain token).
+    pub passes: usize,
+    /// Tokens proposed, and how many of them the model agreed with.
+    pub drafted: usize,
+    pub accepted: usize,
+}
+
+impl Stats {
+    fn plain(s: crate::session::Stats) -> Stats {
+        Stats { prefill_tokens: s.prefill_tokens, prefill: s.prefill, decode_tokens: s.decode_tokens, decode: s.decode, speculative: None }
+    }
+
+    fn speculative((s, l): (crate::session::Stats, Lookup)) -> Stats {
+        Stats { speculative: Some(Speculative { passes: l.passes, drafted: l.drafted, accepted: l.accepted }), ..Stats::plain(s) }
+    }
+}
 
 /// What went wrong, at the level the API promises to distinguish.
 #[non_exhaustive]
@@ -94,7 +127,11 @@ impl Error {
     fn load(path: &Path, e: io::Error) -> Error {
         // The input was wrong (a bad core list, an impossible request), not
         // the file.
-        let kind = if e.kind() == io::ErrorKind::InvalidInput { ErrorKind::InvalidInput } else { ErrorKind::Load };
+        let kind = match e.kind() {
+            io::ErrorKind::InvalidInput => ErrorKind::InvalidInput,
+            io::ErrorKind::Unsupported => ErrorKind::Unsupported,
+            _ => ErrorKind::Load,
+        };
         // Some loader errors (a bad magic, a missing tool) already name the
         // file; don't show it twice.
         let message = e.to_string();
@@ -108,6 +145,11 @@ impl Error {
 
     fn unsupported(message: impl Into<String>) -> Error {
         Error::new(ErrorKind::Unsupported, message)
+    }
+
+    #[cfg_attr(not(any(feature = "vulkan", feature = "hexagon")), allow(dead_code))]
+    fn backend(message: impl Into<String>) -> Error {
+        Error::new(ErrorKind::Backend, message)
     }
 }
 
@@ -223,6 +265,12 @@ impl Model {
         detokenize(self.engine.text(), tokens)
     }
 
+    /// What was loaded, one line per part, for a log or a status line: the
+    /// weights' format and size on the CPU, the GPU's name, the draft model.
+    pub fn summary(&self) -> String {
+        summary(&self.engine, self.draft.as_ref())
+    }
+
     /// A session over this model. The model moves into it: one model, one
     /// session at a time, which is what the backends hold anyway.
     pub fn session(self) -> Session {
@@ -249,6 +297,30 @@ impl Session {
     /// As [`Model::detokenize`].
     pub fn detokenize(&self, tokens: &[u32]) -> Result<Vec<u8>, Error> {
         detokenize(self.engine.text(), tokens)
+    }
+
+    /// As [`Model::summary`].
+    pub fn summary(&self) -> String {
+        summary(&self.engine, self.draft.as_ref())
+    }
+
+    /// Whether prompts run on the CPU: always on [`Backend::Cpu`], and on
+    /// [`Backend::GpuWithCpuPrompt`]; not on the GPU or the DSP alone.
+    pub fn prompt_on_cpu(&self) -> bool {
+        match &self.engine {
+            Engine::Cpu(_) => true,
+            #[cfg(feature = "vulkan")]
+            Engine::Gpu(s) => s.cpu.is_some(),
+            #[cfg(feature = "hexagon")]
+            Engine::Dsp(_) => false,
+        }
+    }
+
+    /// The positions `prompt` takes once [`Session::generate`] has put it
+    /// in the chat template (when `opts.chat`): the prompt part of the
+    /// context, before [`GenerateOptions::max_tokens`].
+    pub fn prompt_len(&self, prompt: &str, opts: &GenerateOptions) -> usize {
+        self.engine.text().encode(&render(self.engine.text(), prompt, opts)).len()
     }
 
     /// The bytes token `next` adds after token `prev`, which is what
@@ -319,9 +391,9 @@ impl Session {
         let mut logits = match &mut self.engine {
             Engine::Cpu(s) => s.model.forward_batch(&ids, pos).to_vec(),
             #[cfg(feature = "vulkan")]
-            Engine::Gpu(s) => s.model.forward_batch(&s.gpu, &ids, pos).map_err(|e| Error::new(ErrorKind::Backend, e))?.to_vec(),
+            Engine::Gpu(s) => s.model.forward_batch(&s.gpu, &ids, pos).map_err(Error::backend)?.to_vec(),
             #[cfg(feature = "hexagon")]
-            Engine::Dsp(s) => s.model.prefill(&s.dsp, &ids, pos).map_err(|e| Error::new(ErrorKind::Backend, e))?.to_vec(),
+            Engine::Dsp(s) => s.model.prefill(&s.dsp, &ids, pos).map_err(Error::backend)?.to_vec(),
         };
         // A backend loaded with all_logits on returns every position's row;
         // the last one is this call's answer.
@@ -347,14 +419,15 @@ impl Session {
         }
         let text = self.engine.text();
         let mut sampler = sampler(text, opts);
-        let prompt = match opts.chat {
-            false => prompt.to_string(),
-            true => text.chat_prompt(opts.system.as_deref(), prompt, opts.thinking.unwrap_or(text.thinks_by_default())),
-        };
+        let prompt = render(text, prompt, opts);
         // `max_tokens` counts the reply, not the prompt: the prompt's own
         // positions come first, and the run is capped at the context.
-        let n_prompt = text.encode(&prompt).len();
+        let prompt_ids = text.encode(&prompt);
+        let n_prompt = prompt_ids.len();
         let limit = self.engine.seq_len();
+        if n_prompt == 0 {
+            return Err(Error::invalid("the prompt is empty (it has no tokens; give text, or chat for a template)"));
+        }
         if n_prompt >= limit {
             return Err(Error::invalid(format!("the prompt needs {n_prompt} positions, the context holds {limit}")));
         }
@@ -371,8 +444,11 @@ impl Session {
         let mut filter = ThinkFilter::tags(opts.hide_think, open, close);
         // The templates of the reasoning models open the span in the prompt
         // (LFM3 ends the assistant turn with `<think>`), so the filter has
-        // to see it, as the CLI's prompt echo does.
-        filter.feed(prompt.as_bytes());
+        // to see it. With `echo`, what it lets through is emitted first.
+        let echoed = filter.feed(&detokenize(text, &prompt_ids.iter().map(|&t| t as u32).collect::<Vec<_>>())?);
+        if opts.echo && !echoed.is_empty() && !emit(&echoed) {
+            return Ok(Stats::default());
+        }
         // generate runs from position 0 and leaves the cache in a state of
         // its own (rejected drafts, rolled-back conv layers): a later eval
         // starts over at 0.
@@ -380,27 +456,30 @@ impl Session {
         let mut write = |piece: &[u8]| emit(&filter.feed(piece));
         let stats = match &mut self.engine {
             Engine::Cpu(s) => {
+                s.lookup_fixed = opts.lookup_fixed;
                 let k = opts.draft_k;
                 match &mut self.draft {
-                    Some(d) => s.generate_draft(d, &prompt, &mut sampler, positions, k, &mut write).0,
-                    None if opts.lookup > 0 => s.generate_lookup(&prompt, &mut sampler, positions, opts.lookup, opts.ngram, &mut write).0,
-                    None => s.generate(&prompt, &mut sampler, positions, false, &mut write),
+                    Some(d) => Stats::speculative(s.generate_draft(d, &prompt, &mut sampler, positions, k, &mut write)),
+                    None if opts.lookup > 0 => Stats::speculative(s.generate_lookup(&prompt, &mut sampler, positions, opts.lookup, opts.ngram, &mut write)),
+                    None => Stats::plain(s.generate(&prompt, &mut sampler, positions, false, &mut write)),
                 }
             }
             #[cfg(feature = "vulkan")]
             Engine::Gpu(s) => {
+                s.lookup_fixed = opts.lookup_fixed;
                 if opts.lookup > 0 {
-                    s.generate_lookup(&prompt, &mut sampler, positions, opts.lookup, opts.ngram, &mut write).0
+                    Stats::speculative(s.generate_lookup(&prompt, &mut sampler, positions, opts.lookup, opts.ngram, &mut write).map_err(Error::backend)?)
                 } else {
-                    s.generate(&prompt, &mut sampler, positions, &mut write)
+                    Stats::plain(s.generate(&prompt, &mut sampler, positions, &mut write).map_err(Error::backend)?)
                 }
             }
             #[cfg(feature = "hexagon")]
             Engine::Dsp(s) => {
+                s.lookup_fixed = opts.lookup_fixed;
                 if opts.lookup > 0 {
-                    s.generate_lookup(&prompt, &mut sampler, positions, opts.lookup, opts.ngram, &mut write).0
+                    Stats::speculative(s.generate_lookup(&prompt, &mut sampler, positions, opts.lookup, opts.ngram, &mut write).map_err(Error::backend)?)
                 } else {
-                    s.generate(&prompt, &mut sampler, positions, &mut write)
+                    Stats::plain(s.generate(&prompt, &mut sampler, positions, &mut write).map_err(Error::backend)?)
                 }
             }
         };
@@ -438,12 +517,19 @@ pub struct GenerateOptions {
     pub max_tokens: usize,
     /// Keep a reasoning span out of what `emit` receives.
     pub hide_think: bool,
+    /// Emit the prompt (after the template) before the reply, as llama2.c's
+    /// `run` prints it.
+    pub echo: bool,
     /// Prompt lookup decoding: up to this many draft tokens are copied from
     /// the most recent earlier match of the last `ngram` tokens and checked
     /// in one batched pass. 0 is plain decoding.
     pub lookup: usize,
     /// Tokens the lookup compares (default 2).
     pub ngram: usize,
+    /// Check [`GenerateOptions::lookup`] drafts every time (default: the
+    /// draft length adapts to how many were accepted, down to plain decoding
+    /// while drafts keep failing).
+    pub lookup_fixed: bool,
     /// Draft tokens proposed per pass when [`LoadOptions::draft`] is set
     /// (default 4).
     pub draft_k: usize,
@@ -461,8 +547,10 @@ impl Default for GenerateOptions {
             seed: 0,
             max_tokens: 256,
             hide_think: false,
+            echo: false,
             lookup: 0,
             ngram: 2,
+            lookup_fixed: false,
             draft_k: 4,
         }
     }
@@ -656,6 +744,30 @@ fn sampler(text: &Text, opts: &GenerateOptions) -> Sampler {
         seed => seed,
     };
     Sampler::new(temperature, top_p, top_k, seed)
+}
+
+/// The prompt as the model sees it: in the family's chat template when
+/// `opts.chat`.
+fn render(text: &Text, prompt: &str, opts: &GenerateOptions) -> String {
+    match opts.chat {
+        false => prompt.to_string(),
+        true => text.chat_prompt(opts.system.as_deref(), prompt, opts.thinking.unwrap_or(text.thinks_by_default())),
+    }
+}
+
+fn summary(engine: &Engine, draft: Option<&Drafter>) -> String {
+    let mb = |b: usize| b as f64 / 1e6;
+    let mut lines = vec![match engine {
+        Engine::Cpu(s) => format!("weights: {}, {:.1} MB", s.model.weights.format_name(), mb(s.model.weights.bytes())),
+        #[cfg(feature = "vulkan")]
+        Engine::Gpu(s) => format!("GPU: {}", s.gpu.info.name),
+        #[cfg(feature = "hexagon")]
+        Engine::Dsp(_) => "DSP: Hexagon".to_string(),
+    }];
+    if let Some(d) = draft {
+        lines.push(format!("draft: {}, {:.1} MB", d.model.weights.format_name(), mb(d.model.weights.bytes())));
+    }
+    lines.join("\n")
 }
 
 fn tokenize(text: &Text, prompt: &str) -> Vec<u32> {
