@@ -40,6 +40,7 @@
 //! cache save / restore is not here yet.
 
 use crate::chat::ThinkFilter;
+pub use crate::chat::{Message, Role};
 use crate::model::Transformer;
 use crate::model::config::Config;
 pub use crate::model::sampler::{Penalties, Sampler};
@@ -56,7 +57,7 @@ use std::io;
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// What one [`Session::generate`] call did, and how long it took.
 #[derive(Debug, Clone, Copy, Default)]
@@ -71,6 +72,13 @@ pub struct Stats {
     /// With [`GenerateOptions::lookup`] or a draft model: the checking
     /// passes and how many proposed tokens the model accepted.
     pub speculative: Option<Speculative>,
+    /// Prompt tokens whose KV entries the session already held from its
+    /// last generation, and did not run again.
+    pub reused_tokens: usize,
+    /// Tokens of the reply (an end-of-generation token not counted).
+    pub reply_tokens: usize,
+    /// Why the generation ended.
+    pub finish: Finish,
 }
 
 /// Counts of a speculative run (prompt lookup or a draft model).
@@ -85,7 +93,7 @@ pub struct Speculative {
 
 impl Stats {
     fn plain(s: crate::session::Stats) -> Stats {
-        Stats { prefill_tokens: s.prefill_tokens, prefill: s.prefill, decode_tokens: s.decode_tokens, decode: s.decode, speculative: None }
+        Stats { prefill_tokens: s.prefill_tokens, prefill: s.prefill, decode_tokens: s.decode_tokens, decode: s.decode, ..Stats::default() }
     }
 
     fn speculative((s, l): (crate::session::Stats, Lookup)) -> Stats {
@@ -338,6 +346,29 @@ impl Model {
         self.shared.vocab_size
     }
 
+    /// The conversation `messages` in the model family's chat template,
+    /// ready for the assistant's next message: what [`Session::chat`] runs.
+    /// Supported: ChatML (Qwen2.5, with Qwen's default system message, and
+    /// SmolLM2), LFM3 and Gemma 4, text only, each checked against HF
+    /// `apply_chat_template`. `thinking` is the template's reasoning switch
+    /// (`None`: the family's default). A llama2.c model has no template
+    /// ([`ErrorKind::Unsupported`]); no messages is
+    /// [`ErrorKind::InvalidInput`].
+    pub fn render_chat(&self, messages: &[Message], thinking: Option<bool>) -> Result<String, Error> {
+        render_chat(&self.shared.text, messages, thinking)
+    }
+
+    /// Whether `token` ends a generation: the family's end-of-text and
+    /// end-of-turn tokens (BOS for llama2.c, which starts a new story).
+    pub fn is_eog(&self, token: u32) -> bool {
+        self.shared.text.is_stop(token as usize)
+    }
+
+    /// Every token [`Model::is_eog`] accepts.
+    pub fn eog_tokens(&self) -> Vec<u32> {
+        self.shared.text.stop_tokens().into_iter().map(|t| t as u32).collect()
+    }
+
     /// A new session: a KV cache of its own over this model's weights.
     ///
     /// On [`Backend::Cpu`] there can be any number at once, each costing its
@@ -360,7 +391,7 @@ impl Model {
             }
             (None, None) => return Err(Error::unsupported("this backend runs one session at a time; drop the other session first")),
         };
-        Ok(Session { shared: Arc::clone(&self.shared), engine: ManuallyDrop::new(engine), draft, filled: 0 })
+        Ok(Session { shared: Arc::clone(&self.shared), engine: ManuallyDrop::new(engine), draft, history: Vec::new() })
     }
 }
 
@@ -371,9 +402,11 @@ pub struct Session {
     engine: ManuallyDrop<Engine>,
     /// The draft model from [`LoadOptions::draft`], loaded once.
     draft: Option<Drafter>,
-    /// Positions `0..filled` hold the tokens [`Session::eval`] has run; the
-    /// next eval may start at most here. [`Session::generate`] resets it to 0.
-    filled: usize,
+    /// The tokens the KV cache holds, `history[i]` at position i: what
+    /// [`Session::eval`] ran, or the prompt and reply of the last
+    /// [`Session::generate`]. The next eval may start at most at its end; the
+    /// next generate reuses the part its prompt shares.
+    history: Vec<u32>,
 }
 
 impl Drop for Session {
@@ -501,7 +534,7 @@ impl Session {
         // overwritten), but not where it also carries a running state: LFM3's
         // conv layers hold the last tokens' inputs, and Gemma 4's sliding
         // layers keep a ring of the last positions only. Those restart at 0.
-        let filled = self.filled;
+        let filled = self.history.len();
         if pos > filled {
             return Err(Error::invalid(format!("position {pos} leaves a gap: positions 0..{filled} are filled, so eval may start at {filled} at most")));
         }
@@ -511,7 +544,7 @@ impl Session {
             )));
         }
         // Until the pass succeeds, nothing past `pos` is trusted.
-        self.filled = pos;
+        self.history.truncate(pos);
         let ids: Vec<usize> = tokens.iter().map(|&t| t as usize).collect();
         let mut logits = match &mut *self.engine {
             Engine::Cpu(s) => s.model.forward_batch(&ids, pos).to_vec(),
@@ -525,7 +558,7 @@ impl Session {
         if logits.len() > vocab {
             logits.drain(..logits.len() - vocab);
         }
-        self.filled = end;
+        self.history.extend_from_slice(tokens);
         Ok(logits)
     }
 
@@ -535,19 +568,52 @@ impl Session {
     /// bytes and decode at the end (or use a lossy decoder that keeps its
     /// partial state). `emit` returning `false` stops the generation.
     ///
-    /// A stop token, [`GenerateOptions::max_tokens`] reply tokens, or the
-    /// end of the context ends it first.
-    pub fn generate(&mut self, prompt: &str, opts: &GenerateOptions, mut emit: impl FnMut(&[u8]) -> bool) -> Result<Stats, Error> {
+    /// An end-of-generation token ([`Session::is_eog`]), a
+    /// [`GenerateOptions::stop`] string, [`GenerateOptions::max_tokens`]
+    /// reply tokens, or the end of the context ends it first;
+    /// [`Stats::finish`] says which.
+    ///
+    /// The session keeps the tokens its KV cache holds, so a prompt that
+    /// starts like the last prompt and reply (the next turn of a chat) runs
+    /// only from where they differ ([`Stats::reused_tokens`]). That needs a
+    /// model whose whole state is the KV cache; LFM3 and Gemma 4 reuse only a
+    /// prompt that continues the cache exactly, and restart at 0 otherwise.
+    pub fn generate(&mut self, prompt: &str, opts: &GenerateOptions, emit: impl FnMut(&[u8]) -> bool) -> Result<Stats, Error> {
         validate(opts)?;
+        let text = Arc::clone(&self.shared.text);
+        let rendered = render(&text, prompt, opts);
+        self.run(&text.encode(&rendered), opts, emit)
+    }
+
+    /// Generates the assistant's next message of a conversation, rendered
+    /// in the model family's chat template ([`Model::render_chat`]), as
+    /// [`Session::generate`] does for one prompt; [`GenerateOptions::chat`]
+    /// and [`GenerateOptions::system`] are not used. Successive calls with
+    /// the conversation so far reuse the KV cache of the turns before.
+    pub fn chat(&mut self, messages: &[Message], opts: &GenerateOptions, emit: impl FnMut(&[u8]) -> bool) -> Result<Stats, Error> {
+        validate(opts)?;
+        let text = Arc::clone(&self.shared.text);
+        let rendered = render_chat(&text, messages, opts.thinking)?;
+        self.run(&text.encode(&rendered), opts, emit)
+    }
+
+    /// Whether `token` ends a generation: the family's end-of-text and
+    /// end-of-turn tokens. As [`Model::is_eog`].
+    pub fn is_eog(&self, token: u32) -> bool {
+        self.shared.text.is_stop(token as usize)
+    }
+
+    /// The generation itself, for a prompt already in tokens.
+    fn run(&mut self, prompt_ids: &[usize], opts: &GenerateOptions, mut emit: impl FnMut(&[u8]) -> bool) -> Result<Stats, Error> {
         if opts.lookup > 0 && self.draft.is_some() {
             return Err(Error::invalid("lookup and a draft model cannot be used together"));
         }
-        let text = self.engine.text();
-        let mut sampler = sampler(text, opts);
-        let prompt = render(text, prompt, opts);
-        // `max_tokens` counts the reply, not the prompt: the prompt's own
-        // positions come first, and the run is capped at the context.
-        let prompt_ids = text.encode(&prompt);
+        let speculative = opts.lookup > 0 || self.draft.is_some();
+        let text = Arc::clone(&self.shared.text);
+        let mut sampler = sampler(&text, opts)?;
+        if speculative && sampler.shapes_logits() {
+            return Err(Error::invalid("penalties and min_p are not supported with lookup or a draft model yet"));
+        }
         let n_prompt = prompt_ids.len();
         let limit = self.engine.seq_len();
         if n_prompt == 0 {
@@ -556,13 +622,6 @@ impl Session {
         if n_prompt >= limit {
             return Err(Error::invalid(format!("the prompt needs {n_prompt} positions, the context holds {limit}")));
         }
-        let positions = (n_prompt + opts.max_tokens).min(limit);
-        if let Some(d) = &self.draft {
-            let draft_limit = d.model.config.seq_len;
-            if positions > draft_limit {
-                return Err(Error::invalid(format!("the draft model's context is {draft_limit} positions, the run needs {positions}")));
-            }
-        }
         // The thinking-span filter is always in the path; with hide_think
         // off it passes everything through.
         let (open, close) = text.think_tags();
@@ -570,51 +629,216 @@ impl Session {
         // The templates of the reasoning models open the span in the prompt
         // (LFM3 ends the assistant turn with `<think>`), so the filter has
         // to see it. With `echo`, what it lets through is emitted first.
-        let echoed = filter.feed(&detokenize(text, &prompt_ids.iter().map(|&t| t as u32).collect::<Vec<_>>())?);
+        let ids32: Vec<u32> = prompt_ids.iter().map(|&t| t as u32).collect();
+        let echoed = filter.feed(&detokenize(&text, &ids32)?);
         if opts.echo && !echoed.is_empty() && !emit(&echoed) {
-            return Ok(Stats::default());
+            return Ok(Stats { finish: Finish::Stopped, ..Stats::default() });
         }
-        // generate runs from position 0 and leaves the cache in a state of
-        // its own (rejected drafts, rolled-back conv layers): a later eval
-        // starts over at 0.
-        self.filled = 0;
-        let mut write = |piece: &[u8]| emit(&filter.feed(piece));
-        let stats = match &mut *self.engine {
+        // Stop strings, then the think filter, then the caller. A stop string
+        // is matched on the model's own text (a reasoning span included) and
+        // is not emitted.
+        let mut stops = StopMatcher::new(&opts.stop);
+        let mut finish = None;
+        let mut replied = 0;
+        let mut write = |piece: &[u8]| {
+            replied += 1;
+            let (out, hit) = stops.feed(piece);
+            let more = emit(&filter.feed(&out));
+            if hit {
+                finish = Some(Finish::StopString);
+            } else if !more {
+                finish = Some(Finish::Stopped);
+            }
+            !hit && more
+        };
+
+        let mut stats = if speculative {
+            // Prompt lookup and draft models run their own loops from 0, and
+            // count positions as llama2.c does: one reply token more than the
+            // positions after the prompt.
+            let positions = (n_prompt + opts.max_tokens - 1).min(limit);
+            let prompt = detokenize(&text, &ids32)?;
+            // Their loops encode text; the ids round-trip through it.
+            let prompt = String::from_utf8_lossy(&prompt).into_owned();
+            self.history.clear();
+            self.speculative(&prompt, &mut sampler, positions, opts, &mut write)?
+        } else {
+            self.plain(prompt_ids, &mut sampler, opts.max_tokens, &mut write)?
+        };
+        drop(write);
+        let mut tail = stops.finish();
+        if finish != Some(Finish::StopString) {
+            tail = filter.feed(&tail);
+        }
+        tail.extend(filter.finish());
+        if !tail.is_empty() && finish != Some(Finish::Stopped) {
+            emit(&tail);
+        }
+        stats.reply_tokens = replied;
+        stats.finish = finish.unwrap_or(if replied >= opts.max_tokens || n_prompt + replied > limit { Finish::Length } else { Finish::EndOfGeneration });
+        Ok(stats)
+    }
+
+    /// Plain decoding: the prompt from the first position the cache does not
+    /// already hold, then one decode step per reply token.
+    fn plain(&mut self, prompt: &[usize], sampler: &mut Sampler, max_tokens: usize, write: &mut impl FnMut(&[u8]) -> bool) -> Result<Stats, Error> {
+        let n = prompt.len();
+        let limit = self.engine.seq_len();
+        let start = self.reusable(prompt);
+        self.history.truncate(start);
+        // The penalties count the whole prompt, as llama-server's do.
+        for &t in prompt {
+            sampler.accept(t);
+        }
+        let text = Arc::clone(&self.shared.text);
+        let t0 = Instant::now();
+        let mut logits = self.engine.prefill(&prompt[start..], start)?;
+        self.history.extend(prompt[start..].iter().map(|&t| t as u32));
+        let mut stats = Stats { prefill_tokens: n - start, prefill: t0.elapsed(), reused_tokens: start, ..Stats::default() };
+        // Greedy decoding without penalties takes the device's own argmax
+        // (GPU, DSP) instead of reading the logits back.
+        let device_argmax = sampler.temperature == 0.0 && !sampler.shapes_logits() && self.engine.has_device_argmax();
+        let t1 = Instant::now();
+        let (mut token, mut pos, mut replied, mut next_known) = (prompt[n - 1], n, 0, None);
+        loop {
+            let next = match next_known.take() {
+                Some(t) => t,
+                None => sampler.pick(&mut logits),
+            };
+            sampler.accept(next);
+            if text.is_stop(next) || !write(&text.piece(token, next)) {
+                break;
+            }
+            replied += 1;
+            // The last reply token needs no pass: nothing reads its logits.
+            if replied >= max_tokens || pos >= limit {
+                break;
+            }
+            next_known = self.engine.step(next, pos, &mut logits, device_argmax)?;
+            self.history.push(next as u32);
+            token = next;
+            pos += 1;
+        }
+        stats.decode = t1.elapsed();
+        stats.decode_tokens = pos - n;
+        Ok(stats)
+    }
+
+    /// The first position `prompt` has to run from: past the part the cache
+    /// already holds, where the model allows it.
+    fn reusable(&self, prompt: &[usize]) -> usize {
+        let held = &self.history;
+        let common = held.iter().zip(prompt).take_while(|(a, b)| **a as usize == **b).count();
+        // The last prompt token always runs: its logits pick the first reply
+        // token.
+        let start = common.min(prompt.len() - 1);
+        let start = if self.engine.can_rewind() {
+            start
+        } else if start == held.len() {
+            // A running state (conv, sliding window) can only go on.
+            start
+        } else {
+            0
+        };
+        // With a CPU copy for the prompt, a pass from a later position takes
+        // the GPU's decode step per token: worth it for a short new turn
+        // only.
+        if self.engine.hybrid() && prompt.len() - start > HYBRID_STEPS { 0 } else { start }
+    }
+
+    fn speculative(
+        &mut self,
+        prompt: &str,
+        sampler: &mut Sampler,
+        positions: usize,
+        opts: &GenerateOptions,
+        write: &mut impl FnMut(&[u8]) -> bool,
+    ) -> Result<Stats, Error> {
+        Ok(match &mut *self.engine {
             Engine::Cpu(s) => {
                 s.lookup_fixed = opts.lookup_fixed;
                 let k = opts.draft_k;
                 match &mut self.draft {
-                    Some(d) => Stats::speculative(s.generate_draft(d, &prompt, &mut sampler, positions, k, &mut write)),
-                    None if opts.lookup > 0 => Stats::speculative(s.generate_lookup(&prompt, &mut sampler, positions, opts.lookup, opts.ngram, &mut write)),
-                    None => Stats::plain(s.generate(&prompt, &mut sampler, positions, false, &mut write)),
+                    Some(d) => Stats::speculative(s.generate_draft(d, prompt, sampler, positions, k, write)),
+                    None => Stats::speculative(s.generate_lookup(prompt, sampler, positions, opts.lookup, opts.ngram, write)),
                 }
             }
             #[cfg(feature = "vulkan")]
             Engine::Gpu(s) => {
                 s.lookup_fixed = opts.lookup_fixed;
-                if opts.lookup > 0 {
-                    Stats::speculative(s.generate_lookup(&prompt, &mut sampler, positions, opts.lookup, opts.ngram, &mut write).map_err(Error::backend)?)
-                } else {
-                    Stats::plain(s.generate(&prompt, &mut sampler, positions, &mut write).map_err(Error::backend)?)
-                }
+                Stats::speculative(s.generate_lookup(prompt, sampler, positions, opts.lookup, opts.ngram, write).map_err(Error::backend)?)
             }
             #[cfg(feature = "hexagon")]
             Engine::Dsp(s) => {
                 s.lookup_fixed = opts.lookup_fixed;
-                if opts.lookup > 0 {
-                    Stats::speculative(s.generate_lookup(&prompt, &mut sampler, positions, opts.lookup, opts.ngram, &mut write).map_err(Error::backend)?)
-                } else {
-                    Stats::plain(s.generate(&prompt, &mut sampler, positions, &mut write).map_err(Error::backend)?)
-                }
+                Stats::speculative(s.generate_lookup(prompt, sampler, positions, opts.lookup, opts.ngram, write).map_err(Error::backend)?)
             }
-        };
-        drop(write);
-        let tail = filter.finish();
-        if !tail.is_empty() {
-            emit(&tail);
-        }
-        Ok(stats)
+        })
     }
+}
+
+/// With a CPU copy of the model for the prompt ([`Backend::GpuWithCpuPrompt`]),
+/// the most new prompt tokens a reused cache runs as GPU decode steps; more
+/// restart the prompt at 0 on the CPU.
+const HYBRID_STEPS: usize = 32;
+
+/// Why a generation ended.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Finish {
+    /// [`GenerateOptions::max_tokens`], or the end of the context (OpenAI's
+    /// `"length"`).
+    #[default]
+    Length,
+    /// The model produced an end-of-generation token (OpenAI's `"stop"`).
+    EndOfGeneration,
+    /// The reply reached one of [`GenerateOptions::stop`] (OpenAI's
+    /// `"stop"`).
+    StopString,
+    /// `emit` returned `false`.
+    Stopped,
+}
+
+/// Holds back the end of the reply while it could still be the start of a
+/// stop string, so a stop string split across tokens is never emitted.
+struct StopMatcher<'a> {
+    stops: Vec<&'a [u8]>,
+    held: Vec<u8>,
+}
+
+impl<'a> StopMatcher<'a> {
+    fn new(stops: &'a [String]) -> StopMatcher<'a> {
+        StopMatcher { stops: stops.iter().map(|s| s.as_bytes()).filter(|s| !s.is_empty()).collect(), held: Vec::new() }
+    }
+
+    /// The bytes now safe to emit, and whether a stop string was reached
+    /// (the bytes are then those before it).
+    fn feed(&mut self, piece: &[u8]) -> (Vec<u8>, bool) {
+        if self.stops.is_empty() {
+            return (piece.to_vec(), false);
+        }
+        self.held.extend_from_slice(piece);
+        let first = self.stops.iter().filter_map(|s| find(&self.held, s)).min();
+        if let Some(at) = first {
+            let out = self.held[..at].to_vec();
+            self.held.clear();
+            return (out, true);
+        }
+        // Keep the longest tail that is a prefix of some stop string.
+        let keep =
+            self.stops.iter().map(|s| (1..s.len().min(self.held.len() + 1)).rev().find(|&k| self.held.ends_with(&s[..k])).unwrap_or(0)).max().unwrap_or(0);
+        let out = self.held.drain(..self.held.len() - keep).collect();
+        (out, false)
+    }
+
+    /// What is still held when the generation ends without a stop string.
+    fn finish(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.held)
+    }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 /// What [`Session::generate`] needs besides the prompt.
@@ -658,6 +882,15 @@ pub struct GenerateOptions {
     /// Draft tokens proposed per pass when [`LoadOptions::draft`] is set
     /// (default 4).
     pub draft_k: usize,
+    /// Min-p: drop tokens less likely than this times the most likely one
+    /// (0, the default, is off).
+    pub min_p: f32,
+    /// The repetition / frequency / presence penalties (default: off),
+    /// counted over the prompt and the reply.
+    pub penalties: Penalties,
+    /// Strings that end the reply when it reaches one; the string itself is
+    /// not emitted. Matched on the model's own text, bytes for bytes.
+    pub stop: Vec<String>,
 }
 
 impl Default for GenerateOptions {
@@ -677,6 +910,9 @@ impl Default for GenerateOptions {
             ngram: 2,
             lookup_fixed: false,
             draft_k: 4,
+            min_p: 0.0,
+            penalties: Penalties::default(),
+            stop: Vec::new(),
         }
     }
 }
@@ -737,6 +973,58 @@ impl Engine {
 
     fn text(&self) -> &Text {
         self.text_arc()
+    }
+
+    /// Runs `ids` from position `start` in as many batched passes as the
+    /// backend's batch needs; the last token's logits.
+    fn prefill(&mut self, ids: &[usize], start: usize) -> Result<Vec<f32>, Error> {
+        Ok(match self {
+            Engine::Cpu(s) => s.model.forward_batch(ids, start).to_vec(),
+            #[cfg(feature = "vulkan")]
+            Engine::Gpu(s) => s.prefill(ids, start).map_err(Error::backend)?,
+            #[cfg(feature = "hexagon")]
+            Engine::Dsp(s) => s.prefill(ids, start).map_err(Error::backend)?,
+        })
+    }
+
+    /// One decode step of `token` at `pos`: the next token when the device
+    /// picked it (`device_argmax`), otherwise the logits in `logits`.
+    fn step(&mut self, token: usize, pos: usize, logits: &mut [f32], device_argmax: bool) -> Result<Option<usize>, Error> {
+        let _ = device_argmax;
+        match self {
+            Engine::Cpu(s) => logits.copy_from_slice(s.model.forward(token, pos)),
+            #[cfg(feature = "vulkan")]
+            Engine::Gpu(s) => {
+                let l = s.model.forward(&s.gpu, token, pos).map_err(Error::backend)?;
+                if device_argmax {
+                    return Ok(Some(s.model.greedy()));
+                }
+                logits.copy_from_slice(l);
+            }
+            #[cfg(feature = "hexagon")]
+            Engine::Dsp(s) => {
+                let l = s.model.forward(&s.dsp, token, pos).map_err(Error::backend)?;
+                if device_argmax {
+                    return Ok(Some(s.model.greedy()));
+                }
+                logits.copy_from_slice(l);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether greedy decoding can take the device's own argmax.
+    fn has_device_argmax(&self) -> bool {
+        !matches!(self, Engine::Cpu(_))
+    }
+
+    /// Whether prompts from 0 run on a CPU copy of a GPU model.
+    fn hybrid(&self) -> bool {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Engine::Gpu(s) => s.hybrid(),
+            _ => false,
+        }
     }
 
     fn text_arc(&self) -> &Arc<Text> {
@@ -863,7 +1151,7 @@ fn core_ranges(cores: &[usize]) -> String {
     out.join(",")
 }
 
-fn sampler(text: &Text, opts: &GenerateOptions) -> Sampler {
+fn sampler(text: &Text, opts: &GenerateOptions) -> Result<Sampler, Error> {
     let lfm3 = text.is_lfm3();
     let temperature = opts.temperature.unwrap_or(if lfm3 { 0.1 } else { 1.0 });
     let top_p = opts.top_p.unwrap_or(if lfm3 { 1.0 } else { 0.9 });
@@ -873,7 +1161,17 @@ fn sampler(text: &Text, opts: &GenerateOptions) -> Sampler {
         seed => seed,
     };
     // validate() has checked the options.
-    Sampler::unchecked(temperature, top_p, top_k, seed)
+    let mut s = Sampler::unchecked(temperature, top_p, top_k, seed);
+    s.set_min_p(opts.min_p)?;
+    s.set_penalties(opts.penalties)?;
+    Ok(s)
+}
+
+fn render_chat(text: &Text, messages: &[Message], thinking: Option<bool>) -> Result<String, Error> {
+    if messages.is_empty() {
+        return Err(Error::invalid("a chat needs at least one message"));
+    }
+    text.render_chat(messages, thinking.unwrap_or(text.thinks_by_default())).ok_or_else(|| Error::unsupported("this model has no chat template"))
 }
 
 /// The prompt as the model sees it: in the family's chat template when
@@ -937,7 +1235,7 @@ mod tests {
         let n = session.tokenize(prompt).len();
         let mut out = Vec::new();
         session
-            .generate(prompt, &GenerateOptions { temperature: Some(0.0), top_p: Some(0.9), max_tokens: positions - n, ..Default::default() }, |b| {
+            .generate(prompt, &GenerateOptions { temperature: Some(0.0), top_p: Some(0.9), max_tokens: positions - n + 1, ..Default::default() }, |b| {
                 out.extend_from_slice(b);
                 true
             })
@@ -1137,6 +1435,189 @@ mod tests {
             })
             .unwrap();
         assert_eq!(first, again);
+    }
+
+    fn collect(session: &mut Session, prompt: &str, opts: &GenerateOptions) -> (String, Stats) {
+        let mut out = Vec::new();
+        let stats = session
+            .generate(prompt, opts, |b| {
+                out.extend_from_slice(b);
+                true
+            })
+            .unwrap();
+        (String::from_utf8(out).unwrap(), stats)
+    }
+
+    /// Greedy text with the repetition / frequency / presence penalties is
+    /// llama.cpp's (`tools/penalty_text_golden.sh`: `llama-completion` on
+    /// the same GGUF, 24 tokens, the prompt counted in the window). Longer
+    /// runs reach a near tie (" just" against " come", 0.06 apart in our
+    /// logits) that the two engines' kernels break differently.
+    #[test]
+    fn penalties_give_llama_cpp_greedy_text() {
+        let Some(model) = optional_golden("gguf/smollm2-135m-q8_0.gguf") else { return };
+        let model = Model::load(&model, &LoadOptions { context: 128, ..Default::default() }).unwrap();
+        let mut session = model.session().unwrap();
+        for case in ["repeat", "freq", "all"] {
+            let Some(path) = golden(&format!("sampler/penalty_text_{case}.txt")) else { return };
+            let file = std::fs::read_to_string(path).unwrap();
+            let (settings, want) = file.split_once('\n').unwrap();
+            let v: Vec<f32> = settings.split(' ').map(|x| x.parse().unwrap()).collect();
+            let penalties = Penalties { last_n: v[0] as usize, repeat: v[1], frequency: v[2], presence: v[3] };
+            let opts = GenerateOptions { temperature: Some(0.0), max_tokens: 24, penalties, ..Default::default() };
+            let (got, stats) = collect(&mut session, "The cat sat on the mat. The cat sat on the", &opts);
+            assert_eq!(got.trim_end(), want.trim_end(), "{case}");
+            assert_eq!((stats.reply_tokens, stats.finish), (24, Finish::Length), "{case}");
+        }
+    }
+
+    /// A stop string ends the reply where the greedy golden first reaches
+    /// it, unemitted, also when it spans tokens; emit returning false is
+    /// `Stopped`; `max_tokens` counts the reply exactly.
+    #[test]
+    fn stop_strings_and_finish_reasons() {
+        let (Some(model), Some(want)) = (stories(), golden("stories15M/greedy.txt")) else { return };
+        let want = std::fs::read_to_string(want).unwrap();
+        let prompt = "Once upon a time";
+        let reply = &want.strip_suffix('\n').unwrap()[prompt.len()..];
+        let mut session = Model::load(&model, &LoadOptions { context: 64, ..Default::default() }).unwrap().session().unwrap();
+        let greedy = |stop: Vec<String>, max_tokens| GenerateOptions { temperature: Some(0.0), max_tokens, stop, ..Default::default() };
+        // A word, a span across a token boundary (" named" + mid-word), and
+        // a string that never comes.
+        for stop in [&reply[30..34], &reply[17..26], "a purple elephant"] {
+            let (got, stats) = collect(&mut session, prompt, &greedy(vec!["zzz".into(), stop.to_string()], 40));
+            match reply.find(stop) {
+                Some(at) if at < got.len() + stop.len() || stats.finish == Finish::StopString => {
+                    assert_eq!(got, &reply[..at], "{stop:?}");
+                    assert_eq!(stats.finish, Finish::StopString);
+                }
+                _ => {
+                    assert!(reply.starts_with(&got), "{stop:?}: {got:?}");
+                    assert_eq!(stats.finish, Finish::Length);
+                    assert_eq!(stats.reply_tokens, 40);
+                }
+            }
+        }
+        let mut n = 0;
+        let stats = session
+            .generate(prompt, &greedy(Vec::new(), 40), |_| {
+                n += 1;
+                n < 3
+            })
+            .unwrap();
+        assert_eq!((n, stats.finish), (3, Finish::Stopped));
+        let (got, stats) = collect(&mut session, prompt, &greedy(Vec::new(), 5));
+        assert_eq!(stats.reply_tokens, 5);
+        assert_eq!(session.tokenize(&format!("{prompt}{got}")).len(), session.tokenize(prompt).len() + 5);
+        assert!(model_eog(&session));
+    }
+
+    fn model_eog(session: &Session) -> bool {
+        let m = session.model();
+        let eog = m.eog_tokens();
+        !eog.is_empty() && eog.iter().all(|&t| m.is_eog(t) && session.is_eog(t)) && !m.is_eog(eog[0] + 1)
+    }
+
+    /// The next turn of a chat runs only from where it differs from the
+    /// last prompt and reply, and replies as a fresh session does; a model
+    /// with a running state (LFM3) reuses a prompt that continues its cache
+    /// and restarts otherwise, with the same text either way.
+    #[test]
+    fn the_next_turn_reuses_the_cache() {
+        for (file, context) in [("gguf/smollm2-135m-q8_0.gguf", 256), ("gguf/LFM3-1.7B-QAD-Q4_0.gguf", 96)] {
+            let Some(path) = optional_golden(file) else { continue };
+            let model = Model::load(&path, &LoadOptions { context, ..Default::default() }).unwrap();
+            let opts = GenerateOptions { temperature: Some(0.0), max_tokens: 6, thinking: Some(false), ..Default::default() };
+            let mut chat = vec![Message::user("Name a colour.")];
+            let mut session = model.session().unwrap();
+            let reply = |s: &mut Session, chat: &[Message]| {
+                let mut out = Vec::new();
+                let stats = s
+                    .chat(chat, &opts, |b| {
+                        out.extend_from_slice(b);
+                        true
+                    })
+                    .unwrap();
+                (String::from_utf8(out).unwrap(), stats)
+            };
+            let (first, stats) = reply(&mut session, &chat);
+            assert_eq!(stats.reused_tokens, 0);
+            chat.push(Message::assistant(first.clone()));
+            chat.push(Message::user("Another one."));
+            let (second, stats) = reply(&mut session, &chat);
+            let (fresh, fresh_stats) = reply(&mut model.session().unwrap(), &chat);
+            assert_eq!(second, fresh, "{file}");
+            assert_eq!(stats.reused_tokens + stats.prefill_tokens, fresh_stats.prefill_tokens);
+            if file.contains("smollm2") {
+                assert!(stats.reused_tokens > 10, "{file}: {stats:?}");
+            }
+            // The same request again: everything but the last prompt token
+            // comes from the cache on a model that can step back.
+            let (third, stats) = reply(&mut session, &chat);
+            assert_eq!(third, fresh);
+            if file.contains("smollm2") {
+                assert_eq!(stats.prefill_tokens, 1, "{stats:?}");
+            }
+        }
+    }
+
+    /// On the GPU the API's loop gives the backend's own plain greedy text
+    /// (its device argmax), and a next turn that reuses the cache (on the
+    /// GPU, and through GPU decode steps with a CPU prompt copy) replies as a
+    /// fresh session does.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn gpu_generation_and_reuse() {
+        let Some(path) = optional_golden("gguf/qwen2.5-0.5b-q4_0.gguf") else { return };
+        let cores = crate::sys::affinity::online_cpus().unwrap();
+        for backend in [Backend::Gpu, Backend::GpuWithCpuPrompt { cores: cores[..cores.len().min(4)].to_vec() }] {
+            let Ok(model) = Model::load(&path, &LoadOptions { backend: backend.clone(), context: 256, ..Default::default() }) else { return };
+            let opts = GenerateOptions { temperature: Some(0.0), max_tokens: 24, ..Default::default() };
+            let prompt = "The capital of France is";
+            let (api_text, _) = collect(&mut model.session().unwrap(), prompt, &opts);
+            let mut s = model.session().unwrap();
+            let Engine::Gpu(g) = &mut *s.engine else { unreachable!() };
+            let ids = g.text.encode(prompt);
+            let mut plain = Vec::new();
+            g.generate(prompt, &mut Sampler::unchecked(0.0, 0.9, 0, 1), ids.len() + 23, |b| {
+                plain.extend_from_slice(b);
+                true
+            })
+            .unwrap();
+            assert_eq!(api_text, String::from_utf8(plain).unwrap(), "{backend:?}");
+            drop(s);
+
+            let chat_opts = GenerateOptions { max_tokens: 8, ..opts };
+            let mut chat = vec![Message::user("Name a colour.")];
+            let mut s = model.session().unwrap();
+            let mut first = Vec::new();
+            s.chat(&chat, &chat_opts, |b| {
+                first.extend_from_slice(b);
+                true
+            })
+            .unwrap();
+            chat.push(Message::assistant(String::from_utf8(first).unwrap()));
+            chat.push(Message::user("Another one."));
+            let mut second = Vec::new();
+            let stats = s
+                .chat(&chat, &chat_opts, |b| {
+                    second.extend_from_slice(b);
+                    true
+                })
+                .unwrap();
+            assert!(stats.reused_tokens > 10, "{backend:?}: {stats:?}");
+            drop(s);
+            let mut fresh = Vec::new();
+            model
+                .session()
+                .unwrap()
+                .chat(&chat, &chat_opts, |b| {
+                    fresh.extend_from_slice(b);
+                    true
+                })
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&second), String::from_utf8_lossy(&fresh), "{backend:?}");
+        }
     }
 
     /// Bad input returns an error of the right kind, not a panic.

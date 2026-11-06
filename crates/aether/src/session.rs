@@ -135,6 +135,25 @@ impl Text {
         }
     }
 
+    /// A conversation in this model family's chat template, ready for the
+    /// assistant's next message; `None` for llama2.c, which has none.
+    pub fn render_chat(&self, messages: &[crate::chat::Message], thinking: bool) -> Option<String> {
+        Some(match self {
+            Text::Llama2c(_) => return None,
+            Text::Hf { lfm3: true, .. } => crate::chat::lfm3_messages(messages, thinking),
+            Text::Gemma4 { .. } => crate::chat::gemma4_messages(messages, thinking),
+            Text::Hf { .. } => crate::chat::chatml_messages(messages, crate::chat::QWEN_DEFAULT_SYSTEM),
+        })
+    }
+
+    /// The tokens [`Text::is_stop`] accepts.
+    pub fn stop_tokens(&self) -> Vec<usize> {
+        match self {
+            Text::Llama2c(_) => vec![l2c_tok::BOS],
+            Text::Hf { stops, .. } | Text::Gemma4 { stops, .. } => stops.clone(),
+        }
+    }
+
     /// The prompt for a one-turn chat, in this model family's template.
     pub fn chat_prompt(&self, system: Option<&str>, user: &str, thinking: bool) -> String {
         match self {
@@ -613,10 +632,43 @@ impl GpuSession {
         Ok(s)
     }
 
+    /// Runs `tokens` from position `start` (the KV cache holds 0..start)
+    /// and returns the last token's logits: from 0 on the CPU model if
+    /// there is one (batched, then its KV cache is copied to the GPU),
+    /// otherwise batched on the GPU. The CPU model's cache holds only its
+    /// own prompts, so with a CPU model a pass from `start` > 0 takes the
+    /// GPU's decode step per token (the GPU's batched pass is not built
+    /// then); [`GpuSession::hybrid`] tells callers to restart at 0 for
+    /// long ones.
+    pub fn prefill(&mut self, tokens: &[usize], start: usize) -> Result<Vec<f32>, String> {
+        if let Some(cpu) = &mut self.cpu {
+            if start == 0 {
+                let logits = cpu.forward_batch(tokens, 0).to_vec();
+                let (k, v) = cpu.kv_cache();
+                self.model.load_kv(k, v, cpu.config.seq_len, tokens.len())?;
+                return Ok(logits);
+            }
+            let mut logits = Vec::new();
+            for (i, &t) in tokens.iter().enumerate() {
+                logits = self.model.forward(&self.gpu, t, start + i)?.to_vec();
+            }
+            return Ok(logits);
+        }
+        let b = self.model.batch();
+        let mut logits = Vec::new();
+        for (i, part) in tokens.chunks(b).enumerate() {
+            logits = self.model.forward_batch(&self.gpu, part, start + i * b)?.to_vec();
+        }
+        Ok(logits)
+    }
+
     /// As [`Session::generate`] without echoing the prompt. The prompt runs
     /// on the CPU model if there is one (batched, then its KV cache is
     /// copied to the GPU), otherwise batched on the GPU
     /// ([`crate::model::gpu::GpuModel::forward_batch`]).
+    /// (The API's own loop, `api::Session::plain`, runs on [`GpuSession::prefill`]
+    /// and the decode step; this one stays as the tests' plain reference.)
+    #[cfg(test)]
     pub fn generate(&mut self, prompt: &str, sampler: &mut Sampler, steps: usize, mut emit: impl FnMut(&[u8]) -> bool) -> Result<Stats, String> {
         let steps = steps.min(self.model.config().seq_len);
         let tokens = self.text.encode(prompt);
@@ -648,22 +700,13 @@ impl GpuSession {
         Ok(stats)
     }
 
-    /// Runs the prompt from position 0 on the CPU model if there is one
-    /// (batched, then its KV cache is copied to the GPU), otherwise
-    /// batched on the GPU; returns the last token's logits.
     fn prompt(&mut self, tokens: &[usize]) -> Result<Vec<f32>, String> {
-        if let Some(cpu) = &mut self.cpu {
-            let logits = cpu.forward_batch(tokens, 0).to_vec();
-            let (k, v) = cpu.kv_cache();
-            self.model.load_kv(k, v, cpu.config.seq_len, tokens.len())?;
-            return Ok(logits);
-        }
-        let b = self.model.batch();
-        let mut logits = Vec::new();
-        for (i, part) in tokens.chunks(b).enumerate() {
-            logits = self.model.forward_batch(&self.gpu, part, i * b)?.to_vec();
-        }
-        Ok(logits)
+        self.prefill(tokens, 0)
+    }
+
+    /// Whether prompts run on a CPU copy of the model.
+    pub fn hybrid(&self) -> bool {
+        self.cpu.is_some()
     }
 
     /// Prompt lookup decoding as [`Session::generate_lookup`]: up to `k`
@@ -785,6 +828,9 @@ impl DspSession {
     }
 
     /// As [`Session::generate`] without echoing the prompt.
+    /// (The API's own loop, `api::Session::plain`, runs on [`DspSession::prefill`]
+    /// and the decode step; this one stays as the tests' plain reference.)
+    #[cfg(test)]
     pub fn generate(&mut self, prompt: &str, sampler: &mut Sampler, steps: usize, mut emit: impl FnMut(&[u8]) -> bool) -> Result<Stats, String> {
         let steps = steps.min(self.model.config.seq_len);
         let tokens = self.text.encode(prompt);
@@ -815,23 +861,27 @@ impl DspSession {
         Ok(stats)
     }
 
-    /// Runs the prompt from position 0 in prefills of up to
-    /// [`DspSession::BATCH`] tokens, or, when a matrix has no HMX
-    /// dequantizer, in few-token passes of 8; returns the last token's
-    /// logits.
     fn prompt(&mut self, tokens: &[usize]) -> Result<Vec<f32>, String> {
+        self.prefill(tokens, 0)
+    }
+
+    /// Runs `tokens` from position `start` (the KV cache holds 0..start) in
+    /// prefills of up to [`DspSession::BATCH`] tokens, or, when a matrix has
+    /// no HMX dequantizer, in few-token passes of 8; returns the last
+    /// token's logits.
+    pub fn prefill(&mut self, tokens: &[usize], start: usize) -> Result<Vec<f32>, String> {
         let (b, vocab) = (self.model.batch, self.model.config.vocab_size);
         let mut logits = Vec::new();
         if !self.model.hmx_prefill {
             let f = crate::kernels::hexagon::MAX_FEW;
             for (i, part) in tokens.chunks(f).enumerate() {
-                let rows = self.model.few(&self.dsp, part, i * f)?;
+                let rows = self.model.few(&self.dsp, part, start + i * f)?;
                 logits = rows[rows.len() - vocab..].to_vec();
             }
             return Ok(logits);
         }
         for (i, part) in tokens.chunks(b).enumerate() {
-            logits = self.model.prefill(&self.dsp, part, i * b)?.to_vec();
+            logits = self.model.prefill(&self.dsp, part, start + i * b)?.to_vec();
         }
         Ok(logits)
     }

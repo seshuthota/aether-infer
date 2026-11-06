@@ -71,7 +71,7 @@ let model = Model::load("qwen2.5-0.5b-q4_0.gguf", &LoadOptions {
     context: 4096,
     ..Default::default()
 })?;
-let mut session = model.session();
+let mut session = model.session()?;
 session.generate("Why is the sky blue?", &GenerateOptions {
     chat: true, temperature: Some(0.0), max_tokens: 256, ..Default::default()
 }, |piece| { print!("{}", String::from_utf8_lossy(piece)); true })?;
@@ -82,10 +82,43 @@ session.generate("Why is the sky blue?", &GenerateOptions {
   `generate` example has one).
 - Sampling fields are `Option`; `None` takes the model family's default.
   Temperature 0 is greedy, the mode every correctness check uses.
-- `max_tokens` counts the reply only. A prompt that does not fit the
-  context is an `ErrorKind::InvalidInput` error.
+- `max_tokens` counts the reply only, exactly. A prompt that does not fit
+  the context is an `ErrorKind::InvalidInput` error. `Stats::finish` says
+  why the reply ended (`Length`, `EndOfGeneration`, `StopString`,
+  `Stopped`).
+- `stop` strings end the reply (they are not emitted); `min_p` and
+  `penalties` (repeat / frequency / presence over the last `last_n` tokens,
+  prompt included) work as llama.cpp's samplers of the same names.
 - Every failure is an `aether::Error` with a kind (`InvalidInput`,
   `Unsupported`, `Load`, `Backend`) and a message; bad input does not panic.
+
+### Several conversations, one model
+
+A `Model` is a cheap handle (`Clone`, `Send + Sync`) and `model.session()`
+borrows it, so on the CPU any number of sessions share one copy of the
+weights, each with its own KV cache (the GPU and the DSP make one session
+at a time). A session keeps the tokens its cache holds: send the whole
+conversation each turn with `Session::chat` and only the new part runs
+(`Stats::reused_tokens`).
+
+```rust
+use aether::{GenerateOptions, Message};
+
+let mut chat = vec![Message::system("You are terse."), Message::user("Name a colour.")];
+let mut reply = Vec::new();
+session.chat(&chat, &GenerateOptions { temperature: Some(0.0), ..Default::default() }, |p| { reply.extend_from_slice(p); true })?;
+chat.push(Message::assistant(String::from_utf8_lossy(&reply)));
+chat.push(Message::user("Another one."));
+// Runs from the end of the first reply, not from the start.
+let stats = session.chat(&chat, &GenerateOptions { temperature: Some(0.0), ..Default::default() }, |p| { print!("{}", String::from_utf8_lossy(p)); true })?;
+```
+
+`Model::render_chat` gives the rendered prompt (ChatML for Qwen2.5 and
+SmolLM2, LFM3, Gemma 4; checked against Hugging Face's
+`apply_chat_template`). LFM3 and Gemma 4 carry a running state besides the
+KV cache, so they reuse a prompt only when it continues the cache exactly
+(LFM3's template drops earlier replies' reasoning, so its next turn
+usually restarts).
 
 For a loop of your own (a server, a binding, an experiment), use
 `Session::eval(tokens, pos)`, which returns the last token's logits, with

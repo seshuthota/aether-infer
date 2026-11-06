@@ -211,6 +211,7 @@ fn main() {
         ngram,
         lookup_fixed: fixed,
         draft_k,
+        ..Default::default()
     };
     let mut out = std::io::stdout().lock();
     // --times: the time between emitted pieces (one decode step plus

@@ -12,43 +12,183 @@
 /// The system message Qwen2.5's template uses when none is given.
 pub const QWEN_DEFAULT_SYSTEM: &str = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
 
-/// A one-question ChatML prompt, ready for the assistant's answer.
-pub fn chatml(system: &str, user: &str) -> String {
-    format!("<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n")
+/// Who wrote a message of a conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    System,
+    User,
+    Assistant,
 }
 
-/// LFM3's ChatML: a BOS first, an optional system turn, then the user turn
-/// and an open assistant turn. With thinking on (the model's default) the
-/// assistant turn starts with `<think>`; with it off it starts with an empty
-/// `<think></think>` block.
-pub fn lfm3(system: Option<&str>, user: &str, thinking: bool) -> String {
-    let mut s = String::from("<|startoftext|>");
-    if let Some(system) = system.filter(|s| !s.is_empty()) {
-        s.push_str(&format!("<|im_start|>system\n{system}<|im_end|>\n"));
+impl Role {
+    fn name(self) -> &'static str {
+        match self {
+            Role::System => "system",
+            Role::User => "user",
+            Role::Assistant => "assistant",
+        }
     }
-    s.push_str(&format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n"));
+}
+
+/// One message of a conversation, as the OpenAI API's `messages` carry
+/// them (text only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    pub role: Role,
+    pub content: String,
+}
+
+impl Message {
+    pub fn new(role: Role, content: impl Into<String>) -> Message {
+        Message { role, content: content.into() }
+    }
+    pub fn system(content: impl Into<String>) -> Message {
+        Message::new(Role::System, content)
+    }
+    pub fn user(content: impl Into<String>) -> Message {
+        Message::new(Role::User, content)
+    }
+    pub fn assistant(content: impl Into<String>) -> Message {
+        Message::new(Role::Assistant, content)
+    }
+}
+
+/// The conversation in ChatML (Qwen2.5's template, text only): every
+/// message is `<|im_start|>{role}\n{content}<|im_end|>\n`, Qwen's default
+/// system message goes first when the conversation does not start with
+/// one, and an open assistant turn ends it.
+pub fn chatml_messages(messages: &[Message], default_system: &str) -> String {
+    let mut s = String::new();
+    if messages.first().is_none_or(|m| m.role != Role::System) {
+        s.push_str(&format!("<|im_start|>system\n{default_system}<|im_end|>\n"));
+    }
+    for m in messages {
+        s.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", m.role.name(), m.content));
+    }
+    s.push_str("<|im_start|>assistant\n");
+    s
+}
+
+/// A one-question ChatML prompt, ready for the assistant's answer.
+pub fn chatml(system: &str, user: &str) -> String {
+    chatml_messages(&[Message::system(system), Message::user(user)], QWEN_DEFAULT_SYSTEM)
+}
+
+/// LFM3's template (text only): a BOS, the first message as the system
+/// turn if it is a non-empty system message, then ChatML turns. An
+/// assistant message before the last user message loses its reasoning:
+/// only what follows its last `</think>` is kept (trimmed), after an empty
+/// `<think></think>`; one after it is kept whole (with an empty think block
+/// in front if it has none). The open assistant turn starts with `<think>`
+/// with thinking on (the model's default), with `<think></think>` with it
+/// off.
+pub fn lfm3_messages(messages: &[Message], thinking: bool) -> String {
+    let mut s = String::from("<|startoftext|>");
+    let mut rest = messages;
+    if let Some((first, after)) = messages.split_first()
+        && first.role == Role::System
+    {
+        if !first.content.is_empty() {
+            s.push_str(&format!("<|im_start|>system\n{}<|im_end|>\n", first.content));
+        }
+        rest = after;
+    }
+    let last_user = rest.iter().rposition(|m| m.role == Role::User);
+    for (i, m) in rest.iter().enumerate() {
+        s.push_str(&format!("<|im_start|>{}\n", m.role.name()));
+        if m.role == Role::Assistant {
+            let keep_thinking = last_user.is_none_or(|u| i > u);
+            if keep_thinking {
+                if !m.content.contains("</think>") {
+                    s.push_str("<think></think>");
+                }
+                s.push_str(&m.content);
+            } else {
+                let answer = match m.content.rsplit_once("</think>") {
+                    Some((_, after)) => after.trim(),
+                    None => &m.content,
+                };
+                s.push_str("<think></think>");
+                s.push_str(answer);
+            }
+        } else {
+            s.push_str(&m.content);
+        }
+        s.push_str("<|im_end|>\n");
+    }
+    s.push_str("<|im_start|>assistant\n");
     s.push_str(if thinking { "<think>" } else { "<think></think>" });
     s
 }
 
+/// LFM3's ChatML for one question: a BOS first, an optional system turn,
+/// then the user turn and an open assistant turn. With thinking on (the
+/// model's default) the assistant turn starts with `<think>`; with it off it
+/// starts with an empty `<think></think>` block.
+pub fn lfm3(system: Option<&str>, user: &str, thinking: bool) -> String {
+    lfm3_messages(&one_turn(system, user), thinking)
+}
+
 /// Gemma 4's template (in the GGUF; checked against HF
-/// `apply_chat_template`): an optional system turn, the user turn and an
-/// open model turn. Thinking is switched on by `<|think|>` at the top of the
-/// system turn (one is opened for it if there is no system message). The
+/// `apply_chat_template`), text only: a system turn when thinking is on or
+/// the conversation starts with a system message (`<|think|>` at its top
+/// switches thinking on), then `<|turn>{role}\n{content}<turn|>\n` per
+/// message with the assistant called `model`, and an open model turn.
+/// Contents are trimmed; a model message loses its `<|channel>...<channel|>`
+/// reasoning spans, and consecutive model messages run on in one turn. The
 /// BOS is not part of the text: the tokenizer adds it.
-pub fn gemma4(system: Option<&str>, user: &str, thinking: bool) -> String {
+pub fn gemma4_messages(messages: &[Message], thinking: bool) -> String {
     let mut s = String::new();
-    let system = system.filter(|s| !s.is_empty());
+    let mut rest = messages;
+    let system = messages.first().filter(|m| m.role == Role::System);
     if thinking || system.is_some() {
         s.push_str("<|turn>system\n");
         if thinking {
             s.push_str("<|think|>\n");
         }
-        s.push_str(system.unwrap_or(""));
+        if let Some(m) = system {
+            s.push_str(m.content.trim());
+            rest = &messages[1..];
+        }
         s.push_str("<turn|>\n");
     }
-    s.push_str(&format!("<|turn>user\n{user}<turn|>\n<|turn>model\n"));
+    for (i, m) in rest.iter().enumerate() {
+        let model = m.role == Role::Assistant;
+        let prev_model = i > 0 && rest[i - 1].role == Role::Assistant;
+        if !(model && prev_model) {
+            s.push_str(&format!("<|turn>{}\n", if model { "model" } else { m.role.name() }));
+        }
+        if model {
+            s.push_str(&strip_thinking(&m.content));
+        } else {
+            s.push_str(m.content.trim());
+        }
+        let next_model = rest.get(i + 1).is_some_and(|n| n.role == Role::Assistant);
+        if !(model && next_model) {
+            s.push_str("<turn|>\n");
+        }
+    }
+    s.push_str("<|turn>model\n");
     s
+}
+
+/// A model message without its `<|channel>...<channel|>` spans, trimmed.
+fn strip_thinking(text: &str) -> String {
+    let mut out = String::new();
+    for part in text.split("<channel|>") {
+        out.push_str(part.split_once("<|channel>").map_or(part, |(before, _)| before));
+    }
+    out.trim().to_string()
+}
+
+/// Gemma 4's prompt for one question (see [`gemma4_messages`]).
+pub fn gemma4(system: Option<&str>, user: &str, thinking: bool) -> String {
+    gemma4_messages(&one_turn(system, user), thinking)
+}
+
+/// An optional system message (left out when empty) and a user message.
+fn one_turn(system: Option<&str>, user: &str) -> Vec<Message> {
+    system.filter(|s| !s.is_empty()).map(Message::system).into_iter().chain([Message::user(user)]).collect()
 }
 
 /// Hides a `<think>...</think>` span (Gemma 4: `<|channel>...<channel|>`)
@@ -136,6 +276,49 @@ mod tests {
         assert_eq!(gemma4(Some(sys), q, false), "<|turn>system\nYou are terse.<turn|>\n<|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n");
         assert_eq!(gemma4(None, q, true), "<|turn>system\n<|think|>\n<turn|>\n<|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n");
         assert_eq!(gemma4(Some(sys), q, true), "<|turn>system\n<|think|>\nYou are terse.<turn|>\n<|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n");
+    }
+
+    /// Whole conversations render as HF `apply_chat_template(...,
+    /// add_generation_prompt=True)` renders them (transformers 5.20.2,
+    /// `tools/chat_multiturn_golden.py`), text and token ids: Qwen2.5's
+    /// ChatML, LFM3 and Gemma 4, with thinking off and on for the last two.
+    /// The tokenizers are the GGUFs' own.
+    #[test]
+    fn multi_turn_matches_hf_apply_chat_template() {
+        use crate::format::json::Json;
+        for (gguf, cases) in [
+            ("gguf/qwen2.5-0.5b-q4_0.gguf", "qwen2.5-0.5b/chat_multiturn.jsonl"),
+            ("gguf/LFM3-1.7B-Q4_K_M.gguf", "lfm3/chat_multiturn.jsonl"),
+            ("gguf/gemma-4-E2B-it-Q4_K_M.gguf", "gemma4/chat_multiturn.jsonl"),
+        ] {
+            let (Some(gguf), Some(cases)) = (crate::testutil::optional_golden(gguf), golden(cases)) else { continue };
+            let text = crate::session::Text::from_gguf(&crate::format::gguf::Gguf::open(&gguf).unwrap()).unwrap();
+            let lines = std::fs::read_to_string(&cases).unwrap();
+            assert!(lines.lines().count() >= 8);
+            for line in lines.lines() {
+                let case = Json::parse(line).unwrap();
+                let Some(msgs) = case.get("messages").and_then(Json::as_array) else { panic!("{line}") };
+                let messages: Vec<Message> = msgs
+                    .iter()
+                    .map(|m| {
+                        let role = match m.get("role").and_then(Json::as_str).unwrap() {
+                            "system" => Role::System,
+                            "user" => Role::User,
+                            _ => Role::Assistant,
+                        };
+                        Message::new(role, m.get("content").and_then(Json::as_str).unwrap())
+                    })
+                    .collect();
+                let thinking = case.get("thinking").and_then(Json::as_bool).unwrap_or(text.thinks_by_default());
+                let want_text = case.get("text").and_then(Json::as_str).unwrap();
+                let Some(ids) = case.get("ids").and_then(Json::as_array) else { panic!("{line}") };
+                let want_ids: Vec<usize> = ids.iter().map(|i| i.as_usize().unwrap()).collect();
+                let got = text.render_chat(&messages, thinking).unwrap();
+                // Gemma 4's BOS comes from the tokenizer, not the template.
+                assert_eq!(got, want_text.strip_prefix("<bos>").unwrap_or(want_text), "{}: {line}", cases.display());
+                assert_eq!(text.encode(&got), want_ids, "{}: {line}", cases.display());
+            }
+        }
     }
 
     #[test]
