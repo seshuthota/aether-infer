@@ -644,6 +644,16 @@ impl Session {
         self.run(&text.encode(&rendered), opts, emit)
     }
 
+    /// Forgets what the KV cache holds, so the next [`Session::generate`] or
+    /// [`Session::chat`] runs its whole prompt from position 0 (as
+    /// `llama-server`'s `cache_prompt: false`). A reused prompt runs its new
+    /// part, and at least its last token, as decode steps or a smaller batch,
+    /// which can differ from one whole prefill in the last bits and so turn
+    /// a greedy near-tie; a fresh run is the same for every cache state.
+    pub fn clear(&mut self) {
+        self.history.clear();
+    }
+
     /// Whether `token` ends a generation: the family's end-of-text and
     /// end-of-turn tokens. As [`Model::is_eog`].
     pub fn is_eog(&self, token: u32) -> bool {
@@ -1477,6 +1487,22 @@ mod tests {
         for out in outs {
             assert_eq!(String::from_utf8(out).unwrap(), expected);
         }
+    }
+
+    /// After `clear`, the same prompt runs whole again instead of reusing
+    /// the cache.
+    #[test]
+    fn clear_forgets_the_cache() {
+        let Some(path) = stories() else { return };
+        let model = Model::load(&path, &LoadOptions { context: 64, ..Default::default() }).unwrap();
+        let mut s = model.session().unwrap();
+        let opts = GenerateOptions { temperature: Some(0.0), max_tokens: 4, ..Default::default() };
+        let run = |s: &mut Session| s.generate("Once upon a time", &opts, |_| true).unwrap();
+        let first = run(&mut s);
+        assert!(run(&mut s).reused_tokens > 0);
+        s.clear();
+        let again = run(&mut s);
+        assert_eq!((again.reused_tokens, again.prefill_tokens), (0, first.prefill_tokens));
     }
 
     /// The GPU holds one model state: one session at a time, and a dropped

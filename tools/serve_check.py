@@ -5,12 +5,13 @@ Both servers run the same GGUF; every request is greedy (temperature 0).
 Through the official `openai` package and raw HTTP it compares:
 
   - the text of chat and text completions, plain and streamed, with
-    llama-server's (the external reference);
+    llama-server's (the external reference), each prompt run fresh
+    (`cache_prompt: false`);
   - the JSON shape: the keys of responses, usage, timings and stream chunks,
     the finish reasons and the SSE framing ending in `data: [DONE]`;
   - a multi-turn chat: the next turn reuses the slot's KV cache
-    (`usage.prompt_tokens_details.cached_tokens`), and gives the text a
-    fresh server gives;
+    (`usage.prompt_tokens_details.cached_tokens`), and gives the text
+    llama-server gives when it reuses its cache too;
   - concurrency: N clients at once give the same text as one at a time
     (start aether with -np N);
   - the errors: unsupported fields named in a 400, a missing key a 401.
@@ -81,26 +82,22 @@ def sse(base, path, body):
     return events
 
 
-def spacer(client, chat=True):
-    """A short unrelated request, so the next one finds the same cache state
-    (only the template's shared start reused) whatever ran before it. On the
-    GPU a prompt run as one batched prefill and the same prompt's last token
-    run as a decode step over a reused cache differ in the last bits, which
-    can turn a near-tie (docs/serve.md)."""
-    if chat:
-        client.chat.completions.create(model="m", messages=[{"role": "user", "content": "Spacer."}], temperature=0, max_tokens=1)
-    else:
-        client.completions.create(model="m", prompt="Spacer.", temperature=0, max_tokens=1)
+# Compared requests run their prompt fresh (`cache_prompt: false`, as
+# llama-server takes it): a prompt over a reused KV cache runs its last token
+# as a decode step instead of inside one batched prefill, which differs in
+# the last bits and can turn a greedy near-tie (docs/serve.md). Fresh runs
+# are the same whatever ran before them, on whichever slot.
+FRESH = {"cache_prompt": False}
 
 
-def chat(client, messages, **kw):
-    r = client.chat.completions.create(model="m", messages=messages, temperature=0, max_tokens=MAX, **kw)
+def chat(client, messages, fresh=True):
+    r = client.chat.completions.create(model="m", messages=messages, temperature=0, max_tokens=MAX, extra_body=FRESH if fresh else None)
     return r.choices[0].message.content, r
 
 
 def chat_stream(client, messages):
     out, finish = [], None
-    for c in client.chat.completions.create(model="m", messages=messages, temperature=0, max_tokens=MAX, stream=True):
+    for c in client.chat.completions.create(model="m", messages=messages, temperature=0, max_tokens=MAX, stream=True, extra_body=FRESH):
         if c.choices:
             out.append(c.choices[0].delta.content or "")
             finish = c.choices[0].finish_reason or finish
@@ -124,9 +121,7 @@ def main():
     same = 0
     for p in PROMPTS:
         msgs = [{"role": "user", "content": p}]
-        spacer(aeth)
         text, r = chat(aeth, msgs)
-        spacer(aeth)
         stext, sfinish = chat_stream(aeth, msgs)
         check(stext == text and sfinish == r.choices[0].finish_reason, f"stream = plain: {p[:40]!r}")
         if ref:
@@ -144,16 +139,14 @@ def main():
     print("text completions, greedy:")
     tsame = 0
     for p in TEXT_PROMPTS:
-        spacer(aeth, chat=False)
-        r = aeth.completions.create(model="m", prompt=p, temperature=0, max_tokens=MAX)
+        r = aeth.completions.create(model="m", prompt=p, temperature=0, max_tokens=MAX, extra_body=FRESH)
         if ref:
-            rr = ref.completions.create(model="m", prompt=p, temperature=0, max_tokens=MAX)
+            rr = ref.completions.create(model="m", prompt=p, temperature=0, max_tokens=MAX, extra_body=FRESH)
             x, y = r.choices[0].text, rr.choices[0].text
             tsame += x == y
             n = next((i for i, (u, v) in enumerate(zip(x, y)) if u != v), min(len(x), len(y)))
             print(f"  {'same' if x == y else f'parts at char {n}'}: {p!r}")
-        spacer(aeth, chat=False)
-        events = sse(a.aether, "/v1/completions", {"prompt": p, "temperature": 0, "max_tokens": MAX})
+        events = sse(a.aether, "/v1/completions", {"prompt": p, "temperature": 0, "max_tokens": MAX, **FRESH})
         streamed = "".join(json.loads(e[6:])["choices"][0]["text"] for e in events[:-1])
         check(streamed == r.choices[0].text, f"streamed text = plain: {p!r}")
     if ref:
@@ -193,21 +186,20 @@ def main():
 
     print("multi-turn chat (prefix reuse):")
     msgs = [{"role": "user", "content": "My name is Ada. Remember it."}]
-    t1, _ = chat(aeth, msgs)
+    t1, _ = chat(aeth, msgs, fresh=False)
     msgs += [{"role": "assistant", "content": t1}, {"role": "user", "content": "What is my name?"}]
-    t2, r2 = chat(aeth, msgs)
+    t2, r2 = chat(aeth, msgs, fresh=False)
     cached = r2.usage.prompt_tokens_details.cached_tokens
     check(cached > 10, f"second turn reused {cached} of {r2.usage.prompt_tokens} prompt tokens")
     if ref:
-        rt1, _ = chat(ref, msgs[:1])
+        rt1, _ = chat(ref, msgs[:1], fresh=False)
         if rt1 == t1:
-            rt2, _ = chat(ref, msgs)
+            rt2, _ = chat(ref, msgs, fresh=False)
             check(rt2 == t2, "second turn's text = llama-server's")
 
     print(f"concurrency ({a.clients} clients at once):")
     one = []
     for p in PROMPTS[: a.clients]:
-        spacer(aeth)
         one.append(chat(aeth, [{"role": "user", "content": p}])[0])
     with concurrent.futures.ThreadPoolExecutor(a.clients) as ex:
         many = list(ex.map(lambda p: chat(aeth, [{"role": "user", "content": p}])[0], PROMPTS[: a.clients]))

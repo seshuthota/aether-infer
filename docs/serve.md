@@ -22,7 +22,7 @@ print(r.choices[0].message.content)
 
 | Endpoint | What it takes |
 | --- | --- |
-| `POST /v1/chat/completions` | `messages` (system / developer, user, assistant; text, or a list of text parts), `stream`, `stream_options.include_usage`, `max_tokens` / `max_completion_tokens` / `n_predict`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `repeat_last_n`, `chat_template_kwargs.enable_thinking` |
+| `POST /v1/chat/completions` | `messages` (system / developer, user, assistant; text, or a list of text parts), `stream`, `stream_options.include_usage`, `max_tokens` / `max_completion_tokens` / `n_predict`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `repeat_last_n`, `chat_template_kwargs.enable_thinking`, `cache_prompt` (`false`: run the whole prompt fresh) |
 | `POST /v1/completions` | `prompt` (a string), and the same parameters |
 | `GET /v1/models` | The one loaded model (its name: `-a`, else the file's) |
 | `GET /health` | `{"status":"ok"}`; the server listens once the model is loaded |
@@ -136,11 +136,17 @@ differently there), as with `aether run` against `llama-completion`
 `aether run`'s for the same prompt and cache state.
 
 The cache state counts too. A prompt whose start the slot already holds
-runs only its new part: on the GPU, a reused prompt's last token runs as a
-decode step instead of inside one batched prefill, and the two differ in
-the last bits. Greedy decoding at a near-tie can then pick another token,
-so the same request twice in a row (the second reusing the whole prompt)
-can answer differently from a fresh one; each is repeatable for its cache
-state. `llama-server` reuses its cache the same way. The check sends a
-short unrelated request before each compared one, so both see the same
-state.
+runs only its new part, and a reused prompt's last token runs as a decode
+step instead of inside one batched prefill; the two differ in the last
+bits (seen on the PC's GPU and on the phone's CPU). Greedy decoding at a
+near-tie can then pick another token, so the same request twice in a row
+(the second reusing the whole prompt) can answer differently from a fresh
+one; each is repeatable for its cache state. `llama-server` reuses its
+cache the same way. `"cache_prompt": false` in a request (as
+`llama-server` takes it) runs the whole prompt fresh, the same whatever ran
+before; the check sends it with every compared request.
+
+On the phone (iQOO 13, 2026-11-06) the check passed on the CPU with four
+slots, on the Adreno and on the DSP, against `llama-server` running on the
+phone; the logs are in the journal repository
+(`results/release/p5-serve/`).

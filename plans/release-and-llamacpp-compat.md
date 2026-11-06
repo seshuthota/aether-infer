@@ -480,17 +480,24 @@ Done, on the PC (CPU, and the GPU on the Intel iGPU); user docs in
   near-ties after 34–83 characters, as P3 found for `aether run`; a second
   chat turn reusing 51 of its 66 prompt tokens; 4 clients at once (`-np 4
   -t 8`; GPU: 2 on one slot) giving the text of one at a time; the errors.
-- **Found:** on the GPU, the same prompt run fresh and run again over a
-  cache that holds all of it (its last token then a decode step, not part
-  of the batched prefill) can take a different branch at a near-tie; both
-  are repeatable for their cache state, and `llama-server` reuses its
-  cache the same way. The check compares like with like.
+- **Found:** the same prompt run fresh and run again over a cache that
+  holds all of it (its last token then a decode step, not part of the
+  batched prefill) can take a different branch at a near-tie (the PC's GPU,
+  the phone's CPU); both are repeatable for their cache state, and
+  `llama-server` reuses its cache the same way. Requests take
+  `llama-server`'s `cache_prompt: false` (`Session::clear`), and the check
+  runs its compared prompts fresh.
+- **On the phone** (2026-11-06; logs in the journal's
+  `results/release/p5-serve/`): 0 failures on the CPU (`-np 4 -t 8`, slots
+  on cores {6,2} {7,3} {0,4} {1,5}), the Adreno and the DSP, against
+  `llama-server` built for Android and run on the phone. Greedy text equal
+  on 4/6 chat + 2/3 text (CPU), 3/6 + 2/3 (Adreno), 3/6 + 3/3 (DSP). One
+  64-token sample each, decode: 74 tok/s (a 2-core CPU slot), 95 (Adreno),
+  128 (DSP).
 
 Open:
 
-- On the phone: the server on the CPU (slots on the prime / performance
-  cores), the Adreno and the DSP (`-dev dsp`, one slot; the DSP session is
-  made on its slot's thread), and Open WebUI pointed at it (4.4).
+- Open WebUI pointed at it, by hand (4.4).
 - The Docker image (P5's second half), and the time-to-first-token row of
   the section 7 table through both servers.
 - Later (4.1): `logprobs`, JSON mode, tools, embeddings, `n` > 1;

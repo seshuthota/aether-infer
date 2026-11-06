@@ -219,6 +219,8 @@ struct Job {
     /// The prompt as text (the chat template applied), to choose the slot
     /// next time.
     rendered: String,
+    /// `cache_prompt`: reuse what the slot's KV cache holds (the default).
+    reuse: bool,
     events: mpsc::Sender<Event>,
 }
 
@@ -334,6 +336,9 @@ fn run(session: &mut aether::Session, job: &Job) -> String {
         // A closed channel is a client that went away: stop generating.
         s.is_empty() || tx.send(Event::Text(s)).is_ok()
     };
+    if !job.reuse {
+        session.clear();
+    }
     // A panic in the engine fails this request, not the server.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &job.prompt {
         Prompt::Chat(m) => session.chat(m, &job.opts, &mut emit),
@@ -557,6 +562,7 @@ struct Ask {
     opts: GenerateOptions,
     stream: bool,
     include_usage: bool,
+    reuse: bool,
 }
 
 /// Reads the fields of a chat or text completion request. Unknown fields
@@ -671,7 +677,8 @@ fn parse(app: &App, b: &Map<String, Value>, chat: bool) -> Result<Ask, ApiError>
         };
         (Prompt::Text(prompt.clone()), prompt)
     };
-    Ok(Ask { prompt, rendered, opts, stream, include_usage })
+    let reuse = b.get("cache_prompt").and_then(Value::as_bool).unwrap_or(true);
+    Ok(Ask { prompt, rendered, opts, stream, include_usage, reuse })
 }
 
 /// OpenAI's `messages`: a role and a content that is a string, null, or a
@@ -802,7 +809,7 @@ fn completion(app: &App, mut request: Request, chat: bool) {
         Err(e) => return respond_json(request, e.status, &e.body()),
     };
     let (tx, rx) = mpsc::channel();
-    let job = Job { prompt: ask.prompt, opts: ask.opts, rendered: ask.rendered, events: tx };
+    let job = Job { prompt: ask.prompt, opts: ask.opts, rendered: ask.rendered, reuse: ask.reuse, events: tx };
     if app.slots.submit(job).is_none() {
         let e = ApiError { status: 503, kind: "unavailable_error", message: "all slots are busy and the queue is full".into() };
         return respond_json(request, 503, &e.body());

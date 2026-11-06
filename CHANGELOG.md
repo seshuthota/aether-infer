@@ -37,7 +37,8 @@ change between minor versions.
   and flags (`-np` slots, `--api-key`, `--host` / `--port`, `-a`), in
   `docs/serve.md`; `tools/serve_check.py` checks it against `llama-server`.
   `Model::session_on(cores)` gives a CPU session cores of its own (a
-  server's slot).
+  server's slot); `Session::clear` forgets the cached prompt (the server's
+  `cache_prompt: false`).
 
 ## 0.1.0 (unreleased)
 
