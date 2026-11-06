@@ -3,6 +3,8 @@ name = "aether-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 description = "Aether's command-line tools: generate, chat, quantize, imatrix, perplexity"
 publish = false
 

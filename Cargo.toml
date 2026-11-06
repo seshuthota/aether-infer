@@ -6,6 +6,13 @@ members = ["crates/aether", "crates/aether-capi", "crates/aether-cli", "bench"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+# Stable 1.98 is the first with the NEON dot-product intrinsics
+# (`stdarch_neon_dotprod`) the arm64 kernels use; the host build alone would
+# take 1.88 (let chains).
+rust-version = "1.98"
+repository = "https://github.com/seshuthota/aether-infer"
+homepage = "https://seshuthota.github.io/Aether/"
+authors = ["Seshu Thota"]
 
 # The release profile keeps debug symbols for simpleperf; the fat LTO and one
 # codegen unit are for the phone. Profiles belong to the workspace root.
