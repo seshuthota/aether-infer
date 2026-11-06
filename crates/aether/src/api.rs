@@ -1634,6 +1634,49 @@ mod tests {
         }
     }
 
+    /// On the DSP a next turn reuses the cache (the prompt's new part goes
+    /// through the DSP prefill from a position > 0) and replies as a fresh
+    /// session does. The second turn runs on another thread, so a
+    /// `DspSession` is used from a thread other than the one that opened it.
+    #[cfg(feature = "hexagon")]
+    #[test]
+    fn dsp_reuse_across_threads() {
+        let Some(path) = optional_golden("gguf/qwen2.5-0.5b-q4_0.gguf") else { return };
+        let load = LoadOptions { backend: Backend::Dsp { dir: None, threads: 6 }, context: 256, ..Default::default() };
+        let Ok(model) = Model::load(&path, &load) else { return };
+        let opts = GenerateOptions { temperature: Some(0.0), max_tokens: 8, ..Default::default() };
+        let reply = |s: &mut Session, chat: &[Message]| {
+            let mut out = Vec::new();
+            let stats = s
+                .chat(chat, &opts, |b| {
+                    out.extend_from_slice(b);
+                    true
+                })
+                .unwrap();
+            (String::from_utf8_lossy(&out).into_owned(), stats)
+        };
+        let mut chat = vec![Message::user("Name a colour.")];
+        let mut s = model.session().unwrap();
+        let (first, _) = reply(&mut s, &chat);
+        chat.push(Message::assistant(first));
+        chat.push(Message::user("Another one."));
+        let (second, stats, s) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let mut s = s;
+                    let (text, stats) = reply(&mut s, &chat);
+                    (text, stats, s)
+                })
+                .join()
+                .unwrap()
+        });
+        assert!(stats.reused_tokens > 10, "{stats:?}");
+        drop(s);
+        let (fresh, fresh_stats) = reply(&mut model.session().unwrap(), &chat);
+        assert_eq!(stats.reused_tokens + stats.prefill_tokens, fresh_stats.prefill_tokens);
+        assert_eq!(second, fresh);
+    }
+
     /// Bad input returns an error of the right kind, not a panic.
     #[test]
     fn bad_input_returns_an_error() {
