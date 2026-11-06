@@ -9,6 +9,15 @@
 //!   probabilities add up to more than p, renormalise, sample. Unlike top-k
 //!   the set grows when the model is unsure and shrinks when it is confident.
 //!
+//! - **Min-p**: drop every token less likely than `min_p` times the most
+//!   likely one (on the raw logits: `logit < max + ln(min_p)`), as
+//!   llama.cpp's `min_p` does.
+//! - **Penalties** (llama.cpp's `penalties` sampler, applied first, on the
+//!   raw logits): for each token seen `count > 0` times among the last
+//!   `last_n` accepted ([`Sampler::accept`]), divide a positive logit by
+//!   `repeat` (multiply a negative one), then subtract
+//!   `count · frequency + presence`.
+//!
 //! The random number generator and the top-p procedure reproduce llama2.c's
 //! (`xorshift*`, same cutoff and tie handling), so for the same seed this
 //! sampler picks the same tokens as `run -s SEED` — a sampled run can be
@@ -16,6 +25,53 @@
 
 use crate::api::Error;
 use crate::kernels::scalar::{argmax, softmax};
+use std::collections::{HashMap, VecDeque};
+
+/// The repetition, frequency and presence penalties, as llama.cpp's
+/// `--repeat-last-n`, `--repeat-penalty`, `--frequency-penalty` and
+/// `--presence-penalty` (and the OpenAI API's last two). The default turns
+/// them all off.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Penalties {
+    /// How many of the most recent accepted tokens count; 0 turns the
+    /// penalties off.
+    pub last_n: usize,
+    /// Divides a positive logit, multiplies a negative one (> 0; 1 is off).
+    pub repeat: f32,
+    /// Subtracted once per occurrence (finite; 0 is off).
+    pub frequency: f32,
+    /// Subtracted once if the token occurs at all (finite; 0 is off).
+    pub presence: f32,
+}
+
+impl Default for Penalties {
+    fn default() -> Penalties {
+        Penalties { last_n: 64, repeat: 1.0, frequency: 0.0, presence: 0.0 }
+    }
+}
+
+impl Penalties {
+    fn check(&self) -> Result<(), Error> {
+        if !(self.repeat.is_finite() && self.repeat > 0.0) {
+            return Err(Error::invalid(format!("the repeat penalty must be finite and > 0, not {}", self.repeat)));
+        }
+        if !self.frequency.is_finite() || !self.presence.is_finite() {
+            return Err(Error::invalid(format!("the frequency and presence penalties must be finite, not {} and {}", self.frequency, self.presence)));
+        }
+        Ok(())
+    }
+
+    fn off(&self) -> bool {
+        self.last_n == 0 || (self.repeat == 1.0 && self.frequency == 0.0 && self.presence == 0.0)
+    }
+}
+
+/// The last `last_n` accepted tokens and how often each occurs among them.
+#[derive(Default)]
+struct Window {
+    recent: VecDeque<usize>,
+    count: HashMap<usize, u32>,
+}
 
 /// The public methods check their input and return an [`Error`] for a value
 /// they cannot sample with; the engine's own loops use the unchecked
@@ -26,6 +82,11 @@ pub struct Sampler {
     pub(crate) top_p: f32,
     /// Keep only the k most likely tokens; 0 disables top-k.
     pub(crate) top_k: usize,
+    /// Keep tokens at least this likely relative to the most likely; 0
+    /// turns min-p off.
+    pub(crate) min_p: f32,
+    penalties: Penalties,
+    window: Window,
     rng: u64,
     /// Scratch for top-k / top-p: (probability, token id).
     candidates: Vec<(f32, usize)>,
@@ -48,7 +109,107 @@ impl Sampler {
 
     /// [`Sampler::new`] without the checks, for the engine's own callers.
     pub(crate) fn unchecked(temperature: f32, top_p: f32, top_k: usize, seed: u64) -> Sampler {
-        Sampler { temperature, top_p, top_k, rng: seed, candidates: Vec::new() }
+        Sampler {
+            temperature,
+            top_p,
+            top_k,
+            min_p: 0.0,
+            penalties: Penalties { last_n: 0, ..Penalties::default() },
+            window: Window::default(),
+            rng: seed,
+            candidates: Vec::new(),
+        }
+    }
+
+    /// Turns min-p on (0 < `min_p` <= 1) or off (0). Anything else is
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput).
+    pub fn set_min_p(&mut self, min_p: f32) -> Result<(), Error> {
+        if !(0.0..=1.0).contains(&min_p) {
+            return Err(Error::invalid(format!("min_p must be between 0 and 1, not {min_p}")));
+        }
+        self.min_p = min_p;
+        Ok(())
+    }
+
+    /// Sets the penalties and empties the window of accepted tokens. A
+    /// repeat penalty that is not finite and > 0, or a frequency / presence
+    /// penalty that is not finite, is
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput).
+    pub fn set_penalties(&mut self, penalties: Penalties) -> Result<(), Error> {
+        penalties.check()?;
+        self.penalties = penalties;
+        self.window = Window::default();
+        Ok(())
+    }
+
+    pub fn min_p(&self) -> f32 {
+        self.min_p
+    }
+
+    pub fn penalties(&self) -> Penalties {
+        self.penalties
+    }
+
+    /// Records `token` as part of the text so far, for the penalties: the
+    /// prompt's tokens (llama-server counts them too) and every token
+    /// sampled. Only the last [`Penalties::last_n`] count.
+    pub fn accept(&mut self, token: usize) {
+        let n = self.penalties.last_n;
+        if n == 0 {
+            return;
+        }
+        let w = &mut self.window;
+        if w.recent.len() == n
+            && let Some(old) = w.recent.pop_front()
+            && let Some(c) = w.count.get_mut(&old)
+        {
+            *c -= 1;
+            if *c == 0 {
+                w.count.remove(&old);
+            }
+        }
+        w.recent.push_back(token);
+        *w.count.entry(token).or_insert(0) += 1;
+    }
+
+    /// Forgets the accepted tokens (a new conversation).
+    pub fn reset(&mut self) {
+        self.window = Window::default();
+    }
+
+    /// Whether the logits are changed before the choice: by penalties or
+    /// min-p. Greedy decoding on a device (its own argmax) has to read the
+    /// logits back then.
+    pub(crate) fn shapes_logits(&self) -> bool {
+        self.min_p > 0.0 || !self.penalties.off()
+    }
+
+    /// The penalties, then min-p, on the raw logits, in llama.cpp's order;
+    /// a token min-p drops becomes -inf.
+    fn shape(&self, logits: &mut [f32]) {
+        let p = &self.penalties;
+        if !p.off() {
+            for (&id, &count) in &self.window.count {
+                let Some(l) = logits.get_mut(id) else { continue };
+                // As llama.cpp: dividing a negative logit would make the
+                // token more likely, so it is multiplied instead.
+                if *l <= 0.0 {
+                    *l *= p.repeat;
+                } else {
+                    *l /= p.repeat;
+                }
+                *l -= count as f32 * p.frequency + (count > 0) as u32 as f32 * p.presence;
+            }
+        }
+        if self.min_p > 0.0 {
+            let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let min = max + self.min_p.ln();
+            for l in logits.iter_mut() {
+                if *l < min {
+                    *l = f32::NEG_INFINITY;
+                }
+            }
+        }
     }
 
     pub fn temperature(&self) -> f32 {
@@ -100,6 +261,7 @@ impl Sampler {
 
     /// [`Sampler::sample`] without the check: `logits` is not empty.
     pub(crate) fn pick(&mut self, logits: &mut [f32]) -> usize {
+        self.shape(logits);
         if self.temperature == 0.0 {
             return argmax(logits);
         }
@@ -127,6 +289,7 @@ impl Sampler {
     /// = p(x) for every other x. Returns (token, accepted). Temperature 0:
     /// the argmax, accepted if it is `draft`.
     pub(crate) fn pick_draft(&mut self, logits: &mut [f32], draft: usize) -> (usize, bool) {
+        self.shape(logits);
         if self.temperature == 0.0 {
             let t = argmax(logits);
             return (t, t == draft);
@@ -242,6 +405,57 @@ mod tests {
         assert_eq!(s.sample_draft(&mut [1.0, 2.0], 2).err().map(|e| e.kind()), Some(InvalidInput));
         assert!(s.sample(&mut [1.0, 5.0, 2.0]).unwrap() < 3);
         assert_eq!(Sampler::new(0.0, 0.9, 0, 1).unwrap().sample(&mut [1.0, 5.0, 2.0]).unwrap(), 1);
+    }
+
+    /// The penalties and min-p give llama.cpp's logits exactly, on the
+    /// fixed logits and token histories of `tools/sampler_golden.c` (run
+    /// against libllama's own samplers).
+    #[test]
+    fn penalties_and_min_p_match_llama_cpp() {
+        let Some(path) = crate::testutil::golden("sampler/llamacpp.txt") else { return };
+        let text = std::fs::read_to_string(path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines.len() >= 32);
+        for case in lines.chunks(4) {
+            let field = |i: usize, name: &str| case[i].strip_prefix(name).unwrap().split_whitespace().collect::<Vec<_>>();
+            let p = field(0, "case");
+            let num = |i: usize| p[i].parse::<f32>().unwrap();
+            let mut s = Sampler::new(0.0, 1.0, 0, 1).unwrap();
+            s.set_penalties(Penalties { last_n: p[0].parse().unwrap(), repeat: num(1), frequency: num(2), presence: num(3) }).unwrap();
+            s.set_min_p(num(4)).unwrap();
+            for t in field(1, "history") {
+                s.accept(t.parse().unwrap());
+            }
+            let mut logits: Vec<f32> = field(2, "logits").iter().map(|x| x.parse().unwrap()).collect();
+            s.shape(&mut logits);
+            for (i, (got, want)) in logits.iter().zip(field(3, "out")).enumerate() {
+                match want {
+                    "x" => assert_eq!(*got, f32::NEG_INFINITY, "{} token {i}", case[0]),
+                    w => assert_eq!(got.to_bits(), w.parse::<f32>().unwrap().to_bits(), "{} token {i}: {got} vs {w}", case[0]),
+                }
+            }
+        }
+    }
+
+    /// A repeat penalty steers greedy decoding off a repeated token; bad
+    /// settings are errors.
+    #[test]
+    fn penalties_change_the_greedy_choice() {
+        let mut s = Sampler::new(0.0, 1.0, 0, 1).unwrap();
+        s.set_penalties(Penalties { last_n: 4, repeat: 2.0, ..Penalties::default() }).unwrap();
+        assert_eq!(s.pick(&mut [1.0, 3.0, 2.0]), 1);
+        s.accept(1);
+        assert_eq!(s.pick(&mut [1.0, 3.0, 2.0]), 2);
+        for _ in 0..4 {
+            s.accept(0);
+        }
+        // Token 1 has left the window of 4.
+        assert_eq!(s.pick(&mut [1.0, 3.0, 2.0]), 1);
+        use crate::ErrorKind::InvalidInput;
+        let bad = |p: Penalties| Sampler::new(0.0, 1.0, 0, 1).unwrap().set_penalties(p).err().map(|e| e.kind());
+        assert_eq!(bad(Penalties { repeat: 0.0, ..Penalties::default() }), Some(InvalidInput));
+        assert_eq!(bad(Penalties { frequency: f32::NAN, ..Penalties::default() }), Some(InvalidInput));
+        assert_eq!(Sampler::new(0.0, 1.0, 0, 1).unwrap().set_min_p(1.5).err().map(|e| e.kind()), Some(InvalidInput));
     }
 
     #[test]

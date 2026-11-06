@@ -42,7 +42,7 @@
 use crate::chat::ThinkFilter;
 use crate::model::Transformer;
 use crate::model::config::Config;
-pub use crate::model::sampler::Sampler;
+pub use crate::model::sampler::{Penalties, Sampler};
 use crate::model::transformer::Weights;
 use crate::pool::ThreadPool;
 #[cfg(feature = "hexagon")]
