@@ -86,9 +86,13 @@ sibling. The default `-t` is one thread per physical core.
   `--top-p` are not given (temperature 1.0, top-p 0.9, top-k off; LFM3:
   0.1, 1.0, 50). llama.cpp's are 0.8, 0.95, 40 and min-p 0.05. For runs to
   compare, give them, or use `--temp 0` (greedy).
-- **Not in the sampler yet:** min-p, the repetition / presence / frequency
-  penalties. `--min-p 0`, `--repeat-penalty 1`, `--presence-penalty 0` and
-  `--frequency-penalty 0` (off) are accepted; other values are errors.
+- **Min-p and the penalties** are llama.cpp's: `--min-p`,
+  `--repeat-penalty`, `--frequency-penalty`, `--presence-penalty` and
+  `--repeat-last-n` (default 64; 0 turns the penalties off, -1 is the whole
+  context). The penalties are applied first, on the raw logits, and count
+  the prompt's tokens as well as the reply's. The defaults differ: Aether's
+  min-p is 0 (off), llama.cpp's 0.05, so add `--min-p 0.05` to match a
+  llama.cpp run. Not yet with `--lookup` or `-md` (an error says so).
 - **Reasoning:** `--reasoning-budget 0` turns LFM3's and Gemma 4's
   reasoning off; `-1` is the family's default. `--hide-reasoning` keeps the
   `<think>` span out of the output.

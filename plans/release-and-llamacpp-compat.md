@@ -389,9 +389,16 @@ Progress (2026-11-06, branch `p2-cli`, PC only, no phone):
   (5.4) run on the PC against llama.cpp `d02b4c0d6`: quantized files
   byte-equal, perplexity within 0.1 %, greedy text equal on 5 of 8 prompts
   (the rest part at near-ties after 56–142 characters; the scalar x86 path
-  against llama.cpp's). Left: the same on the phone; interactive `-cnv`,
-  min-p and the penalties (P4); removing `aether-quantize` /
-  `aether-imatrix` a release later.
+  against llama.cpp's). Left: the same on the phone; interactive `-cnv`;
+  removing `aether-quantize` / `aether-imatrix` a release later.
+- P3 + P4 (2026-11-06, `main`): `aether run` takes `--min-p`,
+  `--repeat-penalty`, `--frequency-penalty`, `--presence-penalty` and
+  `--repeat-last-n` (-1 = the context) into `GenerateOptions`; values the
+  sampler rejects fail before the load, as do min-p / penalties with
+  `--lookup` or `-md`. Through the CLI, `tools/penalty_text_golden.sh`'s
+  three settings equal `llama-completion`'s text byte for byte. One extra
+  setting (repeat 1.5, presence 0.5, 30 tokens) parts after 13 tokens at a
+  near-tie: HF f32 picks Aether's token, with a 0.05 logit margin.
 
 Notes on the order:
 - P1–P3 need no new engine features and make Aether easy to try and to

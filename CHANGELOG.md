@@ -29,7 +29,9 @@ change between minor versions.
   `penalties` (llama.cpp's repeat / frequency / presence); `Stats` gains
   `finish`, `reply_tokens` and `reused_tokens`; `Model::is_eog` /
   `eog_tokens`. `max_tokens` is now the exact number of reply tokens (it
-  was one more).
+  was one more). `aether run` takes them as llama.cpp's `--min-p`,
+  `--repeat-penalty`, `--frequency-penalty`, `--presence-penalty` and
+  `--repeat-last-n`.
 
 ## 0.1.0 (unreleased)
 

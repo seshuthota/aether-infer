@@ -67,8 +67,8 @@
 //!             a system turn only when this is given)
 //!
 //! LFM3's sampling defaults (temperature 0.1, top-k 50) are used when -t/-k
-//! are not given. Our sampler has no repetition penalty yet; llama.cpp's
-//! LFM3 default is 1.1.
+//! are not given. llama.cpp's LFM3 default adds a repetition penalty of 1.1;
+//! this form has no flag for it, `aether run --repeat-penalty 1.1` does.
 //!
 //! Scoring mode (like llama.cpp's llama-perplexity), instead of generating:
 //!   --ppl FILE    perplexity of the model on the text in FILE

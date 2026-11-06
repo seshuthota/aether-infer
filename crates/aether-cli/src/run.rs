@@ -7,7 +7,7 @@
 //! The differences from llama.cpp are in `docs/llama-cpp-migration.md`.
 
 use crate::args::{Args, Device, unescape};
-use aether::{GenerateOptions, LoadOptions, Model};
+use aether::{GenerateOptions, LoadOptions, Model, Sampler};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -36,9 +36,11 @@ llama.cpp's flags (llama-completion / llama-cli -no-cnv):
   --reasoning-budget N      0 = reasoning off (LFM3, Gemma 4); -1 = the family's default
   -md, --model-draft PATH   speculative decoding with a draft model (CPU)
   --draft-max N             draft tokens per pass (default 4)
-  --min-p F, --repeat-penalty F, --presence-penalty F, --frequency-penalty F
-                            accepted at their neutral values only (0, 1, 0, 0):
-                            the sampler does not have them yet
+  --min-p F                 drop tokens less likely than F times the most likely (default 0: off)
+  --repeat-penalty F        divide a repeated token's positive logit by F (default 1: off)
+  --frequency-penalty F     subtract F per repeat of a token (default 0: off)
+  --presence-penalty F      subtract F once if a token occurs (default 0: off)
+  --repeat-last-n N         tokens the penalties look back over (default 64; 0 = off, -1 = the context)
 
 Aether's own:
   --cores LIST              the cores as a list (2-7)
@@ -56,8 +58,9 @@ pub fn main(items: Vec<String>) {
     let (mut n_predict, mut ctx) = (-1i64, 4096usize);
     let mut opts = GenerateOptions { echo: true, ..Default::default() };
     let (mut escape, mut reverse) = (true, Vec::<String>::new());
+    let mut last_n = 64i64;
     while let Some(flag) = args.next() {
-        if dev.take(&flag, &mut args) || args.ignored(&flag) {
+        if dev.take(&flag, &mut args) || args.ignored(&flag) || sampling(&flag, &mut args, &mut opts, &mut last_n) {
             continue;
         }
         match flag.as_str() {
@@ -70,9 +73,6 @@ pub fn main(items: Vec<String>) {
             "-f" | "--file" => file = Some(args.value(&flag).into()),
             "-n" | "--n-predict" | "--predict" => n_predict = args.parse(&flag),
             "-c" | "--ctx-size" => ctx = args.parse(&flag),
-            "--temp" => opts.temperature = Some(args.parse(&flag)),
-            "--top-k" => opts.top_k = Some(args.parse(&flag)),
-            "--top-p" => opts.top_p = Some(args.parse(&flag)),
             "-s" | "--seed" => {
                 // -1 (llama.cpp's "random") is our 0, "from the clock".
                 let s: i64 = args.parse(&flag);
@@ -97,13 +97,6 @@ pub fn main(items: Vec<String>) {
             "--draft-max" | "--draft" | "--draft-n" => opts.draft_k = args.parse(&flag),
             "--hide-reasoning" => opts.hide_think = true,
             "--lookup" => opts.lookup = args.parse(&flag),
-            "--min-p" | "--repeat-penalty" | "--presence-penalty" | "--frequency-penalty" => {
-                let v: f32 = args.parse(&flag);
-                let neutral = if flag == "--repeat-penalty" { 1.0 } else { 0.0 };
-                if v != neutral {
-                    args.fail(&format!("{flag} {v}: the sampler has no {} yet; only {neutral} (off) is accepted", flag.trim_start_matches("--")));
-                }
-            }
             "-i" | "--interactive" | "-if" | "--interactive-first" => {
                 args.fail(&format!("{flag}: interactive mode is not supported yet; -cnv answers one prompt"))
             }
@@ -111,6 +104,13 @@ pub fn main(items: Vec<String>) {
         }
     }
     let model_path = model.unwrap_or_else(|| args.fail("-m MODEL is required"));
+    // The sampler's own checks, before the model is loaded.
+    if let Err(e) = check_sampling(&opts) {
+        args.fail(&e.to_string());
+    }
+    if (opts.lookup > 0 || draft.is_some()) && (opts.min_p > 0.0 || !penalties_off(&opts, last_n)) {
+        args.fail("--min-p and the penalties are not supported with --lookup or -md yet");
+    }
     let mut prompt = match (prompt, file) {
         (Some(_), Some(_)) => args.fail("give -p or -f, not both"),
         (Some(p), None) => p,
@@ -146,6 +146,8 @@ pub fn main(items: Vec<String>) {
         return;
     }
     opts.max_tokens = if n_predict < 0 { session.context() } else { n_predict as usize };
+    // --repeat-last-n -1 is the whole context, as in llama.cpp.
+    opts.penalties.last_n = if last_n < 0 { session.context() } else { last_n as usize };
 
     // -r: stop once the output so far contains a reverse prompt. The whole
     // output is searched, so a prompt split across tokens is still found.
@@ -168,6 +170,111 @@ pub fn main(items: Vec<String>) {
     crate::print_stats(&stats, &session, dev.kind);
 }
 
+/// The sampling flags: `--temp`, `--top-k`, `--top-p`, `--min-p` and the
+/// penalties. Returns false for any other flag. `--repeat-last-n` goes to
+/// `last_n` (-1 is the context, known only once the model is loaded).
+fn sampling(flag: &str, args: &mut Args, opts: &mut GenerateOptions, last_n: &mut i64) -> bool {
+    match flag {
+        "--temp" => opts.temperature = Some(args.parse(flag)),
+        "--top-k" => opts.top_k = Some(args.parse(flag)),
+        "--top-p" => opts.top_p = Some(args.parse(flag)),
+        "--min-p" => opts.min_p = args.parse(flag),
+        "--repeat-penalty" => opts.penalties.repeat = args.parse(flag),
+        "--frequency-penalty" => opts.penalties.frequency = args.parse(flag),
+        "--presence-penalty" => opts.penalties.presence = args.parse(flag),
+        "--repeat-last-n" => {
+            *last_n = args.parse(flag);
+            if *last_n < -1 {
+                args.fail(&format!("--repeat-last-n {last_n}: give N >= 0, or -1 for the context"));
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// The values the library would reject at generation, checked by a
+/// sampler of the same settings.
+fn check_sampling(opts: &GenerateOptions) -> Result<(), aether::Error> {
+    let mut s = Sampler::new(opts.temperature.unwrap_or(1.0), opts.top_p.unwrap_or(1.0), opts.top_k.unwrap_or(0), 1)?;
+    s.set_min_p(opts.min_p)?;
+    s.set_penalties(opts.penalties)
+}
+
+/// True when the penalties change nothing (llama.cpp's neutral values).
+fn penalties_off(opts: &GenerateOptions, last_n: i64) -> bool {
+    let p = opts.penalties;
+    last_n == 0 || (p.repeat == 1.0 && p.frequency == 0.0 && p.presence == 0.0)
+}
+
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs `sampling` over a command line, as `main`'s loop does.
+    fn parse(line: &[&str]) -> (GenerateOptions, i64) {
+        let mut args = Args::new("run", line.iter().map(|s| s.to_string()));
+        let (mut opts, mut last_n) = (GenerateOptions::default(), 64i64);
+        while let Some(flag) = args.next() {
+            assert!(sampling(&flag, &mut args, &mut opts, &mut last_n), "{flag} not taken");
+        }
+        (opts, last_n)
+    }
+
+    #[test]
+    fn sampling_flags_reach_the_options() {
+        let (o, n) = parse(&[
+            "--temp",
+            "0.7",
+            "--top-k",
+            "40",
+            "--top-p",
+            "0.95",
+            "--min-p",
+            "0.05",
+            "--repeat-penalty",
+            "1.1",
+            "--frequency-penalty",
+            "0.2",
+            "--presence-penalty",
+            "0.3",
+            "--repeat-last-n",
+            "128",
+        ]);
+        assert_eq!((o.temperature, o.top_k, o.top_p, o.min_p), (Some(0.7), Some(40), Some(0.95), 0.05));
+        assert_eq!((o.penalties.repeat, o.penalties.frequency, o.penalties.presence, n), (1.1, 0.2, 0.3, 128));
+        assert!(check_sampling(&o).is_ok());
+        assert!(!penalties_off(&o, n));
+    }
+
+    #[test]
+    fn neutral_values_are_off() {
+        let (o, n) = parse(&["--min-p", "0", "--repeat-penalty", "1", "--frequency-penalty", "0", "--presence-penalty", "0"]);
+        assert_eq!(o.min_p, 0.0);
+        assert!(penalties_off(&o, n) && check_sampling(&o).is_ok());
+        // A penalty with no window to look at is off too.
+        let (o, n) = parse(&["--repeat-penalty", "1.3", "--repeat-last-n", "0"]);
+        assert!(penalties_off(&o, n));
+        assert_eq!(parse(&["--repeat-last-n", "-1"]).1, -1);
+    }
+
+    #[test]
+    fn out_of_range_values_are_caught_before_the_load() {
+        assert!(check_sampling(&parse(&["--min-p", "1.5"]).0).is_err());
+        assert!(check_sampling(&parse(&["--repeat-penalty", "0"]).0).is_err());
+        assert!(check_sampling(&parse(&["--frequency-penalty", "inf"]).0).is_err());
+        assert!(check_sampling(&parse(&["--temp", "-1"]).0).is_err());
+    }
+
+    #[test]
+    fn other_flags_are_left_alone() {
+        let mut args = Args::new("run", ["8".to_string()]);
+        let (mut o, mut n) = (GenerateOptions::default(), 64);
+        assert!(!sampling("-n", &mut args, &mut o, &mut n));
+        assert_eq!(args.next().as_deref(), Some("8"));
+    }
 }
