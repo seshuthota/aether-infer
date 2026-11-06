@@ -562,16 +562,17 @@ mod tests {
             let mut out = Vec::<u8>::new();
             let mut stats = AetherStats::default();
             let prompt = CString::new("Once upon a time").unwrap();
-            let code = aether_generate(s, prompt.as_ptr(), 0, 0.0, 0.9, 59, 1, collect, &mut out as *mut _ as *mut c_void, &mut stats);
+            let code = aether_generate(s, prompt.as_ptr(), 0, 0.0, 0.9, 60, 1, collect, &mut out as *mut _ as *mut c_void, &mut stats);
             assert_eq!(code, AETHER_OK);
-            // llama2.c's greedy text minus the echoed prompt.
+            // llama2.c's greedy text minus the echoed prompt: 60 tokens after
+            // the 5 of the prompt (llama2.c's -n 64 counts positions).
             let want = std::fs::read_to_string(golden("stories15M/greedy.txt").unwrap()).unwrap();
             assert_eq!(String::from_utf8(out).unwrap(), want.trim_end().trim_start_matches("Once upon a time"));
             assert_eq!(stats.prefill_tokens, 5);
             // Prompt lookup decoding gives the same greedy text.
             assert_eq!(aether_set_lookup(s, 4, 1), AETHER_OK);
             let mut out = Vec::<u8>::new();
-            assert_eq!(aether_generate(s, prompt.as_ptr(), 0, 0.0, 0.9, 59, 1, collect, &mut out as *mut _ as *mut c_void, &mut stats), AETHER_OK);
+            assert_eq!(aether_generate(s, prompt.as_ptr(), 0, 0.0, 0.9, 60, 1, collect, &mut out as *mut _ as *mut c_void, &mut stats), AETHER_OK);
             assert_eq!(String::from_utf8(out).unwrap(), want.trim_end().trim_start_matches("Once upon a time"));
             assert_eq!(aether_set_lookup(s, 4, 0), AETHER_ERR_ARGUMENT);
             // Errors come back as codes plus a message, never as a panic.
@@ -659,7 +660,8 @@ mod tests {
                 let (mut out, mut stats) = (Vec::<u8>::new(), AetherStats::default());
                 let prompt = CString::new("The capital of France is").unwrap();
                 assert_eq!(aether_generate(s, prompt.as_ptr(), 0, 0.0, 0.9, 16, 1, collect, &mut out as *mut _ as *mut c_void, &mut stats), AETHER_OK);
-                assert_eq!(stats.decode_tokens, 16);
+                // 16 reply tokens: the first from the prompt pass, 15 decode steps.
+                assert_eq!(stats.decode_tokens, 15);
                 aether_close(s);
                 texts.push(String::from_utf8(out).unwrap());
             }

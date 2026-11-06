@@ -389,6 +389,50 @@ Notes on the order:
 - Each step's README and `docs/` claims are checked against its measured
   results before the release, as REVIEW 5 does for v0.1.
 
+### P4 status (2026-11-06, branch `p4-library`)
+
+Done, on the PC (CPU, and the GPU on the Intel iGPU):
+
+- **Shared weights.** `Model` is a `Clone + Send + Sync` handle and
+  `Model::session(&self) -> Result<Session>`. CPU sessions each own a KV
+  cache and a thread pool around one `Arc<Weights>`
+  (`Transformer::share` / `Transformer::on`); the GPU and the DSP hold one
+  model state on the device, so one session at a time (`Unsupported`
+  otherwise), and a dropped session hands its state back. Checked: two
+  sessions, interleaved and on two threads, give llama2.c's greedy text.
+- **Multi-turn chat.** `Message` / `Role`, `Session::chat`,
+  `Model::render_chat` for ChatML (Qwen2.5's default system), LFM3 and
+  Gemma 4, equal to HF `apply_chat_template` (text and ids) on 40
+  conversations (`tools/chat_multiturn_golden.py`). GGUF Jinja templates
+  stay P9.
+- **Prefix reuse.** The session keeps the tokens its cache holds; the next
+  prompt runs from the first differing token (all-attention models), only
+  as a continuation on LFM3 / Gemma 4, else from 0. With
+  `GpuWithCpuPrompt`, up to 32 new tokens run as GPU decode steps, more
+  restart on the CPU. `Stats::reused_tokens`. Lookup and draft-model
+  decoding still run from 0.
+- **Stop strings, EOG, finish reason, penalties, min-p.**
+  `GenerateOptions::stop`, `min_p`, `penalties`; `Model::is_eog` /
+  `eog_tokens`; `Stats::finish` / `reply_tokens`. Penalties and min-p are
+  bit-exact against libllama's samplers on fixed logits
+  (`tools/sampler_golden.c`), and greedy text with penalties equals
+  `llama-completion`'s (`tools/penalty_text_golden.sh`).
+- `max_tokens` is now the exact reply length (it emitted one more token).
+  **At the merge with `p2-cli`:** drop `aether run`'s N-1 workaround, and
+  merge `Session::eval` (p2-cli's decode-step path for one token and
+  `Session::batch()`; here eval only tracks `history` instead of `filled`).
+
+Open:
+
+- On the phone: the DSP's `prefill` from a position > 0 (written, compiled,
+  not run), `unsafe impl Send` for `DspSession` across threads, and the
+  GPU paths on the Adreno.
+- Concurrent CPU sessions on the same cores each spin their own pool; P5
+  (`--parallel N`) should give slots separate cores or take turns.
+- Penalties / min-p with lookup or a draft model are refused for now.
+- The C ABI does not expose sessions per model, chat messages, stop
+  strings or penalties yet (P6, C API v2).
+
 ## 9. Decisions (taken 2026-11-06, seshu: "go with your suggestions, no mac test for now")
 
 1. **CLI flags (5.2):** subcommands (`run`, `serve`, `perplexity`,
