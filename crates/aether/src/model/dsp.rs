@@ -15,6 +15,15 @@
 //! GGUF or llama.cpp's Q4_K_M mix). The prefill, on HMX, takes a matrix
 //! when every run has a tile dequantizer ([`DspModel::hmx_prefill`]);
 //! those five formats all do.
+//!
+//! Gemma 4 (per-layer shapes, shared KV, per-layer embeddings) runs its own
+//! pass on the DSP (dsp/gemma.c, laid out by [`gemma`]) behind the same
+//! calls: the CPU writes per token the scaled embedding, the per-layer
+//! inputs and one RoPE table per (head size, θ), and the DSP does the rest.
+//! LFM3's conv layers stay CPU-only.
+
+mod gemma;
+pub use gemma::GEMMA_STAGES;
 
 use crate::kernels::hexagon::{Dsp, DspFormat, MAX_FEW, Result, Shared, repack_qx};
 use crate::model::transformer::Weights;
@@ -150,6 +159,12 @@ pub struct DspModel {
     next: usize,
     /// The DSP's own time for the last step, in microseconds.
     pub last_us: u64,
+    /// Gemma 4's per-token rows (dsp/gemma.c), or None for model.c's path.
+    gemma: Option<gemma::Rows>,
+    /// Gemma 4: long contexts' attention by blocks in VTCM (dsp/gemma.c's
+    /// `PASS_STREAM`), else every layer reads its cache from DDR. On by
+    /// default; off is the reference the phone checks the stream against.
+    pub stream: bool,
 }
 
 impl DspModel {
@@ -162,7 +177,7 @@ impl DspModel {
             return Err("LFM3's hybrid conv/attention stack is CPU-only; the DSP path is a later plan".into());
         }
         if !c.uniform() {
-            return Err("per-layer shapes, shared KV and per-layer embeddings (Gemma 4) are CPU-only; the DSP path is a later plan".into());
+            return Self::new_gemma(dsp, config, weights, threads, batch, all_logits);
         }
         let (dim, kv_dim, hid, vocab) = (c.dim, c.kv_dim(), c.hidden_dim, c.vocab_size);
         let nl = weights.layers.len();
@@ -292,7 +307,69 @@ impl DspModel {
             dma: DMA_ALL,
             next: 0,
             last_us: 0,
+            gemma: None,
+            stream: true,
         })
+    }
+
+    /// Gemma 4 (dsp/gemma.c): the per-layer blocks' F32 matrices to Q8_0
+    /// (as on the GPU), then [`gemma::plan`]'s layout uploaded. `batch` is
+    /// capped by what HMX takes (128 tokens at Gemma's widest FFN).
+    fn new_gemma(dsp: &Dsp, config: Config, mut weights: Weights, threads: u32, batch: usize, all_logits: bool) -> Result<DspModel> {
+        weights.ple_to_q8_0(&config);
+        let (mut desc, w, state, b, hmx, rows) = {
+            let p = gemma::plan(&config, &weights, batch, all_logits)?;
+            let mut w = dsp.shared(p.w_bytes)?;
+            let out = w.as_mut_slice::<u8>();
+            for &(at, m, rows) in &p.mats {
+                repack_qx(m, rows, &mut out[at..]);
+            }
+            for &(at, v) in &p.vecs {
+                for (i, x) in v.iter().enumerate() {
+                    out[at + 4 * i..][..4].copy_from_slice(&x.to_le_bytes());
+                }
+            }
+            let state = dsp.shared(p.s_bytes)?;
+            (p.desc, w, state, p.batch, p.hmx, p.rows)
+        };
+        desc[gemma::g::W_FD] = w.fd();
+        desc[gemma::g::S_FD] = state.fd();
+        dsp.gemma_load(&desc)?;
+        Ok(DspModel {
+            config,
+            weights,
+            _w: w,
+            state,
+            x_at: rows.x_at,
+            rot_at: rows.rot_at,
+            logits_at: rows.logits_at,
+            batch: b,
+            all_logits,
+            hmx_prefill: hmx,
+            prof_at: rows.prof_at,
+            threads,
+            dma: DMA_ALL,
+            next: 0,
+            last_us: 0,
+            gemma: Some(rows),
+            stream: true,
+        })
+    }
+
+    /// The names of the stages [`DspModel::take_profile`] returns, in its
+    /// order: [`STAGES`], or [`GEMMA_STAGES`] for Gemma 4.
+    pub fn stages(&self) -> &'static [&'static str] {
+        if self.gemma.is_some() { &GEMMA_STAGES } else { &STAGES }
+    }
+
+    /// A Gemma pass of `n` tokens (rows written) with dsp/gemma.c's flags;
+    /// the stream flag added when on.
+    fn gemma_pass(&mut self, dsp: &Dsp, pos: usize, n: usize, flags: u32, dma: u32) -> Result<()> {
+        let flags = flags | if self.stream { gemma::PASS_STREAM } else { 0 };
+        let (next, us) = dsp.gemma_pass(pos as u32, n as u32, self.threads, flags, dma)?;
+        self.next = next as usize;
+        self.last_us = us;
+        Ok(())
     }
 
     /// Runs `token` at position `pos` and returns the logits for the next
@@ -300,6 +377,10 @@ impl DspModel {
     pub fn forward(&mut self, dsp: &Dsp, token: usize, pos: usize) -> Result<&[f32]> {
         assert!(pos < self.config.seq_len && token < self.config.vocab_size);
         self.put_row(0, token, pos);
+        if self.gemma.is_some() {
+            self.gemma_pass(dsp, pos, 1, 0, self.dma)?;
+            return Ok(&self.state.as_slice::<f32>()[self.logits_at / 4..][..self.config.vocab_size]);
+        }
         let (next, us) = dsp.model_decode(pos as u32, self.threads, self.dma)?;
         self.next = next as usize;
         self.last_us = us;
@@ -309,6 +390,30 @@ impl DspModel {
     /// Writes `token`'s embedding and the RoPE table of `pos` into row `i`
     /// of the state.
     fn put_row(&mut self, i: usize, token: usize, pos: usize) {
+        if let Some(g) = &self.gemma {
+            // Gemma: the embedding × √dim, its per-layer inputs (the CPU's
+            // own `ple_inputs`, from the table the DSP never sees), and a
+            // RoPE table per (head size, θ).
+            let c = &self.config;
+            let (dim, n) = (c.dim, c.n_layers * c.ple_dim);
+            let s = self.state.as_mut_slice::<f32>();
+            let x = &mut s[self.x_at / 4 + i * dim..][..dim];
+            self.weights.token_embedding.row_f32(token, x);
+            if c.embed_scale != 1.0 {
+                crate::kernels::scale_inplace(x, c.embed_scale);
+            }
+            let e = x.to_vec();
+            let ple = self.weights.ple.as_ref().expect("Gemma's per-layer table");
+            crate::model::transformer::ple_inputs(None, c, ple, token, &e, &mut s[g.ple_at / 4 + i * n..][..n]);
+            let rot = g.rot_at / 4 + i * g.rot_stride;
+            for &(hs, theta, first) in &g.rot_kinds {
+                for (k, (sin, cos)) in crate::kernels::scalar::rotations(pos, hs, theta).into_iter().enumerate() {
+                    s[rot + 2 * (first + k)] = sin;
+                    s[rot + 2 * (first + k) + 1] = cos;
+                }
+            }
+            return;
+        }
         let c = &self.config;
         let (dim, hs) = (c.dim, c.head_size());
         let s = self.state.as_mut_slice::<f32>();
@@ -336,9 +441,16 @@ impl DspModel {
         for (i, &t) in tokens.iter().enumerate() {
             self.put_row(i, t, pos + i);
         }
-        let (next, us) = dsp.model_prefill(pos as u32, n as u32, self.threads, self.all_logits)?;
-        self.next = next as usize;
-        self.last_us = us;
+        if self.gemma.is_some() {
+            // The classifier of the last token alone by DMA, as model.c's
+            // prefill (its DMA_DEFAULT).
+            let all = if self.all_logits { gemma::PASS_ALL } else { 0 };
+            self.gemma_pass(dsp, pos, n, gemma::PASS_HMX | all, 0x10)?;
+        } else {
+            let (next, us) = dsp.model_prefill(pos as u32, n as u32, self.threads, self.all_logits)?;
+            self.next = next as usize;
+            self.last_us = us;
+        }
         let rows = if self.all_logits { n } else { 1 };
         Ok(&self.state.as_slice::<f32>()[self.logits_at / 4..][..rows * self.config.vocab_size])
     }
@@ -356,7 +468,11 @@ impl DspModel {
         for (i, &t) in tokens.iter().enumerate() {
             self.put_row(i, t, pos + i);
         }
-        self.last_us = dsp.model_few(pos as u32, n as u32, self.threads)?;
+        if self.gemma.is_some() {
+            self.gemma_pass(dsp, pos, n, gemma::PASS_ALL, self.dma)?;
+        } else {
+            self.last_us = dsp.model_few(pos as u32, n as u32, self.threads)?;
+        }
         let vocab = self.config.vocab_size;
         let rows = &self.state.as_slice::<f32>()[self.logits_at / 4..][..n * vocab];
         self.next = crate::kernels::argmax(&rows[(n - 1) * vocab..]);
@@ -366,7 +482,8 @@ impl DspModel {
     /// Microseconds the DSP spent in each of [`STAGES`] since the last
     /// call, summed over the steps; resets them.
     pub fn take_profile(&mut self) -> Vec<f64> {
-        let p = &mut self.state.as_mut_slice::<u64>()[self.prof_at / 8..][..STAGES.len()];
+        let len = self.stages().len();
+        let p = &mut self.state.as_mut_slice::<u64>()[self.prof_at / 8..][..len];
         // The qtimer runs at 19.2 MHz.
         let us = p.iter().map(|&t| t as f64 / 19.2).collect();
         p.fill(0);
@@ -377,7 +494,11 @@ impl DspModel {
     /// (8, matching dsp.h's `MAX_THREADS`), then clears them. Each row is
     /// [`ATTN_CY_STRIDE`] u64s: pcycles of the four parts, pcycles inside
     /// exp, qtimer ticks of the four parts. The qtimer runs at 19.2 MHz.
+    /// Gemma 4's pass keeps no such counters: zeros.
     pub fn take_attn_cycles(&mut self) -> [[u64; ATTN_CY_STRIDE]; 8] {
+        if self.gemma.is_some() {
+            return [[0; ATTN_CY_STRIDE]; 8];
+        }
         let p = &mut self.state.as_mut_slice::<u64>()[(self.prof_at + ATTN_CY_OFF) / 8..][..8 * ATTN_CY_STRIDE];
         let mut out = [[0u64; ATTN_CY_STRIDE]; 8];
         for (row, chunk) in out.iter_mut().zip(p.chunks_exact(ATTN_CY_STRIDE)) {

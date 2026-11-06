@@ -40,6 +40,10 @@ void qx_rows(uint32 fmt, const HVX_Vector *w, const char *xq, uint32 nb, HVX_Vec
 // out[i · ostride + g] (any format, Q4_0 too).
 void qx_rows_n(uint32 fmt, const HVX_Vector *w, const char *const *xs, uint32 n, uint32 nb, HVX_Vector *out, uint32 ostride, uint32 g0, uint32 g1, int fetch, int accumulate, uint32 t);
 
+// Blocks b0 .. b1 of x (nb blocks in all) to Q8_0 in q4_0_rows's layout,
+// as llama.cpp's quantize_row_q8_0_ref does (model.c).
+void quantize_q8_0(const float *x, uint32 nb, uint32 b0, uint32 b1, char *xq);
+
 // How q4_0_rows gets the weights: plain loads, l2fetch of the next two
 // groups into the L2 while two are computed, or DMA of the next two into
 // thread t's two slots in VTCM (falling back to l2fetch where they do not

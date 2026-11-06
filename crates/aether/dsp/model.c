@@ -244,7 +244,7 @@ static inline int32 round_away(float v) {
 // Blocks b0 .. b1 of x (nb blocks in all) to Q8_0 as q4_0_rows reads it
 // (dsp.h), as llama.cpp's quantize_row_q8_0_ref does: d = amax / 127
 // stored as f16, values round(x / d).
-static void quantize_q8_0(const float *x, uint32 nb, uint32 b0, uint32 b1, char *xq) {
+void quantize_q8_0(const float *x, uint32 nb, uint32 b0, uint32 b1, char *xq) {
     signed char *q = (signed char *) xq;
     float *dv = (float *) (xq + 32 * nb);
     int32 *sv = (int32 *) (xq + 36 * nb);

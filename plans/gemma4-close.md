@@ -42,7 +42,8 @@ groundwork, PC). Then **B** (GPU) and **C** (DSP), in either order. **D**
 | B7 | Decided by step 8 on the phone: the Adreno does 19.2 tok/s decode and 31-47 tok/s prompt pass against the CPU's 36.4 and 124-157, so the f16/int8 second copy would not close a 2-4× gap; not built. llama.cpp's OpenCL cannot load Gemma 4, so there is no GPU-to-GPU reference |
 | C0 | **Done on the phone (2026-11-05)**: 1.6 GB + 192 MB mapped at once, read at 36.6 GB/s, checksum equal to the CPU's → one weights buffer for C1, C2, C4, C5, as Qwen |
 | C3 | Done on `hexagon-sim`: `dsp/gemma_hvx.h`, 52 golden cases, worst 1.9e-7 of the largest value |
-| C1, C2, C4–C7 | C0 decided the weight layout (one buffer); C2's streamed attention and VTCM sizing still need the phone |
+| C1, C2, C4–C6 | **Built on the PC (2026-11-06), branch `gemma4-dsp`**: `dsp/gemma.c` + `dsp/gemma_attn.h`, `src/model/dsp/gemma.rs`; C2's attention arithmetic checked on `hexagon-sim` against numpy (both cache paths, head sizes 64–512, window); layout checked on the real files. Threads, DMA, VTCM, HMX and every number need the phone: `plans/gemma4-dsp-phone-checks.md` |
+| C7 | A measurement on the phone (`plans/gemma4-dsp-phone-checks.md` step 6) |
 | D (PC part) | Done: `aether_open_gpu` with cores falls back to the GPU prompt for Gemma (the app always passes cores), `aether_prompt_on_cpu` says which, the app's status line uses it; `c_abi_gpu_gemma4` passes on the PC; the APK builds |
 | D (phone), A | Need the phone |
 
