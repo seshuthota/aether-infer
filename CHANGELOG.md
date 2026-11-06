@@ -43,7 +43,12 @@ pass); the raw runs and their conditions are in the learning repository's
 - LFM3 (1.7B): hybrid conv / attention layers, reasoning turn.
 - Gemma 4 E2B (text): per-layer head sizes, sliding window,
   SentencePiece-style BPE, channel delimiters. Verified on the PC on the
-  CPU and the GPU; the phone checks and the full DSP path are open.
+  CPU and the GPU, and on the phone's Adreno GPU (perplexity and KL as on
+  the PC; the GPU is slower than the CPU for this model), with its NEON
+  GELU-tanh and soft-cap kernels checked on the phone. Still open: its
+  full CPU checks on the phone, its DSP path (only the element-wise
+  kernels, on the SDK simulator, and the weight-layout probe have run) and
+  the app with Gemma 4.
 
 ### Formats
 

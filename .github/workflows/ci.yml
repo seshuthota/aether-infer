@@ -86,3 +86,19 @@ jobs:
       # The `vulkan` and `hexagon` builds need glslc and the Hexagon SDK
       # (build.rs): those are the phone checks, not this job.
       - run: cargo clippy --workspace --target aarch64-linux-android --all-targets -- -D warnings
+
+  msrv:
+    name: Rust 1.98 (rust-version)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      # The workspace's rust-version: the first stable with the NEON
+      # dot-product intrinsics. The other jobs use the latest stable, so
+      # this one catches a newer feature slipping in.
+      - uses: dtolnay/rust-toolchain@1.98
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p aether-infer --all-targets
+      - run: cargo check -p aether-infer --all-targets --target aarch64-linux-android

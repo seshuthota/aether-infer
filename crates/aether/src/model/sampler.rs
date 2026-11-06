@@ -65,20 +65,20 @@ impl Sampler {
 
     /// Picks the next token from `logits` (one per vocabulary token).
     /// Modifies `logits` in place (scaled, then turned into probabilities),
-    /// as llama2.c does. Empty logits are
-    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput).
+    /// as llama2.c does. Empty logits, or a NaN or +inf among them, are
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput); -inf
+    /// is allowed (a masked token).
     pub fn sample(&mut self, logits: &mut [f32]) -> Result<usize, Error> {
-        if logits.is_empty() {
-            return Err(Error::invalid("no logits to sample from"));
-        }
+        check_logits(logits)?;
         Ok(self.pick(logits))
     }
 
     /// Speculative sampling of a fixed draft token: `(token, accepted)`,
-    /// with the token distributed exactly as [`Sampler::sample`]'s. Empty
-    /// logits, or a draft outside them, are
+    /// with the token distributed exactly as [`Sampler::sample`]'s. Logits
+    /// [`Sampler::sample`] refuses, or a draft outside them, are
     /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput).
     pub fn sample_draft(&mut self, logits: &mut [f32], draft: usize) -> Result<(usize, bool), Error> {
+        check_logits(logits)?;
         if draft >= logits.len() {
             return Err(Error::invalid(format!("draft token {draft} is outside the {} logits", logits.len())));
         }
@@ -204,6 +204,18 @@ impl Sampler {
     }
 }
 
+/// What the public methods can sample from: at least one logit, none NaN
+/// or +inf (either turns the softmax into NaNs). -inf is a masked token.
+fn check_logits(logits: &[f32]) -> Result<(), Error> {
+    if logits.is_empty() {
+        return Err(Error::invalid("no logits to sample from"));
+    }
+    if let Some(i) = logits.iter().position(|&l| l.is_nan() || l == f32::INFINITY) {
+        return Err(Error::invalid(format!("logit {i} is {}", logits[i])));
+    }
+    Ok(())
+}
+
 /// Walks the cumulative distribution of `(prob, token)` pairs until it
 /// passes `coin * mass`. Falls back to the last token if rounding leaves the
 /// sum just short.
@@ -240,6 +252,19 @@ mod tests {
         assert_eq!(s.sample(&mut []).err().map(|e| e.kind()), Some(InvalidInput));
         assert_eq!(s.sample_draft(&mut [], 0).err().map(|e| e.kind()), Some(InvalidInput));
         assert_eq!(s.sample_draft(&mut [1.0, 2.0], 2).err().map(|e| e.kind()), Some(InvalidInput));
+        // A NaN or +inf from the caller, at every setting that once panicked
+        // or picked garbage (greedy, plain, top-k, top-p, draft).
+        for bad in [f32::NAN, f32::INFINITY] {
+            for (t, p, k) in [(0.0, 0.9, 0), (0.8, 1.0, 0), (0.8, 0.0, 2), (0.8, 0.9, 0)] {
+                let mut s = Sampler::new(t, p, k, 1).unwrap();
+                assert_eq!(s.sample(&mut [1.0, bad, 2.0]).err().map(|e| e.kind()), Some(InvalidInput), "{bad} {t} {p} {k}");
+                assert_eq!(s.sample_draft(&mut [1.0, bad, 2.0], 0).err().map(|e| e.kind()), Some(InvalidInput), "{bad} {t} {p} {k}");
+            }
+        }
+        // -inf masks a token: never picked.
+        for _ in 0..20 {
+            assert_ne!(s.sample(&mut [1.0, f32::NEG_INFINITY, 2.0]).unwrap(), 1);
+        }
         assert!(s.sample(&mut [1.0, 5.0, 2.0]).unwrap() < 3);
         assert_eq!(Sampler::new(0.0, 0.9, 0, 1).unwrap().sample(&mut [1.0, 5.0, 2.0]).unwrap(), 1);
     }
