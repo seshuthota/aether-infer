@@ -2,7 +2,7 @@
 
 The format is a plain list per release; this file starts with the split of
 the engine out of its learning journal (2026-11-05). The C ABI
-(`include/aether.h`) is the stable surface; the Rust API stays 0.x and may
+(`crates/aether-capi/include/aether.h`) is the stable surface; the Rust API stays 0.x and may
 change between minor versions.
 
 ## Unreleased
@@ -46,12 +46,20 @@ First public version, `0.1.0`.
 
 - CLI (`aether`): generate / chat, `--ppl`, `--kl`, `--gpu`, `--dsp`,
   lookup and draft-model decoding.
-- C ABI (`libaether.so`, `include/aether.h`) and an Android sample app
-  (CPU, GPU, DSP).
-- Examples on the public API: `generate` (greedy, reply streamed),
-  `chat` (chat template, system message, backend as an option) and
-  `examples/c/smoke.c` for the C ABI. A logits example waits for the
-  low-level layer.
+- The Rust API (`aether::Model` / `Session` / `Backend` / `Error`):
+  `generate`, and the low-level `eval(tokens, pos) -> logits` with
+  `Sampler` and `piece`. Every failure is an `aether::Error`; bad input,
+  a bad file and a GPU / DSP failure while running return one instead of
+  panicking. The engine's modules are internal (the `internals` feature
+  opens them for the workspace's tools, with no stability promise).
+- CLI and C ABI both run on that API. C ABI (`libaether.so`,
+  `crates/aether-capi/include/aether.h`): open on CPU / GPU / DSP,
+  generate, prompt lookup, plus `aether_version`, `aether_tokenize`,
+  `aether_detokenize`, `aether_eval`, `aether_vocab_size` and
+  `AETHER_ERR_BACKEND`. An Android sample app (CPU, GPU, DSP) on it.
+- Examples: `generate` (greedy, reply streamed), `chat` (chat template,
+  system message, backend as an option), `logits` (the eval / sample loop,
+  top-5 per step), and `smoke.c` / `logits.c` for the C ABI.
 
 ### Testing
 
@@ -59,13 +67,21 @@ First public version, `0.1.0`.
   `tokenizers`, llama.cpp); the large ones are regenerated, not committed.
 - CI on the host: `cargo test` with stories15M, the kernel references and
   the NFC cases, run with `AETHER_REQUIRED_GOLDENS` so a missing golden
-  fails instead of skipping; `cargo clippy`; and an `aarch64-linux-android`
-  check. The phone suite and the big-model checks are the release
+  fails instead of skipping; `cargo fmt --check`; `cargo clippy -D
+  warnings` on the host and on `aarch64-linux-android` (where the NEON
+  kernels compile). The lints allowed on purpose are listed with their
+  reasons in the root `Cargo.toml`. The phone suite and the big-model checks are the release
   checklist, run from `scripts/` and `bench/`.
+
+### Docs
+
+- `docs/`: getting started, backends (requirements, Hexagon signing),
+  architecture, the C API, benchmarks. Issue templates.
 
 ### Not yet
 
-- Issue templates and `docs/` come with the restructure plan's R3 step.
-- The low-level layer exists (`Session::eval`, `Sampler`, `Session::piece`),
-  but the CLI and the C ABI still drive the session types directly; they move
-  onto it with R2, and `ErrorKind::Backend` is not returned before then.
+- KV cache save / restore in the API.
+- An AAR (the Android library); the sample app builds the native libraries
+  with `scripts/android-native.sh`.
+- The phone checks of the restructure (REVIEW 3: `dsp_ppl` and the app
+  built from the workspace paths) and Gemma 4's full DSP path.

@@ -1,0 +1,69 @@
+# Backends
+
+One `Model::load` call, the backend as an option (`aether::Backend`):
+
+| Backend | Build | Runs | Model files |
+| --- | --- | --- | --- |
+| `Cpu { cores }` | default | any target; NEON, dotprod, i8mm picked at run time on arm64 | every format and family |
+| `Gpu` | `--features vulkan` | a Vulkan 1.1 GPU with compute; tuned on the Adreno 830 | quantized GGUF (Q4_0, Q5_0, Q8_0, Q4_K, Q6_K), not LFM3 |
+| `GpuWithCpuPrompt { cores }` | `--features vulkan` | prompt batched on the CPU, its KV cache copied to the GPU, decode on the GPU | as `Gpu`; not Gemma 4 (`Unsupported`) |
+| `Dsp { dir, threads }` | `--features hexagon` | Hexagon v79 cDSP (Snapdragon 8 Elite) through FastRPC | `--pure` Q4_0 GGUF, or Q4_K_M; not LFM3 |
+
+A build without a backend's feature loads to an `ErrorKind::Unsupported`
+error; so does a model the backend has no path for.
+
+## CPU
+
+- **Threads.** `cores` pins one thread per listed core (the calling thread
+  is the first); `None` is one unpinned thread. On the Snapdragon 8 Elite
+  (cores 0–5 at 3.53 GHz, 6–7 the 4.32 GHz prime cores) `2-7` was the
+  fastest set measured for Qwen2.5-0.5B Q4_0 decode.
+- **Formats.** f32, f16, bf16, Q8_0, Q4_0, Q5_0, and the K-quants Q4_K /
+  Q6_K from GGUF. `LoadOptions::format` quantizes f32 / f16 checkpoints at
+  load time (with an importance matrix if given).
+- **Memory.** GGUF weights are memory-mapped, not copied; repacked layouts
+  (four rows interleaved for `sdot` / `smmla`) are built once at load.
+
+## GPU (Vulkan)
+
+- **Build.** `glslc` compiles `crates/aether/shaders/*.comp` to SPIR-V at
+  build time: `$GLSLC`, else the one in `PATH`, else the Android NDK's
+  (`shader-tools/`). At run time it needs a Vulkan loader (`libvulkan.so`,
+  present on Android).
+- **What runs there.** Decode (one token a step), the prompt as batched
+  passes, and few-token checking passes for prompt lookup. Greedy decoding
+  takes the GPU's argmax instead of reading back the logits.
+- **Accuracy.** Decode rounds activations to 8 bits where the GPU has int8
+  dot products; greedy text can part from the CPU's at a near tie a few
+  tokens on. Perplexity and KL are checked against llama.cpp's.
+- **Portability.** Developed on an Adreno 830; the host's GPU runs the same
+  shaders for the PC tests (an Intel iGPU here). Other mobile GPUs are not
+  tested yet.
+
+## Hexagon DSP
+
+- **Build.** Needs the Hexagon SDK (`$HEXAGON_SDK_ROOT`, else
+  `~/.hexagon-sdk/6.4.0.2`) with `qaic` and `hexagon-clang`; `build.rs`
+  builds `crates/aether/dsp/` into `libaether_dsp.so` and embeds it. No
+  part of the SDK is in this repository, and no prebuilt DSP library is
+  shipped (its redistribution terms are not checked yet).
+- **Loading.** At run time the library is written to `dir` (a writable
+  directory: an app's files directory, or next to the executable by
+  default) and loaded by FastRPC from there. **Unsigned modules load only
+  on some devices**: those that allow unsigned cDSP processes (the iQOO 13
+  used here does). On a locked phone the load fails with a `Load` error;
+  CPU and GPU are the portable paths.
+- **What runs there.** The prompt in batches on HMX (the matrix unit) for
+  Q4_0, in 8-token passes on HVX for Q4_K_M, then one DSP call per decode
+  step. `threads` is the DSP threads (6 was fastest).
+- **Simulator.** The DSP kernels are tested on the PC with the SDK's
+  `hexagon-sim` (HVX v79), without a phone.
+
+## Speculative decoding
+
+On every backend, `GenerateOptions::lookup` turns on prompt lookup
+decoding: draft tokens copied from an earlier match in the text, checked in
+one batched pass. On the CPU a draft model (`LoadOptions::draft`, same
+vocabulary) can propose them instead. Greedy text stays the model's
+(up to near ties in the batched pass); sampled text keeps the sampler's
+distribution.

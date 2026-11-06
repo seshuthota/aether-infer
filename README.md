@@ -9,8 +9,9 @@ against an external reference (PyTorch, Hugging Face `transformers` /
 
 **Status: 0.1.0, pre-release.** The engine runs and is verified end to end
 on the PC and on an iQOO 13 (Snapdragon 8 Elite); the public Rust API is
-still 0.x and will move around until 1.0. The C ABI (`include/aether.h`) is
-the surface meant to stay stable. Prebuilt releases, crates.io and an AAR
+still 0.x and will move around until 1.0. The C ABI
+(`crates/aether-capi/include/aether.h`) is the surface meant to stay
+stable. Prebuilt releases, crates.io and an AAR
 come later.
 
 ## Quick start
@@ -55,24 +56,26 @@ character can be split across tokens.
 
 ## Examples
 
-Three runnable examples, and the experiments and benchmarks the numbers in
-this repository came from:
+Runnable examples, and the experiments and benchmarks the numbers in this
+repository came from:
 
 ```
 cargo run --release -p aether-infer --example generate -- testdata/models/stories15M/stories15M.bin "Once upon a time"
 cargo run --release -p aether-infer --example chat -- testdata/models/Qwen2.5-0.5B-Instruct "Why is the sky blue?" [--gpu | --dsp] [--cores 2-7]
+cargo run --release -p aether-infer --example logits -- testdata/models/Qwen2.5-0.5B-Instruct "The capital of France is"
 cc -O2 -Icrates/aether-capi/include crates/aether-capi/examples/c/smoke.c -Ltarget/release -laether -o smoke
 LD_LIBRARY_PATH=target/release ./smoke testdata/models/stories15M/stories15M.bin "Once upon a time"
 ```
 
 `generate` is greedy decoding with the reply streamed out; `chat` sets the
 family's chat template and a system message, and takes the backend as an
-option; `crates/aether-capi/examples/c/smoke.c` is the same engine through
-`crates/aether-capi/include/aether.h`.
+option; `logits` is the low-level loop (`Session::eval`, then a sampler of
+your own) with the five likeliest tokens at each step;
+`crates/aether-capi/examples/c/smoke.c` and `logits.c` are the same engine
+through `crates/aether-capi/include/aether.h`.
 `--gpu` and `--dsp` want a GGUF (`tools/fetch_models.sh gguf` makes the
 Q4_0 and Q8_0 files with llama.cpp's tools); the CPU path loads the
-Hugging Face checkpoint above as it is. A logits example waits for the
-low-level `eval(tokens, pos) -> logits` call, which is not public yet.
+Hugging Face checkpoint above as it is.
 
 ## Models
 
@@ -125,7 +128,8 @@ OpenCL, and the DSP both ways.
 - DSP (Hexagon v79): Qwen2.5 and SmolLM2 through the CLI, and Gemma 4's
   element-wise kernels on the SDK simulator; Gemma 4's full DSP path and
   the phone checks are still open (`plans/gemma4-phone-checks.md`).
-- A C ABI (`include/aether.h`, `libaether.so`) and an Android sample app.
+- A C ABI (`crates/aether-capi/include/aether.h`, `libaether.so`) and an
+  Android sample app.
 
 ## Repository
 
@@ -133,8 +137,9 @@ A small Cargo workspace:
 
 - `crates/aether/` — the library (`src/`, with `shaders/` and `dsp/` built by
   its `build.rs`): `format`, `tokenizer`, `model`, `session` and `kernels`;
-  `src/api.rs` is the public `Model` / `Backend` / `Session` API, and
-  `examples/` holds the `generate` and `chat` examples above.
+  `src/api.rs` is the public `Model` / `Backend` / `Session` API (the rest
+  is internal), and `examples/` holds the `generate`, `chat` and `logits`
+  examples above.
 - `crates/aether-capi/` — the C ABI (`src/lib.rs`, `include/aether.h`), built
   as `libaether.so`.
 - `crates/aether-cli/` — the `aether`, `aether-quantize` and `aether-imatrix`
@@ -146,6 +151,7 @@ A small Cargo workspace:
   `libaether.so`.
 - `tools/` — the Python reference generators that produce the goldens.
 - `scripts/` — the phone runner and the session scripts.
+- `docs/` — getting started, backends, architecture, the C API, benchmarks.
 - `plans/` — the engine's own plans.
 
 This is the engine half of a two-part project: how it was built, step by
@@ -169,7 +175,7 @@ On the phone, `.cargo/config.toml` sets the NDK linker and
 
 MIT OR Apache-2.0, at your option — see `LICENSE-MIT` and
 `LICENSE-APACHE`. The Unicode tables generated into
-`src/tokenizer/unicode_tables.rs` come from the Unicode Character
+`crates/aether/src/tokenizer/unicode_tables.rs` come from the Unicode Character
 Database and are covered by `LICENSE-UNICODE` (Unicode License V3).
 
 Model files are never shipped; each model keeps its own license (Gemma has
