@@ -11,8 +11,8 @@ against an external reference (PyTorch, Hugging Face `transformers` /
 on the PC and on an iQOO 13 (Snapdragon 8 Elite); the public Rust API is
 still 0.x and will move around until 1.0. The C ABI
 (`crates/aether-capi/include/aether.h`) is the surface meant to stay
-stable. Prebuilt releases, crates.io and an AAR
-come later.
+stable. Prebuilt releases and crates.io come
+later; `android/aether` builds an AAR from source.
 
 ## Quick start
 

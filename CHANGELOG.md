@@ -56,7 +56,8 @@ First public version, `0.1.0`.
   `crates/aether-capi/include/aether.h`): open on CPU / GPU / DSP,
   generate, prompt lookup, plus `aether_version`, `aether_tokenize`,
   `aether_detokenize`, `aether_eval`, `aether_vocab_size` and
-  `AETHER_ERR_BACKEND`. An Android sample app (CPU, GPU, DSP) on it.
+  `AETHER_ERR_BACKEND`. An Android library (`android/aether`, an AAR with
+  `dev.aether.Aether` in Kotlin) and a sample app (CPU, GPU, DSP) on it.
 - Examples: `generate` (greedy, reply streamed), `chat` (chat template,
   system message, backend as an option), `logits` (the eval / sample loop,
   top-5 per step), and `smoke.c` / `logits.c` for the C ABI.
@@ -81,7 +82,7 @@ First public version, `0.1.0`.
 ### Not yet
 
 - KV cache save / restore in the API.
-- An AAR (the Android library); the sample app builds the native libraries
-  with `scripts/android-native.sh`.
+- The AAR on a phone: `android/aether` builds it and the sample app builds
+  on it, but neither has run on a device since the move.
 - The phone checks of the restructure (REVIEW 3: `dsp_ppl` and the app
   built from the workspace paths) and Gemma 4's full DSP path.
