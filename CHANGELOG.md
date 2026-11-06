@@ -31,6 +31,14 @@ change between minor versions.
   `eog_tokens`. `max_tokens` is now the exact number of reply tokens (it
   was one more).
 
+- `aether serve`: an OpenAI-compatible server with `llama-server`'s
+  endpoints (`/v1/chat/completions` and `/v1/completions`, streamed or
+  not, `/v1/models`, `/health`, `/tokenize`, `/detokenize`), JSON shapes
+  and flags (`-np` slots, `--api-key`, `--host` / `--port`, `-a`), in
+  `docs/serve.md`; `tools/serve_check.py` checks it against `llama-server`.
+  `Model::session_on(cores)` gives a CPU session cores of its own (a
+  server's slot).
+
 ## 0.1.0 (unreleased)
 
 First public version. The library is the crate `aether-infer` (imported as

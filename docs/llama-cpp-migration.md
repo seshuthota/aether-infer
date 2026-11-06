@@ -30,6 +30,8 @@ lists them) loads in both. Quantize with either tool: for the same input,
 | `llama-quantize --pure in-f32.gguf out.gguf Q4_0` | `aether quantize --pure in-f32.gguf out.gguf Q4_0` |
 | `llama-quantize --imatrix im.gguf in-f32.gguf out.gguf Q4_K_M` | `aether quantize --imatrix im.gguf in-f32.gguf out.gguf Q4_K_M` |
 | `llama-imatrix -m in-f32.gguf -f calib.txt -o im.gguf` | `aether imatrix -m in-f32.gguf -f calib.txt -o im.gguf` |
+| `llama-server -m M --port 8080` | `aether serve -m M --port 8080` |
+| `llama-server -m M -np 4 -c 4096 --api-key K -a name` | `aether serve -m M -np 4 -c 4096 --api-key K -a name` (see below) |
 
 `aether <command> --help` lists every flag a command takes. A flag Aether
 does not know is an error that names it; a command never runs with part of
@@ -156,6 +158,24 @@ warns when `--pure` is missing. The other llama.cpp types and options
 `aether-quantize` and `aether-imatrix`, the older binaries with positional
 arguments, do the same and stay for one release.
 
+### Serving (`serve`)
+
+`aether serve` answers `llama-server`'s OpenAI-compatible endpoints with
+the same JSON (details and limits in [`aether serve`](serve.md)):
+
+- **`-c` is each slot's context.** `-np 4 -c 4096` gives four KV caches of
+  4096 positions, as `llama-server`'s unified cache lets four
+  conversations each reach 4096; it costs four caches' memory up front.
+- **Slots split the cores** on the CPU (`-t 8 -np 4`: two each); there is no
+  batching across slots. `-np 1` (the default; `llama-server`'s is 4) gives
+  one conversation every core. The GPU and the DSP serve one slot.
+- **Sampling defaults** are the model family's, as in `aether run`; pass
+  `--temp 0.8 --top-k 40 --top-p 0.95 --min-p 0.05` for `llama-server`'s.
+- **Templates** are the family's own (`--jinja` and `--chat-template` are
+  accepted and ignored); there are no tools, JSON mode, `logprobs` or
+  `n` > 1 yet, and a request that asks for them gets a 400 that names the
+  field.
+
 ## Checking a migration
 
 `bench/migrate-check.sh` runs the pairs above on one GGUF and compares:
@@ -181,8 +201,6 @@ the ones in `results/` (the journal repository).
 
 ## Not here yet
 
-- `aether serve` (an OpenAI-compatible server, as `llama-server`): plan
-  step P5.
 - The C API in `llama.h`'s shapes: P6; `docs/c-api.md` is today's.
 - `-hf user/repo` (download from Hugging Face).
 - More model families: P7. A GGUF of another family is an error at load.

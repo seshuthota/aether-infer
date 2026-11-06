@@ -378,19 +378,52 @@ impl Model {
     /// second while the first is alive is [`ErrorKind::Unsupported`]. A
     /// dropped session's state goes back to the model for the next one.
     pub fn session(&self) -> Result<Session, Error> {
+        self.open(None)
+    }
+
+    /// A new CPU session whose threads run on `cores`, one each (the
+    /// thread that calls this is pinned to the fastest of them and does the
+    /// first share), instead of the model's [`Backend::Cpu`] cores. A server
+    /// gives each of its slots cores of its own this way, so slots that
+    /// generate at the same time do not spin on the same cores. The other
+    /// backends are [`ErrorKind::Unsupported`]; no cores is
+    /// [`ErrorKind::InvalidInput`].
+    pub fn session_on(&self, cores: &[usize]) -> Result<Session, Error> {
+        if self.shared.cpu.is_none() {
+            return Err(Error::unsupported("only a cpu session runs on cores of its own"));
+        }
+        if cores.is_empty() {
+            return Err(Error::invalid("a session needs at least one core"));
+        }
+        self.open(Some(cores))
+    }
+
+    fn open(&self, cores: Option<&[usize]>) -> Result<Session, Error> {
+        let pool = |c: &[usize]| ThreadPool::new(c).map_err(|e| Error::new(ErrorKind::Backend, format!("the session's threads: {e}")));
+        // Made before the idle engine is taken, so a failure loses nothing.
+        let mut own = cores.map(pool).transpose()?;
         let idle = self.shared.idle.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let Idle { engine, draft } = match (idle, &self.shared.cpu) {
+        let Idle { mut engine, draft } = match (idle, &self.shared.cpu) {
             (Some(idle), _) => idle,
             (None, Some(cpu)) => {
                 let mut model = Transformer::on(cpu.config.clone(), Arc::clone(&cpu.weights));
-                if let Some(cores) = &cpu.cores {
-                    model.set_pool(ThreadPool::new(cores).map_err(|e| Error::new(ErrorKind::Backend, format!("the session's threads: {e}")))?);
+                // A new engine gets the model's cores unless it has its own.
+                if let (None, Some(c)) = (&own, &cpu.cores) {
+                    own = Some(pool(c)?);
+                }
+                if let Some(p) = own.take() {
+                    model.set_pool(p);
                 }
                 let engine = Engine::Cpu(CpuSession { model, text: Arc::clone(&self.shared.text), lookup_fixed: false });
                 Idle { engine, draft: cpu.draft.as_ref().map(|(c, w)| Drafter::on(Transformer::on(c.clone(), Arc::clone(w)))) }
             }
             (None, None) => return Err(Error::unsupported("this backend runs one session at a time; drop the other session first")),
         };
+        // An idle engine (the one loaded with the model, or a dropped
+        // session's) keeps its KV cache and changes cores.
+        if let (Some(p), Engine::Cpu(s)) = (own, &mut engine) {
+            s.model.set_pool(p);
+        }
         Ok(Session { shared: Arc::clone(&self.shared), engine: ManuallyDrop::new(engine), draft, history: Vec::new() })
     }
 }
@@ -1422,6 +1455,30 @@ mod tests {
         }
     }
 
+    /// Sessions on cores of their own (a server's slots), on two threads at
+    /// once, give the external golden's greedy text; no cores is an error.
+    #[test]
+    fn sessions_on_their_own_cores() {
+        let (Some(path), Some(want)) = (stories(), golden("stories15M/greedy.txt")) else { return };
+        let want = std::fs::read_to_string(want).unwrap();
+        let expected = &want.strip_suffix('\n').unwrap()["Once upon a time".len()..];
+        let model = Model::load(&path, &LoadOptions { backend: Backend::Cpu { cores: Some(vec![0, 1]) }, context: 64, ..Default::default() }).unwrap();
+        assert_eq!(model.session_on(&[]).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
+        let outs: Vec<Vec<u8>> = std::thread::scope(|scope| {
+            let runs: Vec<_> = [[0usize, 1], [1, 0]]
+                .into_iter()
+                .map(|cores| {
+                    let m = model.clone();
+                    scope.spawn(move || greedy_reply(&mut m.session_on(&cores).unwrap(), "Once upon a time", 64))
+                })
+                .collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        for out in outs {
+            assert_eq!(String::from_utf8(out).unwrap(), expected);
+        }
+    }
+
     /// The GPU holds one model state: one session at a time, and a dropped
     /// session's state serves the next.
     #[cfg(feature = "vulkan")]
@@ -1431,6 +1488,7 @@ mod tests {
         let Ok(model) = Model::load(&path, &LoadOptions { backend: Backend::Gpu, context: 64, ..Default::default() }) else { return };
         let mut a = model.session().unwrap();
         assert_eq!(model.session().err().map(|e| e.kind()), Some(ErrorKind::Unsupported));
+        assert_eq!(model.session_on(&[0]).err().map(|e| e.kind()), Some(ErrorKind::Unsupported));
         let opts = GenerateOptions { temperature: Some(0.0), max_tokens: 16, ..Default::default() };
         let mut first = Vec::new();
         a.generate("The capital of France is", &opts, |p| {

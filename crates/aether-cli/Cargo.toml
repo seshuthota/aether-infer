@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-description = "Aether's command-line tools: generate, chat, quantize, imatrix, perplexity"
+description = "Aether's command-line tools: generate, chat, serve, quantize, imatrix, perplexity"
 publish = false
 
 [[bin]]
@@ -22,6 +22,9 @@ path = "src/bin/aether-imatrix.rs"
 
 [dependencies]
 aether = { path = "../aether", package = "aether-infer", features = ["internals"] }
+# `aether serve` only: HTTP and JSON (the engine has neither).
+serde_json = "1"
+tiny_http = "0.12"
 
 [features]
 vulkan = ["aether/vulkan"]
