@@ -23,12 +23,12 @@ fn main() -> Result<(), aether::Error> {
     let mut logits = session.eval(&ids, 0)?;
     let mut prev = *ids.last().expect("the prompt has tokens");
     // Temperature 0 is greedy: the sampler takes the largest logit.
-    let mut sampler = Sampler::new(0.0, 1.0, 0, 1);
+    let mut sampler = Sampler::new(0.0, 1.0, 0, 1)?;
     let mut text = Vec::new();
 
     for pos in ids.len()..ids.len() + steps {
         print_top(&session, prev, &logits, 5)?;
-        let next = sampler.sample(&mut logits) as u32;
+        let next = sampler.sample(&mut logits)? as u32;
         text.extend_from_slice(&session.piece(prev, next)?);
         logits = session.eval(&[next], pos)?;
         prev = next;

@@ -323,7 +323,7 @@ impl Session {
         if np == tokens.len() {
             let mut token = tokens[np - 1];
             loop {
-                let next = sampler.sample(&mut logits);
+                let next = sampler.pick(&mut logits);
                 if self.text.is_stop(next) || !emit(&self.text.piece(token, next)) {
                     break;
                 }
@@ -429,7 +429,7 @@ impl Session {
         let mut len = DraftLen::new(k);
         let np = hist.len().min(steps);
         let t0 = Instant::now();
-        let mut next = sampler.sample(&mut self.model.forward_batch(&hist[..np], 0).to_vec());
+        let mut next = sampler.pick(&mut self.model.forward_batch(&hist[..np], 0).to_vec());
         stats.prefill = t0.elapsed();
         stats.prefill_tokens = np;
         let t1 = Instant::now();
@@ -445,7 +445,7 @@ impl Session {
                 let allow = if self.lookup_fixed { k } else { len.allow() };
                 let draft = if allow == 0 { Vec::new() } else { propose(&mut self.model, &hist, (steps - pos - 1).min(allow)) };
                 if draft.is_empty() {
-                    next = sampler.sample(&mut self.model.forward(next, pos).to_vec());
+                    next = sampler.pick(&mut self.model.forward(next, pos).to_vec());
                     pos += 1;
                     continue;
                 }
@@ -457,7 +457,7 @@ impl Session {
                 // Row r follows input[r]; draft[r] = input[r + 1].
                 let mut rows = rows.chunks_exact_mut(vocab);
                 for (i, &d) in draft.iter().enumerate() {
-                    let (t, accepted) = sampler.sample_draft(rows.next().unwrap(), d);
+                    let (t, accepted) = sampler.pick_draft(rows.next().unwrap(), d);
                     if !accepted {
                         len.update(draft.len(), i);
                         self.model.restore_conv(pos - 1);
@@ -473,7 +473,7 @@ impl Session {
                 }
                 // Every draft accepted: the last row gives the next token.
                 len.update(draft.len(), draft.len());
-                next = sampler.sample(rows.next().unwrap());
+                next = sampler.pick(rows.next().unwrap());
             }
         }
         stats.decode = t1.elapsed();
@@ -615,7 +615,7 @@ impl GpuSession {
         // logits (~1.1 ms per token on the phone for Qwen2.5's 151,936).
         let mut gpu_next = None;
         while np == tokens.len() {
-            let next = gpu_next.unwrap_or_else(|| sampler.sample(&mut logits));
+            let next = gpu_next.unwrap_or_else(|| sampler.pick(&mut logits));
             if self.text.is_stop(next) || !emit(&self.text.piece(token, next)) || pos >= steps {
                 break;
             }
@@ -674,7 +674,7 @@ impl GpuSession {
         let mut len = DraftLen::new(k);
         let np = hist.len().min(steps);
         let t0 = Instant::now();
-        let mut next = sampler.sample(&mut self.prompt(&hist[..np])?);
+        let mut next = sampler.pick(&mut self.prompt(&hist[..np])?);
         stats.prefill = t0.elapsed();
         stats.prefill_tokens = np;
         let t1 = Instant::now();
@@ -690,7 +690,7 @@ impl GpuSession {
                 let allow = if self.lookup_fixed { k } else { len.allow() };
                 let draft = lookup_draft(&hist, ngram, allow.min(steps - pos - 1)).to_vec();
                 if draft.is_empty() {
-                    next = sampler.sample(&mut self.model.forward(&self.gpu, next, pos)?.to_vec());
+                    next = sampler.pick(&mut self.model.forward(&self.gpu, next, pos)?.to_vec());
                     pos += 1;
                     continue;
                 }
@@ -702,7 +702,7 @@ impl GpuSession {
                 // Row r follows input[r]; draft[r] = input[r + 1].
                 let mut rows = rows.chunks_exact_mut(vocab);
                 for (i, &d) in draft.iter().enumerate() {
-                    let (t, accepted) = sampler.sample_draft(rows.next().unwrap(), d);
+                    let (t, accepted) = sampler.pick_draft(rows.next().unwrap(), d);
                     if !accepted {
                         len.update(draft.len(), i);
                         next = t;
@@ -717,7 +717,7 @@ impl GpuSession {
                 }
                 // Every draft accepted: the last row gives the next token.
                 len.update(draft.len(), draft.len());
-                next = sampler.sample(rows.next().unwrap());
+                next = sampler.pick(rows.next().unwrap());
             }
         }
         stats.decode = t1.elapsed();
@@ -773,7 +773,7 @@ impl DspSession {
         // Greedy decoding takes the DSP's argmax instead of reading the logits.
         let mut dsp_next = (sampler.temperature == 0.0).then(|| self.model.greedy());
         while np == tokens.len() {
-            let next = dsp_next.unwrap_or_else(|| sampler.sample(&mut logits));
+            let next = dsp_next.unwrap_or_else(|| sampler.pick(&mut logits));
             if self.text.is_stop(next) || !emit(&self.text.piece(token, next)) || pos >= steps {
                 break;
             }
@@ -834,7 +834,7 @@ impl DspSession {
         let mut len = DraftLen::new(k);
         let np = hist.len().min(steps);
         let t0 = Instant::now();
-        let mut next = sampler.sample(&mut self.prompt(&hist[..np])?);
+        let mut next = sampler.pick(&mut self.prompt(&hist[..np])?);
         stats.prefill = t0.elapsed();
         stats.prefill_tokens = np;
         let t1 = Instant::now();
@@ -850,7 +850,7 @@ impl DspSession {
                 let allow = if self.lookup_fixed { k } else { len.allow() };
                 let draft = lookup_draft(&hist, ngram, allow.min(steps - pos - 1)).to_vec();
                 if draft.is_empty() {
-                    next = sampler.sample(&mut self.model.forward(&self.dsp, next, pos)?.to_vec());
+                    next = sampler.pick(&mut self.model.forward(&self.dsp, next, pos)?.to_vec());
                     pos += 1;
                     continue;
                 }
@@ -862,7 +862,7 @@ impl DspSession {
                 // Row r follows input[r]; draft[r] = input[r + 1].
                 let mut rows = rows.chunks_exact_mut(vocab);
                 for (i, &d) in draft.iter().enumerate() {
-                    let (t, accepted) = sampler.sample_draft(rows.next().unwrap(), d);
+                    let (t, accepted) = sampler.pick_draft(rows.next().unwrap(), d);
                     if !accepted {
                         len.update(draft.len(), i);
                         next = t;
@@ -877,7 +877,7 @@ impl DspSession {
                 }
                 // Every draft accepted: the last row gives the next token.
                 len.update(draft.len(), draft.len());
-                next = sampler.sample(rows.next().unwrap());
+                next = sampler.pick(rows.next().unwrap());
             }
         }
         stats.decode = t1.elapsed();
@@ -933,14 +933,14 @@ mod tests {
         let (Some(model), Some(want)) = (golden("models/stories15M/stories15M.bin"), golden("stories15M/greedy.txt")) else { return };
         let mut s = Session::open(&model, None, 256, Format::F32, None).unwrap();
         let mut out = Vec::new();
-        let stats = s.generate("Once upon a time", &mut Sampler::new(0.0, 0.9, 0, 1), 64, true, |b| {
+        let stats = s.generate("Once upon a time", &mut Sampler::unchecked(0.0, 0.9, 0, 1), 64, true, |b| {
             out.extend_from_slice(b);
             true
         });
         assert_eq!(String::from_utf8(out).unwrap() + "\n", std::fs::read_to_string(want).unwrap());
         assert_eq!(stats.prefill_tokens + stats.decode_tokens, 64);
         let mut pieces = 0;
-        s.generate("Once upon a time", &mut Sampler::new(0.0, 0.9, 0, 1), 64, false, |_| {
+        s.generate("Once upon a time", &mut Sampler::unchecked(0.0, 0.9, 0, 1), 64, false, |_| {
             pieces += 1;
             pieces < 3
         });
@@ -958,7 +958,7 @@ mod tests {
         for p in 0..prompt_tokens.len() - 1 {
             out.extend(s.text.piece(prompt_tokens[p], prompt_tokens[p + 1]));
         }
-        let (stats, look) = s.generate_lookup("Once upon a time", &mut Sampler::new(0.0, 0.9, 0, 1), 64, 4, 1, |b| {
+        let (stats, look) = s.generate_lookup("Once upon a time", &mut Sampler::unchecked(0.0, 0.9, 0, 1), 64, 4, 1, |b| {
             out.extend_from_slice(b);
             true
         });
@@ -980,7 +980,7 @@ mod tests {
         for p in 0..prompt.len() - 1 {
             out.extend(s.text.piece(prompt[p], prompt[p + 1]));
         }
-        let (stats, look) = s.generate_draft(&mut draft, "Once upon a time", &mut Sampler::new(0.0, 0.9, 0, 1), 64, 4, |b| {
+        let (stats, look) = s.generate_draft(&mut draft, "Once upon a time", &mut Sampler::unchecked(0.0, 0.9, 0, 1), 64, 4, |b| {
             out.extend_from_slice(b);
             true
         });
@@ -1021,7 +1021,7 @@ mod tests {
         }
         let mut draft = Drafter::new(Session::open(&qad, None, 64, Format::F32, None).unwrap());
         let mut spec: Vec<Vec<u8>> = Vec::new();
-        let (_, look) = s.generate_draft(&mut draft, prompt, &mut Sampler::new(0.0, 0.9, 0, 1), steps, 4, |b| {
+        let (_, look) = s.generate_draft(&mut draft, prompt, &mut Sampler::unchecked(0.0, 0.9, 0, 1), steps, 4, |b| {
             spec.push(b.to_vec());
             true
         });
@@ -1084,14 +1084,14 @@ mod tests {
         };
         let prompt = "The capital of France is";
         let mut plain = Vec::new();
-        s.generate(prompt, &mut Sampler::new(0.0, 0.9, 0, 1), 96, |b| {
+        s.generate(prompt, &mut Sampler::unchecked(0.0, 0.9, 0, 1), 96, |b| {
             plain.extend_from_slice(b);
             true
         })
         .unwrap();
         let mut looked = Vec::new();
         let (stats, look) = s
-            .generate_lookup(prompt, &mut Sampler::new(0.0, 0.9, 0, 1), 96, 4, 2, |b| {
+            .generate_lookup(prompt, &mut Sampler::unchecked(0.0, 0.9, 0, 1), 96, 4, 2, |b| {
                 looked.extend_from_slice(b);
                 true
             })
@@ -1117,14 +1117,14 @@ mod tests {
         };
         let prompt = "The capital of France is";
         let mut plain = Vec::new();
-        s.generate(prompt, &mut Sampler::new(0.0, 0.9, 0, 1), 96, |b| {
+        s.generate(prompt, &mut Sampler::unchecked(0.0, 0.9, 0, 1), 96, |b| {
             plain.extend_from_slice(b);
             true
         })
         .unwrap();
         let mut looked = Vec::new();
         let (stats, look) = s
-            .generate_lookup(prompt, &mut Sampler::new(0.0, 0.9, 0, 1), 96, 4, 2, |b| {
+            .generate_lookup(prompt, &mut Sampler::unchecked(0.0, 0.9, 0, 1), 96, 4, 2, |b| {
                 looked.extend_from_slice(b);
                 true
             })

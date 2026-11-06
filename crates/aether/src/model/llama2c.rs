@@ -233,7 +233,7 @@ mod tests {
         let (mut token, mut pos) = (prompt[0], 0);
         while let Some(expected_next) = reference.get(&("next".into(), -1, pos)).map(|v| v[0] as usize).or_else(|| prompt.get(pos + 1).copied()) {
             let mut logits = t.forward_traced(token, pos, &mut obs).to_vec();
-            let next = if pos + 1 < prompt.len() { prompt[pos + 1] } else { sampler.sample(&mut logits) };
+            let next = if pos + 1 < prompt.len() { prompt[pos + 1] } else { sampler.pick(&mut logits) };
             assert_eq!(next, expected_next, "token at position {} differs from llama2.c", pos + 1);
             token = next;
             pos += 1;
@@ -247,7 +247,7 @@ mod tests {
     /// up as the first name (in forward order) where the error jumps.
     #[test]
     fn greedy_matches_llama2c_at_every_layer() {
-        let Some((ours, reference)) = replay("stories15M/greedy.dump", Sampler::new(0.0, 0.9, 0, 0)) else { return };
+        let Some((ours, reference)) = replay("stories15M/greedy.dump", Sampler::unchecked(0.0, 0.9, 0, 0)) else { return };
         let mut worst: BTreeMap<String, (f32, f32)> = BTreeMap::new();
         for (key, r) in &reference {
             if key.0 == "prompt" || key.0 == "next" {
@@ -331,7 +331,7 @@ mod tests {
     fn threaded_greedy_matches_llama2c() {
         std::thread::spawn(|| {
             let cores: Vec<usize> = crate::sys::affinity::online_cpus().unwrap().into_iter().take(4).collect();
-            let Some((ours, reference)) = replay_on("stories15M/greedy.dump", Sampler::new(0.0, 0.9, 0, 0), Some(&cores)) else { return };
+            let Some((ours, reference)) = replay_on("stories15M/greedy.dump", Sampler::unchecked(0.0, 0.9, 0, 0), Some(&cores)) else { return };
             for (key, r) in &reference {
                 if key.0 != "prompt" && key.0 != "next" {
                     let (_, rel) = max_errors(&ours[key], r);
@@ -366,10 +366,10 @@ mod tests {
             println!("long context, {label}: worst relative error {worst:.2e}");
         };
         let cores: Vec<usize> = crate::sys::affinity::online_cpus().unwrap().into_iter().take(4).collect();
-        let (one, _) = replay("stories15M/long.dump", Sampler::new(0.0, 0.9, 0, 0)).unwrap();
+        let (one, _) = replay("stories15M/long.dump", Sampler::unchecked(0.0, 0.9, 0, 0)).unwrap();
         check(&one, "decode, 1 thread");
         let c = cores.clone();
-        let many = std::thread::spawn(move || replay_on("stories15M/long.dump", Sampler::new(0.0, 0.9, 0, 0), Some(&c)).unwrap().0).join().unwrap();
+        let many = std::thread::spawn(move || replay_on("stories15M/long.dump", Sampler::unchecked(0.0, 0.9, 0, 0), Some(&c)).unwrap().0).join().unwrap();
         assert!(one == many, "four threads changed a long-context decode activation");
 
         let get = |name: &str, pos: usize| reference.get(&(name.to_string(), -1, pos)).map(|v| v[0] as usize);
@@ -399,6 +399,6 @@ mod tests {
     /// same nucleus procedure must pick the same tokens as `run -s 42`.
     #[test]
     fn seeded_sampling_matches_llama2c() {
-        replay("stories15M/sampled.dump", Sampler::new(0.8, 0.9, 0, 42));
+        replay("stories15M/sampled.dump", Sampler::unchecked(0.8, 0.9, 0, 42));
     }
 }

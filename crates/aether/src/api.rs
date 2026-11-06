@@ -139,7 +139,7 @@ impl Error {
         if message.contains(&shown) { Error::new(kind, message) } else { Error::new(kind, format!("{shown}: {message}")) }
     }
 
-    fn invalid(message: impl Into<String>) -> Error {
+    pub(crate) fn invalid(message: impl Into<String>) -> Error {
         Error::new(ErrorKind::InvalidInput, message)
     }
 
@@ -754,7 +754,8 @@ fn sampler(text: &Text, opts: &GenerateOptions) -> Sampler {
         0 => SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
         seed => seed,
     };
-    Sampler::new(temperature, top_p, top_k, seed)
+    // validate() has checked the options.
+    Sampler::unchecked(temperature, top_p, top_k, seed)
 }
 
 /// The prompt as the model sees it: in the family's chat template when
@@ -854,13 +855,13 @@ mod tests {
         let mut session = Model::load(&model, &LoadOptions { context: 64, ..Default::default() }).unwrap().session();
         let mut ids = session.tokenize(prompt);
         let n = ids.len();
-        let mut sampler = Sampler::new(0.0, 0.9, 0, 42);
+        let mut sampler = Sampler::new(0.0, 0.9, 0, 42).unwrap();
         let mut logits = session.eval(&ids, 0).unwrap();
         let mut reply = Vec::new();
         let mut prev = ids[n - 1];
         let mut pos = n;
         loop {
-            let next = sampler.sample(&mut logits) as u32;
+            let next = sampler.sample(&mut logits).unwrap() as u32;
             // generate stops before emitting a stop token (BOS ends a
             // llama2.c story) and emits the token that reaches the limit
             // without forward-passing it: the low-level loop says both.

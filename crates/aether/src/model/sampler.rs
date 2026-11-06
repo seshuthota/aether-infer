@@ -14,22 +14,75 @@
 //! sampler picks the same tokens as `run -s SEED` — a sampled run can be
 //! checked against the reference too, not just greedy decoding.
 
+use crate::api::Error;
 use crate::kernels::scalar::{argmax, softmax};
 
+/// The public methods check their input and return an [`Error`] for a value
+/// they cannot sample with; the engine's own loops use the unchecked
+/// `pub(crate)` forms, whose inputs the API has already checked.
 pub struct Sampler {
-    pub temperature: f32,
+    pub(crate) temperature: f32,
     /// Nucleus threshold; `<= 0` or `>= 1` disables top-p.
-    pub top_p: f32,
+    pub(crate) top_p: f32,
     /// Keep only the k most likely tokens; 0 disables top-k.
-    pub top_k: usize,
+    pub(crate) top_k: usize,
     rng: u64,
     /// Scratch for top-k / top-p: (probability, token id).
     candidates: Vec<(f32, usize)>,
 }
 
 impl Sampler {
-    pub fn new(temperature: f32, top_p: f32, top_k: usize, seed: u64) -> Sampler {
+    /// A sampler with `temperature` (finite, >= 0; 0 is greedy), `top_p`
+    /// (0..=1; 0 or 1 turns it off), `top_k` (0 turns it off) and `seed` (the
+    /// random sequence; llama2.c's `-s`). Anything else is
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput).
+    pub fn new(temperature: f32, top_p: f32, top_k: usize, seed: u64) -> Result<Sampler, Error> {
+        if !temperature.is_finite() || temperature < 0.0 {
+            return Err(Error::invalid(format!("temperature must be finite and >= 0, not {temperature}")));
+        }
+        if !(0.0..=1.0).contains(&top_p) {
+            return Err(Error::invalid(format!("top_p must be between 0 and 1, not {top_p}")));
+        }
+        Ok(Sampler::unchecked(temperature, top_p, top_k, seed))
+    }
+
+    /// [`Sampler::new`] without the checks, for the engine's own callers.
+    pub(crate) fn unchecked(temperature: f32, top_p: f32, top_k: usize, seed: u64) -> Sampler {
         Sampler { temperature, top_p, top_k, rng: seed, candidates: Vec::new() }
+    }
+
+    pub fn temperature(&self) -> f32 {
+        self.temperature
+    }
+
+    pub fn top_p(&self) -> f32 {
+        self.top_p
+    }
+
+    pub fn top_k(&self) -> usize {
+        self.top_k
+    }
+
+    /// Picks the next token from `logits` (one per vocabulary token).
+    /// Modifies `logits` in place (scaled, then turned into probabilities),
+    /// as llama2.c does. Empty logits are
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput).
+    pub fn sample(&mut self, logits: &mut [f32]) -> Result<usize, Error> {
+        if logits.is_empty() {
+            return Err(Error::invalid("no logits to sample from"));
+        }
+        Ok(self.pick(logits))
+    }
+
+    /// Speculative sampling of a fixed draft token: `(token, accepted)`,
+    /// with the token distributed exactly as [`Sampler::sample`]'s. Empty
+    /// logits, or a draft outside them, are
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput).
+    pub fn sample_draft(&mut self, logits: &mut [f32], draft: usize) -> Result<(usize, bool), Error> {
+        if draft >= logits.len() {
+            return Err(Error::invalid(format!("draft token {draft} is outside the {} logits", logits.len())));
+        }
+        Ok(self.pick_draft(logits, draft))
     }
 
     /// llama2.c's `random_u32`: xorshift with a multiplicative output step.
@@ -45,9 +98,8 @@ impl Sampler {
         (self.next_u32() >> 8) as f32 / 16_777_216.0
     }
 
-    /// Picks the next token. Modifies `logits` in place (scaled, then turned
-    /// into probabilities), as llama2.c does.
-    pub fn sample(&mut self, logits: &mut [f32]) -> usize {
+    /// [`Sampler::sample`] without the check: `logits` is not empty.
+    pub(crate) fn pick(&mut self, logits: &mut [f32]) -> usize {
         if self.temperature == 0.0 {
             return argmax(logits);
         }
@@ -74,7 +126,7 @@ impl Sampler {
     /// as p: p(draft)·1 for `draft`, and (1 − p(draft))·p(x)/(1 − p(draft))
     /// = p(x) for every other x. Returns (token, accepted). Temperature 0:
     /// the argmax, accepted if it is `draft`.
-    pub fn sample_draft(&mut self, logits: &mut [f32], draft: usize) -> (usize, bool) {
+    pub(crate) fn pick_draft(&mut self, logits: &mut [f32], draft: usize) -> (usize, bool) {
         if self.temperature == 0.0 {
             let t = argmax(logits);
             return (t, t == draft);
@@ -173,27 +225,46 @@ fn sample_cdf(items: impl Iterator<Item = (f32, usize)>, mass: f32, coin: f32) -
 mod tests {
     use super::*;
 
+    /// The public constructor and methods return an error for what they
+    /// cannot sample with, instead of panicking or picking token 0.
+    #[test]
+    fn bad_input_is_an_error() {
+        use crate::ErrorKind::InvalidInput;
+        for t in [f32::NAN, f32::INFINITY, -0.5] {
+            assert_eq!(Sampler::new(t, 0.9, 0, 1).err().map(|e| e.kind()), Some(InvalidInput), "{t}");
+        }
+        for p in [f32::NAN, -0.1, 1.5] {
+            assert_eq!(Sampler::new(1.0, p, 0, 1).err().map(|e| e.kind()), Some(InvalidInput), "{p}");
+        }
+        let mut s = Sampler::new(0.8, 0.9, 0, 1).unwrap();
+        assert_eq!(s.sample(&mut []).err().map(|e| e.kind()), Some(InvalidInput));
+        assert_eq!(s.sample_draft(&mut [], 0).err().map(|e| e.kind()), Some(InvalidInput));
+        assert_eq!(s.sample_draft(&mut [1.0, 2.0], 2).err().map(|e| e.kind()), Some(InvalidInput));
+        assert!(s.sample(&mut [1.0, 5.0, 2.0]).unwrap() < 3);
+        assert_eq!(Sampler::new(0.0, 0.9, 0, 1).unwrap().sample(&mut [1.0, 5.0, 2.0]).unwrap(), 1);
+    }
+
     #[test]
     fn temperature_zero_is_argmax() {
-        let mut s = Sampler::new(0.0, 0.9, 0, 1);
-        assert_eq!(s.sample(&mut [0.1, 3.0, 2.9, -1.0]), 1);
+        let mut s = Sampler::unchecked(0.0, 0.9, 0, 1);
+        assert_eq!(s.pick(&mut [0.1, 3.0, 2.9, -1.0]), 1);
     }
 
     /// k = 1 leaves only the most likely token, whatever the coin.
     #[test]
     fn top_k_one_is_argmax() {
-        let mut s = Sampler::new(1.0, 0.0, 1, 7);
+        let mut s = Sampler::unchecked(1.0, 0.0, 1, 7);
         for _ in 0..20 {
-            assert_eq!(s.sample(&mut [0.5, 0.1, 2.0, 1.9]), 2);
+            assert_eq!(s.pick(&mut [0.5, 0.1, 2.0, 1.9]), 2);
         }
     }
 
     /// One token with almost all the mass: top-p = 0.5 keeps only it.
     #[test]
     fn top_p_keeps_only_the_nucleus() {
-        let mut s = Sampler::new(1.0, 0.5, 0, 3);
+        let mut s = Sampler::unchecked(1.0, 0.5, 0, 3);
         for _ in 0..20 {
-            assert_eq!(s.sample(&mut [0.0, 10.0, 0.0, 0.0]), 1);
+            assert_eq!(s.pick(&mut [0.0, 10.0, 0.0, 0.0]), 1);
         }
     }
 
@@ -207,11 +278,11 @@ mod tests {
         let logits = [1.0f32, 2.0, 3.0, 4.0].map(f32::ln);
         for (top_k, want) in [(0, [0.1, 0.2, 0.3, 0.4]), (3, [0.0, 2.0 / 9.0, 3.0 / 9.0, 4.0 / 9.0])] {
             for draft in [1, 3] {
-                let mut s = Sampler::new(1.0, 0.0, top_k, 11);
+                let mut s = Sampler::unchecked(1.0, 0.0, top_k, 11);
                 let mut count = [0usize; 4];
                 let n = 200_000;
                 for _ in 0..n {
-                    let (t, accepted) = s.sample_draft(&mut logits.clone(), draft);
+                    let (t, accepted) = s.pick_draft(&mut logits.clone(), draft);
                     assert_eq!(accepted, t == draft);
                     count[t] += 1;
                 }
@@ -226,7 +297,7 @@ mod tests {
     /// The generator's output is in [0, 1) and not constant.
     #[test]
     fn rng_range() {
-        let mut s = Sampler::new(1.0, 0.0, 0, 42);
+        let mut s = Sampler::unchecked(1.0, 0.0, 0, 42);
         let v: Vec<f32> = (0..1000).map(|_| s.next_f32()).collect();
         assert!(v.iter().all(|&x| (0.0..1.0).contains(&x)));
         assert!(v.iter().any(|&x| x != v[0]));
