@@ -81,3 +81,6 @@ required-features = ["vulkan"]
 [[example]]
 name = "gemma_window"
 required-features = ["vulkan"]
+
+[lints]
+workspace = true

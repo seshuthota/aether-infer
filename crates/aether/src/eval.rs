@@ -139,8 +139,8 @@ pub fn perplexity(
 /// saves, read a chunk at a time (`tools/perplexity/perplexity.cpp`):
 /// `"_logits_"`, `n_ctx: u32`, `n_vocab: i32`, `n_chunk: i32`, the chunks'
 /// tokens (`n_chunk · n_ctx` i32, before the BOS substitution), then per
-/// chunk the `n_ctx − 1 − n_ctx/2` scored rows. A row is `nv = 2⌈n_vocab/2⌉
-/// + 4` u16: two f32 (`scale`, `min_log_prob`), then one u16 `q` per token
+/// chunk the `n_ctx − 1 − n_ctx/2` scored rows. A row is
+/// `nv = 2⌈n_vocab/2⌉ + 4` u16: two f32 (`scale`, `min_log_prob`), then one u16 `q` per token
 /// with `log p = scale · q + min_log_prob`. llama.cpp keeps only the 16
 /// below the row's largest logit; lower logits are stored as 0, so their
 /// log-probability is lifted to the row's floor.

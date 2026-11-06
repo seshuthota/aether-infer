@@ -13,3 +13,22 @@ license = "MIT OR Apache-2.0"
 debug = true
 lto = "fat"
 codegen-units = 1
+
+# Clippy lints the engine allows on purpose, everywhere in the workspace:
+# - too_many_arguments: kernels take their shapes, strides and buffers as
+#   plain arguments, as the shaders and the DSP calls they mirror do;
+# - needless_range_loop: index loops over several arrays at once read as
+#   the math they implement (and as the numpy references they are checked
+#   against);
+# - large_enum_variant: the session enums are built once per model, not
+#   moved in loops;
+# - assertions_on_constants: tests and `const` checks that state a layout
+#   assumption (a block size, a shader's batch) where a reader looks;
+# - chunks_exact_to_as_chunks: hot kernels; `as_chunks` changes the code
+#   generated there, which waits for a measured A/B on the phone.
+[workspace.lints.clippy]
+too_many_arguments = "allow"
+needless_range_loop = "allow"
+large_enum_variant = "allow"
+assertions_on_constants = "allow"
+chunks_exact_to_as_chunks = "allow"

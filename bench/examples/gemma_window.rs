@@ -71,7 +71,7 @@ fn main() {
         p += n;
     }
 
-    println!("# {} on {}, {N} tokens of {}, prompt batch {}", path.display(), gpu.info.name, "wikitext", m.batch);
+    println!("# {} on {}, {N} tokens of wikitext, prompt batch {}", path.display(), gpu.info.name, m.batch);
     println!("position | decode vs prompt pass: rel, same top | GPU decode vs CPU: rel, same top");
     for (i, &p) in AT.iter().enumerate() {
         let (r1, s1) = compare(&dec[i], &bat[i]);

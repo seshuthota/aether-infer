@@ -17,3 +17,6 @@ aether = { path = "../aether", package = "aether-infer" }
 [features]
 vulkan = ["aether/vulkan"]
 hexagon = ["aether/hexagon"]
+
+[lints]
+workspace = true

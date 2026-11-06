@@ -174,11 +174,11 @@ fn main() {
         out.resize(c.rows, 0.0);
         let m = measure(c, &x, &mut out, None, iters);
         print("kquant", c, 1, m);
-        if let Some(q) = q_by_shape.get(&(c.rows, c.cols)) {
-            if q4_printed.insert((c.rows, c.cols)) {
-                let m = measure(q, &x, &mut out, None, iters);
-                print("q4_0", q, 1, m);
-            }
+        if let Some(q) = q_by_shape.get(&(c.rows, c.cols))
+            && q4_printed.insert((c.rows, c.cols))
+        {
+            let m = measure(q, &x, &mut out, None, iters);
+            print("q4_0", q, 1, m);
         }
     }
     for c in &kr {
@@ -203,11 +203,11 @@ fn main() {
         out.resize(c.rows, 0.0);
         let m = measure(c, &x, &mut out, Some(&pool), iters);
         print("kquant", c, pool_cores.len(), m);
-        if let Some(q) = q_by_shape.get(&(c.rows, c.cols)) {
-            if q4_printed.insert((c.rows, c.cols)) {
-                let m = measure(q, &x, &mut out, Some(&pool), iters);
-                print("q4_0", q, pool_cores.len(), m);
-            }
+        if let Some(q) = q_by_shape.get(&(c.rows, c.cols))
+            && q4_printed.insert((c.rows, c.cols))
+        {
+            let m = measure(q, &x, &mut out, Some(&pool), iters);
+            print("q4_0", q, pool_cores.len(), m);
         }
     }
     for c in &kr {

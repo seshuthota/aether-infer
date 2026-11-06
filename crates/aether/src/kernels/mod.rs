@@ -176,7 +176,7 @@ pub fn attention_head_window<'a>(
 /// state shifts one row and `u` becomes its last row.
 pub fn short_conv_step(u: &[f32], weight: &[f32], state: &mut [f32], dim: usize, width: usize, out: &mut [f32]) {
     assert_eq!((u.len(), out.len(), weight.len()), (dim, dim, dim * width));
-    assert!(width >= 1 && width <= 7);
+    assert!((1..=7).contains(&width));
     assert_eq!(state.len(), 6 * dim);
     for ch in 0..dim {
         let mut acc = 0.0;

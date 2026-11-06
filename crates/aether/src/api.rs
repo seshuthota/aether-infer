@@ -857,7 +857,7 @@ mod tests {
         let mut sampler = Sampler::new(0.0, 0.9, 0, 42);
         let mut logits = session.eval(&ids, 0).unwrap();
         let mut reply = Vec::new();
-        let mut prev = ids[n - 1] as u32;
+        let mut prev = ids[n - 1];
         let mut pos = n;
         loop {
             let next = sampler.sample(&mut logits) as u32;

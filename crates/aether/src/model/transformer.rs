@@ -453,7 +453,7 @@ fn attention_batch(
 /// `out_proj`. Writes the mixer output to `s.xb2`.
 fn conv_token(pool: Option<&ThreadPool>, c: &Config, s: &mut State, l: usize, cw: &ConvWeights, width: usize, pos: usize) {
     let dim = c.dim;
-    assert!(width <= 7 && width >= 1);
+    assert!((1..=7).contains(&width));
     k::linear_on(pool, &mut s.conv[..3 * dim], &s.xb, &cw.in_proj);
     let (b, rest) = s.conv[..3 * dim].split_at_mut(dim);
     let (cc, x) = rest.split_at_mut(dim);
@@ -480,7 +480,7 @@ fn conv_token(pool: Option<&ThreadPool>, c: &Config, s: &mut State, l: usize, cw
 #[allow(clippy::too_many_arguments)]
 fn conv_batch(pool: Option<&ThreadPool>, c: &Config, s: &mut State, b: &mut Batch, l: usize, cw: &ConvWeights, width: usize, start: usize, t: usize) {
     let dim = c.dim;
-    assert!(width <= 7 && width >= 1);
+    assert!((1..=7).contains(&width));
     k::linear_batch_on(pool, &mut b.conv[..t * 3 * dim], &b.xb[..t * dim], &cw.in_proj, t);
     let w = match &cw.conv {
         Weight::F32(f) => &f[..],

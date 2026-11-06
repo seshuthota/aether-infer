@@ -48,25 +48,27 @@ jobs:
           AETHER_REQUIRED_GOLDENS: models/stories15M,stories15M,kernels,unicode
         run: cargo test
 
-  clippy:
-    name: clippy
+  lint:
+    name: rustfmt and clippy
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      # Not `-D warnings` yet: the tree has warnings from before the split
-      # (too many arguments, manual range contains, chunks_exact and so on),
-      # and R1 fixes them together with the rustfmt commit, after tonight's
-      # phone patches are applied. Until then this step fails on clippy
-      # errors and keeps the warnings in the log.
-      - run: cargo clippy --all-targets
+      # rustfmt.toml is the style (R1's reformat); a diff fails the job.
+      - run: cargo fmt --all --check
+      # Warnings are errors. The lints the engine allows on purpose are
+      # listed, with their reasons, in the root Cargo.toml.
+      # The library alone (its modules pub(crate)), then the workspace (the
+      # tools turn on `internals`).
+      - run: cargo clippy -p aether-infer --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets -- -D warnings
 
   android:
-    name: aarch64-linux-android (check)
+    name: aarch64-linux-android (clippy)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -74,8 +76,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
+          components: clippy
       - uses: Swatinem/rust-cache@v2
-      # `cargo check` needs no linker, only the target's std, so no NDK here.
+      # `cargo clippy` / `check` need no linker, only the target's std, so no
+      # NDK here. This is where the NEON kernels (aarch64 only) are linted.
       # The `vulkan` and `hexagon` builds need glslc and the Hexagon SDK
       # (build.rs): those are the phone checks, not this job.
-      - run: cargo check --target aarch64-linux-android --all-targets
+      - run: cargo clippy --workspace --target aarch64-linux-android --all-targets -- -D warnings

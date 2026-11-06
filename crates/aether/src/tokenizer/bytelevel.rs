@@ -491,11 +491,11 @@ impl Tokenizer {
     /// Byte-level mapping and merges for one pre-tokenized word.
     fn bpe(&self, word: &str, out: &mut Vec<usize>) {
         let mapped: String = word.bytes().map(|b| self.byte_char[b as usize]).collect();
-        if self.ignore_merges {
-            if let Some(&id) = self.vocab.get(&mapped) {
-                out.push(id);
-                return;
-            }
+        if self.ignore_merges
+            && let Some(&id) = self.vocab.get(&mapped)
+        {
+            out.push(id);
+            return;
         }
         let mut syms: Vec<usize> = mapped.chars().map(|c| self.vocab[&c.to_string()]).collect();
         loop {

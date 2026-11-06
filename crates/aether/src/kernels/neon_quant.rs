@@ -352,6 +352,7 @@ pub unsafe fn dot4_q5_0_q8_0(rows: [&[BlockQ5_0]; 4], x: &[BlockQ8_0], xd: &[f32
 
 /// One Q8_K activation block: 256 int8 values as 16 vectors, the f32 scale,
 /// and the sums of each 16 values.
+#[allow(clippy::upper_case_acronyms)] // the K-quant kernels' own name for it
 struct XKK {
     v: [[int8x16_t; 2]; 8],
     d: f32,

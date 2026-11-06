@@ -531,6 +531,7 @@ pub unsafe extern "C" fn aether_close(session: *mut AetherSession) {
 // `golden` finds testdata at the workspace root (`../..`).
 #[cfg(test)]
 #[path = "../../aether/src/testutil.rs"]
+#[allow(dead_code)] // this crate's tests use only `golden`
 mod testutil;
 
 #[cfg(test)]

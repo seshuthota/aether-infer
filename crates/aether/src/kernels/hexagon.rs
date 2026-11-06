@@ -115,15 +115,15 @@ fn rpc(dir: &Path) -> Result<&'static Rpc> {
         // rpcmem.h).
         unsafe {
             Ok(Rpc {
-                control: std::mem::transmute(sym(c"remote_session_control")?),
-                open: std::mem::transmute(sym(c"remote_handle64_open")?),
-                invoke: std::mem::transmute(sym(c"remote_handle64_invoke")?),
-                close: std::mem::transmute(sym(c"remote_handle64_close")?),
-                alloc: std::mem::transmute(sym(c"rpcmem_alloc2")?),
-                to_fd: std::mem::transmute(sym(c"rpcmem_to_fd")?),
-                free: std::mem::transmute(sym(c"rpcmem_free")?),
-                mmap: std::mem::transmute(sym(c"fastrpc_mmap")?),
-                munmap: std::mem::transmute(sym(c"fastrpc_munmap")?),
+                control: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(u32, *mut c_void, u32) -> c_int>(sym(c"remote_session_control")?),
+                open: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const c_char, *mut u64) -> c_int>(sym(c"remote_handle64_open")?),
+                invoke: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(u64, u32, *mut Arg) -> c_int>(sym(c"remote_handle64_invoke")?),
+                close: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(u64) -> c_int>(sym(c"remote_handle64_close")?),
+                alloc: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(c_int, u32, usize) -> *mut c_void>(sym(c"rpcmem_alloc2")?),
+                to_fd: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void) -> c_int>(sym(c"rpcmem_to_fd")?),
+                free: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void)>(sym(c"rpcmem_free")?),
+                mmap: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(c_int, c_int, *mut c_void, c_int, usize, c_int) -> c_int>(sym(c"fastrpc_mmap")?),
+                munmap: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(c_int, c_int, *mut c_void, usize) -> c_int>(sym(c"fastrpc_munmap")?),
             })
         }
     })
@@ -551,6 +551,9 @@ impl Shared {
     pub fn len(&self) -> usize {
         self.len
     }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
     pub fn as_slice<T: Copy>(&self) -> &[T] {
         // SAFETY: `len` bytes, page-aligned; T is plain data.
         unsafe { std::slice::from_raw_parts(self.ptr.cast(), self.len / size_of::<T>()) }
@@ -787,7 +790,7 @@ mod tests {
         let arr = |d: &Path, n: &str| crate::testutil::read_npy(&d.join(format!("{n}.npy"))).1;
         // Rows of n floats, each padded with zeros to whole vectors.
         let padded = |v: &[f32], n: usize| -> Vec<u8> {
-            v.chunks(n).flat_map(|r| r.iter().copied().chain(std::iter::repeat(0.0).take(n.div_ceil(32) * 32 - n))).flat_map(f32::to_le_bytes).collect()
+            v.chunks(n).flat_map(|r| r.iter().copied().chain(std::iter::repeat_n(0.0, n.div_ceil(32) * 32 - n))).flat_map(f32::to_le_bytes).collect()
         };
         let unpad = |b: &[u8], n: usize| -> Vec<f32> {
             let f: Vec<f32> = b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
@@ -827,7 +830,7 @@ mod tests {
         for d in cases("plainnorm_") {
             let name = d.file_name().unwrap().to_str().unwrap().to_string();
             let hs: usize = name.rsplit('x').next().unwrap().parse().unwrap();
-            if hs % 32 != 0 {
+            if !hs.is_multiple_of(32) {
                 continue;
             }
             let (x, want) = (arr(&d, "x"), arr(&d, "out"));
