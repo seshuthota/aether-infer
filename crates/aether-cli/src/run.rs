@@ -141,10 +141,13 @@ pub fn main(items: Vec<String>) {
     eprintln!("{}", model.summary());
     let mut session = model.session();
     // -n -1 (and -2) run until the context is full; the run is capped there.
-    opts.max_tokens = if n_predict < 0 { session.context() } else { n_predict as usize };
-    if opts.max_tokens == 0 {
+    // generate emits max_tokens + 1 tokens (as llama2.c's run: the token
+    // that reaches the limit is emitted without its own forward pass), so
+    // -n N asks for N - 1 to emit N, as llama.cpp does.
+    if n_predict == 0 {
         return;
     }
+    opts.max_tokens = if n_predict < 0 { session.context() } else { n_predict as usize - 1 };
 
     // -r: stop once the output so far contains a reverse prompt. The whole
     // output is searched, so a prompt split across tokens is still found.
