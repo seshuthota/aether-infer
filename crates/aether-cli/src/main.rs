@@ -76,9 +76,8 @@
 //! separately.
 
 use aether::format::imatrix::Imatrix;
-use aether::model::sampler::Sampler;
 use aether::session::Session;
-use aether::weight::Format;
+use aether::{Backend, Format, GenerateOptions, LoadOptions, Model};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -159,91 +158,91 @@ fn main() {
             "--chunks" => chunks = val.parse().unwrap_or_else(|_| usage()),
             "-q" => format = Format::parse(&val).unwrap_or_else(|| usage()),
             "--imatrix" => imatrix_path = Some(val.into()),
-            "-c" => cores = Some(aether::sys::affinity::parse_cpu_list(&val).unwrap_or_else(|e| panic!("{e}"))),
+            "-c" => {
+                cores = Some(aether::parse_cpu_list(&val).unwrap_or_else(|e| {
+                    eprintln!("-c {val}: {e}");
+                    std::process::exit(2)
+                }))
+            }
             _ => usage(),
         }
     }
-    if seed == 0 {
-        seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    }
-
-    let imatrix = imatrix_path.map(|p| {
-        let im = aether::format::imatrix::Imatrix::open(&p).unwrap_or_else(|e| fail(&p, e));
-        eprintln!("imatrix: {} matrices, {} chunks of {:?}", im.len(), im.chunks, im.datasets);
-        im
-    });
-    let imatrix = imatrix.as_ref();
 
     if let Some(file) = ppl_file {
+        let imatrix = imatrix_path.map(|p| {
+            let im = Imatrix::open(&p).unwrap_or_else(|e| fail(&p, e));
+            eprintln!("imatrix: {} matrices, {} chunks of {:?}", im.len(), im.chunks, im.datasets);
+            im
+        });
         if let Some(kb) = kl_base {
             return score_vs_base(&model_path, &tok_path, &file, format, chunks, &kb, ple_q8, cores);
         }
         let base = kl.then(|| base_path.unwrap_or_else(|| model_path.clone()));
-        return score(&model_path, &tok_path, &file, format, imatrix, ctx, chunks, base, cores);
+        return score(&model_path, &tok_path, &file, format, imatrix.as_ref(), ctx, chunks, base, cores);
     }
-    if dsp {
-        if chat {
-            prompt = aether::chat::chatml(system.as_deref().unwrap_or(aether::chat::QWEN_DEFAULT_SYSTEM), &prompt);
-        }
-        return generate_dsp(&model_path, &prompt, Sampler::new(temp, top_p, top_k, seed), steps, (lookup, ngram, fixed));
-    }
-    if gpu {
-        let chat = chat.then_some((system.as_deref(), thinking));
-        return generate_gpu(&model_path, &prompt, chat, Sampler::new(temp, top_p, top_k, seed), steps, cores.as_deref(), times, (lookup, ngram, fixed));
-    }
-    let mut session = Session::open_imatrix(&model_path, Some(&tok_path), steps, format, imatrix, cores.as_deref()).unwrap_or_else(|e| fail(&model_path, e));
-    eprintln!("weights: {}, {:.1} MB", session.model.weights.format_name(), session.model.weights.bytes() as f64 / 1e6);
-    session.lookup_fixed = fixed;
-    if session.text.is_lfm3() {
-        if !temp_set {
-            temp = 0.1;
-        }
-        if !top_p_set {
-            top_p = 1.0;
-        }
-        if !top_k_set {
-            top_k = 50;
-        }
-    }
-    let mut sampler = Sampler::new(temp, top_p, top_k, seed);
-    if chat {
-        let thinking = thinking.unwrap_or(session.text.thinks_by_default());
-        prompt = session.text.chat_prompt(system.as_deref(), &prompt, thinking);
-    }
+
+    // Generation runs on the public API (`aether::Model`), as a user's
+    // program would; only the scoring modes above reach into the engine.
+    let backend = match (dsp, gpu, cores) {
+        (true, _, _) => Backend::Dsp { dir: None, threads: 6 },
+        (false, true, Some(cores)) => Backend::GpuWithCpuPrompt { cores },
+        (false, true, None) => Backend::Gpu,
+        (false, false, cores) => Backend::Cpu { cores },
+    };
+    let load = LoadOptions { backend, context: steps, format, l2c_tokenizer: Some(tok_path), imatrix: imatrix_path, draft: draft_path };
+    let model = Model::load(&model_path, &load).unwrap_or_else(|e| die(e));
+    eprintln!("{}", model.summary());
+    let mut session = model.session();
+    let opts = GenerateOptions {
+        chat,
+        system,
+        thinking,
+        temperature: temp_set.then_some(temp),
+        top_p: top_p_set.then_some(top_p),
+        top_k: top_k_set.then_some(top_k),
+        seed,
+        // -n counts positions, prompt included (llama2.c's steps); the run is
+        // capped at the context, which is -n too.
+        max_tokens: steps.max(1),
+        hide_think,
+        echo: true,
+        // A draft model takes the place of prompt lookup.
+        lookup: if load.draft.is_some() { 0 } else { lookup },
+        ngram,
+        lookup_fixed: fixed,
+        draft_k,
+    };
     let mut out = std::io::stdout().lock();
-    let (open, close) = session.text.think_tags();
-    let mut filter = aether::chat::ThinkFilter::tags(hide_think, open, close);
-    let mut write = |piece: &[u8]| {
-        let shown = filter.feed(piece);
-        out.write_all(&shown).and_then(|_| out.flush()).is_ok()
-    };
-    let stats = if lookup > 0 || draft_path.is_some() {
-        let t = session.text.encode(&prompt);
-        write(&session.text.first_piece(t[0]));
-        for p in 0..t.len() - 1 {
-            write(&session.text.piece(t[p], t[p + 1]));
-        }
-        let (stats, look) = if let Some(path) = &draft_path {
-            // No cores of its own: it borrows the target's threads.
-            let d = Session::open(path, None, steps, format, None).unwrap_or_else(|e| fail(path, e));
-            eprintln!("draft: {}, {:.1} MB", d.model.weights.format_name(), d.model.weights.bytes() as f64 / 1e6);
-            let mut draft = aether::session::Drafter::new(d);
-            session.generate_draft(&mut draft, &prompt, &mut sampler, steps, draft_k, write)
-        } else {
-            session.generate_lookup(&prompt, &mut sampler, steps, lookup, ngram, write)
-        };
-        eprintln!("\nspeculative: {} passes, {} of {} drafts accepted", look.passes, look.accepted, look.drafted);
-        stats
-    } else {
-        session.generate(&prompt, &mut sampler, steps, true, write)
-    };
-    let tail = filter.finish();
-    let _ = out.write_all(&tail);
-    writeln!(out).unwrap();
+    // --times: the time between emitted pieces (one decode step plus
+    // sampling), to see whether decode starts slow and speeds up. The first
+    // piece is the echoed prompt.
+    let mut stamps = times.then(Vec::new);
+    let stats = session
+        .generate(&prompt, &opts, |piece| {
+            if let Some(v) = &mut stamps {
+                v.push(Instant::now());
+            }
+            out.write_all(piece).and_then(|_| out.flush()).is_ok()
+        })
+        .unwrap_or_else(|e| die(e));
+    let _ = writeln!(out);
+    if let Some(look) = stats.speculative {
+        eprintln!("speculative: {} passes, {} of {} drafts accepted", look.passes, look.accepted, look.drafted);
+    }
+    if let Some(v) = stamps.filter(|v| v.len() > 2) {
+        let ms: Vec<f64> = v[1..].windows(2).map(|w| (w[1] - w[0]).as_secs_f64() * 1e3).collect();
+        eprintln!("token ms: {}", ms.iter().map(|m| format!("{m:.1}")).collect::<Vec<_>>().join(" "));
+    }
 
     let rate = |n: usize, t: Duration| n as f64 / t.as_secs_f64();
     let (np, n_dec) = (stats.prefill_tokens, stats.decode_tokens);
-    eprint!("prefill: {np} tokens in {:.1} ms ({:.1} tok/s)", stats.prefill.as_secs_f64() * 1e3, rate(np, stats.prefill));
+    let how = match (dsp, gpu) {
+        (true, _) => " (DSP)",
+        (false, true) if session.prompt_on_cpu() => " (on the CPU)",
+        (false, true) => " (on the GPU)",
+        (false, false) => "",
+    };
+    eprint!("prefill{how}: {np} tokens in {:.1} ms ({:.1} tok/s)", stats.prefill.as_secs_f64() * 1e3, rate(np, stats.prefill));
     if n_dec > 0 {
         eprint!(" | decode: {n_dec} tokens in {:.1} ms ({:.1} tok/s)", stats.decode.as_secs_f64() * 1e3, rate(n_dec, stats.decode));
     }
@@ -349,130 +348,16 @@ fn score_vs_base(model_path: &Path, tok_path: &Path, file: &Path, format: Format
     println!("Mean KLD: {:.6}   Same top p: {:.3} %", s.mean_kld(), s.same_top_pct());
 }
 
-/// `--gpu`: every position, prompt included, through the GPU decode step
-/// (`session::GpuSession`); sampling on the CPU.
-#[cfg(feature = "vulkan")]
-/// `--gpu`. `chat`: the prompt goes into the model family's chat template
-/// (with the system turn and the thinking switch), as on the CPU.
-#[allow(clippy::too_many_arguments)]
-fn generate_gpu(
-    path: &Path,
-    prompt: &str,
-    chat: Option<(Option<&str>, Option<bool>)>,
-    mut sampler: Sampler,
-    steps: usize,
-    cores: Option<&[usize]>,
-    times: bool,
-    (lookup, ngram, fixed): (usize, usize, bool),
-) {
-    let s = match cores {
-        Some(c) => aether::session::GpuSession::open_hybrid(path, steps, c),
-        None => aether::session::GpuSession::open(path, steps),
-    };
-    let mut s = s.unwrap_or_else(|e| fail(path, e));
-    s.lookup_fixed = fixed;
-    eprintln!("GPU: {}", s.gpu.info.name);
-    let rendered;
-    let prompt = match chat {
-        Some((system, thinking)) => {
-            rendered = s.text.chat_prompt(system, prompt, thinking.unwrap_or(s.text.thinks_by_default()));
-            rendered.as_str()
-        }
-        None => prompt,
-    };
-    let mut out = std::io::stdout().lock();
-    let t = s.text.encode(prompt);
-    let _ = out.write_all(&s.text.first_piece(t[0]));
-    for p in 0..t.len() - 1 {
-        let _ = out.write_all(&s.text.piece(t[p], t[p + 1]));
-    }
-    // --times: the time between emitted tokens (one GPU step plus
-    // sampling), to see whether decode starts slow and speeds up.
-    let mut stamps = times.then(Vec::new);
-    let emit = |piece: &[u8]| {
-        if let Some(v) = &mut stamps {
-            v.push(std::time::Instant::now());
-        }
-        out.write_all(piece).and_then(|_| out.flush()).is_ok()
-    };
-    let st = if lookup > 0 {
-        let (st, look) = s.generate_lookup(prompt, &mut sampler, steps, lookup, ngram, emit);
-        eprintln!("\nspeculative: {} passes, {} of {} drafts accepted", look.passes, look.accepted, look.drafted);
-        st
-    } else {
-        s.generate(prompt, &mut sampler, steps, emit)
-    };
-    writeln!(out).unwrap();
-    if let Some(v) = stamps {
-        let ms: Vec<f64> = v.windows(2).map(|w| (w[1] - w[0]).as_secs_f64() * 1e3).collect();
-        eprintln!("token ms: {}", ms.iter().map(|m| format!("{m:.1}")).collect::<Vec<_>>().join(" "));
-    }
-    let rate = |n: usize, t: Duration| n as f64 / t.as_secs_f64();
-    let how = if s.cpu.is_some() { "on the CPU" } else { "on the GPU" };
-    eprintln!(
-        "prefill ({how}): {} tokens in {:.1} ms ({:.1} tok/s) | decode: {} tokens in {:.1} ms ({:.1} tok/s)",
-        st.prefill_tokens,
-        st.prefill.as_secs_f64() * 1e3,
-        rate(st.prefill_tokens, st.prefill),
-        st.decode_tokens,
-        st.decode.as_secs_f64() * 1e3,
-        rate(st.decode_tokens, st.decode)
-    );
-}
-
-/// `--dsp`: the prompt in batches on the DSP's HMX, then one DSP decode
-/// step per token (`session::DspSession`); sampling on the CPU.
-#[cfg(feature = "hexagon")]
-fn generate_dsp(path: &Path, prompt: &str, mut sampler: Sampler, steps: usize, (lookup, ngram, fixed): (usize, usize, bool)) {
-    // The DSP library goes next to this program (/data/local/tmp/... on
-    // the phone is writable).
-    let dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."));
-    let mut s = aether::session::DspSession::open(path, steps, &dir, 6).unwrap_or_else(|e| fail(path, e));
-    s.lookup_fixed = fixed;
-    let mut out = std::io::stdout().lock();
-    let t = s.text.encode(prompt);
-    let _ = out.write_all(&s.text.first_piece(t[0]));
-    for p in 0..t.len() - 1 {
-        let _ = out.write_all(&s.text.piece(t[p], t[p + 1]));
-    }
-    let emit = |piece: &[u8]| out.write_all(piece).and_then(|_| out.flush()).is_ok();
-    let st = if lookup > 0 {
-        let (st, look) = s.generate_lookup(prompt, &mut sampler, steps, lookup, ngram, emit);
-        eprintln!("\nspeculative: {} passes, {} of {} drafts accepted", look.passes, look.accepted, look.drafted);
-        st
-    } else {
-        s.generate(prompt, &mut sampler, steps, emit)
-    };
-    writeln!(out).unwrap();
-    let rate = |n: usize, t: Duration| n as f64 / t.as_secs_f64();
-    eprintln!(
-        "prefill (DSP): {} tokens in {:.1} ms ({:.1} tok/s) | decode: {} tokens in {:.1} ms ({:.1} tok/s)",
-        st.prefill_tokens,
-        st.prefill.as_secs_f64() * 1e3,
-        rate(st.prefill_tokens, st.prefill),
-        st.decode_tokens,
-        st.decode.as_secs_f64() * 1e3,
-        rate(st.decode_tokens, st.decode)
-    );
-}
-
-#[cfg(not(feature = "hexagon"))]
-fn generate_dsp(_: &Path, _: &str, _: Sampler, _: usize, _: (usize, usize, bool)) {
-    eprintln!("--dsp needs a build with --features hexagon");
-}
-
-#[cfg(not(feature = "vulkan"))]
-#[allow(clippy::too_many_arguments)]
-fn generate_gpu(_: &Path, _: &str, _: Option<(Option<&str>, Option<bool>)>, _: Sampler, _: usize, _: Option<&[usize]>, _: bool, _: (usize, usize, bool)) {
-    eprintln!("--gpu needs a build with --features vulkan");
-    std::process::exit(2)
-}
-
 fn usage() -> ! {
     eprintln!(
         "usage: aether (MODEL.bin | HF_MODEL_DIR) [-z tokenizer.bin] [-t temp] [-p top_p] [-k top_k] [-s seed] [-n steps] [-i prompt] [-c cores] [-q f32|q8_0|q4_0|q5_0] [--imatrix FILE]"
     );
     std::process::exit(2)
+}
+
+fn die(e: aether::Error) -> ! {
+    eprintln!("{}", e.message());
+    std::process::exit(1)
 }
 
 fn fail(path: &Path, e: std::io::Error) -> ! {
