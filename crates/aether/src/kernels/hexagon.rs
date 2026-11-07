@@ -65,6 +65,8 @@ const MATH_TEST: u32 = 11;
 const HMX_GEMM: u32 = 12;
 const MODEL_PREFILL: u32 = 13;
 const MODEL_FEW: u32 = 14;
+const GEMMA_LOAD: u32 = 15;
+const GEMMA_PASS: u32 = 16;
 
 /// Held by the tests that load a model on the DSP: the DSP keeps one model
 /// (dsp/model.c's static), which tests running at once would overwrite.
@@ -300,6 +302,24 @@ impl Dsp {
         let mut t = [0u8; 8];
         self.call(MODEL_FEW, &[&words(&[pos, n, threads])], &mut [&mut t])?;
         Ok(u64::from_le_bytes(t))
+    }
+
+    /// Hands the DSP a Gemma 4 model (dsp/gemma.c's `desc` layout; built
+    /// by `model::dsp::DspModel`). It is held beside [`Dsp::model_load`]'s.
+    pub fn gemma_load(&self, desc: &[u32]) -> Result<()> {
+        self.call(GEMMA_LOAD, &[&(desc.len() as u32).to_le_bytes(), &words(desc)], &mut [])
+    }
+
+    /// A pass of `n` tokens at positions `pos`.. through the loaded Gemma
+    /// model (rows 0..n of its state written by the CPU). `flags`:
+    /// dsp/gemma.c's `PASS_` bits (HMX products, every token's logits,
+    /// streamed attention); `dma` as [`Dsp::model_decode`]'s. Returns the
+    /// greedy token after the last (unless every token's logits were made)
+    /// and the DSP's time in microseconds.
+    pub fn gemma_pass(&self, pos: u32, n: u32, threads: u32, flags: u32, dma: u32) -> Result<(u32, u64)> {
+        let mut out = [0u8; 16];
+        self.call(GEMMA_PASS, &[&words(&[pos, n, threads, flags, dma])], &mut [&mut out])?;
+        Ok((u32::from_le_bytes(out[..4].try_into().unwrap()), u64::from_le_bytes(out[8..].try_into().unwrap())))
     }
 
     /// The decode step's vector math on the DSP (dsp/model.c), for tests:
@@ -880,6 +900,97 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(n_cases >= 40, "only {n_cases} cases");
+    }
+
+    /// Gemma 4's attention on HVX (`dsp/gemma_attn.h`, what dsp/gemma.c
+    /// runs) on the Hexagon simulator against the numpy goldens of
+    /// tools/gen_kernels.py: the causal cases with head sizes 64 to 512
+    /// (eight query heads on one K/V head at 256 and 512) and the
+    /// sliding-window cases (`window_attention_<hs>_n<n>_p<pos>_w<w>`, one
+    /// head at `pos` seeing `pos − w + 1 ..= pos`). Each case both ways the
+    /// DSP reads its f16 cache: from DDR, and by blocks of 64 positions and
+    /// of the block size the phone uses (256, or 128 at head size 512),
+    /// partials merged. The bound is the GPU's for its f16 prompt shaders:
+    /// 4 · 2⁻¹¹ of the largest |v|, since keys and values are f16 here.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn sim_gemma_attention_matches_numpy() {
+        let Some(root) = crate::testutil::golden("kernels") else { return };
+        let Some(run) = sim_program("gemma_attn") else { return };
+        let dir = std::env::temp_dir().join(format!("aether-sim-{}-gemma_attn", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut dirs: Vec<_> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).collect();
+        dirs.sort();
+        // (name, case dir, (heads, kv heads, head size, first position, tokens, positions, window))
+        let mut cases = Vec::new();
+        for d in &dirs {
+            let name = d.file_name().unwrap().to_str().unwrap().to_string();
+            let case = if let Some(rest) = name.strip_prefix("attention_causal_") {
+                let (shape, tail) = rest.split_once("_p").unwrap();
+                let (pos0, nt) = tail.split_once("_t").unwrap();
+                let s: Vec<usize> = shape.split('x').map(|s| s.parse().unwrap()).collect();
+                let (pos0, nt): (usize, usize) = (pos0.parse().unwrap(), nt.parse().unwrap());
+                (s[0], s[1], s[2], pos0, nt, pos0 + nt, 0)
+            } else if let Some(rest) = name.strip_prefix("window_attention_") {
+                let f: Vec<&str> = rest.split('_').collect();
+                (1, 1, f[0].parse().unwrap(), f[2][1..].parse().unwrap(), 1, f[1][1..].parse().unwrap(), f[3][1..].parse().unwrap())
+            } else {
+                continue;
+            };
+            // Whole f16 vectors only; the longest contexts are left to the
+            // phone (the simulator takes minutes over them).
+            if case.2 % 64 == 0 && case.5 <= 1100 {
+                cases.push((name, d.clone(), case));
+            }
+        }
+        // One simulator per case takes 3-30 s; run several at once.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let worst = std::sync::Mutex::new(0.0f32);
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+        std::thread::scope(|sc| {
+            for _ in 0..threads {
+                sc.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((name, d, (nh, nkv, hs, pos0, nt, npos, window))) = cases.get(i) else { break };
+                        let sub = dir.join(name);
+                        std::fs::create_dir_all(&sub).unwrap();
+                        let file = |n: &str, v: &[f32]| {
+                            let p = sub.join(n);
+                            std::fs::write(&p, v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+                            p.to_str().unwrap().to_string()
+                        };
+                        let arr = |n: &str| crate::testutil::read_npy(&d.join(format!("{n}.npy"))).1;
+                        let (q, k, v, want) = (arr("q"), arr("k"), arr("v"), arr("out"));
+                        let vmax = v.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+                        let (qf, kf, vf) = (file("q.bin", &q), file("k.bin", &k), file("v.bin", &v));
+                        let out = sub.join("out.bin");
+                        let o = out.to_str().unwrap();
+                        for block in [64, if *hs >= 512 { 128 } else { 256 }] {
+                            let a = [*nt, *nh, *nkv, *hs, *pos0, *npos, *window, block].map(|x| x.to_string());
+                            let mut args = vec![qf.as_str(), kf.as_str(), vf.as_str(), o];
+                            args.extend(a.iter().map(String::as_str));
+                            run(&args);
+                            let got: Vec<f32> = std::fs::read(&out).unwrap().as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+                            let n = nt * nh * hs;
+                            for (path, part) in [("DDR", &got[..n]), ("blocks", &got[n..])] {
+                                let (abs, _) = crate::testutil::max_errors(part, &want);
+                                assert!(abs <= 4.0 * 2f32.powi(-11) * vmax, "{name}, {path}, block {block}: abs {abs:.2e}, {:.2e} of max |v|", abs / vmax);
+                                let mut w = worst.lock().unwrap();
+                                *w = w.max(abs / vmax);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let tested = cases.len();
+        let windows = cases.iter().filter(|c| c.2.6 > 0).count();
+        let big = cases.iter().filter(|c| c.2.2 >= 256).count();
+        let worst = worst.into_inner().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        println!("gemma attention on the simulator: {tested} cases ({windows} windowed, {big} at head size 256 / 512), worst {worst:.2e} of max |v|");
+        assert!(tested >= 40 && windows >= 16 && big >= 10, "only {tested} cases, {windows} windowed, {big} large");
     }
 
     /// HMX weight tiles (`dsp/hmx_tiles.h`) for Q4_0, Q5_0, Q8_0, Q4_K and

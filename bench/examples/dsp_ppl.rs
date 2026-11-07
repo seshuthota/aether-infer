@@ -28,6 +28,13 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
+/// Gemma 4's streamed attention (`DspModel::stream`): on unless
+/// AETHER_DSP_STREAM=0, which makes every layer read its cache from DDR
+/// (the reference the stream is checked against on the phone).
+fn stream() -> bool {
+    std::env::var("AETHER_DSP_STREAM").map_or(true, |v| v != "0")
+}
+
 /// Temperature, CPU clocks and battery status, read on the phone at `when`.
 fn conditions(when: &str) {
     use aether::sys::sysfs::{self, cpu_cur_freq_khz, cpu_scaling_max_freq_khz};
@@ -67,6 +74,7 @@ fn profile_depths(path: PathBuf, spec: &str, threads: u32) {
     let dsp = Dsp::open(&dir).unwrap_or_else(|e| panic!("{e}"));
     let t0 = Instant::now();
     let mut m = DspModel::new(&dsp, config, weights, threads, 1, false).unwrap_or_else(|e| panic!("{e}"));
+    m.stream = stream();
     println!("# {} on the DSP, {threads} threads, DMA mask {:#x} | upload {:.0} ms", path.display(), m.dma, t0.elapsed().as_secs_f64() * 1e3);
     conditions("at start");
 
@@ -103,7 +111,7 @@ fn profile_depths(path: PathBuf, spec: &str, threads: u32) {
         let cy = m.take_attn_cycles();
         let total: f64 = prof.iter().sum();
         println!("# depth {depth}: 64 decode steps at positions {depth}..{}", depth + STEPS - 1);
-        for (name, us) in aether::model::dsp::STAGES.iter().zip(&prof) {
+        for (name, us) in m.stages().iter().zip(&prof) {
             println!("#   {name:24} {:8.1} us/token {:5.1}%", us / STEPS as f64, 100.0 * us / total);
         }
         println!(
@@ -153,6 +161,7 @@ fn few_at(path: PathBuf, depth: usize, threads: u32) {
     let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
     let dsp = Dsp::open(&dir).unwrap_or_else(|e| panic!("{e}"));
     let mut m = DspModel::new(&dsp, config, weights, threads, 1, false).unwrap_or_else(|e| panic!("{e}"));
+    m.stream = stream();
     let data = std::env::var("AETHER_TESTDATA").unwrap_or_else(|_| "testdata".into());
     let raw = std::fs::read_to_string(PathBuf::from(data).join("wikitext/wikitext-2-raw/wiki.test.raw")).unwrap();
     let tokens = text.encode(&raw);
@@ -236,6 +245,7 @@ fn main() {
     let t0 = Instant::now();
     let vocab = config.vocab_size;
     let mut m = DspModel::new(&dsp, config, weights, threads, batch, batch > 1).unwrap_or_else(|e| panic!("{e}"));
+    m.stream = stream();
     m.dma = dma;
     println!("# {} on the DSP, {threads} threads, DMA mask {dma:#x}, batch {batch} | upload {:.0} ms", path.display(), t0.elapsed().as_secs_f64() * 1e3);
 
@@ -268,7 +278,7 @@ fn main() {
     let steps = steps - start;
     let prof = m.take_profile();
     let total: f64 = prof.iter().sum();
-    for (name, us) in aether::model::dsp::STAGES.iter().zip(&prof) {
+    for (name, us) in m.stages().iter().zip(&prof) {
         println!("#   {name:24} {:8.1} us/token {:5.1}%", us / steps as f64, 100.0 * us / total);
     }
     println!("# greedy: The capital of France is{out}");

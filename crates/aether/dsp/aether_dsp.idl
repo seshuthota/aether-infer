@@ -60,4 +60,14 @@ interface aether_dsp : remote_handle64 {
     // logits, the products as in model_decode with the weights read once
     // for all n tokens: speculative decoding's check of its drafts.
     long model_few(in uint32 pos, in uint32 n, in uint32 threads, rout uint64 us);
+    // Gemma 4 (dsp/gemma.c): per-layer shapes, shared KV and per-layer
+    // embeddings, its own `desc` layout. Held beside model_load's model.
+    long gemma_load(in sequence<uint32> desc);
+    // A pass of n tokens at positions pos .. pos + n - 1 of the Gemma model
+    // (the CPU wrote rows 0 .. n - 1 of its embeddings, per-layer inputs
+    // and RoPE tables). flags: bit 0 products on HMX (n up to the load's
+    // batch), else HVX (n up to 8); bit 1 every token's logits, else the
+    // last token's and its argmax in `next`; bit 2 long contexts' attention
+    // by blocks in VTCM. `dma` as model_decode's (one token on HVX).
+    long gemma_pass(in uint32 pos, in uint32 n, in uint32 threads, in uint32 flags, in uint32 dma, rout uint32 next, rout uint64 us);
 };
