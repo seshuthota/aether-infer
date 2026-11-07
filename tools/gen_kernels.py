@@ -243,7 +243,14 @@ def main():
     # `pairs` pairs, element i with i + hs/2; q × √hs), for one token of
     # 8 query heads and 1 K/V head, the (sin, cos) table from numpy; and the
     # post-norm-and-add, x = (x + w ⊙ rmsnorm(t)) · scale, for 3 tokens.
-    for hs, pairs, theta, pos in ((256, 128, 1e4, 37), (512, 64, 1e6, 600)):
+    for hs, pairs, theta, pos, name in (
+        (256, 128, 1e4, 37, "qknorm"),
+        (512, 64, 1e6, 600, "qknorm"),
+        # LFM3: 128-wide heads; full layers rotate the first 32 pairs at
+        # theta 1e6, sliding layers all 64 at 1e4; its q scale is 1.
+        (128, 32, 1e6, 600, "lfm3qknorm"),
+        (128, 64, 1e4, 600, "lfm3qknorm"),
+    ):
         nq = 8
         q, k, v = f32(nq, hs, scale=2.0), f32(1, hs, scale=2.0), f32(1, hs, scale=2.0)
         qn, kn = f32(hs, scale=0.5) + 1.0, f32(hs, scale=0.5) + 1.0
@@ -263,8 +270,9 @@ def main():
             x[..., hs // 2:hs // 2 + pairs] = a * s_ + b * c_
             return x
 
-        save(root, f"qknorm_{hs}_{pairs}", q=q, k=k, v=v, qn=qn, kn=kn, rot=rot,
-             q_out=rope(norm(q, qn)) * np.sqrt(hs), k_out=rope(norm(k, kn)), v_out=norm(v, None))
+        qscale = 1.0 if name == "lfm3qknorm" else np.sqrt(hs)
+        save(root, f"{name}_{hs}_{pairs}", q=q, k=k, v=v, qn=qn, kn=kn, rot=rot,
+             q_out=rope(norm(q, qn)) * qscale, k_out=rope(norm(k, kn)), v_out=norm(v, None))
     for n in (1536, 300):
         x, t, w = f32(3, n), f32(3, n, scale=4.0), f32(n, scale=0.5) + 1.0
         t64 = t.astype(np.float64)
