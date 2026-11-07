@@ -239,9 +239,15 @@ mod tests {
     }
 
     /// Every core reports a maximum frequency; on the phone the two
-    /// clusters must show up as two distinct values.
+    /// clusters must show up as two distinct values. Virtual machines (CI
+    /// runners) and containers may expose no cpufreq at all: skipped there,
+    /// never on Android.
     #[test]
     fn every_online_core_has_a_max_frequency() {
+        if !cfg!(target_os = "android") && !std::path::Path::new("/sys/devices/system/cpu/cpu0/cpufreq").exists() {
+            eprintln!("skipped: this machine exposes no cpufreq (a VM or container)");
+            return;
+        }
         for cpu in crate::sys::affinity::online_cpus().unwrap() {
             assert!(cpu_max_freq_khz(cpu).unwrap() > 0);
         }
