@@ -146,6 +146,14 @@ and cannot load Gemma 4). Qwen2.5-0.5B Q4_0: prompt 755 tok/s (241
 tokens, HMX), decode 123 tok/s
 ([phase-l5](https://github.com/seshuthota/Aether/blob/main/results/phase-l5.md)). Gemma 4 E2B Q4_0: prompt 193 tok/s at 128
 tokens, decode 24.5 tok/s ([phase-gemma4](https://github.com/seshuthota/Aether/blob/main/results/phase-gemma4.md)).
+LFM3-1.7B Q4_K_M: prompt 370 tok/s at 192 tokens (HMX), decode 15 tok/s,
+PPL 24.8928 against llama.cpp's 24.8278
+([phase-lfm3-devices](https://github.com/seshuthota/Aether/blob/main/results/phase-lfm3-devices.md)).
+
+LFM3 on the Adreno 830 GPU: decode 24.7 tok/s (Q4_K_M, 1.1 GB a token)
+and a prompt pass of 52 tok/s, slower than the phone's CPU for the same
+reason; its 8-chunk PPL 18.3443 / KL 0.09268 and Q8_0 17.2892 / 0.000704
+are in `phase-lfm3-devices.md`.
 
 Where llama.cpp is faster, it says so above: its CPU prompt on Qwen Q4_0
 (by about 8 % at 512 tokens) and on LFM3 (5–29 %, most at short
@@ -160,12 +168,12 @@ against an OpenCL build without a fast Q4_K path.
   Face's own logits at each step; quantization formats, perplexity and KL
   against llama.cpp.
 - CPU: all models above, all formats, NEON + i8mm fast paths, threads.
-- GPU (Vulkan): Qwen2.5/SmolLM2, Llama-style and Gemma 4 E2B, on an Adreno
-  830; Q4_0 and Q4_K_M.
-- DSP (Hexagon v79): Qwen2.5, SmolLM2 and Gemma 4 E2B on the phone
-  (Gemma 4 Q4_0: perplexity and KL against the GPU and llama.cpp's CPU,
-  `plans/gemma4-close.md`); its attention and element-wise kernels also on
-  the SDK simulator.
+- GPU (Vulkan): Qwen2.5/SmolLM2, Llama-style, Gemma 4 E2B and LFM3-1.7B,
+  on an Adreno 830; Q4_0 and Q4_K_M (LFM3 also Q8_0/QAD-Q4_0).
+- DSP (Hexagon v79): Qwen2.5, SmolLM2, Gemma 4 E2B and LFM3-1.7B on the
+  phone (Gemma 4 Q4_0 and LFM3: perplexity and KL against the GPU and
+  llama.cpp's CPU, `plans/gemma4-close.md`, `plans/lfm3-devices.md`); its
+  attention and element-wise kernels also on the SDK simulator.
 - A C ABI (`crates/aether-capi/include/aether.h`, `libaether.so`) and an
   Android sample app.
 
