@@ -41,6 +41,7 @@
 
 use crate::chat::ThinkFilter;
 pub use crate::chat::{Message, Role};
+pub use crate::decision::{Answer, Decision, QuestionKind};
 use crate::model::Transformer;
 use crate::model::config::Config;
 pub use crate::model::sampler::{Penalties, Sampler};
@@ -651,6 +652,56 @@ impl Session {
         let text = Arc::clone(&self.shared.text);
         let rendered = render_chat(&text, messages, opts.thinking)?;
         self.run(&text.encode(&rendered), opts, emit)
+    }
+
+    /// Whether the model answers decision requests ([`Session::decide`]).
+    pub fn is_decision_model(&self) -> bool {
+        self.shared.text.decision().is_some()
+    }
+
+    /// Answers a decision request: typed answers (`choice`, `score`,
+    /// `noul`) with a calibrated probability for every option, from one
+    /// forward pass and no generated text. `request` is JSON:
+    ///
+    /// ```json
+    /// {"state": "The customer was charged twice and wants the money back.",
+    ///  "questions": {
+    ///    "team": {"type": "choice", "instructions": "Which team?",
+    ///             "criteria": {"billing": "Payments", "delivery": "Shipping"}},
+    ///    "urgency": {"type": "score", "criteria": ["Low", "Medium", "High"]},
+    ///    "refund": {"type": "noul", "instructions": "Is it a refund request?"}}}
+    /// ```
+    ///
+    /// The state may be any JSON value; 1 to 16 questions with 1 to 62
+    /// options each. [`Decision::to_json`] gives the answer in the shape of
+    /// the model's reference `DecisionEngine.predict`.
+    ///
+    /// Only a decision model can answer ([`ErrorKind::Unsupported`]
+    /// otherwise, and on the GPU and the DSP for now); a malformed request
+    /// or one longer than the context is [`ErrorKind::InvalidInput`]. The
+    /// pass starts at position 0, so the session's cache is replaced.
+    pub fn decide(&mut self, request: &str) -> Result<Decision, Error> {
+        let t0 = Instant::now();
+        let text = Arc::clone(&self.shared.text);
+        let profile = text.decision().ok_or_else(|| Error::unsupported("this model is not a decision model"))?;
+        let req = crate::format::json::Json::parse(request).map_err(|e| Error::invalid(format!("the request is not JSON: {e}")))?;
+        let compiled = crate::decision::compile(&req).map_err(Error::invalid)?;
+        let ids = text.encode(&compiled.prompt);
+        let rows = crate::decision::read_positions(&ids, profile.marker, compiled.fields.len()).map_err(Error::invalid)?;
+        let limit = self.engine.seq_len();
+        if ids.len() > limit {
+            return Err(Error::invalid(format!("the request is {} tokens, more than the {limit}-position context", ids.len())));
+        }
+        let vocab = self.engine.vocab_size();
+        self.history.clear();
+        let logits = match &mut *self.engine {
+            Engine::Cpu(s) => s.model.forward_batch_rows(&ids, 0, &rows).to_vec(),
+            #[allow(unreachable_patterns)]
+            _ => return Err(Error::unsupported("decision requests run on the CPU backend only, for now")),
+        };
+        self.history.extend(ids.iter().map(|&t| t as u32));
+        let answers = crate::decision::read(profile, &compiled, &logits, vocab);
+        Ok(Decision { answers, model: profile.name.clone(), input_tokens: ids.len(), temperature: profile.temperature, elapsed: t0.elapsed() })
     }
 
     /// Forgets what the KV cache holds, so the next [`Session::generate`] or

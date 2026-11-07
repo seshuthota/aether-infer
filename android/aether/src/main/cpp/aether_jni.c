@@ -223,6 +223,25 @@ Java_dev_aether_Aether_nativePromptOnCpu(JNIEnv *env, jclass cls, jlong handle) 
     return aether_prompt_on_cpu((const AetherSession *)(intptr_t)handle) == 1;
 }
 
+/* aether_decide: the request's JSON in, the answer's JSON out (UTF-8
+ * bytes, copied before the session's buffer is reused). */
+JNIEXPORT jbyteArray JNICALL
+Java_dev_aether_Aether_nativeDecide(JNIEnv *env, jclass cls, jlong handle, jbyteArray request) {
+    (void)cls;
+    char *r = cstr(env, request);
+    const char *json = NULL;
+    int code = aether_decide((AetherSession *)(intptr_t)handle, r, &json);
+    free(r);
+    if (code != AETHER_OK) {
+        throw_error(env);
+        return NULL;
+    }
+    jsize n = (jsize)strlen(json);
+    jbyteArray out = (*env)->NewByteArray(env, n);
+    if (out) (*env)->SetByteArrayRegion(env, out, 0, n, (const jbyte *)json);
+    return out;
+}
+
 JNIEXPORT void JNICALL
 Java_dev_aether_Aether_nativeClose(JNIEnv *env, jclass cls, jlong handle) {
     (void)env;

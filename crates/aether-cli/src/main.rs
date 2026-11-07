@@ -92,6 +92,7 @@
 
 mod args;
 mod bench;
+mod decide;
 mod perplexity;
 mod quantize;
 mod run;
@@ -114,6 +115,7 @@ fn main() {
         Some("serve") => serve::main(rest(all)),
         Some("bench") => bench::main(rest(all)),
         Some("perplexity") => perplexity::main(rest(all)),
+        Some("decide") => decide::main(rest(all)),
         Some("quantize") => quantize::main(rest(all)),
         Some("imatrix") => quantize::imatrix(rest(all)),
         Some("-h" | "--help") => help(),
@@ -133,6 +135,7 @@ fn help() {
   aether bench -m MODEL [-p 512] [-n 128] ...   speed (llama-bench's flags and columns)
   aether perplexity -m MODEL -f TEXT [flags]    perplexity, KL (llama-perplexity's flags)
   aether quantize [--imatrix F] IN OUT TYPE     quantize a GGUF (llama-quantize's)
+  aether decide -m MODEL -f REQUEST.json        typed answers from a decision model (JSON)
   aether imatrix -m MODEL -f TEXT -o OUT        importance matrix (llama-imatrix's)
   aether MODEL [-i PROMPT] [-t temp] ...        the llama2.c-style form (its flags: see main.rs)
 

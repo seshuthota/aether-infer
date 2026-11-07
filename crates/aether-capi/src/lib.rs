@@ -46,6 +46,8 @@ pub struct AetherSession {
     thinking: c_int,
     /// What the last `aether_generate` or `aether_chat` did (`aether_last_stats`).
     last: Stats,
+    /// The JSON answer of the last `aether_decide`, owned until the next one.
+    decision: CString,
 }
 
 /// Timings of one `aether_generate` call (milliseconds).
@@ -333,7 +335,8 @@ unsafe fn open(path: *const c_char, out: *mut *mut AetherSession, max_seq: u32, 
                 Ok(s) => s,
                 Err(e) => return error_code(&e),
             };
-            let s = AetherSession { session, lookup_k: 0, lookup_ngram: 2, hide_think: false, thinking: -1, last: Stats::default() };
+            let s =
+                AetherSession { session, lookup_k: 0, lookup_ngram: 2, hide_think: false, thinking: -1, last: Stats::default(), decision: CString::default() };
             // SAFETY: `out` is non-null and writable (caller's contract).
             unsafe { *out = Box::into_raw(Box::new(s)) };
             AETHER_OK
@@ -820,6 +823,43 @@ pub unsafe extern "C" fn aether_eval(session: *mut AetherSession, tokens: *const
     })
 }
 
+/// Answers a decision request (a decision model only: Intern-Decision):
+/// `request` is the JSON of `Session::decide` (a state and up to 16
+/// `choice` / `score` / `noul` questions), and `*json` receives the answers
+/// as JSON (every option's probability, the decision, `noul` / `score`),
+/// owned by the session and valid until the next `aether_decide` on it or
+/// `aether_close`. One forward pass from position 0, on the CPU; a
+/// malformed request is `AETHER_ERR_ARGUMENT`, a model that is not a
+/// decision model or a GPU/DSP session `AETHER_ERR_LOAD`.
+///
+/// # Safety
+/// `session` as in `aether_generate`; `request` NUL-terminated; `json`
+/// writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_decide(session: *mut AetherSession, request: *const c_char, json: *mut *const c_char) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let (s, request) = match unsafe { (session_arg(session), str_arg(request, "request")) } {
+            (Ok(s), Ok(r)) => (s, r),
+            (Err(code), _) | (_, Err(code)) => return code,
+        };
+        if json.is_null() {
+            set_error("json is null");
+            return AETHER_ERR_ARGUMENT;
+        }
+        match s.session.decide(request) {
+            Ok(d) => {
+                // JSON escapes control characters, so there is no NUL inside.
+                s.decision = CString::new(d.to_json()).unwrap_or_default();
+                // SAFETY: non-null and writable (caller's contract).
+                unsafe { *json = s.decision.as_ptr() };
+                AETHER_OK
+            }
+            Err(e) => error_code(&e),
+        }
+    })
+}
+
 /// Frees a session. Null is allowed (does nothing).
 ///
 /// # Safety
@@ -885,6 +925,39 @@ mod tests {
             assert_eq!(aether_open(bad.as_ptr(), std::ptr::null(), 256, &mut s2), AETHER_ERR_LOAD);
             assert!(CStr::from_ptr(aether_last_error()).to_str().unwrap().contains("nonexistent"));
             assert_eq!(aether_generate(s, std::ptr::null(), 0, 0.0, 0.9, 8, 1, collect, std::ptr::null_mut(), std::ptr::null_mut()), AETHER_ERR_ARGUMENT);
+            // A model that is not a decision model cannot answer one.
+            let req = CString::new(r#"{"state": 1, "questions": {"q": {"type": "noul"}}}"#).unwrap();
+            let mut json: *const c_char = std::ptr::null();
+            assert_eq!(aether_decide(s, req.as_ptr(), &mut json), AETHER_ERR_LOAD);
+            assert!(CStr::from_ptr(aether_last_error()).to_str().unwrap().contains("not a decision model"));
+            aether_close(s);
+        }
+    }
+
+    /// A decision request through the C ABI: the first request of
+    /// `testdata/decision/intern-decision-0.8b.jsonl`, whose clear answers
+    /// (transformers: billing 0.94, yes 0.54) Q8_0 keeps.
+    #[test]
+    fn c_abi_decide() {
+        let Some(model) = golden("gguf/Intern-Decision-0.8B-q8_0.gguf") else { return };
+        let path = CString::new(model.to_str().unwrap()).unwrap();
+        let mut s: *mut AetherSession = std::ptr::null_mut();
+        let req = CString::new(
+            r#"{"state": "The customer was charged twice and asks for the extra payment back.", "questions": {"team": {"type": "choice", "instructions": "Which team should handle this request?", "criteria": {"billing": "Payments and refunds", "delivery": "Shipping and delivery"}}, "urgency": {"type": "score", "instructions": "Rate the priority.", "criteria": ["Low", "Medium", "High"]}, "refund_requested": {"type": "noul", "instructions": "Is the customer asking for a refund?"}}}"#,
+        )
+        .unwrap();
+        unsafe {
+            assert_eq!(aether_open(path.as_ptr(), std::ptr::null(), 1024, &mut s), AETHER_OK);
+            let mut json: *const c_char = std::ptr::null();
+            assert_eq!(aether_decide(s, req.as_ptr(), &mut json), AETHER_OK);
+            let out = CStr::from_ptr(json).to_str().unwrap().to_string();
+            assert!(out.contains(r#""team": {"type": "choice", "probabilities": {"billing": "#), "{out}");
+            assert!(out.contains(r#""decision": "billing", "choice": "billing"}"#), "{out}");
+            assert!(out.contains(r#""decision": "yes", "noul": "#), "{out}");
+            assert!(out.contains(r#""legend": {"0": "Low", "1": "Medium", "2": "High"}"#), "{out}");
+            let bad = CString::new(r#"{"state": 1, "questions": {}}"#).unwrap();
+            assert_eq!(aether_decide(s, bad.as_ptr(), &mut json), AETHER_ERR_ARGUMENT);
+            assert_eq!(aether_decide(s, req.as_ptr(), std::ptr::null_mut()), AETHER_ERR_ARGUMENT);
             aether_close(s);
         }
     }

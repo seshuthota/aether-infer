@@ -14,6 +14,22 @@ and from llama.cpp `d02b4c0d6` (`src/models/qwen35.cpp`,
 arithmetic, not measurements. Work goes on branch `new-archs`, one commit
 per step, each with its check.
 
+## Progress
+
+| Step | State |
+| --- | --- |
+| A0, A1 | done (`aaf4d9e`): fetch + HF goldens; Qwen3.5 pre-tokenizer (`\p{M}` in words), 456 strings equal to HF `tokenizers` |
+| A2–A3, A5 (CPU) | done (`748e2a5`): every layer of the f32 model against transformers (worst relative error 8.3e-6), 29 short + 12 long-prompt logit rows (1100 tokens, both sides of chunk edges), 16 greedy tokens equal. PPL 20 × 512 wikitext: Q8_0 20.0153 vs `llama-perplexity` 20.0139; Q4_K_M 20.3527 vs 20.3218 (+0.15 %, the K-quant gap LFM3 also shows: +0.11 %) |
+| A4 | **deferred to the GPU/NPU work.** The prompt pass runs the recurrence token by token, heads in parallel, all matmuls batched: exact, and the recurrence is ~1 % of the work at 0.8B. The chunked form pays off where the recurrence is the bottleneck (a GPU) |
+| A6 | phone not connected yet |
+| B1 | done: the prompt equals the HF chat template byte for byte on 21 requests (`tools/gen_decision_goldens.py`; `compile_row` transcribed, every message trimmed as the template does) |
+| B2 | done: `Transformer::forward_batch_rows`, the classifier on the read rows only |
+| B3 | done, 21 requests / 42 fields against transformers: F32 worst probability error 5.3e-6, every decision equal; Q8_0 worst 2.6e-2 (≈ 0.3 raw logit), one flip at a 0.4995 / 0.5005 tie. Jevbench-Easy rows: not yet |
+| B4 | done: `Session::decide` → `Decision` (`api.rs`), `aether_decide` (JSON in / out, owned by the session), `Aether.decide` in the AAR (Kotlin compiled, JNI checked with NDK clang; on the phone: pending) |
+| B5 | done, with one change: the endpoint is `POST /v1/decide` (body = the request), not `/v1/systemone`, whose request schema was not checked against OpenJev's. `aether decide -m … -f/-r` |
+| B6 | phone not connected yet |
+| B1/B3 against `inference.py` itself | **pending seshu's OK**: running the downloaded `inference.py` was refused by the session's permission check, so the goldens use transformers + a transcription of its logic |
+
 ## 0. What a decision model is, and which ones
 
 **Jev** (TypeSafe, 2026-09-15, hosted API only) started the category. A

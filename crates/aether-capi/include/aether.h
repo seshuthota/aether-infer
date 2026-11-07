@@ -174,6 +174,17 @@ int aether_detokenize(AetherSession *session, const uint32_t *tokens, size_t n, 
  * over at 0. */
 int aether_eval(AetherSession *session, const uint32_t *tokens, size_t n, uint32_t pos, float *logits, size_t cap);
 
+/* Answers a decision request (decision models only, e.g. Intern-Decision):
+ * request is JSON, {"state": ..., "questions": {"name": {"type": "choice" |
+ * "score" | "noul", "instructions": "...", "criteria": ...}, ...}} with 1 to
+ * 16 questions. *json receives the answers as JSON (each option's
+ * probability, the decision, noul's p(yes), score's expected level), owned
+ * by the session and valid until the next aether_decide or aether_close.
+ * One forward pass from position 0, CPU sessions only. A malformed request
+ * is AETHER_ERR_ARGUMENT; a model that is not a decision model, or a GPU or
+ * DSP session, AETHER_ERR_LOAD. */
+int aether_decide(AetherSession *session, const char *request, const char **json);
+
 /* Message for the last error on this thread; valid until the next call. */
 const char *aether_last_error(void);
 

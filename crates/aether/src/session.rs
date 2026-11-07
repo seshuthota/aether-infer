@@ -22,8 +22,9 @@ pub enum Text {
     /// llama2.c: BOS first; BOS again means "story over".
     Llama2c(l2c_tok::Tokenizer),
     /// Hugging Face byte-level BPE (SmolLM2, Qwen2, LFM3): no BOS added;
-    /// stops at end-of-text or the chat end-of-turn token.
-    Hf { tok: Box<bytelevel::Tokenizer>, start: usize, stops: Vec<usize>, lfm3: bool },
+    /// stops at end-of-text or the chat end-of-turn token. `decision` is set
+    /// for a decision model (Intern-Decision), which answers typed requests.
+    Hf { tok: Box<bytelevel::Tokenizer>, start: usize, stops: Vec<usize>, lfm3: bool, decision: Option<Box<crate::decision::Profile>> },
     /// Gemma 4's SentencePiece-style BPE: BOS always first (llama.cpp
     /// forces it); stops at EOS or the end-of-turn `<turn|>`.
     Gemma4 { tok: Box<spm_bpe::Tokenizer>, bos: usize, stops: Vec<usize> },
@@ -46,7 +47,16 @@ impl Text {
         stops.extend(tok.token_id("<|endoftext|>"));
         let start = id("tokenizer.ggml.bos_token_id").or(stops.first().copied()).unwrap_or(0);
         let lfm3 = g.get("general.architecture").and_then(Value::as_str) == Some("lfm3");
-        Ok(Text::Hf { tok: Box::new(tok), start, stops, lfm3 })
+        let decision = crate::decision::Profile::from_gguf(g, &tok).map(Box::new);
+        Ok(Text::Hf { tok: Box::new(tok), start, stops, lfm3, decision })
+    }
+
+    /// The decision profile, if the model answers decision requests.
+    pub fn decision(&self) -> Option<&crate::decision::Profile> {
+        match self {
+            Text::Hf { decision, .. } => decision.as_deref(),
+            _ => None,
+        }
     }
 
     pub fn encode(&self, prompt: &str) -> Vec<usize> {
@@ -294,7 +304,7 @@ impl Session {
             let mut stops: Vec<usize> = id("eos_token_id").into_iter().collect();
             stops.extend(tok.token_id("<|im_end|>"));
             let start = id("bos_token_id").or(stops.first().copied()).unwrap_or(0);
-            (config, weights, Text::Hf { tok: Box::new(tok), start, stops, lfm3: false })
+            (config, weights, Text::Hf { tok: Box::new(tok), start, stops, lfm3: false, decision: None })
         } else {
             let (mut config, weights) = llama2c::load(path)?;
             config.seq_len = config.seq_len.min(max_seq);

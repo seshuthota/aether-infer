@@ -28,6 +28,7 @@ print(r.choices[0].message.content)
 | `GET /health` | `{"status":"ok"}`; the server listens once the model is loaded |
 | `POST /tokenize` | `content`, `add_special`, `with_pieces` |
 | `POST /detokenize` | `tokens` |
+| `POST /v1/decide` | a decision request (decision models only; [decision.md](decision.md)); the answer's JSON |
 
 The `/v1` prefix is optional, as in `llama-server`. Responses carry
 `usage` (with `prompt_tokens_details.cached_tokens`: the prompt tokens the

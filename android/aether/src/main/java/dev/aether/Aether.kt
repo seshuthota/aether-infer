@@ -118,6 +118,18 @@ class Aether private constructor(private var handle: Long) : AutoCloseable {
             return nativePromptOnCpu(handle)
         }
 
+    /**
+     * Answers a decision request with a decision model (Intern-Decision): [request] is
+     * JSON with a `state` and up to 16 `questions` of type `choice`, `score` or `noul`;
+     * the result is JSON with every option's calibrated probability and the decision per
+     * question (docs/decision.md). One forward pass, no generated text; CPU sessions only.
+     * A malformed request, or a model that is not a decision model, throws IOException.
+     */
+    fun decide(request: String): String {
+        check(handle != 0L) { "session is closed" }
+        return String(nativeDecide(handle, request.toByteArray()), Charsets.UTF_8)
+    }
+
     override fun close() {
         nativeClose(handle)
         handle = 0
@@ -173,6 +185,8 @@ class Aether private constructor(private var handle: Long) : AutoCloseable {
         @JvmStatic private external fun nativeSetThinking(handle: Long, thinking: Int)
 
         @JvmStatic private external fun nativePromptOnCpu(handle: Long): Boolean
+
+        @JvmStatic private external fun nativeDecide(handle: Long, request: ByteArray): ByteArray
 
         @JvmStatic private external fun nativeClose(handle: Long)
     }

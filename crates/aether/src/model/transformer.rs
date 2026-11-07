@@ -857,6 +857,15 @@ struct Batch {
     dout: AlignedBuf,   // [cap, value_dim]
 }
 
+/// Which logits a batched pass returns.
+#[derive(Clone, Copy)]
+enum Rows<'a> {
+    /// Every token's from this index on (the last only: index t − 1).
+    From(usize),
+    /// The tokens at these ascending indices.
+    Select(&'a [usize]),
+}
+
 /// Floats of the q buffer per token: `wq`'s rows (twice q_dim with
 /// Qwen3.5's interleaved gate).
 fn q_rows(c: &Config) -> usize {
@@ -1279,7 +1288,35 @@ impl Transformer {
         &self.batch.logits
     }
 
+    /// Runs `tokens` at positions `start ..` and returns the logits of the
+    /// tokens at the indices `rows` (ascending, into `tokens`),
+    /// `[rows.len(), vocab]`: the classifier runs on those rows only. A
+    /// decision model reads a handful of positions out of a long prompt.
+    pub fn forward_batch_rows(&mut self, tokens: &[usize], start: usize, rows: &[usize]) -> &[f32] {
+        assert!(rows.windows(2).all(|w| w[0] < w[1]) && rows.last().is_none_or(|&r| r < tokens.len()), "rows must ascend within the tokens");
+        let t = tokens.len();
+        let chunk = if self.config.has_recurrent() || self.config.has_window() { PREFILL_CHUNK } else { t.max(1) };
+        let vocab = self.config.vocab_size;
+        let mut out = Vec::with_capacity(rows.len() * vocab);
+        for a in (0..t).step_by(chunk) {
+            let b = (a + chunk).min(t);
+            let local: Vec<usize> = rows.iter().filter(|&&r| (a..b).contains(&r)).map(|&r| r - a).collect();
+            let got = self.batch_select(&tokens[a..b], start + a, &local, &mut NoTrace);
+            out.extend_from_slice(got);
+        }
+        self.batch.logits = out;
+        &self.batch.logits
+    }
+
     fn batch_impl<O: Observer>(&mut self, tokens: &[usize], start: usize, logits_from: usize, obs: &mut O) -> &[f32] {
+        self.batch_run(tokens, start, Rows::From(logits_from), obs)
+    }
+
+    fn batch_select<O: Observer>(&mut self, tokens: &[usize], start: usize, rows: &[usize], obs: &mut O) -> &[f32] {
+        self.batch_run(tokens, start, Rows::Select(rows), obs)
+    }
+
+    fn batch_run<O: Observer>(&mut self, tokens: &[usize], start: usize, want: Rows, obs: &mut O) -> &[f32] {
         let t = tokens.len();
         assert!(t > 0, "empty batch");
         assert!(start + t <= self.config.seq_len, "positions {start}..{} beyond seq_len {}", start + t, self.config.seq_len);
@@ -1487,6 +1524,28 @@ impl Transformer {
         }
 
         let cls = w.classifier.as_ref().unwrap_or(&w.token_embedding);
+        let logits_from = match want {
+            Rows::From(f) => f,
+            Rows::Select(sel) => {
+                // The selected rows, normed and gathered in front of `xb`,
+                // then one batched classifier product over them.
+                let n = sel.len();
+                b.logits.resize(n * c.vocab_size, 0.0);
+                if n == 0 {
+                    return &b.logits;
+                }
+                for (j, &i) in sel.iter().enumerate() {
+                    let (x, xb) = (&b.x[i * dim..(i + 1) * dim], &mut b.xb[j * dim..(j + 1) * dim]);
+                    k::rmsnorm(xb, x, &w.final_norm, c.norm_eps);
+                }
+                k::linear_batch_on(pool, &mut b.logits, &b.xb[..n * dim], cls, n);
+                if let Some(cap) = c.logit_softcap {
+                    let v = c.vocab_size;
+                    par_chunks_mut(pool, &mut b.logits, v, &|_, r| k::softcap(r, cap));
+                }
+                return &b.logits;
+            }
+        };
         if logits_from + 1 == t {
             // Only the last token's logits are needed to continue generating.
             let last = &b.x[(t - 1) * dim..t * dim];
