@@ -31,11 +31,27 @@ The open-weight ones, all checked on Hugging Face on 2026-11-08:
 | autotrust/JEV-9B (and 27B, 35B) | 2026-09-23 → 10-11 | Apache-2.0 | Qwen3.5-9B (27B: Qwen3.8) + LoRA r=16 + a 24-slot fp32 decision head (`head.safetensors`, `proj [24, 4096]`) | text (+ images via `vl/`) | 9B at Q4 ≈ 5.5 GB *calculated*: slow; later |
 | openjev/openjev | 2026-09-20 | **CC-BY-NC-4.0** | Qwen3.5-family, 64 layers × 5120 | text + images | no |
 
-**Model choice: Intern-Decision-0.8B first, then 2B (and 4B).** They are
-the right size, permissively licensed, and take images. Their architecture
-*is* Qwen3.5's, so the engine work is (1) the Qwen3.5 architecture,
-(2) the decision readout, (3) Qwen3.5's vision encoder. All three carry
-over to JEV-9B and to plain Qwen3.5 chat.
+**Scope (seshu, 2026-11-08): decision models under 1B only.** They run on
+the phone inside loops, so they must be small and fast. Bigger ones (2B,
+4B, JEV-9B) wait until later. The sub-1B decision models on Hugging Face
+(tag `decision-model`, checked 2026-11-08), by parameter count from their
+safetensors:
+
+| Model | Params | Licence | Architecture | Notes |
+| --- | --- | --- | --- | --- |
+| **internlm/Intern-Decision-0.8B** | 853M | Apache-2.0 | Qwen3.5-0.8B (24 layers) + vision | **primary**: documented readout (`inference.py`), technical report, benchmarks |
+| **OmniJev/OneJev1.6-0.8B** | 853M | Apache-2.0 | Qwen3.5-0.8B + vision | second check of the same architecture, its own readout to read |
+| vllm-sr/d3-edge | 594M | Apache-2.0 | Qwen3.5-0.8B **pruned to 12 layers**, `Qwen3_5Model` (no LM head) | needs its own head; after the first two |
+| fastino/GLiDE-0.8B | 752M | other | Qwen3.5 | licence to read first |
+| startlux-models/StartLux-Decision-v1-0.8B | 873M | CC-BY-NC | Qwen3.5 | non-commercial: no |
+| LiquidAI/d1-omni-600M | 587M | LFM | LFM2.5-Encoder-350M + SigLIP2 (`D1OmniModel`, bidirectional) | another architecture: later |
+| fastino/GLiDE-0.4B | 395M | other | ModernBERT encoder | another architecture: later |
+
+**Model choice: Intern-Decision-0.8B, then OneJev1.6-0.8B.** Both are
+Qwen3.5-0.8B fine-tunes (the most common base by far). The engine work is
+(1) the Qwen3.5 architecture, (2) the decision readout, (3) Qwen3.5's
+vision encoder. All three carry over to every model in the Qwen rows above,
+and to plain Qwen3.5-0.8B chat.
 
 **How Intern-Decision answers** (its `inference.py`, `DecisionEngine`):
 
@@ -113,7 +129,7 @@ not used for decisions.
 | B3 | Readout: per-field softmax over symbol logits, temperature from the model (a GGUF metadata key we add, or a CLI flag, default from the card), `noul` / `score` / `choice` fields, tie-break by option name | probabilities equal to `DecisionEngine.predict` within 1e-4 (f32), argmax equal at Q8_0, on the 30 requests and on Jevbench-Easy's public rows |
 | B4 | API: `Model::decide(&Request) -> Decision` in `api.rs`; C ABI `aether_decide` (JSON in, JSON out); AAR method | C ABI test against the Rust API |
 | B5 | CLI `aether decide -m … --request file.json`; `aether serve` gains `POST /v1/systemone` (OpenJev's endpoint) | `tools/serve_check.py` extended: same answers as `inference.py` |
-| B6 | Phone: ms per decision at 300 / 1.5k / 4k prompt tokens, 0.8B and 2B; KV/state reuse when many questions share one state (OpenJev's "cached page" case) | results to `../Aether/results/phase-decision/` |
+| B6 | Phone: ms per decision at 300 / 1.5k / 4k prompt tokens, Intern-Decision-0.8B and OneJev1.6-0.8B; KV/state reuse when many questions share one state (OpenJev's "cached page" case) | results to `../Aether/results/phase-decision/` |
 | **CHECKPOINT B** | review: text decisions done end to end | |
 
 ## 3. Part C — image input (Qwen3.5's vision encoder)
