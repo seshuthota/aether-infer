@@ -1,0 +1,967 @@
+//! `aether serve`: an OpenAI-compatible HTTP server, with `llama-server`'s
+//! flags and endpoints, so clients written for either work by changing the
+//! base URL.
+//!
+//!   aether serve -m qwen2.5-0.5b-q4_0.gguf --port 8080
+//!   curl localhost:8080/v1/chat/completions -d '{"messages":[{"role":"user","content":"Hi"}]}'
+//!
+//! Endpoints: `POST /v1/chat/completions`, `POST /v1/completions` (both
+//! with `stream`, server-sent events ending in `data: [DONE]`),
+//! `GET /v1/models`, `GET /health`, `POST /tokenize`, `POST /detokenize`;
+//! the `/v1` prefix is optional, as in `llama-server`. The JSON is shaped
+//! as `llama-server`'s (`usage`, `timings`, the chunks of a stream).
+//!
+//! The shape (plan `release-and-llamacpp-compat.md`, section 4.3): threads,
+//! not async. The model is loaded once; each of the `-np` slots is a thread
+//! with a session of its own (its own KV cache; on the CPU its own cores),
+//! and every HTTP request gets a thread that waits for a free slot, at most
+//! `--queue` of them at once (then 503). A request goes to the free slot
+//! whose last conversation shares the longest start with it, so the next
+//! turn of a chat reuses that slot's KV cache.
+//!
+//! HTTP comes from `tiny_http`; the JSON from `serde_json`. Networking stays
+//! out of the engine (the library has no dependency on either).
+
+use crate::args::{Args, Device, Kind};
+use aether::{Error, ErrorKind, Finish, GenerateOptions, LoadOptions, Message, Model, Role, Stats};
+use serde_json::{Map, Value, json};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tiny_http::{Header, Method, Request, Response, Server};
+
+const HELP: &str = "usage: aether serve -m MODEL [flags]
+
+An OpenAI-compatible server (llama-server's flags and endpoints):
+  POST /v1/chat/completions, POST /v1/completions, GET /v1/models,
+  GET /health, POST /tokenize, POST /detokenize
+
+llama-server's flags:
+  -m, --model PATH          GGUF file, Hugging Face directory or llama2.c .bin
+  -a, --alias NAME          the model's name in the API (default: the file's name)
+  --host ADDR               address to listen on (default 127.0.0.1; 0.0.0.0 for every interface)
+  --port N                  port (default 8080)
+  --api-key KEY             require `Authorization: Bearer KEY` (a comma list for several keys)
+  --api-key-file FILE       the keys, one per line
+  -np, --parallel N         slots: conversations served at once (default 1). On the CPU
+                            the cores are dealt out among the slots, each its own
+  -c, --ctx-size N          context positions of each slot (default 4096; 0 = the model's own)
+  -n, --n-predict N         a request's default max_tokens (default -1: until the context is full)
+  -t, --threads N           CPU threads, one per core (default: one per physical core)
+  -C, --cpu-mask M          the cores, as a hex mask (0xfc = cores 2-7)
+  -ngl, --n-gpu-layers N    0 = CPU, more = the whole model on the GPU (Vulkan builds; -np 1)
+  -dev, --device D          cpu | gpu | dsp (also none, Vulkan0, HTP0)
+  --temp, --top-k, --top-p, --min-p, -s/--seed, --repeat-penalty, --repeat-last-n,
+  --presence-penalty, --frequency-penalty
+                            sampling defaults, for requests that do not set them
+                            (unset: the model family's, as `aether run`)
+  --reasoning-budget N      0 = reasoning off by default (LFM3, Gemma 4); -1 = the family's
+
+Aether's own:
+  --cores LIST              the cores as a list (2-7)
+  --cpu-prompt              with the GPU: the prompt on the CPU, decode on the GPU
+  --queue N                 requests that may wait for a slot (default 64; more get 503)
+
+Accepted and ignored (with a warning): -cb, --cont-batching, -kvu, --kv-unified, --no-webui,
+  --metrics, --slots, --no-slots, --jinja, --chat-template T, --threads-http N, -to N,
+  -fa, --mlock, --no-mmap, -b, -ub";
+
+/// What the server holds: the model, the slots and the request defaults.
+struct App {
+    model: Model,
+    alias: String,
+    keys: Vec<String>,
+    /// Sampling and template defaults from the flags; a request overrides them.
+    defaults: GenerateOptions,
+    /// A request's max_tokens when it gives none (-1: the context).
+    n_predict: i64,
+    created: u64,
+    slots: Slots,
+}
+
+pub fn main(items: Vec<String>) {
+    let mut args = Args::new("serve", items);
+    let mut dev = Device::default();
+    let mut model = None::<PathBuf>;
+    let (mut alias, mut host, mut port) = (None::<String>, "127.0.0.1".to_string(), 8080u16);
+    let (mut keys, mut parallel, mut ctx, mut n_predict, mut queue) = (Vec::<String>::new(), 1usize, 4096usize, -1i64, 64usize);
+    let mut defaults = GenerateOptions::default();
+    while let Some(flag) = args.next() {
+        if dev.take(&flag, &mut args) || args.ignored(&flag) || ignored(&flag, &mut args) {
+            continue;
+        }
+        match flag.as_str() {
+            "-h" | "--help" => {
+                println!("{HELP}");
+                return;
+            }
+            "-m" | "--model" => model = Some(args.value(&flag).into()),
+            "-a" | "--alias" => alias = Some(args.value(&flag)),
+            "--host" => host = args.value(&flag),
+            "--port" => port = args.parse(&flag),
+            "--api-key" => keys.extend(args.value(&flag).split(',').map(str::to_string)),
+            "--api-key-file" => {
+                let f = args.value(&flag);
+                let text = std::fs::read_to_string(&f).unwrap_or_else(|e| args.fail(&format!("{flag} {f}: {e}")));
+                keys.extend(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string));
+            }
+            "-np" | "--parallel" => parallel = args.parse(&flag),
+            "-c" | "--ctx-size" => ctx = args.parse(&flag),
+            "-n" | "--n-predict" | "--predict" => n_predict = args.parse(&flag),
+            "--queue" => queue = args.parse(&flag),
+            "--temp" => defaults.temperature = Some(args.parse(&flag)),
+            "--top-k" => defaults.top_k = Some(args.parse(&flag)),
+            "--top-p" => defaults.top_p = Some(args.parse(&flag)),
+            "--min-p" => defaults.min_p = args.parse(&flag),
+            "-s" | "--seed" => defaults.seed = seed(args.parse(&flag)),
+            "--repeat-penalty" => defaults.penalties.repeat = args.parse(&flag),
+            "--repeat-last-n" => defaults.penalties.last_n = last_n(args.parse(&flag), usize::MAX),
+            "--presence-penalty" => defaults.penalties.presence = args.parse(&flag),
+            "--frequency-penalty" => defaults.penalties.frequency = args.parse(&flag),
+            "--reasoning-budget" => {
+                defaults.thinking = match args.parse::<i64>(&flag) {
+                    0 => Some(false),
+                    b if b < 0 => None,
+                    _ => args.fail("--reasoning-budget: only 0 (off) and -1 (the family's default) are supported"),
+                }
+            }
+            _ => args.unknown(&flag),
+        }
+    }
+    let model_path = model.unwrap_or_else(|| args.fail("-m MODEL is required"));
+    keys.retain(|k| !k.is_empty());
+    if parallel == 0 {
+        args.fail("-np must be at least 1");
+    }
+    if parallel > 1 && dev.kind != Kind::Cpu {
+        args.fail("the GPU and the DSP hold one session at a time: use -np 1 there");
+    }
+    // Each slot gets cores of its own, dealt out fastest first, so every
+    // slot's first thread (the one that also samples) is on a fast core.
+    let cores = dev.cpu_cores();
+    if dev.kind == Kind::Cpu && parallel > cores.len() {
+        args.fail(&format!("-np {parallel} needs at least {parallel} cores, one per slot; {} are given", cores.len()));
+    }
+    let groups: Vec<Option<Vec<usize>>> =
+        (0..parallel).map(|i| (dev.kind == Kind::Cpu).then(|| cores.iter().skip(i).step_by(parallel).copied().collect())).collect();
+
+    let load = LoadOptions { backend: dev.backend(), context: if ctx == 0 { usize::MAX } else { ctx }, ..Default::default() };
+    let model = Model::load(&model_path, &load).unwrap_or_else(|e| crate::die(e));
+    eprintln!("{}", model.summary());
+    let slots = Slots::start(&model, groups, queue).unwrap_or_else(|e| crate::die(e));
+    let alias = alias.unwrap_or_else(|| model_path.file_name().map_or_else(|| model_path.display().to_string(), |n| n.to_string_lossy().into_owned()));
+    let app = Arc::new(App { model, alias, keys, defaults, n_predict, created: now(), slots });
+
+    let server = Server::http((host.as_str(), port)).unwrap_or_else(|e| {
+        eprintln!("aether serve: cannot listen on {host}:{port}: {e}");
+        std::process::exit(1)
+    });
+    eprintln!("aether serve: listening on http://{host}:{port} ({parallel} slot(s), {} positions each)", app.model.context());
+    for request in server.incoming_requests() {
+        let app = Arc::clone(&app);
+        std::thread::spawn(move || handle(&app, request));
+    }
+}
+
+/// `llama-server` flags that change nothing here, named in a warning.
+fn ignored(flag: &str, args: &mut Args) -> bool {
+    let why = match flag {
+        "-cb" | "--cont-batching" | "-nocb" | "--no-cont-batching" => "each slot runs its own session; there is no batching across slots",
+        "-kvu" | "--kv-unified" | "-no-kvu" | "--no-kv-unified" => "each slot has a KV cache of its own, -c positions long",
+        "--no-webui" | "--webui" => "there is no web UI here",
+        "--metrics" | "--slots" | "--no-slots" => "that endpoint is not served here",
+        "--chat-template" | "--chat-template-file" => {
+            args.value(flag);
+            "chat templates are the model family's own (docs/llama-cpp-migration.md)"
+        }
+        "--threads-http" | "-to" | "--timeout" => {
+            args.value(flag);
+            "one thread per request, no timeout"
+        }
+        _ => return false,
+    };
+    eprintln!("aether serve: ignoring {flag}: {why}");
+    true
+}
+
+/// llama.cpp's seed (-1 = random) as ours (0 = from the clock); a request's
+/// seed 0 still gives a repeatable run.
+fn seed(s: i64) -> u64 {
+    match s {
+        s if s < 0 => 0,
+        0 => 0x5eed,
+        s => s as u64,
+    }
+}
+
+/// `repeat_last_n`: -1 is the whole context, 0 turns the penalties off.
+fn last_n(n: i64, ctx: usize) -> usize {
+    if n < 0 { ctx } else { n as usize }
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+// ---------------------------------------------------------------- slots ---
+
+/// What a slot is asked to generate.
+enum Prompt {
+    Chat(Vec<Message>),
+    Text(String),
+}
+
+struct Job {
+    prompt: Prompt,
+    opts: GenerateOptions,
+    /// The prompt as text (the chat template applied), to choose the slot
+    /// next time.
+    rendered: String,
+    /// `cache_prompt`: reuse what the slot's KV cache holds (the default).
+    reuse: bool,
+    events: mpsc::Sender<Event>,
+}
+
+/// What a slot reports while it generates.
+enum Event {
+    /// Reply text, whole UTF-8 characters only.
+    Text(String),
+    Done(Stats),
+    Failed(Error),
+}
+
+/// The slots: one thread each, with a session of its own.
+struct Slots {
+    jobs: Vec<mpsc::Sender<Job>>,
+    state: Arc<(Mutex<SlotState>, Condvar)>,
+    queue: usize,
+}
+
+struct SlotState {
+    /// Per slot: free or not, the text of its last conversation (prompt and
+    /// reply), and when it was last used.
+    free: Vec<bool>,
+    text: Vec<String>,
+    used: Vec<u64>,
+    clock: u64,
+    waiting: usize,
+}
+
+impl Slots {
+    /// One thread per entry of `groups`, each making its session there:
+    /// on the cores of its group (CPU), or the model's one session.
+    fn start(model: &Model, groups: Vec<Option<Vec<usize>>>, queue: usize) -> Result<Slots, Error> {
+        let n = groups.len();
+        let state =
+            Arc::new((Mutex::new(SlotState { free: vec![true; n], text: vec![String::new(); n], used: vec![0; n], clock: 0, waiting: 0 }), Condvar::new()));
+        let mut jobs = Vec::new();
+        for (i, cores) in groups.into_iter().enumerate() {
+            let (tx, rx) = mpsc::channel::<Job>();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (model, state) = (model.clone(), Arc::clone(&state));
+            std::thread::Builder::new()
+                .name(format!("aether-slot{i}"))
+                .spawn(move || {
+                    // The session is made on this thread: the CPU pool pins
+                    // its caller, and this thread runs the session's share 0.
+                    let session = match &cores {
+                        Some(c) => model.session_on(c),
+                        None => model.session(),
+                    };
+                    let mut session = match session {
+                        Ok(s) => {
+                            let _ = ready_tx.send(Ok(()));
+                            s
+                        }
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    for job in rx {
+                        let text = run(&mut session, &job);
+                        let (lock, cv) = &*state;
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        st.clock += 1;
+                        (st.free[i], st.text[i], st.used[i]) = (true, text, st.clock);
+                        cv.notify_all();
+                    }
+                })
+                .map_err(|e| Error::new(ErrorKind::Backend, format!("a slot's thread: {e}")))?;
+            ready_rx.recv().map_err(|_| Error::new(ErrorKind::Backend, "a slot's thread ended"))??;
+            jobs.push(tx);
+        }
+        Ok(Slots { jobs, state, queue })
+    }
+
+    /// Waits for a free slot and gives it the job; `None` when the queue is
+    /// full. The free slot whose last conversation shares the longest start
+    /// with the prompt is taken (its KV cache is reused), else the one used
+    /// longest ago.
+    fn submit(&self, job: Job) -> Option<()> {
+        let (lock, cv) = &*self.state;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.free.contains(&true) {
+            if st.waiting >= self.queue {
+                return None;
+            }
+            st.waiting += 1;
+            while !st.free.contains(&true) {
+                st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            st.waiting -= 1;
+        }
+        let common = |t: &str| t.bytes().zip(job.rendered.bytes()).take_while(|(a, b)| a == b).count();
+        let i = (0..st.free.len()).filter(|&i| st.free[i]).max_by_key(|&i| (common(&st.text[i]), std::cmp::Reverse(st.used[i]))).unwrap();
+        st.free[i] = false;
+        drop(st);
+        // A slot thread lives as long as the server; if it has died, the job
+        // is dropped and the request sees its channel close.
+        let _ = self.jobs[i].send(job);
+        Some(())
+    }
+}
+
+/// Runs one job on a slot's session, sending its events; returns the
+/// conversation's text as the slot now holds it.
+fn run(session: &mut aether::Session, job: &Job) -> String {
+    let mut utf8 = Utf8::default();
+    let mut reply = String::new();
+    let tx = &job.events;
+    let mut emit = |bytes: &[u8]| {
+        let s = utf8.push(bytes);
+        reply.push_str(&s);
+        // A closed channel is a client that went away: stop generating.
+        s.is_empty() || tx.send(Event::Text(s)).is_ok()
+    };
+    if !job.reuse {
+        session.clear();
+    }
+    // A panic in the engine fails this request, not the server.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &job.prompt {
+        Prompt::Chat(m) => session.chat(m, &job.opts, &mut emit),
+        Prompt::Text(p) => session.generate(p, &job.opts, &mut emit),
+    }));
+    let tail = utf8.finish();
+    reply.push_str(&tail);
+    let event = match result {
+        Ok(Ok(stats)) => {
+            if !tail.is_empty() {
+                let _ = tx.send(Event::Text(tail));
+            }
+            Event::Done(stats)
+        }
+        Ok(Err(e)) => Event::Failed(e),
+        Err(_) => Event::Failed(Error::new(ErrorKind::Backend, "the engine panicked on this request")),
+    };
+    let _ = tx.send(event);
+    job.rendered.clone() + &reply
+}
+
+/// Holds back an incomplete UTF-8 character at the end of a piece (a
+/// token may end inside one), so every text sent is whole characters.
+#[derive(Default)]
+struct Utf8 {
+    held: Vec<u8>,
+}
+
+impl Utf8 {
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.held.extend_from_slice(bytes);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.held) {
+                Ok(s) => {
+                    out.push_str(s);
+                    self.held.clear();
+                    return out;
+                }
+                Err(e) => {
+                    let ok = e.valid_up_to();
+                    out.push_str(std::str::from_utf8(&self.held[..ok]).unwrap_or_default());
+                    match e.error_len() {
+                        // Incomplete at the end: keep it for the next piece.
+                        None => {
+                            self.held.drain(..ok);
+                            return out;
+                        }
+                        // Invalid: a replacement character, then go on.
+                        Some(bad) => {
+                            out.push(char::REPLACEMENT_CHARACTER);
+                            self.held.drain(..ok + bad);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self) -> String {
+        let out = String::from_utf8_lossy(&self.held).into_owned();
+        self.held.clear();
+        out
+    }
+}
+
+// ----------------------------------------------------------------- HTTP ---
+
+/// An error answer, shaped as `llama-server`'s.
+struct ApiError {
+    status: u16,
+    kind: &'static str,
+    message: String,
+}
+
+impl ApiError {
+    fn bad(message: impl Into<String>) -> ApiError {
+        ApiError { status: 400, kind: "invalid_request_error", message: message.into() }
+    }
+
+    fn body(&self) -> Value {
+        json!({"error": {"code": self.status, "message": self.message, "type": self.kind}})
+    }
+}
+
+impl From<Error> for ApiError {
+    fn from(e: Error) -> ApiError {
+        match e.kind() {
+            ErrorKind::InvalidInput | ErrorKind::Unsupported => ApiError::bad(e.message()),
+            _ => ApiError { status: 500, kind: "server_error", message: e.message().to_string() },
+        }
+    }
+}
+
+fn header(name: &str, value: &str) -> Header {
+    Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("a valid header")
+}
+
+/// The headers every answer carries: CORS, so a page in a browser can call
+/// the server, as `llama-server` allows.
+fn common_headers() -> Vec<Header> {
+    vec![
+        header("Server", concat!("aether/", env!("CARGO_PKG_VERSION"))),
+        header("Access-Control-Allow-Origin", "*"),
+        header("Access-Control-Allow-Headers", "*"),
+        header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
+    ]
+}
+
+fn respond_json(request: Request, status: u16, body: &Value) {
+    let mut response = Response::from_string(body.to_string()).with_status_code(status);
+    for h in common_headers() {
+        response.add_header(h);
+    }
+    response.add_header(header("Content-Type", "application/json; charset=utf-8"));
+    let _ = request.respond(response);
+}
+
+fn handle(app: &App, mut request: Request) {
+    let path = request.url().split('?').next().unwrap_or("").trim_end_matches('/').to_string();
+    let method = request.method().clone();
+    if method == Method::Options {
+        let mut response = Response::empty(204);
+        for h in common_headers() {
+            response.add_header(h);
+        }
+        let _ = request.respond(response);
+        return;
+    }
+    // As llama-server: the health and model list need no key.
+    let public = matches!(path.as_str(), "/health" | "/v1/health" | "/models" | "/v1/models");
+    if !app.keys.is_empty() && !public {
+        let given = request.headers().iter().find(|h| h.field.equiv("Authorization")).map(|h| h.value.as_str().to_string());
+        let key = given.as_deref().and_then(|v| v.strip_prefix("Bearer ")).map(str::trim);
+        if !key.is_some_and(|k| app.keys.iter().any(|a| a == k)) {
+            let e = ApiError { status: 401, kind: "authentication_error", message: "Invalid API Key".into() };
+            return respond_json(request, 401, &e.body());
+        }
+    }
+    let result = match (&method, path.as_str()) {
+        (Method::Get, "/health" | "/v1/health") => Ok(json!({"status": "ok"})),
+        (Method::Get, "/models" | "/v1/models") => Ok(models(app)),
+        (Method::Post, "/v1/chat/completions" | "/chat/completions") => return completion(app, request, true),
+        (Method::Post, "/v1/completions" | "/completions") => return completion(app, request, false),
+        (Method::Post, "/tokenize") => body(&mut request).and_then(|b| tokenize(app, &b)),
+        (Method::Post, "/detokenize") => body(&mut request).and_then(|b| detokenize(app, &b)),
+        _ => Err(ApiError { status: 404, kind: "not_found_error", message: "File Not Found".into() }),
+    };
+    match result {
+        Ok(v) => respond_json(request, 200, &v),
+        Err(e) => respond_json(request, e.status, &e.body()),
+    }
+}
+
+/// The request's body as a JSON object.
+fn body(request: &mut Request) -> Result<Map<String, Value>, ApiError> {
+    let mut text = String::new();
+    request.as_reader().take(64 << 20).read_to_string(&mut text).map_err(|e| ApiError::bad(format!("reading the body: {e}")))?;
+    match serde_json::from_str(&text) {
+        Ok(Value::Object(m)) => Ok(m),
+        Ok(_) => Err(ApiError::bad("the body must be a JSON object")),
+        Err(e) => Err(ApiError::bad(format!("the body is not valid JSON: {e}"))),
+    }
+}
+
+fn models(app: &App) -> Value {
+    json!({
+        "object": "list",
+        "data": [{
+            "id": app.alias,
+            "object": "model",
+            "created": app.created,
+            "owned_by": "aether",
+            "meta": {"n_vocab": app.model.vocab_size(), "n_ctx": app.model.context()},
+        }],
+    })
+}
+
+fn tokenize(app: &App, b: &Map<String, Value>) -> Result<Value, ApiError> {
+    let content = b.get("content").and_then(Value::as_str).ok_or_else(|| ApiError::bad("\"content\" must be a string"))?;
+    let special = b.get("add_special").and_then(Value::as_bool).unwrap_or(false);
+    let mut tokens = app.model.tokenize(content);
+    // The tokenizer adds the family's start token (BOS for llama2.c and
+    // Gemma 4); llama-server adds it only with add_special.
+    let start = app.model.tokenize("");
+    if !special && tokens.starts_with(&start) {
+        tokens.drain(..start.len());
+    }
+    if b.get("with_pieces").and_then(Value::as_bool).unwrap_or(false) {
+        let pieces = tokens
+            .iter()
+            .map(|&t| {
+                let bytes = app.model.detokenize(&[t])?;
+                Ok(match String::from_utf8(bytes) {
+                    Ok(s) => json!({"id": t, "piece": s}),
+                    Err(e) => json!({"id": t, "piece": e.into_bytes()}),
+                })
+            })
+            .collect::<Result<Vec<Value>, Error>>()?;
+        return Ok(json!({"tokens": pieces}));
+    }
+    Ok(json!({"tokens": tokens}))
+}
+
+fn detokenize(app: &App, b: &Map<String, Value>) -> Result<Value, ApiError> {
+    let tokens = b.get("tokens").and_then(Value::as_array).ok_or_else(|| ApiError::bad("\"tokens\" must be an array of token ids"))?;
+    let ids = tokens
+        .iter()
+        .map(|t| t.as_u64().and_then(|t| u32::try_from(t).ok()).ok_or_else(|| ApiError::bad("\"tokens\" must be an array of token ids")))
+        .collect::<Result<Vec<u32>, _>>()?;
+    let bytes = app.model.detokenize(&ids)?;
+    Ok(json!({"content": String::from_utf8_lossy(&bytes)}))
+}
+
+// ---------------------------------------------------------- completions ---
+
+/// A parsed completion request.
+struct Ask {
+    prompt: Prompt,
+    rendered: String,
+    opts: GenerateOptions,
+    stream: bool,
+    include_usage: bool,
+    reuse: bool,
+}
+
+/// Reads the fields of a chat or text completion request. Unknown fields
+/// are ignored; known ones we do not support are a 400 that names them, so
+/// a client never gets silently different output.
+fn parse(app: &App, b: &Map<String, Value>, chat: bool) -> Result<Ask, ApiError> {
+    let num = |k: &str| -> Result<Option<f64>, ApiError> {
+        match b.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v.as_f64().map(Some).ok_or_else(|| ApiError::bad(format!("\"{k}\" must be a number"))),
+        }
+    };
+    let int = |k: &str| -> Result<Option<i64>, ApiError> {
+        match num(k)? {
+            Some(v) if v.fract() == 0.0 => Ok(Some(v as i64)),
+            Some(_) => Err(ApiError::bad(format!("\"{k}\" must be an integer"))),
+            None => Ok(None),
+        }
+    };
+    let flag = |k: &str| b.get(k).and_then(Value::as_bool).unwrap_or(false);
+
+    // Known, and not supported (yet): refuse rather than ignore.
+    if int("n")?.is_some_and(|n| n != 1) {
+        return Err(ApiError::bad("\"n\" > 1 is not supported; send one request per choice"));
+    }
+    if int("best_of")?.is_some_and(|n| n != 1) {
+        return Err(ApiError::bad("\"best_of\" is not supported"));
+    }
+    if b.get("tools").and_then(Value::as_array).is_some_and(|t| !t.is_empty()) || b.get("functions").is_some_and(|f| !f.is_null()) {
+        return Err(ApiError::bad("\"tools\" (function calling) is not supported yet"));
+    }
+    if b.get("response_format").is_some_and(|rf| !rf.is_null() && rf.get("type").and_then(Value::as_str) != Some("text")) {
+        return Err(ApiError::bad("\"response_format\" other than text (JSON mode) is not supported yet"));
+    }
+    if flag("logprobs") || b.get("top_logprobs").is_some_and(|v| !v.is_null()) || b.get("logprobs").is_some_and(Value::is_number) {
+        return Err(ApiError::bad("\"logprobs\" is not supported yet"));
+    }
+    if flag("echo") {
+        return Err(ApiError::bad("\"echo\" is not supported"));
+    }
+    if b.get("suffix").is_some_and(|v| !v.is_null()) {
+        return Err(ApiError::bad("\"suffix\" (fill in the middle) is not supported"));
+    }
+
+    let mut opts = app.defaults.clone();
+    if let Some(t) = num("temperature")? {
+        opts.temperature = Some(t as f32);
+    }
+    if let Some(p) = num("top_p")? {
+        opts.top_p = Some(p as f32);
+    }
+    if let Some(k) = int("top_k")? {
+        // llama.cpp: top_k <= 0 is off.
+        opts.top_k = Some(k.max(0) as usize);
+    }
+    if let Some(p) = num("min_p")? {
+        opts.min_p = p as f32;
+    }
+    if let Some(s) = int("seed")? {
+        opts.seed = seed(s);
+    }
+    if let Some(p) = num("presence_penalty")? {
+        opts.penalties.presence = p as f32;
+    }
+    if let Some(p) = num("frequency_penalty")? {
+        opts.penalties.frequency = p as f32;
+    }
+    if let Some(p) = num("repeat_penalty")? {
+        opts.penalties.repeat = p as f32;
+    }
+    let ctx = app.model.context();
+    if let Some(n) = int("repeat_last_n")? {
+        opts.penalties.last_n = last_n(n, ctx);
+    }
+    opts.penalties.last_n = opts.penalties.last_n.min(ctx);
+    let max = match (int("max_completion_tokens")?, int("max_tokens")?, int("n_predict")?) {
+        (Some(n), _, _) | (None, Some(n), _) | (None, None, Some(n)) => n,
+        (None, None, None) => app.n_predict,
+    };
+    if max == 0 {
+        return Err(ApiError::bad("\"max_tokens\" must be at least 1 (or -1: until the context is full)"));
+    }
+    opts.max_tokens = if max < 0 { ctx } else { max as usize };
+    opts.stop = match b.get("stop") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|s| s.as_str().map(str::to_string))
+            .collect::<Option<_>>()
+            .ok_or_else(|| ApiError::bad("\"stop\" must be a string or an array of strings"))?,
+        Some(_) => return Err(ApiError::bad("\"stop\" must be a string or an array of strings")),
+    };
+    if let Some(t) = b.get("chat_template_kwargs").and_then(|k| k.get("enable_thinking")).and_then(Value::as_bool) {
+        opts.thinking = Some(t);
+    }
+    let stream = flag("stream");
+    let include_usage = b.get("stream_options").and_then(|o| o.get("include_usage")).and_then(Value::as_bool).unwrap_or(false);
+
+    let (prompt, rendered) = if chat {
+        let messages = messages(b.get("messages"))?;
+        let rendered = app.model.render_chat(&messages, opts.thinking)?;
+        (Prompt::Chat(messages), rendered)
+    } else {
+        let prompt = match b.get("prompt") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(a)) if a.len() == 1 && a[0].is_string() => a[0].as_str().unwrap_or_default().to_string(),
+            Some(Value::Array(a)) if a.len() > 1 && a.iter().all(Value::is_string) => {
+                return Err(ApiError::bad("several prompts in one request are not supported; send one request each"));
+            }
+            _ => return Err(ApiError::bad("\"prompt\" must be a string")),
+        };
+        (Prompt::Text(prompt.clone()), prompt)
+    };
+    let reuse = b.get("cache_prompt").and_then(Value::as_bool).unwrap_or(true);
+    Ok(Ask { prompt, rendered, opts, stream, include_usage, reuse })
+}
+
+/// OpenAI's `messages`: a role and a content that is a string, null, or a
+/// list of text parts.
+fn messages(v: Option<&Value>) -> Result<Vec<Message>, ApiError> {
+    let list = v.and_then(Value::as_array).ok_or_else(|| ApiError::bad("\"messages\" must be an array"))?;
+    if list.is_empty() {
+        return Err(ApiError::bad("\"messages\" is empty"));
+    }
+    list.iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let role = match m.get("role").and_then(Value::as_str) {
+                Some("system" | "developer") => Role::System,
+                Some("user") => Role::User,
+                Some("assistant") => Role::Assistant,
+                Some(r) => return Err(ApiError::bad(format!("messages[{i}]: the role {r:?} is not supported (system, user, assistant)"))),
+                None => return Err(ApiError::bad(format!("messages[{i}] has no \"role\""))),
+            };
+            let content = match m.get("content") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Array(parts)) => {
+                    let mut text = String::new();
+                    for p in parts {
+                        match (p.get("type").and_then(Value::as_str), p.get("text").and_then(Value::as_str)) {
+                            (Some("text"), Some(t)) => text.push_str(t),
+                            (t, _) => return Err(ApiError::bad(format!("messages[{i}]: content parts of type {t:?} are not supported (text only)"))),
+                        }
+                    }
+                    text
+                }
+                Some(_) => return Err(ApiError::bad(format!("messages[{i}]: \"content\" must be a string or an array of text parts"))),
+            };
+            if m.get("tool_calls").and_then(Value::as_array).is_some_and(|t| !t.is_empty()) {
+                return Err(ApiError::bad(format!("messages[{i}]: tool calls are not supported yet")));
+            }
+            Ok(Message::new(role, content))
+        })
+        .collect()
+}
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+/// A completion's id: `chatcmpl-` / `cmpl-` and 24 hex digits.
+fn new_id(chat: bool) -> String {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{nanos:016x}{n:08x}", if chat { "chatcmpl" } else { "cmpl" })
+}
+
+fn finish_reason(f: Finish) -> &'static str {
+    match f {
+        Finish::Length => "length",
+        _ => "stop",
+    }
+}
+
+fn usage(s: &Stats) -> Value {
+    let prompt = s.reused_tokens + s.prefill_tokens;
+    json!({
+        "completion_tokens": s.reply_tokens,
+        "prompt_tokens": prompt,
+        "total_tokens": prompt + s.reply_tokens,
+        "prompt_tokens_details": {"cached_tokens": s.reused_tokens},
+    })
+}
+
+/// `llama-server`'s `timings`, which chat UIs show.
+fn timings(s: &Stats) -> Value {
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+    let per = |n: usize, t: f64| if n == 0 { 0.0 } else { t / n as f64 };
+    let rate = |n: usize, t: f64| if t == 0.0 { 0.0 } else { n as f64 * 1e3 / t };
+    let (pn, pt, dn, dt) = (s.prefill_tokens, ms(s.prefill), s.reply_tokens, ms(s.decode));
+    json!({
+        "cache_n": s.reused_tokens,
+        "prompt_n": pn, "prompt_ms": pt, "prompt_per_token_ms": per(pn, pt), "prompt_per_second": rate(pn, pt),
+        "predicted_n": dn, "predicted_ms": dt, "predicted_per_token_ms": per(dn, dt), "predicted_per_second": rate(dn, dt),
+    })
+}
+
+/// The fields every response and chunk carries.
+struct Head {
+    id: String,
+    created: u64,
+    model: String,
+    chat: bool,
+}
+
+impl Head {
+    fn object(&self, stream: bool) -> &'static str {
+        match (self.chat, stream) {
+            (true, false) => "chat.completion",
+            (true, true) => "chat.completion.chunk",
+            (false, _) => "text_completion",
+        }
+    }
+
+    fn wrap(&self, choices: Value, stream: bool) -> Map<String, Value> {
+        let mut m = Map::new();
+        m.insert("choices".into(), choices);
+        m.insert("created".into(), json!(self.created));
+        m.insert("id".into(), json!(self.id));
+        m.insert("model".into(), json!(self.model));
+        m.insert("system_fingerprint".into(), json!(concat!("aether-", env!("CARGO_PKG_VERSION"))));
+        m.insert("object".into(), json!(self.object(stream)));
+        m
+    }
+
+    /// One chunk of a stream: a delta of text, or the end with its reason.
+    fn chunk(&self, text: Option<&str>, finish: Option<&str>) -> Map<String, Value> {
+        let choice = if self.chat {
+            let delta = match text {
+                Some(t) => json!({"content": t}),
+                None => json!({}),
+            };
+            json!({"finish_reason": finish, "index": 0, "delta": delta})
+        } else {
+            json!({"text": text.unwrap_or(""), "index": 0, "logprobs": null, "finish_reason": finish})
+        };
+        self.wrap(json!([choice]), true)
+    }
+}
+
+fn completion(app: &App, mut request: Request, chat: bool) {
+    let ask = match body(&mut request).and_then(|b| parse(app, &b, chat)) {
+        Ok(a) => a,
+        Err(e) => return respond_json(request, e.status, &e.body()),
+    };
+    let (tx, rx) = mpsc::channel();
+    let job = Job { prompt: ask.prompt, opts: ask.opts, rendered: ask.rendered, reuse: ask.reuse, events: tx };
+    if app.slots.submit(job).is_none() {
+        let e = ApiError { status: 503, kind: "unavailable_error", message: "all slots are busy and the queue is full".into() };
+        return respond_json(request, 503, &e.body());
+    }
+    let head = Head { id: new_id(chat), created: now(), model: app.alias.clone(), chat };
+    // The first event decides the status: an error before any text (a
+    // prompt longer than the context, a bad sampling value) is a plain JSON
+    // error, even for a stream.
+    let first = rx.recv().unwrap_or_else(|_| Event::Failed(Error::new(ErrorKind::Backend, "the slot went away")));
+    if let Event::Failed(e) = first {
+        let e = ApiError::from(e);
+        return respond_json(request, e.status, &e.body());
+    }
+    if ask.stream {
+        stream(request, &head, first, rx, ask.include_usage);
+        return;
+    }
+    let mut text = String::new();
+    let mut event = first;
+    let stats = loop {
+        match event {
+            Event::Text(t) => text.push_str(&t),
+            Event::Done(s) => break s,
+            Event::Failed(e) => {
+                let e = ApiError::from(e);
+                return respond_json(request, e.status, &e.body());
+            }
+        }
+        event = rx.recv().unwrap_or_else(|_| Event::Failed(Error::new(ErrorKind::Backend, "the slot went away")));
+    };
+    let reason = finish_reason(stats.finish);
+    let choice = if chat {
+        json!({"finish_reason": reason, "index": 0, "message": {"role": "assistant", "content": text}})
+    } else {
+        json!({"text": text, "index": 0, "logprobs": null, "finish_reason": reason})
+    };
+    let mut body = head.wrap(json!([choice]), false);
+    body.insert("usage".into(), usage(&stats));
+    body.insert("timings".into(), timings(&stats));
+    respond_json(request, 200, &Value::Object(body));
+}
+
+/// A streamed answer: server-sent events, one `data:` line per chunk, sent
+/// as they come (our own chunked framing, flushed per event: `tiny_http`'s
+/// buffers 8 KB before it writes). The chunks follow `llama-server`'s: a
+/// first chat chunk with the role, one per piece of text, one with the
+/// finish reason and the timings (and the usage, for text completions),
+/// with `stream_options.include_usage` a last chat chunk with the usage, the
+/// timings and no choices, then `data: [DONE]`. If the client goes away, the write
+/// fails, `rx` is dropped and the slot stops generating.
+fn stream(request: Request, head: &Head, first: Event, rx: mpsc::Receiver<Event>, include_usage: bool) {
+    let mut w = request.into_writer();
+    let mut out = String::from("HTTP/1.1 200 OK\r\n");
+    for h in common_headers() {
+        out += &format!("{}: {}\r\n", h.field, h.value);
+    }
+    out += "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let send = |w: &mut Box<dyn Write + Send>, text: &str| -> bool {
+        let chunk = format!("{:x}\r\n{text}\r\n", text.len());
+        w.write_all(chunk.as_bytes()).and_then(|_| w.flush()).is_ok()
+    };
+    let event = |m: Map<String, Value>| format!("data: {}\n\n", Value::Object(m));
+    if w.write_all(out.as_bytes()).is_err() {
+        return;
+    }
+    if head.chat {
+        let m = head.wrap(json!([{"finish_reason": null, "index": 0, "delta": {"role": "assistant", "content": null}}]), true);
+        if !send(&mut w, &event(m)) {
+            return;
+        }
+    }
+    let mut next = Some(first);
+    loop {
+        let ev = match next.take() {
+            Some(e) => e,
+            None => match rx.recv() {
+                Ok(e) => e,
+                Err(_) => break,
+            },
+        };
+        match ev {
+            Event::Text(t) => {
+                if !send(&mut w, &event(head.chunk(Some(&t), None))) {
+                    return;
+                }
+            }
+            Event::Done(stats) => {
+                let mut last = head.chunk(None, Some(finish_reason(stats.finish)));
+                if !head.chat {
+                    last.insert("usage".into(), usage(&stats));
+                }
+                // With a usage chunk to follow, the timings go there.
+                if !(head.chat && include_usage) {
+                    last.insert("timings".into(), timings(&stats));
+                }
+                let mut text = event(last);
+                if head.chat && include_usage {
+                    let mut u = head.wrap(json!([]), true);
+                    u.insert("usage".into(), usage(&stats));
+                    u.insert("timings".into(), timings(&stats));
+                    text += &event(u);
+                }
+                text += "data: [DONE]\n\n";
+                send(&mut w, &text);
+                break;
+            }
+            Event::Failed(e) => {
+                // After the 200 the error goes in the stream, as llama-server's.
+                let e = ApiError::from(e);
+                send(&mut w, &format!("error: {}\n\n", e.body()));
+                break;
+            }
+        }
+    }
+    let _ = w.write_all(b"0\r\n\r\n").and_then(|_| w.flush());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_held_across_pieces() {
+        let mut u = Utf8::default();
+        let e = "é".as_bytes();
+        assert_eq!(u.push(&[b'a', e[0]]), "a");
+        assert_eq!(u.push(&[e[1], b'b']), "éb");
+        assert_eq!(u.push(&[0xff, b'c']), "\u{fffd}c");
+        assert_eq!(u.push(&[e[0]]), "");
+        assert_eq!(u.finish(), "\u{fffd}");
+    }
+
+    #[test]
+    fn messages_read_as_openai_sends_them() {
+        let v = json!([
+            {"role": "developer", "content": "Be brief."},
+            {"role": "user", "content": [{"type": "text", "text": "Hi "}, {"type": "text", "text": "there"}]},
+            {"role": "assistant", "content": null},
+        ]);
+        let m = messages(Some(&v)).ok().unwrap();
+        assert_eq!(m, vec![Message::system("Be brief."), Message::user("Hi there"), Message::assistant("")]);
+        assert!(messages(Some(&json!([{"role": "tool", "content": "x"}]))).is_err());
+        assert!(messages(Some(&json!([{"role": "user", "content": [{"type": "image_url"}]}]))).is_err());
+        assert!(messages(Some(&json!([]))).is_err());
+    }
+
+    #[test]
+    fn seeds_and_last_n() {
+        assert_eq!(seed(-1), 0);
+        assert_ne!(seed(0), 0);
+        assert_eq!(seed(42), 42);
+        assert_eq!(last_n(-1, 512), 512);
+        assert_eq!(last_n(0, 512), 0);
+    }
+}

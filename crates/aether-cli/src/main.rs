@@ -5,6 +5,7 @@
 //! command line carries over (`docs/llama-cpp-migration.md`):
 //!
 //!   aether run -m MODEL -p PROMPT ...        as llama-completion / llama-cli -no-cnv
+//!   aether serve -m MODEL --port 8080 ...    as llama-server (OpenAI-compatible HTTP)
 //!   aether bench -m MODEL -p 512 -n 128 ...  as llama-bench (same columns, -o md|csv|json|jsonl)
 //!   aether perplexity -m MODEL -f TEXT ...   as llama-perplexity
 //!   aether quantize IN OUT TYPE ...          as llama-quantize
@@ -94,6 +95,7 @@ mod bench;
 mod perplexity;
 mod quantize;
 mod run;
+mod serve;
 
 use aether::format::imatrix::Imatrix;
 use aether::session::Session;
@@ -109,6 +111,7 @@ fn main() {
     let rest = |all: std::iter::Skip<std::env::Args>| all.collect::<Vec<String>>();
     match first.as_deref() {
         Some("run") => run::main(rest(all)),
+        Some("serve") => serve::main(rest(all)),
         Some("bench") => bench::main(rest(all)),
         Some("perplexity") => perplexity::main(rest(all)),
         Some("quantize") => quantize::main(rest(all)),
@@ -126,6 +129,7 @@ fn help() {
     eprintln!(
         "usage:
   aether run -m MODEL -p PROMPT [flags]         generate (llama-completion's flags)
+  aether serve -m MODEL [--port 8080] ...       OpenAI-compatible server (llama-server's flags)
   aether bench -m MODEL [-p 512] [-n 128] ...   speed (llama-bench's flags and columns)
   aether perplexity -m MODEL -f TEXT [flags]    perplexity, KL (llama-perplexity's flags)
   aether quantize [--imatrix F] IN OUT TYPE     quantize a GGUF (llama-quantize's)

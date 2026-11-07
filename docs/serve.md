@@ -1,0 +1,152 @@
+# `aether serve`: an OpenAI-compatible server
+
+`aether serve` answers the OpenAI API, shaped as `llama-server` answers it,
+so a client written for either (the `openai` Python package, LangChain,
+Open WebUI, editor plugins, `curl` scripts) works by changing its base URL.
+It takes `llama-server`'s flags where they mean the same thing.
+
+```
+aether serve -m qwen2.5-0.5b-q4_0.gguf --port 8080
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -d '{"messages":[{"role":"user","content":"Why is the sky blue?"}]}'
+```
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none")
+r = client.chat.completions.create(model="any", messages=[{"role": "user", "content": "Hi"}])
+print(r.choices[0].message.content)
+```
+
+## Endpoints
+
+| Endpoint | What it takes |
+| --- | --- |
+| `POST /v1/chat/completions` | `messages` (system / developer, user, assistant; text, or a list of text parts), `stream`, `stream_options.include_usage`, `max_tokens` / `max_completion_tokens` / `n_predict`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `repeat_last_n`, `chat_template_kwargs.enable_thinking`, `cache_prompt` (`false`: run the whole prompt fresh) |
+| `POST /v1/completions` | `prompt` (a string), and the same parameters |
+| `GET /v1/models` | The one loaded model (its name: `-a`, else the file's) |
+| `GET /health` | `{"status":"ok"}`; the server listens once the model is loaded |
+| `POST /tokenize` | `content`, `add_special`, `with_pieces` |
+| `POST /detokenize` | `tokens` |
+
+The `/v1` prefix is optional, as in `llama-server`. Responses carry
+`usage` (with `prompt_tokens_details.cached_tokens`: the prompt tokens the
+slot's KV cache already held) and `llama-server`'s `timings`. A stream is
+server-sent events: for a chat, a first chunk with the role, one chunk per
+piece of text, a chunk with the `finish_reason` and the timings, with
+`stream_options.include_usage` a chunk with the usage and no choices, and
+`data: [DONE]`.
+
+Unknown request fields are ignored. Known fields that are not supported
+yet are a 400 that names them, so a client never gets silently different
+output: `n` > 1, `best_of`, `tools` / `functions`, `response_format` other
+than text, `logprobs` / `top_logprobs`, `echo`, `suffix`; also content parts
+other than text (images) and the `tool` role. The `model` field is not
+checked: there is one model.
+
+Sampling a request does not set comes from the server's flags (`--temp`,
+`--top-k`, ...), and when those are not given from the model family's
+defaults, as `aether run` does. `llama-server`'s defaults differ (0.8 /
+40 / 0.95 / min-p 0.05): pass them as flags to match it. A request's
+`seed` 0 is a fixed seed; no seed (or -1) is a seed from the clock.
+
+## Flags
+
+```
+-m, --model PATH        GGUF file, Hugging Face directory or llama2.c .bin
+-a, --alias NAME        the model's name in the API
+--host ADDR             default 127.0.0.1; 0.0.0.0 listens on every interface
+--port N                default 8080
+--api-key KEY           require Authorization: Bearer KEY (a comma list for several)
+--api-key-file FILE     the keys, one per line
+-np, --parallel N       slots: conversations served at once (default 1)
+-c, --ctx-size N        positions of each slot's KV cache (default 4096; 0 = the model's own)
+-n, --n-predict N       a request's default max_tokens (default -1: until the context is full)
+-t, -C, --cores         the CPU cores, as for aether run
+-ngl, -dev, --cpu-prompt  the GPU (Vulkan builds) or the DSP; -np 1 there
+--temp, --top-k, --top-p, --min-p, -s, --repeat-penalty, --repeat-last-n,
+--presence-penalty, --frequency-penalty, --reasoning-budget   request defaults
+--queue N               requests that may wait for a slot (default 64; then 503)
+```
+
+`aether serve --help` lists them all, and the `llama-server` flags that are
+accepted and ignored with a warning (`-cb`, `-kvu`, `--jinja`,
+`--chat-template`, `-fa`, ...). Any other unknown flag is an error.
+
+The server binds to `127.0.0.1` unless `--host` says otherwise. With an
+API key, `/health` and `/v1/models` stay open, as in `llama-server`.
+
+## Slots, cores and the KV cache
+
+The model is loaded once. Each of the `-np` slots is a thread with a
+session of its own: its own KV cache of `-c` positions (so `-np 4 -c 4096`
+holds four caches, as `llama-server`'s unified cache of the same size
+lets four conversations reach 4096 each). On the CPU, the cores (`-t`, `-C`
+or `--cores`) are dealt out among the slots, fastest first, so slots that
+generate at the same time do not spin on the same cores: with `-t 8 -np 4`
+each slot runs on two. One conversation at a time is fastest with `-np 1`,
+which gives it every core; more slots trade that speed for serving
+several users at once. (There is no batching across slots yet: each slot
+runs its own forward passes.)
+
+A request goes to the free slot whose last conversation shares the longest
+start with it, so the next turn of a chat reuses that slot's KV cache and
+runs only the new messages (`cached_tokens` in the usage). LFM3 and Gemma 4
+carry a running state besides the KV cache, and reuse a prompt only when it
+continues the cache exactly.
+
+When every slot is busy a request waits; past `--queue` waiting requests
+the server answers 503. A client that disconnects during a stream stops
+its generation.
+
+The GPU and the DSP hold one model state on the device, so they serve one
+slot (`-np 1`).
+
+## Not here yet
+
+- `logprobs`, JSON mode / grammars, tools and function calls, embeddings,
+  `n` > 1 (plan `release-and-llamacpp-compat.md`, section 4.1).
+- The model's own Jinja chat template: the templates are the family's own,
+  checked against Hugging Face's `apply_chat_template` (ChatML for Qwen2.5
+  and SmolLM2, LFM3, Gemma 4). A llama2.c model has no template, so only
+  `/v1/completions` serves it.
+- Reasoning text is part of `content` (`llama-server` can split it into
+  `reasoning_content`); `"chat_template_kwargs": {"enable_thinking": false}`
+  turns reasoning off for LFM3 and Gemma 4.
+- `/metrics`, `/slots`, the web UI, `/infill`, `/embeddings`, `/rerank`.
+
+## Checking it against llama-server
+
+`tools/serve_check.py` runs the checks of the plan's section 4.4 through the
+official `openai` package and raw HTTP, against both servers on the same
+GGUF, greedy: the text, the JSON keys of responses and stream chunks, a
+multi-turn chat's cache reuse, N clients at once against one at a time, and
+the errors.
+
+```
+aether serve -m M.gguf --port 8091 -np 4 -t 8 &
+llama-server -m M.gguf --port 8090 -c 4096 -t 8 &
+python3 tools/serve_check.py --aether http://127.0.0.1:8091 --llama http://127.0.0.1:8090
+```
+
+Greedy text matches `llama-server`'s until the two engines meet a near-tie
+between two tokens (arithmetic that differs in the last bits picks
+differently there), as with `aether run` against `llama-completion`
+([Moving from llama.cpp](llama-cpp-migration.md)). The server's text is
+`aether run`'s for the same prompt and cache state.
+
+The cache state counts too. A prompt whose start the slot already holds
+runs only its new part, and a reused prompt's last token runs as a decode
+step instead of inside one batched prefill; the two differ in the last
+bits (seen on the PC's GPU and on the phone's CPU). Greedy decoding at a
+near-tie can then pick another token, so the same request twice in a row
+(the second reusing the whole prompt) can answer differently from a fresh
+one; each is repeatable for its cache state. `llama-server` reuses its
+cache the same way. `"cache_prompt": false` in a request (as
+`llama-server` takes it) runs the whole prompt fresh, the same whatever ran
+before; the check sends it with every compared request.
+
+On the phone (iQOO 13, 2026-11-06) the check passed on the CPU with four
+slots, on the Adreno and on the DSP, against `llama-server` running on the
+phone; the logs are in the journal repository
+(`results/release/p5-serve/`).

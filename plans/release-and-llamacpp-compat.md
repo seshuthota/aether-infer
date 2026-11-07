@@ -456,6 +456,60 @@ Open:
 - The C ABI does not expose sessions per model, chat messages, stop
   strings or penalties yet (P6, C API v2).
 
+### P5 status (2026-11-06, branch `p5-serve`)
+
+Done, on the PC (CPU, and the GPU on the Intel iGPU); user docs in
+`docs/serve.md`:
+
+- **`aether serve`** in `aether-cli` (`serve.rs`), HTTP from `tiny_http`,
+  JSON from `serde_json` (the CLI's only dependencies; the library has
+  neither). The endpoints of 4.1 (`/v1` optional), the JSON and SSE shapes
+  of `llama-server` (`usage` with `cached_tokens`, `timings`, the first
+  role chunk, the finish chunk, `include_usage`'s chunk, `data: [DONE]`),
+  and 400s that name the unsupported fields. Flags as `llama-server`'s
+  (`-m`, `--host`, `--port`, `-c`, `-t`, `-C`, `-np`, `--api-key`,
+  `--api-key-file`, `-a`, `-n`, `-ngl`, `-dev`, the sampling defaults),
+  127.0.0.1 by default, `/health` and `/v1/models` open with a key.
+- **Slots:** a thread per slot with its own session, made there; on the CPU
+  the cores are dealt out among the slots, fastest first, through the new
+  `Model::session_on(cores)` (P4's open item: concurrent CPU sessions no
+  longer spin on the same cores). A request takes the free slot whose last
+  conversation shares the longest start with it; a thread per request waits
+  for one, up to `--queue` (then 503). A client that goes away stops its
+  generation. `-c` is each slot's context, as `llama-server`'s unified
+  cache; the GPU / DSP serve one slot.
+- **Checked** with `tools/serve_check.py` (the official `openai` package and
+  raw HTTP) against `llama-server` (llama.cpp `d02b4c0d6`) on
+  qwen2.5-0.5b-q4_0, greedy, 48 tokens: the same keys in responses and
+  stream chunks; the same `prompt_tokens`; the server's text equal to
+  `aether run`'s; greedy text equal to `llama-server`'s on 4 of 6 chat and
+  1 of 3 text prompts on the CPU (2 of 3 on the GPU), the rest parting at
+  near-ties after 34–83 characters, as P3 found for `aether run`; a second
+  chat turn reusing 51 of its 66 prompt tokens; 4 clients at once (`-np 4
+  -t 8`; GPU: 2 on one slot) giving the text of one at a time; the errors.
+- **Found:** the same prompt run fresh and run again over a cache that
+  holds all of it (its last token then a decode step, not part of the
+  batched prefill) can take a different branch at a near-tie (the PC's GPU,
+  the phone's CPU); both are repeatable for their cache state, and
+  `llama-server` reuses its cache the same way. Requests take
+  `llama-server`'s `cache_prompt: false` (`Session::clear`), and the check
+  runs its compared prompts fresh.
+- **On the phone** (2026-11-06; logs in the journal's
+  `results/release/p5-serve/`): 0 failures on the CPU (`-np 4 -t 8`, slots
+  on cores {6,2} {7,3} {0,4} {1,5}), the Adreno and the DSP, against
+  `llama-server` built for Android and run on the phone. Greedy text equal
+  on 4/6 chat + 2/3 text (CPU), 3/6 + 2/3 (Adreno), 3/6 + 3/3 (DSP). One
+  64-token sample each, decode: 74 tok/s (a 2-core CPU slot), 95 (Adreno),
+  128 (DSP).
+
+Open:
+
+- Open WebUI pointed at it, by hand (4.4).
+- The Docker image (P5's second half), and the time-to-first-token row of
+  the section 7 table through both servers.
+- Later (4.1): `logprobs`, JSON mode, tools, embeddings, `n` > 1;
+  `reasoning_content`; batching across slots.
+
 ## 9. Decisions (taken 2026-11-06, seshu: "go with your suggestions, no mac test for now")
 
 1. **CLI flags (5.2):** subcommands (`run`, `serve`, `perplexity`,
