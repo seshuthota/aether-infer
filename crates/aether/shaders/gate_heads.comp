@@ -1,0 +1,14 @@
+#version 450
+// LFM3's output gate: every value of attention head h is multiplied by
+// sigmoid(gate[h]), the gate read from the qkv row after v.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer A { float att[]; };
+layout(std430, binding = 1) readonly buffer Q { float qkv[]; };
+layout(push_constant) uniform P { uint hs; uint qkv_dim; uint gate_off; uint att_stride; };
+
+void main() {
+    uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y, id = gl_LocalInvocationID.x;
+    float g = qkv[t * qkv_dim + gate_off + h];
+    float s = 1.0 / (1.0 + exp(-g));
+    for (uint d = id; d < hs; d += 64) att[t * att_stride + h * hs + d] *= s;
+}
