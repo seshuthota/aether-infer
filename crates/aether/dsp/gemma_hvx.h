@@ -25,6 +25,18 @@ static inline HVX_Vector gelu_mul(HVX_Vector g, HVX_Vector u) {
     return VMUL(VMUL(g, s), u);
 }
 
+// SiLU (swish) of g, times u, for LFM3's FFN: g / (1 + e^-g) · u.
+static inline HVX_Vector silu_mul(HVX_Vector g, HVX_Vector u) {
+    return VMUL(VMUL(g, vrecip(VADD(splat_f(1.0f), vexp(Q6_Vsf_vfneg_Vsf(g))))), u);
+}
+
+// g[i] = silu(g[i]) u[i] for n floats.
+static inline void silu_rows(float *g, const float *u, uint32 n) {
+    HVX_Vector *gv = (HVX_Vector *) g;
+    const HVX_Vector *uv = (const HVX_Vector *) u;
+    for (uint32 i = 0; i < NV(n); i++) gv[i] = silu_mul(gv[i], uv[i]);
+}
+
 // g[i] = gelu(g[i]) u[i] for n floats.
 static inline void gelu_rows(float *g, const float *u, uint32 n) {
     HVX_Vector *gv = (HVX_Vector *) g;

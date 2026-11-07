@@ -194,21 +194,19 @@ pub(super) struct Plan<'a> {
 /// what HMX fits), with every token's logits if `all_logits`. Anything the
 /// DSP's Gemma path does not take is an error that says what.
 pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: bool) -> Result<Plan<'a>> {
-    let ple = w.ple.as_ref().ok_or("the DSP's per-layer path is for Gemma 4 (per-layer embeddings)")?;
-    let _ = ple;
     let nl = w.layers.len();
     let (dim, pd, vocab, seq) = (c.dim, c.ple_dim, c.vocab_size, c.seq_len);
     if nl != c.n_layers || nl > 64 {
-        return Err(format!("{nl} layers; the DSP's Gemma path takes up to 64"));
-    }
-    if c.activation != Activation::GeluTanh {
-        return Err("the DSP's per-layer path has GELU (Gemma) only".into());
+        return Err(format!("{nl} layers; the DSP's per-layer path takes up to 64"));
     }
     if c.n_kv_heads == 0 || !c.n_heads.is_multiple_of(c.n_kv_heads) || c.n_heads / c.n_kv_heads > 16 {
         return Err(format!("{} query heads on {} K/V heads; the DSP takes up to 16 per K/V head", c.n_heads, c.n_kv_heads));
     }
-    if [dim, pd, vocab].iter().any(|n| *n == 0 || !n.is_multiple_of(32)) {
-        return Err("dim, ple_dim and vocab must be multiples of 32 on the DSP".into());
+    if dim == 0 || !dim.is_multiple_of(32) || !pd.is_multiple_of(32) || vocab == 0 || !vocab.is_multiple_of(32) {
+        return Err("dim, ple_dim (0 or a multiple of 32) and vocab must be multiples of 32 on the DSP".into());
+    }
+    if pd > 0 && w.ple.is_none() {
+        return Err("the DSP's per-layer path needs the per-layer embedding table when `ple_dim` is set".into());
     }
     let mut max_q = 0;
     let mut max_qkv = 0;
@@ -228,8 +226,8 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
         if a.bq.is_some() || a.bk.is_some() || a.bv.is_some() || a.gate.is_some() {
             return Err(what("has q/k/v biases or an output gate, which the DSP's Gemma path does not"));
         }
-        if a.q_norm.is_none() || (c.owns_kv(l) && a.k_norm.is_none()) || lw.post_attn_norm.is_none() || lw.post_ffn_norm.is_none() || lw.ple.is_none() {
-            return Err(what("lacks a q/k norm, a post-norm or its per-layer block"));
+        if a.q_norm.is_none() || (c.owns_kv(l) && a.k_norm.is_none()) || lw.post_attn_norm.is_none() || lw.post_ffn_norm.is_none() {
+            return Err(what("lacks a q/k norm or a post-norm"));
         }
         if c.owns_kv(l) && a.kv().is_none() {
             return Err(what("owns its cache but has no K/V"));
@@ -278,7 +276,7 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
     };
     for (l, lw) in w.layers.iter().enumerate() {
         let a = lw.attention().unwrap();
-        let p = lw.ple.as_ref().unwrap();
+        let p = if pd > 0 { Some(lw.ple.as_ref().ok_or_else(|| format!("layer {l} has no per-layer block"))?) } else { None };
         let (hs, q, kv, hid, own) = (c.head_dim_of(l), c.q_dim(l), c.kv_dim_of(l), c.hidden_of(l), c.owns_kv(l));
         let what = format!("layer {l}'s matrices");
         let o = &mut desc[g::LAYER0 + l * g::L_N..][..g::L_N];
@@ -299,14 +297,27 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
         hmx &= put_runs(&mut o[g::L_GU..], 2, place(&mut wl, &mut mats, &[(&lw.w_gate, hid), (&lw.w_up, hid)], dim, &what)?);
         let r = one(&mut o[g::L_DOWN..], place(&mut wl, &mut mats, &[(&lw.w_down, dim)], hid, &what)?);
         hmx &= DspFormat::on_hmx(r[0][1]);
-        let r = one(&mut o[g::L_INP_GATE..], place(&mut wl, &mut mats, &[(&p.inp_gate, pd)], dim, &what)?);
-        hmx &= DspFormat::on_hmx(r[0][1]);
-        let r = one(&mut o[g::L_PROJ..], place(&mut wl, &mut mats, &[(&p.proj, dim)], pd, &what)?);
-        hmx &= DspFormat::on_hmx(r[0][1]);
+        // The per-layer block is Gemma 4's; without PLE its runs are empty.
+        match p {
+            Some(p) => {
+                let r = one(&mut o[g::L_INP_GATE..], place(&mut wl, &mut mats, &[(&p.inp_gate, pd)], dim, &what)?);
+                hmx &= DspFormat::on_hmx(r[0][1]);
+                let r = one(&mut o[g::L_PROJ..], place(&mut wl, &mut mats, &[(&p.proj, dim)], pd, &what)?);
+                hmx &= DspFormat::on_hmx(r[0][1]);
+            }
+            None => {
+                o[g::L_INP_GATE..][..2].fill(0);
+                o[g::L_PROJ..][..2].fill(0);
+            }
+        }
         let q_norm = put_vec(&mut wl, &mut vecs, a.q_norm.as_ref().unwrap());
         let k_norm = match &a.k_norm {
             Some(n) if own => put_vec(&mut wl, &mut vecs, n),
             _ => q_norm,
+        };
+        let post_ple = match p {
+            Some(p) => put_vec(&mut wl, &mut vecs, &p.post_norm),
+            None => q_norm,
         };
         let norms = [
             put_vec(&mut wl, &mut vecs, &lw.attn_norm),
@@ -315,7 +326,7 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
             put_vec(&mut wl, &mut vecs, lw.post_ffn_norm.as_ref().unwrap()),
             q_norm,
             k_norm,
-            put_vec(&mut wl, &mut vecs, &p.post_norm),
+            post_ple,
         ];
         o[g::L_NORMS..][..7].copy_from_slice(&norms);
         let rope = c.rope(l);
@@ -398,7 +409,8 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
     desc[g::PLE_DIM] = pd as u32;
     desc[g::EPS] = c.norm_eps.to_bits();
     desc[g::CAP] = c.logit_softcap.unwrap_or(0.0).to_bits();
-    desc[g::FLAGS] = c.v_norm as u32;
+    // Bit 0: v gets an RMSNorm without gain; bit 1: SwiGLU (else GELU).
+    desc[g::FLAGS] = c.v_norm as u32 | (u32::from(c.activation == Activation::SwiGlu) << 1);
     desc[g::W_BYTES] = w_bytes;
     desc[g::S_BYTES] = s_bytes;
     desc[g::BATCH] = b as u32;
@@ -522,13 +534,13 @@ mod tests {
         }
     }
 
-    /// What the Gemma path refuses, it says: a model without per-layer
-    /// embeddings (SmolLM2) is not for it.
+    /// What the per-layer path refuses, it says: SmolLM2 rotates adjacent
+    /// pairs, which this path does not implement.
     #[test]
     fn refuses_other_models() {
         let Some(path) = crate::testutil::golden("gguf/smollm2-135m-q4_0.gguf") else { return };
         let (c, w, _) = crate::model::gguf::load(&path, 64).unwrap();
         let e = plan(&c, &w, 32, false).err().unwrap();
-        assert!(e.contains("per-layer embeddings"), "{e}");
+        assert!(e.contains("rotates adjacent pairs"), "{e}");
     }
 }

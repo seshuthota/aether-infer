@@ -170,7 +170,7 @@ struct glayer {
 
 static struct gemma {
     int loaded;
-    uint32 dim, layers, heads, kv_heads, vocab, seq_len, pd, batch, v_norm;
+    uint32 dim, layers, heads, kv_heads, vocab, seq_len, pd, batch, v_norm, swiglu;
     float eps, cap;
     uint32 xq_stride, qkv_stride, att_stride, hb_stride, rot_stride, S;
     int w_fd, s_fd;
@@ -218,12 +218,13 @@ AEEResult aether_dsp_gemma_load(remote_handle64 h, const uint32 *d, int n) {
     g_release();
     if (n < G_LAYER0 || d[G_LAYERS] > G_MAX_LAYERS || n != G_LAYER0 + (int) d[G_LAYERS] * GL_N) return AEE_EBADPARM;
     G.dim = d[G_DIM], G.layers = d[G_LAYERS], G.heads = d[G_HEADS], G.kv_heads = d[G_KV_HEADS], G.vocab = d[G_VOCAB];
-    G.seq_len = d[G_SEQ_LEN], G.pd = d[G_PLE_DIM], G.batch = d[G_BATCH], G.v_norm = d[G_FLAGS] & 1;
+    G.seq_len = d[G_SEQ_LEN], G.pd = d[G_PLE_DIM], G.batch = d[G_BATCH];
+    G.v_norm = d[G_FLAGS] & 1, G.swiglu = (d[G_FLAGS] >> 1) & 1;
     memcpy(&G.eps, &d[G_EPS], 4);
     memcpy(&G.cap, &d[G_CAP], 4);
     G.xq_stride = d[G_XQ_STRIDE], G.qkv_stride = d[G_QKV_STRIDE], G.att_stride = d[G_ATT_STRIDE];
     G.hb_stride = d[G_HB_STRIDE], G.rot_stride = d[G_ROT_STRIDE], G.S = d[G_KV_STRIDE];
-    if (!G.dim || G.dim % 32 || !G.pd || G.pd % 32 || G.vocab % 32 || !G.kv_heads || G.heads % G.kv_heads || G.heads / G.kv_heads > 16 || !G.batch ||
+    if (!G.dim || G.dim % 32 || G.pd % 32 || G.vocab % 32 || !G.kv_heads || G.heads % G.kv_heads || G.heads / G.kv_heads > 16 || !G.batch ||
         G.S < (G.seq_len + 63) / 64 * 64 || G.S % 64 || G.qkv_stride % 32 || G.att_stride % 32 || G.hb_stride % 32 || G.rot_stride % 32)
         return AEE_EBADPARM;
     G.w_fd = d[G_W_FD], G.s_fd = d[G_S_FD];
@@ -266,7 +267,8 @@ AEEResult aether_dsp_gemma_load(remote_handle64 h, const uint32 *d, int n) {
         uint32 ig[3] = {o[GL_INP_GATE], o[GL_INP_GATE + 1], G.pd}, pj[3] = {o[GL_PROJ], o[GL_PROJ + 1], G.dim};
         ok = g_runs(L->qkv, o + GL_QKV, 3, L->q_dim + 2 * kvr, G.dim / 32);
         ok = ok && g_runs(&L->wo, wo, 1, G.dim, L->q_dim / 32) && g_runs(L->gu, o + GL_GU, 2, 2 * L->hid, G.dim / 32);
-        ok = ok && g_runs(&L->down, down, 1, G.dim, L->hid / 32) && g_runs(&L->inp_gate, ig, 1, G.pd, G.dim / 32) && g_runs(&L->proj, pj, 1, G.dim, G.pd / 32);
+        ok = ok && g_runs(&L->down, down, 1, G.dim, L->hid / 32);
+        if (G.pd) ok = ok && g_runs(&L->inp_gate, ig, 1, G.pd, G.dim / 32) && g_runs(&L->proj, pj, 1, G.dim, G.pd / 32);
         const float *f[7];
         for (uint32 i = 0; i < 7; i++) f[i] = (const float *) (w + o[GL_ATTN_NORM + i]);
         L->attn_norm = f[0], L->post_attn = f[1], L->ffn_norm = f[2], L->post_ffn = f[3], L->q_norm = f[4], L->k_norm = f[5], L->post_ple = f[6];
@@ -560,34 +562,44 @@ static void gemma_thread(void *arg, uint32 t) {
             row_span(n, hid / 32, i, t, T, &b0, &b1);
             float *row = ROW(G.hb, G.hb_stride, i);
             HVX_Vector *gv = (HVX_Vector *) row;
-            for (uint32 b = b0; b < b1; b++) gv[b] = gelu_mul(gv[b], gv[b + hid / 32]);
+            if (G.swiglu) {
+                for (uint32 b = b0; b < b1; b++) gv[b] = silu_mul(gv[b], gv[b + hid / 32]);
+            } else {
+                for (uint32 b = b0; b < b1; b++) gv[b] = gelu_mul(gv[b], gv[b + hid / 32]);
+            }
             if (hvx && b0 < b1) quantize_q8_0(row, hid / 32, b0, b1, xq_row(i));
         }
         WAIT(S_GELU);
         g_product(st, &L->down, 1, G.hb, G.hb_stride, hid / 32, G.tmp, dim, 3, t);
         WAIT(S_DOWN);
-        // x += post_ffn ⊙ norm(down · h), quantized for the per-layer gate.
+        // x += post_ffn ⊙ norm(down · h), quantized for the next product.
         ROWS {
             norm_add(ROW(G.x, dim, i), ROW(G.tmp, dim, i), L->post_ffn, dim, 1.0f, G.eps);
             if (hvx) quantize_q8_0(ROW(G.x, dim, i), dim / 32, 0, dim / 32, xq_row(i));
         }
         WAIT(S_ADD_FFN);
-        g_product(st, &L->inp_gate, 1, G.x, dim, dim / 32, G.pg, pd, 2, t);
-        WAIT(S_PLE_GATE);
-        // gelu(inp_gate · x) ⊙ this layer's per-layer input.
-        ROWS {
-            float *pg = ROW(G.pg, pd, i);
-            gelu_rows(pg, ROW(G.ple_in, G.layers * pd, i) + l * pd, pd);
-            if (hvx) quantize_q8_0(pg, pd / 32, 0, pd / 32, xq_row(i));
-        }
-        WAIT(S_PLE_GELU);
-        g_product(st, &L->proj, 1, G.pg, pd, pd / 32, G.tmp, dim, 3, t);
-        WAIT(S_PLE_PROJ);
-        // x = (x + post_ple ⊙ norm(proj · g)) · out_scale, then the next
-        // layer's norm (or, after the last layer, the final norm below).
-        ROWS {
-            norm_add(ROW(G.x, dim, i), ROW(G.tmp, dim, i), L->post_ple, dim, L->out_scale, G.eps);
-            if (l + 1 < G.layers) norm_to(ROW(G.xb, dim, i), ROW(G.x, dim, i), G.l[l + 1].attn_norm, dim, XQ(i));
+        if (pd) {
+            // Gemma 4's per-layer block.
+            g_product(st, &L->inp_gate, 1, G.x, dim, dim / 32, G.pg, pd, 2, t);
+            WAIT(S_PLE_GATE);
+            // gelu(inp_gate · x) ⊙ this layer's per-layer input.
+            ROWS {
+                float *pg = ROW(G.pg, pd, i);
+                gelu_rows(pg, ROW(G.ple_in, G.layers * pd, i) + l * pd, pd);
+                if (hvx) quantize_q8_0(pg, pd / 32, 0, pd / 32, xq_row(i));
+            }
+            WAIT(S_PLE_GELU);
+            g_product(st, &L->proj, 1, G.pg, pd, pd / 32, G.tmp, dim, 3, t);
+            WAIT(S_PLE_PROJ);
+            // x = (x + post_ple ⊙ norm(proj · g)) · out_scale, then the next
+            // layer's norm (or, after the last layer, the final norm below).
+            ROWS {
+                norm_add(ROW(G.x, dim, i), ROW(G.tmp, dim, i), L->post_ple, dim, L->out_scale, G.eps);
+                if (l + 1 < G.layers) norm_to(ROW(G.xb, dim, i), ROW(G.x, dim, i), G.l[l + 1].attn_norm, dim, XQ(i));
+            }
+        } else {
+            // No per-layer block (LFM3): the next layer's norm directly.
+            ROWS if (l + 1 < G.layers) norm_to(ROW(G.xb, dim, i), ROW(G.x, dim, i), G.l[l + 1].attn_norm, dim, XQ(i));
         }
         WAIT(S_ADD_PLE);
     }

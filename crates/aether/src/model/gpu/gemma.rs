@@ -45,8 +45,9 @@ struct Layer {
     wo: Mat,
     gate_up: Vec<(Mat, usize)>,
     down: Mat,
-    inp_gate: Mat,
-    proj: Mat,
+    /// The per-layer block's matrices (Gemma 4; absent without PLE).
+    inp_gate: Option<Mat>,
+    proj: Option<Mat>,
     /// Row length of q/k/v in `qkv` (q only for a layer sharing K/V).
     qkv_dim: usize,
     hs: usize,
@@ -76,12 +77,14 @@ struct Layer {
     down_v: Bound,
     down_m: Bound,
     add_ffn: Bound,
-    pg_v: Bound,
-    pg_m: Bound,
-    ple_glu: Bound,
-    proj_v: Bound,
-    proj_m: Bound,
-    add_ple: Bound,
+    /// The per-layer block's bindings (Gemma 4; absent without PLE).
+    has_ple: bool,
+    pg_v: Option<Bound>,
+    pg_m: Option<Bound>,
+    ple_glu: Option<Bound>,
+    proj_v: Option<Bound>,
+    proj_m: Option<Bound>,
+    add_ple: Option<Bound>,
 }
 
 pub struct GemmaGpu {
@@ -131,8 +134,12 @@ impl GemmaGpu {
         if c.layers.iter().any(|l| matches!(l, crate::model::config::LayerKind::Conv { .. })) {
             return Err("LFM3's hybrid conv/attention stack is CPU-only; the GPU path is a later plan".into());
         }
-        let ple = weights.ple.as_ref().ok_or("the GPU's per-layer path is for Gemma 4 (per-layer embeddings)")?;
+        // PLE is Gemma 4's; LFM3 has none (`ple_dim == 0`).
         let (nl, pd) = (c.n_layers, c.ple_dim);
+        let has_ple = pd > 0;
+        if has_ple && weights.ple.is_none() {
+            return Err("the GPU's per-layer path needs the per-layer embedding table when `ple_dim` is set".into());
+        }
         let max_hs = (0..nl).map(|l| c.head_dim_of(l)).max().unwrap();
         let max_q = c.max_q_dim();
         let max_hid = c.max_hidden();
@@ -142,7 +149,7 @@ impl GemmaGpu {
         let chunks_all = c.seq_len.div_ceil(64);
         let parts_per_token = c.n_heads * chunks_all * (max_hs + 2);
         let batch = (PARTS_BUDGET / (4 * parts_per_token)).clamp(1, 128).min(c.seq_len);
-        let _ = (ple, opt.repeat);
+        let _ = opt.repeat;
 
         let f32buf = |v: &[f32]| -> Result<Buffer> {
             let mut b = gpu.buffer(v.len().max(1) * 4)?;
@@ -204,6 +211,8 @@ impl GemmaGpu {
         let attn = Kernel::new(gpu, crate::spirv!("attention"), 5, 28)?;
         let merge = Kernel::new(gpu, crate::spirv!("attention_merge"), 3, 12)?;
         let geglu = Kernel::new(gpu, crate::spirv!("geglu"), 3, 16)?;
+        let silu = u32::from(c.activation == crate::model::config::Activation::SwiGlu);
+        let glu = Kernel::with_spec(gpu, crate::spirv!("geglu"), 3, 16, &[silu])?;
         let norm_add = Kernel::new(gpu, crate::spirv!("norm_add"), 3, 12)?;
         let softcap = Kernel::new(gpu, crate::spirv!("softcap"), 1, 8)?;
         let argmax = Kernel::new(gpu, crate::spirv!("argmax"), 3, 8)?;
@@ -247,12 +256,15 @@ impl GemmaGpu {
             }
             let qkv_parts = parts(gpu, &ws, &what("wq/wk/wv"), |ws| mat(gpu, ws, "wq/wk/wv"))?;
             let gate_up = parts(gpu, &[(&lw.w_gate, hid), (&lw.w_up, hid)], &what("w_gate/w_up"), |ws| mat(gpu, ws, "w_gate/w_up"))?;
-            let p = lw.ple.as_ref().ok_or_else(|| what("has no per-layer block"))?;
+            let p = if has_ple { Some(lw.ple.as_ref().ok_or_else(|| what("has no per-layer block"))?) } else { None };
             let need = |n: &Option<crate::aligned::AlignedBuf>, s: &str| n.as_ref().ok_or_else(|| what(s)).and_then(|b| f32buf(b));
             let (attn_norm, ffn_norm) = (f32buf(&lw.attn_norm)?, f32buf(&lw.ffn_norm)?);
             let post_attn = need(&lw.post_attn_norm, "has no post-attention norm")?;
             let post_ffn = need(&lw.post_ffn_norm, "has no post-FFN norm")?;
-            let post_ple = f32buf(&p.post_norm)?;
+            let post_ple = match p {
+                Some(p) => Some(f32buf(&p.post_norm)?),
+                None => None,
+            };
             let q_norm = need(&a.q_norm, "has no q norm")?;
             // A layer sharing K/V has no k norm (and qkv_norm does not read it).
             let k_norm = match &a.k_norm {
@@ -260,7 +272,14 @@ impl GemmaGpu {
                 None => zeros(1)?,
             };
             let (wo, down) = (mat(gpu, &[(&a.wo, dim)], &what("wo"))?, mat(gpu, &[(&lw.w_down, dim)], &what("w_down"))?);
-            let (inp_gate, proj) = (mat(gpu, &[(&p.inp_gate, pd)], &what("inp_gate"))?, mat(gpu, &[(&p.proj, dim)], &what("proj"))?);
+            let inp_gate = match p {
+                Some(p) => Some(mat(gpu, &[(&p.inp_gate, pd)], &what("inp_gate"))?),
+                None => None,
+            };
+            let proj = match p {
+                Some(p) => Some(mat(gpu, &[(&p.proj, dim)], &what("proj"))?),
+                None => None,
+            };
             let rope = c.rope(l);
             let rot_off = rot_kinds.iter().find(|&&(h, t, _)| h == hs && t == rope.theta).unwrap().2;
             let qkv_dim = qd + if own { 2 * kvd } else { 0 };
@@ -277,16 +296,37 @@ impl GemmaGpu {
                 norm2: rms.bind(gpu, &[&x, &ffn_norm, &xb])?,
                 gate_up_v: gate_up.iter().map(|(m, at)| gemv(m, &xb, (&hb12, *at))).collect::<Result<_>>()?,
                 gate_up_m: gate_up.iter().map(|(m, at)| gemm(m, &xb, (&hb12, *at))).collect::<Result<_>>()?,
-                glu: geglu.bind_at(gpu, &[(&hb12, 0), (&hb12, 4 * hid), (&hg, 0)])?,
+                glu: glu.bind_at(gpu, &[(&hb12, 0), (&hb12, 4 * hid), (&hg, 0)])?,
                 down_v: gemv(&down, &hg, (&tmp, 0))?,
                 down_m: gemm(&down, &hg, (&tmp, 0))?,
                 add_ffn: norm_add.bind(gpu, &[&x, &tmp, &post_ffn])?,
-                pg_v: gemv(&inp_gate, &x, (&pg, 0))?,
-                pg_m: gemm(&inp_gate, &x, (&pg, 0))?,
-                ple_glu: geglu.bind_at(gpu, &[(&pg, 0), (&ple_in, 4 * l * pd), (&pg2, 0)]).map_err(|e| format!("{}: {e}", what("per-layer input offset")))?,
-                proj_v: gemv(&proj, &pg2, (&tmp, 0))?,
-                proj_m: gemm(&proj, &pg2, (&tmp, 0))?,
-                add_ple: norm_add.bind(gpu, &[&x, &tmp, &post_ple])?,
+                has_ple: p.is_some(),
+                pg_v: match &inp_gate {
+                    Some(m) => Some(gemv(m, &x, (&pg, 0))?),
+                    None => None,
+                },
+                pg_m: match &inp_gate {
+                    Some(m) => Some(gemm(m, &x, (&pg, 0))?),
+                    None => None,
+                },
+                ple_glu: match p {
+                    Some(_) => Some(
+                        geglu.bind_at(gpu, &[(&pg, 0), (&ple_in, 4 * l * pd), (&pg2, 0)]).map_err(|e| format!("{}: {e}", what("per-layer input offset")))?,
+                    ),
+                    None => None,
+                },
+                proj_v: match &proj {
+                    Some(m) => Some(gemv(m, &pg2, (&tmp, 0))?),
+                    None => None,
+                },
+                proj_m: match &proj {
+                    Some(m) => Some(gemm(m, &pg2, (&tmp, 0))?),
+                    None => None,
+                },
+                add_ple: match &post_ple {
+                    Some(w) => Some(norm_add.bind(gpu, &[&x, &tmp, w])?),
+                    None => None,
+                },
                 qkv: qkv_parts,
                 wo,
                 gate_up,
@@ -303,7 +343,10 @@ impl GemmaGpu {
                 pairs: rope.pairs,
                 out_scale: lw.out_scale.unwrap_or(1.0),
             };
-            keep_norms.extend([attn_norm, ffn_norm, post_attn, post_ffn, post_ple, q_norm, k_norm]);
+            keep_norms.extend([attn_norm, ffn_norm, post_attn, post_ffn, q_norm, k_norm]);
+            if let Some(b) = post_ple {
+                keep_norms.push(b);
+            }
             layers.push(ly);
         }
         let cls = mat(gpu, &[(weights.classifier.as_ref().unwrap_or(&weights.token_embedding), c.vocab_size)], "classifier")?;
@@ -324,7 +367,7 @@ impl GemmaGpu {
 
         let mut keep = vec![xb, att, tmp, qkv, hb12, hg, pg, pg2, kc, vc, parts_buf, final_norm, amax_parts];
         keep.extend(keep_norms);
-        let mut kernels = vec![rms, post, attn, merge, geglu, norm_add, softcap, argmax];
+        let mut kernels = vec![rms, post, attn, merge, geglu, glu, norm_add, softcap, argmax];
         kernels.extend(gemv_ks.into_iter().map(|(_, k)| k));
         kernels.extend(gemm_ks.into_iter().map(|(_, k)| k));
         let mut m = GemmaGpu {
@@ -457,20 +500,36 @@ impl GemmaGpu {
             end(r, "gate/up");
             let h = ly.hidden as u32;
             r.dispatch(&ly.glu, &push(&[h, 2 * h, 2 * h, h]), [h.div_ceil(256), nt, 1]);
-            end(r, "gelu");
+            end(r, if c.activation == crate::model::config::Activation::SwiGlu { "silu" } else { "gelu" });
             product(r, std::slice::from_ref(&ly.down_v), std::slice::from_ref(&ly.down_m), &[&ly.down], dim);
             end(r, "down");
             add(r, &ly.add_ffn, 1.0);
             end(r, "post-FFN norm + add");
-            product(r, std::slice::from_ref(&ly.pg_v), std::slice::from_ref(&ly.pg_m), &[&ly.inp_gate], pd);
-            end(r, "per-layer gate");
-            let p = pd as u32;
-            r.dispatch(&ly.ple_glu, &push(&[p, p, (c.n_layers * pd) as u32, p]), [p.div_ceil(256), nt, 1]);
-            end(r, "per-layer gelu");
-            product(r, std::slice::from_ref(&ly.proj_v), std::slice::from_ref(&ly.proj_m), &[&ly.proj], dim);
-            end(r, "per-layer proj");
-            add(r, &ly.add_ple, ly.out_scale);
-            end(r, "per-layer norm + add + scale");
+            if ly.has_ple {
+                product(
+                    r,
+                    std::slice::from_ref(ly.pg_v.as_ref().unwrap()),
+                    std::slice::from_ref(ly.pg_m.as_ref().unwrap()),
+                    &[ly.inp_gate.as_ref().unwrap()],
+                    pd,
+                );
+                end(r, "per-layer gate");
+                let p = pd as u32;
+                r.dispatch(ly.ple_glu.as_ref().unwrap(), &push(&[p, p, (c.n_layers * pd) as u32, p]), [p.div_ceil(256), nt, 1]);
+                end(r, "per-layer gelu");
+                product(
+                    r,
+                    std::slice::from_ref(ly.proj_v.as_ref().unwrap()),
+                    std::slice::from_ref(ly.proj_m.as_ref().unwrap()),
+                    &[ly.proj.as_ref().unwrap()],
+                    dim,
+                );
+                end(r, "per-layer proj");
+                add(r, ly.add_ple.as_ref().unwrap(), ly.out_scale);
+                end(r, "per-layer norm + add + scale");
+            } else {
+                debug_assert_eq!(ly.out_scale, 1.0, "a layer scale without a per-layer block");
+            }
         }
         if !head {
             return;
@@ -525,8 +584,10 @@ impl GemmaGpu {
         }
         self.x.as_mut_slice::<f32>()[row * dim..(row + 1) * dim].copy_from_slice(&e);
         let n = c.n_layers * c.ple_dim;
-        let p = self.weights.ple.as_ref().unwrap();
-        crate::model::transformer::ple_inputs(None, c, p, token, &e, &mut self.ple_in.as_mut_slice::<f32>()[row * n..(row + 1) * n]);
+        if n > 0 {
+            let p = self.weights.ple.as_ref().expect("a model with `ple_dim` has the per-layer table");
+            crate::model::transformer::ple_inputs(None, c, p, token, &e, &mut self.ple_in.as_mut_slice::<f32>()[row * n..(row + 1) * n]);
+        }
         let params = self.params.as_mut_slice::<u32>();
         for &(hs, theta, off) in &self.rot_kinds {
             let base = 4 + 2 * (row * self.rot_stride + off);

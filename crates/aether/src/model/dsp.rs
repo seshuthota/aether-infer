@@ -402,9 +402,11 @@ impl DspModel {
             if c.embed_scale != 1.0 {
                 crate::kernels::scale_inplace(x, c.embed_scale);
             }
-            let e = x.to_vec();
-            let ple = self.weights.ple.as_ref().expect("Gemma's per-layer table");
-            crate::model::transformer::ple_inputs(None, c, ple, token, &e, &mut s[g.ple_at / 4 + i * n..][..n]);
+            if n > 0 {
+                let e = x.to_vec();
+                let ple = self.weights.ple.as_ref().expect("a model with `ple_dim` has the per-layer table");
+                crate::model::transformer::ple_inputs(None, c, ple, token, &e, &mut s[g.ple_at / 4 + i * n..][..n]);
+            }
             let rot = g.rot_at / 4 + i * g.rot_stride;
             for &(hs, theta, first) in &g.rot_kinds {
                 for (k, (sin, cos)) in crate::kernels::scalar::rotations(pos, hs, theta).into_iter().enumerate() {
