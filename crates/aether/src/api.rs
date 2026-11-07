@@ -520,6 +520,15 @@ impl Session {
         self.engine.text().encode(&render(self.engine.text(), prompt, opts)).len()
     }
 
+    /// The positions a conversation takes once [`Session::chat`] has put it
+    /// in the chat template (with `opts.thinking`): what a chat app checks
+    /// against [`Session::context`] before it sends the next turn, to know
+    /// when to drop old ones. Errors as [`Model::render_chat`].
+    pub fn chat_prompt_len(&self, messages: &[Message], opts: &GenerateOptions) -> Result<usize, Error> {
+        let text = self.engine.text();
+        Ok(text.encode(&render_chat(text, messages, opts.thinking)?).len())
+    }
+
     /// The bytes token `next` adds after token `prev`, which is what
     /// [`Session::generate`] streams: a piece depends on its predecessor (a
     /// llama2.c token's leading space, a BPE merge across the boundary), so a
@@ -1646,6 +1655,8 @@ mod tests {
             let (fresh, fresh_stats) = reply(&mut model.session().unwrap(), &chat);
             assert_eq!(second, fresh, "{file}");
             assert_eq!(stats.reused_tokens + stats.prefill_tokens, fresh_stats.prefill_tokens);
+            // The conversation's length is what the turn ran.
+            assert_eq!(session.chat_prompt_len(&chat, &opts).unwrap(), fresh_stats.prefill_tokens, "{file}");
             if file.contains("smollm2") {
                 assert!(stats.reused_tokens > 10, "{file}: {stats:?}");
             }

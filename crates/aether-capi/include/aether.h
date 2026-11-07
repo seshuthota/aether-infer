@@ -23,6 +23,17 @@ extern "C" {
 #define AETHER_ERR_PANIC   3   /* internal error (a bug); see aether_last_error */
 #define AETHER_ERR_BACKEND 4   /* the GPU or the DSP failed while running */
 
+/* Roles of an AetherMessage. */
+#define AETHER_ROLE_SYSTEM    0
+#define AETHER_ROLE_USER      1
+#define AETHER_ROLE_ASSISTANT 2
+
+/* Why a reply ended (AetherStatsV2.finish). */
+#define AETHER_FINISH_LENGTH    0  /* max_tokens, or the end of the context */
+#define AETHER_FINISH_EOG       1  /* the model's end-of-turn / end-of-text token */
+#define AETHER_FINISH_STOP      2  /* a stop string */
+#define AETHER_FINISH_CANCELLED 3  /* the callback returned 0 */
+
 /* The library's version, e.g. "0.1.0" (a static string). */
 const char *aether_version(void);
 
@@ -34,6 +45,28 @@ typedef struct {
     uint32_t decode_tokens;
     double decode_ms;
 } AetherStats;
+
+/* One message of a conversation: role is an AETHER_ROLE_*, content
+ * NUL-terminated UTF-8 (only read during the call). */
+typedef struct {
+    int role;
+    const char *content;
+} AetherMessage;
+
+/* The full stats of a call. Set size = sizeof(AetherStatsV2) before passing
+ * it: fields are only ever added at the end, and only the first `size`
+ * bytes are written, so a caller built against an older header keeps
+ * working. */
+typedef struct {
+    size_t size;
+    uint32_t prefill_tokens;   /* prompt tokens run in this call */
+    double prefill_ms;
+    uint32_t decode_tokens;
+    double decode_ms;
+    uint32_t reused_tokens;    /* prompt tokens taken from the KV cache instead */
+    uint32_t reply_tokens;     /* reply tokens, an end token not counted */
+    int finish;                /* an AETHER_FINISH_* */
+} AetherStatsV2;
 
 /* Receives `len` bytes of UTF-8 text (a piece may end inside a multi-byte
  * character; the next piece completes it). Return non-zero to continue,
@@ -66,11 +99,39 @@ int aether_open_gpu(const char *path, const char *cores, uint32_t max_seq, Aethe
 int aether_open_dsp(const char *path, const char *dir, uint32_t max_seq, AetherSession **out);
 
 /* Generates a reply. chat != 0 uses the loaded model's chat template;
- * temperature 0 = greedy; seed 0 is taken as 1. The prompt plus max_tokens
- * must fit max_seq (AETHER_ERR_ARGUMENT otherwise). stats may be NULL. */
+ * temperature 0 = greedy; seed 0 is taken as 1. A negative temperature or
+ * top_p takes the model family's own (a negative top_p its top-k too;
+ * otherwise top-k is off). The prompt plus max_tokens must fit max_seq
+ * (AETHER_ERR_ARGUMENT otherwise). stats may be NULL; aether_last_stats
+ * has the rest. */
 int aether_generate(AetherSession *session, const char *prompt, int chat,
                     float temperature, float top_p, uint32_t max_tokens, uint64_t seed,
                     AetherTokenCallback on_text, void *user, AetherStats *stats);
+
+/* Generates the assistant's next message of the conversation msgs[0..n],
+ * rendered in the model family's chat template (with aether_set_thinking's
+ * switch), streamed as aether_generate does; sampling as there. The session
+ * keeps its KV cache between calls, so the same conversation sent again
+ * with the reply and a new user message appended runs only its new tokens
+ * (stats->reused_tokens). The rendered conversation plus max_tokens must fit
+ * max_seq (aether_chat_prompt_len; AETHER_ERR_ARGUMENT otherwise); a model
+ * without a chat template (llama2.c) is AETHER_ERR_LOAD. stats may be NULL;
+ * else set stats->size. */
+int aether_chat(AetherSession *session, const AetherMessage *msgs, size_t n,
+                float temperature, float top_p, uint32_t max_tokens, uint64_t seed,
+                AetherTokenCallback on_text, void *user, AetherStatsV2 *stats);
+
+/* The tokens msgs[0..n] take in the chat template, as aether_chat would run
+ * them now: check *len + max_tokens against aether_n_ctx before a turn, and
+ * drop old turns when it does not fit. */
+int aether_chat_prompt_len(AetherSession *session, const AetherMessage *msgs, size_t n, size_t *len);
+
+/* The full stats of the session's last aether_generate or aether_chat (zeros
+ * before the first). stats->size must be set. */
+int aether_last_stats(const AetherSession *session, AetherStatsV2 *stats);
+
+/* The context the session was opened with (max_seq); 0 for NULL. */
+uint32_t aether_n_ctx(const AetherSession *session);
 
 /* Keeps a reasoning span (LFM3's and Gemma 4's ` thinking` … `</think>`)
  * out of aether_generate's callback. Off by default. */

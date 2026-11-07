@@ -89,7 +89,45 @@ static int on_text(const uint8_t *bytes, size_t len, void *user) {
     return !(*env)->ExceptionCheck(env) && go;
 }
 
-/* Returns {prefill tokens, prefill ms, decode tokens, decode ms}. */
+/* The full stats of the session's last call as Kotlin reads them:
+ * {prefill tokens, prefill ms, decode tokens, decode ms, reused tokens,
+ * reply tokens, finish}. */
+static jdoubleArray stats_array(JNIEnv *env, AetherSession *s) {
+    AetherStatsV2 st = {.size = sizeof st};
+    if (aether_last_stats(s, &st) != AETHER_OK) {
+        throw_error(env);
+        return NULL;
+    }
+    jdouble v[7] = {st.prefill_tokens, st.prefill_ms,    st.decode_tokens, st.decode_ms,
+                    st.reused_tokens,  st.reply_tokens, st.finish};
+    jdoubleArray out = (*env)->NewDoubleArray(env, 7);
+    (*env)->SetDoubleArrayRegion(env, out, 0, 7, v);
+    return out;
+}
+
+/* A conversation from Kotlin (roles, and contents as UTF-8 byte[]) as
+ * AetherMessages; free_messages frees it. NULL if out of memory. */
+static AetherMessage *messages(JNIEnv *env, jintArray roles, jobjectArray contents, jsize *n) {
+    *n = (*env)->GetArrayLength(env, roles);
+    AetherMessage *m = calloc((size_t)*n + 1, sizeof *m);
+    if (!m) return NULL;
+    jint *r = (*env)->GetIntArrayElements(env, roles, NULL);
+    for (jsize i = 0; i < *n; i++) {
+        jbyteArray c = (jbyteArray)(*env)->GetObjectArrayElement(env, contents, i);
+        m[i].role = r[i];
+        m[i].content = cstr(env, c);
+        (*env)->DeleteLocalRef(env, c);
+    }
+    (*env)->ReleaseIntArrayElements(env, roles, r, JNI_ABORT);
+    return m;
+}
+
+static void free_messages(AetherMessage *m, jsize n) {
+    for (jsize i = 0; i < n; i++) free((char *)m[i].content);
+    free(m);
+}
+
+/* Returns the stats as stats_array does. */
 JNIEXPORT jdoubleArray JNICALL
 Java_dev_aether_Aether_nativeGenerate(JNIEnv *env, jclass cls, jlong handle, jbyteArray prompt, jboolean chat,
                                            jfloat temperature, jfloat top_p, jint max_tokens, jlong seed, jobject target) {
@@ -97,19 +135,65 @@ Java_dev_aether_Aether_nativeGenerate(JNIEnv *env, jclass cls, jlong handle, jby
     jclass tc = (*env)->GetObjectClass(env, target);
     struct callback cb = {env, target, (*env)->GetMethodID(env, tc, "onText", "([B)Z")};
     char *p = cstr(env, prompt);
-    AetherStats st = {0};
     int code = aether_generate((AetherSession *)(intptr_t)handle, p, chat, temperature, top_p, (uint32_t)max_tokens,
-                               (uint64_t)seed, on_text, &cb, &st);
+                               (uint64_t)seed, on_text, &cb, NULL);
     free(p);
     if ((*env)->ExceptionCheck(env)) return NULL;
     if (code != AETHER_OK) {
         throw_error(env);
         return NULL;
     }
-    jdouble v[4] = {st.prefill_tokens, st.prefill_ms, st.decode_tokens, st.decode_ms};
-    jdoubleArray out = (*env)->NewDoubleArray(env, 4);
-    (*env)->SetDoubleArrayRegion(env, out, 0, 4, v);
-    return out;
+    return stats_array(env, (AetherSession *)(intptr_t)handle);
+}
+
+/* aether_chat; returns the stats as stats_array does. */
+JNIEXPORT jdoubleArray JNICALL
+Java_dev_aether_Aether_nativeChat(JNIEnv *env, jclass cls, jlong handle, jintArray roles, jobjectArray contents,
+                                  jfloat temperature, jfloat top_p, jint max_tokens, jlong seed, jobject target) {
+    (void)cls;
+    jclass tc = (*env)->GetObjectClass(env, target);
+    struct callback cb = {env, target, (*env)->GetMethodID(env, tc, "onText", "([B)Z")};
+    jsize n;
+    AetherMessage *m = messages(env, roles, contents, &n);
+    if (!m) {
+        (*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/OutOfMemoryError"), "messages");
+        return NULL;
+    }
+    AetherSession *s = (AetherSession *)(intptr_t)handle;
+    int code = aether_chat(s, m, (size_t)n, temperature, top_p, (uint32_t)max_tokens, (uint64_t)seed, on_text, &cb, NULL);
+    free_messages(m, n);
+    if ((*env)->ExceptionCheck(env)) return NULL;
+    if (code != AETHER_OK) {
+        throw_error(env);
+        return NULL;
+    }
+    return stats_array(env, s);
+}
+
+JNIEXPORT jint JNICALL
+Java_dev_aether_Aether_nativeChatPromptLen(JNIEnv *env, jclass cls, jlong handle, jintArray roles, jobjectArray contents) {
+    (void)cls;
+    jsize n;
+    AetherMessage *m = messages(env, roles, contents, &n);
+    if (!m) {
+        (*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/OutOfMemoryError"), "messages");
+        return 0;
+    }
+    size_t len = 0;
+    int code = aether_chat_prompt_len((AetherSession *)(intptr_t)handle, m, (size_t)n, &len);
+    free_messages(m, n);
+    if (code != AETHER_OK) {
+        throw_error(env);
+        return 0;
+    }
+    return (jint)len;
+}
+
+JNIEXPORT jint JNICALL
+Java_dev_aether_Aether_nativeContext(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    return (jint)aether_n_ctx((const AetherSession *)(intptr_t)handle);
 }
 
 JNIEXPORT void JNICALL

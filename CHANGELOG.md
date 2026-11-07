@@ -7,6 +7,20 @@ change between minor versions.
 
 ## Unreleased
 
+- C ABI: multi-turn chat and richer stats, the slice of C API v2 a chat
+  app needs. `aether_chat(session, msgs, n, …)` takes an `AetherMessage`
+  list (`AETHER_ROLE_*`), renders it in the family's chat template and
+  reuses the KV cache of the turns before; `aether_chat_prompt_len` counts
+  a conversation's tokens and `aether_n_ctx` gives the context, so an app
+  knows when to drop old turns; `AetherStatsV2` (size-prefixed) adds
+  `reused_tokens`, `reply_tokens` and `finish` (`AETHER_FINISH_*`), and
+  `aether_last_stats` gives it after `aether_generate` too. A negative
+  temperature or top-p now takes the family's sampling defaults (it was an
+  error). `aether_generate` and `AetherStats` are unchanged. The AAR
+  mirrors it: `Aether.chat(messages, …)`, `promptLength(messages)`,
+  `contextLength`, and `Stats` gains `reusedTokens`, `replyTokens` and
+  `finish`; the sample app's chat mode is now one conversation (New starts
+  another). Example: `crates/aether-capi/examples/c/chat.c`.
 - LFM3-1.7B on the GPU (`Backend::Gpu`, `-dev gpu`) and the Hexagon DSP
   (`Backend::Dsp`, `-dev dsp`): the per-layer device paths gain a gated
   short-conv mixer, its 6-row state, LFM3's output gate and SwiGLU, with

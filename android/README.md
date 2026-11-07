@@ -3,7 +3,7 @@
 Two Gradle modules:
 
 - **`aether/`, the library (an AAR):** the Kotlin class `dev.aether.Aether`
-  (open on the CPU, the GPU or the DSP, generate with a streaming callback,
+  (open on the CPU, the GPU or the DSP, generate or chat (multi-turn) with a streaming callback,
   prompt lookup), `Utf8Stream` for pieces that end inside a character, the
   JNI shim, and `libaether.so`. An app depends on the module, or on the AAR
   it builds (`aether/build/outputs/aar/aether-release.aar`).
@@ -61,7 +61,12 @@ adb shell "cat /data/local/tmp/model.gguf | run-as dev.aether.chat sh -c 'cat > 
 
 - **cores**: CPU list the engine spreads over, one thread each. `2-7` was
   fastest for Qwen2.5-0.5B Q4_0 decode on the iQOO 13 (`results/phase-7.md`).
-- **chat**: wrap the prompt in the ChatML template (instruct models).
+- **chat**: a conversation in the model's chat template (instruct models),
+  through `Aether.chat`: each message is added to it and the whole
+  conversation is sent, so the engine reuses the cache of the turns before
+  ("reused" under the reply). The oldest turns are dropped when it no
+  longer fits; **New** starts another. Unchecked, each prompt is plain text
+  continued by `generate`.
 - **CPU / GPU / DSP**: where the model runs. GPU decodes on the GPU
   (Vulkan) and runs the prompt on the CPU cores; DSP runs everything on the
   Hexagon DSP (a `--pure` Q4_0 model only; its code is written to the app's

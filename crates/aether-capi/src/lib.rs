@@ -13,7 +13,7 @@
 //! - **Borrowed strings**: C strings passed in must be NUL-terminated UTF-8
 //!   and are only read during the call.
 
-use aether::{Backend, Error, ErrorKind, GenerateOptions, LoadOptions, Model, Session};
+use aether::{Backend, Error, ErrorKind, Finish, GenerateOptions, LoadOptions, Message, Model, Role, Session, Stats};
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -25,6 +25,15 @@ pub const AETHER_ERR_LOAD: c_int = 2;
 pub const AETHER_ERR_PANIC: c_int = 3;
 pub const AETHER_ERR_BACKEND: c_int = 4;
 
+pub const AETHER_ROLE_SYSTEM: c_int = 0;
+pub const AETHER_ROLE_USER: c_int = 1;
+pub const AETHER_ROLE_ASSISTANT: c_int = 2;
+
+pub const AETHER_FINISH_LENGTH: c_int = 0;
+pub const AETHER_FINISH_EOG: c_int = 1;
+pub const AETHER_FINISH_STOP: c_int = 2;
+pub const AETHER_FINISH_CANCELLED: c_int = 3;
+
 /// What C holds: a session of the Rust API ([`aether::Session`]) and the
 /// prompt lookup settings (`aether_set_lookup`; draft length 0 = off).
 pub struct AetherSession {
@@ -35,6 +44,8 @@ pub struct AetherSession {
     hide_think: bool,
     /// `aether_set_thinking`: the template's reasoning switch; -1 = the family's default.
     thinking: c_int,
+    /// What the last `aether_generate` or `aether_chat` did (`aether_last_stats`).
+    last: Stats,
 }
 
 /// Timings of one `aether_generate` call (milliseconds).
@@ -45,6 +56,137 @@ pub struct AetherStats {
     pub prefill_ms: f64,
     pub decode_tokens: u32,
     pub decode_ms: f64,
+}
+
+/// One message of a conversation for `aether_chat`: `role` is one of
+/// `AETHER_ROLE_*`, `content` NUL-terminated UTF-8.
+#[repr(C)]
+pub struct AetherMessage {
+    pub role: c_int,
+    pub content: *const c_char,
+}
+
+/// The full stats of one `aether_chat` or `aether_generate` call. `size`
+/// comes first and the caller sets it to the size of the struct it was
+/// compiled with, so fields can be added at the end without breaking old
+/// callers: only the first `size` bytes are written.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct AetherStatsV2 {
+    pub size: usize,
+    pub prefill_tokens: u32,
+    pub prefill_ms: f64,
+    pub decode_tokens: u32,
+    pub decode_ms: f64,
+    /// Prompt tokens taken from the KV cache of the call before, not run again.
+    pub reused_tokens: u32,
+    /// Tokens of the reply (an end-of-generation token not counted).
+    pub reply_tokens: u32,
+    /// Why the reply ended: one of `AETHER_FINISH_*`.
+    pub finish: c_int,
+}
+
+impl AetherStatsV2 {
+    fn of(st: &Stats) -> AetherStatsV2 {
+        AetherStatsV2 {
+            size: size_of::<AetherStatsV2>(),
+            prefill_tokens: st.prefill_tokens as u32,
+            prefill_ms: st.prefill.as_secs_f64() * 1e3,
+            decode_tokens: st.decode_tokens as u32,
+            decode_ms: st.decode.as_secs_f64() * 1e3,
+            reused_tokens: st.reused_tokens as u32,
+            reply_tokens: st.reply_tokens as u32,
+            finish: match st.finish {
+                Finish::Length => AETHER_FINISH_LENGTH,
+                Finish::EndOfGeneration => AETHER_FINISH_EOG,
+                Finish::StopString => AETHER_FINISH_STOP,
+                Finish::Stopped => AETHER_FINISH_CANCELLED,
+                // A later reason: the closest old one.
+                _ => AETHER_FINISH_LENGTH,
+            },
+        }
+    }
+}
+
+/// Writes `st` to `out` (null: nothing), as many bytes as `out.size` says.
+///
+/// # Safety
+/// `out` must be null or point to at least `out.size` writable bytes whose
+/// first field is the `size`.
+unsafe fn write_stats(st: &Stats, out: *mut AetherStatsV2) -> c_int {
+    if out.is_null() {
+        return AETHER_OK;
+    }
+    // SAFETY: non-null; the size field is readable (caller's contract).
+    let size = unsafe { out.cast::<usize>().read_unaligned() };
+    if size < size_of::<usize>() {
+        set_error(format!("stats.size is {size}; set it to sizeof(AetherStatsV2)"));
+        return AETHER_ERR_ARGUMENT;
+    }
+    let n = size.min(size_of::<AetherStatsV2>());
+    let full = AetherStatsV2 { size: n, ..AetherStatsV2::of(st) };
+    // SAFETY: `n` <= both sizes; `out` holds `size` >= `n` writable bytes.
+    unsafe { std::ptr::copy_nonoverlapping((&full as *const AetherStatsV2).cast::<u8>(), out.cast::<u8>(), n) };
+    AETHER_OK
+}
+
+/// The options of `aether_generate` / `aether_chat`: the session's settings
+/// plus the call's sampling. A negative `temperature` or `top_p` takes the
+/// model family's (with a negative `top_p`, its top-k too); otherwise top-k
+/// is off.
+fn options(s: &AetherSession, temperature: f32, top_p: f32, max_tokens: u32, seed: u64) -> GenerateOptions {
+    let family = |v: f32| (v >= 0.0 || v.is_nan()).then_some(v);
+    GenerateOptions {
+        temperature: family(temperature),
+        top_p: family(top_p),
+        top_k: family(top_p).map(|_| 0),
+        seed: seed.max(1),
+        max_tokens: max_tokens as usize,
+        lookup: s.lookup_k,
+        ngram: s.lookup_ngram,
+        hide_think: s.hide_think,
+        thinking: match s.thinking {
+            -1 => None,
+            0 => Some(false),
+            _ => Some(true),
+        },
+        ..Default::default()
+    }
+}
+
+/// The conversation C passes to `aether_chat`, as the Rust API's messages.
+///
+/// # Safety
+/// `msgs` must be null (with `n` = 0) or point to `n` messages whose
+/// `content` strings are NUL-terminated.
+unsafe fn messages_arg(msgs: *const AetherMessage, n: usize) -> Result<Vec<Message>, c_int> {
+    if n == 0 {
+        set_error("a chat needs at least one message");
+        return Err(AETHER_ERR_ARGUMENT);
+    }
+    if msgs.is_null() {
+        set_error("messages is null");
+        return Err(AETHER_ERR_ARGUMENT);
+    }
+    // SAFETY: `n` readable messages (caller's contract).
+    let msgs = unsafe { std::slice::from_raw_parts(msgs, n) };
+    msgs.iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let role = match m.role {
+                AETHER_ROLE_SYSTEM => Role::System,
+                AETHER_ROLE_USER => Role::User,
+                AETHER_ROLE_ASSISTANT => Role::Assistant,
+                r => {
+                    set_error(format!("message {i}: role {r} is not an AETHER_ROLE_*"));
+                    return Err(AETHER_ERR_ARGUMENT);
+                }
+            };
+            // SAFETY: caller's contract.
+            let content = unsafe { str_arg(m.content, &format!("message {i}'s content")) }?;
+            Ok(Message::new(role, content))
+        })
+        .collect()
 }
 
 /// Receives each piece of generated text: `len` bytes of UTF-8 (a piece can
@@ -191,7 +333,7 @@ unsafe fn open(path: *const c_char, out: *mut *mut AetherSession, max_seq: u32, 
                 Ok(s) => s,
                 Err(e) => return error_code(&e),
             };
-            let s = AetherSession { session, lookup_k: 0, lookup_ngram: 2, hide_think: false, thinking: -1 };
+            let s = AetherSession { session, lookup_k: 0, lookup_ngram: 2, hide_think: false, thinking: -1, last: Stats::default() };
             // SAFETY: `out` is non-null and writable (caller's contract).
             unsafe { *out = Box::into_raw(Box::new(s)) };
             AETHER_OK
@@ -247,7 +389,7 @@ pub unsafe extern "C" fn aether_generate(
 ) -> c_int {
     guard(|| {
         // SAFETY: caller's contract.
-        let AetherSession { session, lookup_k, lookup_ngram, hide_think, thinking } = match unsafe { session_arg(session) } {
+        let s = match unsafe { session_arg(session) } {
             Ok(s) => s,
             Err(code) => return code,
         };
@@ -256,34 +398,19 @@ pub unsafe extern "C" fn aether_generate(
             Ok(p) => p,
             Err(code) => return code,
         };
-        let opts = GenerateOptions {
-            chat: chat != 0,
-            temperature: Some(temperature),
-            top_p: Some(top_p),
-            top_k: Some(0),
-            seed: seed.max(1),
-            max_tokens: max_tokens as usize,
-            lookup: *lookup_k,
-            ngram: *lookup_ngram,
-            hide_think: *hide_think,
-            thinking: match *thinking {
-                -1 => None,
-                0 => Some(false),
-                _ => Some(true),
-            },
-            ..Default::default()
-        };
+        let opts = GenerateOptions { chat: chat != 0, ..options(s, temperature, top_p, max_tokens, seed) };
         // The C ABI promises the whole reply fits: a request past the
         // context is an error, not a shorter reply.
-        let (prompt_len, context) = (session.prompt_len(prompt, &opts), session.context());
+        let (prompt_len, context) = (s.session.prompt_len(prompt, &opts), s.session.context());
         if prompt_len + max_tokens as usize > context {
             set_error(format!("prompt ({prompt_len} tokens) + max_tokens ({max_tokens}) exceeds the context ({context})"));
             return AETHER_ERR_ARGUMENT;
         }
-        let st = match session.generate(prompt, &opts, |piece| on_text(piece.as_ptr(), piece.len(), user) != 0) {
+        let st = match s.session.generate(prompt, &opts, |piece| on_text(piece.as_ptr(), piece.len(), user) != 0) {
             Ok(st) => st,
             Err(e) => return error_code(&e),
         };
+        s.last = st;
         if !stats.is_null() {
             // SAFETY: non-null and writable (caller's contract).
             unsafe {
@@ -297,6 +424,128 @@ pub unsafe extern "C" fn aether_generate(
         }
         AETHER_OK
     })
+}
+
+/// Generates the assistant's next message of the conversation `msgs[0..n]`,
+/// rendered in the model family's chat template (with `aether_set_thinking`'s
+/// switch), streaming it as `aether_generate` does. The session keeps its KV
+/// cache between calls: sent again with the reply and a new user message
+/// appended, a conversation runs only its new tokens
+/// (`stats.reused_tokens`). Sampling as in `aether_generate`, and a negative
+/// `temperature` or `top_p` takes the family's own. The rendered
+/// conversation plus `max_tokens` must fit the context
+/// (`aether_chat_prompt_len`; `AETHER_ERR_ARGUMENT` otherwise), and a model
+/// without a chat template (llama2.c) is `AETHER_ERR_LOAD`. `stats` may be
+/// null; else its `size` must be set.
+///
+/// # Safety
+/// `session` as in `aether_generate`; `msgs` `n` messages with
+/// NUL-terminated contents; `stats` null or writable for `stats.size` bytes.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn aether_chat(
+    session: *mut AetherSession,
+    msgs: *const AetherMessage,
+    n: usize,
+    temperature: f32,
+    top_p: f32,
+    max_tokens: u32,
+    seed: u64,
+    on_text: AetherTokenCallback,
+    user: *mut c_void,
+    stats: *mut AetherStatsV2,
+) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let (s, messages) = match unsafe { (session_arg(session), messages_arg(msgs, n)) } {
+            (Ok(s), Ok(m)) => (s, m),
+            (Err(code), _) | (_, Err(code)) => return code,
+        };
+        let opts = options(s, temperature, top_p, max_tokens, seed);
+        let prompt_len = match s.session.chat_prompt_len(&messages, &opts) {
+            Ok(n) => n,
+            Err(e) => return error_code(&e),
+        };
+        let context = s.session.context();
+        if prompt_len + max_tokens as usize > context {
+            set_error(format!("conversation ({prompt_len} tokens) + max_tokens ({max_tokens}) exceeds the context ({context})"));
+            return AETHER_ERR_ARGUMENT;
+        }
+        let st = match s.session.chat(&messages, &opts, |piece| on_text(piece.as_ptr(), piece.len(), user) != 0) {
+            Ok(st) => st,
+            Err(e) => return error_code(&e),
+        };
+        s.last = st;
+        // SAFETY: caller's contract.
+        unsafe { write_stats(&st, stats) }
+    })
+}
+
+/// The tokens the conversation `msgs[0..n]` takes in the chat template, as
+/// `aether_chat` would run it now (with `aether_set_thinking`'s switch):
+/// check it plus `max_tokens` against the context before sending a turn,
+/// and drop old turns when it does not fit.
+///
+/// # Safety
+/// `session` as in `aether_generate`; `msgs` as in `aether_chat`; `len`
+/// writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_chat_prompt_len(session: *mut AetherSession, msgs: *const AetherMessage, n: usize, len: *mut usize) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let (s, messages) = match unsafe { (session_arg(session), messages_arg(msgs, n)) } {
+            (Ok(s), Ok(m)) => (s, m),
+            (Err(code), _) | (_, Err(code)) => return code,
+        };
+        if len.is_null() {
+            set_error("len is null");
+            return AETHER_ERR_ARGUMENT;
+        }
+        match s.session.chat_prompt_len(&messages, &options(s, 0.0, 1.0, 1, 1)) {
+            Ok(n) => {
+                // SAFETY: non-null and writable (caller's contract).
+                unsafe { *len = n };
+                AETHER_OK
+            }
+            Err(e) => error_code(&e),
+        }
+    })
+}
+
+/// The full stats of the session's last `aether_generate` or `aether_chat`
+/// (zeros before the first), for a caller of `aether_generate`, whose
+/// `AetherStats` lacks the reused tokens and the finish reason. `stats.size`
+/// must be set.
+///
+/// # Safety
+/// `session` as in `aether_generate`; `stats` writable for `stats.size` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_last_stats(session: *const AetherSession, stats: *mut AetherStatsV2) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract (only read).
+        let s = match unsafe { session_arg(session.cast_mut()) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        if stats.is_null() {
+            set_error("stats is null");
+            return AETHER_ERR_ARGUMENT;
+        }
+        // SAFETY: caller's contract.
+        unsafe { write_stats(&s.last, stats) }
+    })
+}
+
+/// The context the session was opened with (`max_seq`): the most tokens a
+/// prompt plus its reply may take. 0 for null.
+///
+/// # Safety
+/// `session` must be null or come from `aether_open` and not be closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_n_ctx(session: *const AetherSession) -> u32 {
+    // SAFETY: caller's contract (only read).
+    let n = catch_unwind(AssertUnwindSafe(|| unsafe { session.as_ref() }.map_or(0, |s| s.session.context())));
+    n.unwrap_or(0) as u32
 }
 
 /// Loads a Q4_0 or Q4_K_M `.gguf` for decoding on the GPU (Vulkan). With
@@ -687,6 +936,103 @@ mod tests {
             let bad = [u32::MAX];
             assert_eq!(aether_detokenize(s, bad.as_ptr(), 1, text.as_mut_ptr(), text.len(), &mut len), AETHER_ERR_ARGUMENT);
             assert!(CStr::from_ptr(aether_last_error()).to_str().unwrap().contains("vocabulary"));
+            aether_close(s);
+        }
+    }
+
+    fn v2() -> AetherStatsV2 {
+        AetherStatsV2 { size: size_of::<AetherStatsV2>(), ..Default::default() }
+    }
+
+    /// Multi-turn chat as a chat app runs it: the length of the
+    /// conversation, a first turn, then the conversation with the reply and
+    /// a new user message, which reuses the first turn's cache and replies as
+    /// a fresh session does. Plus the stats' size rule, the finish reasons,
+    /// `aether_last_stats` after `aether_generate`, and bad messages.
+    #[test]
+    fn c_abi_multi_turn_chat() {
+        let Some(model) = golden("gguf/smollm2-135m-q8_0.gguf") else { return };
+        let path = CString::new(model.to_str().unwrap()).unwrap();
+        let open = || {
+            let mut s: *mut AetherSession = std::ptr::null_mut();
+            assert_eq!(unsafe { aether_open(path.as_ptr(), std::ptr::null(), 256, &mut s) }, AETHER_OK);
+            s
+        };
+        let chat = |s, msgs: &[AetherMessage], max_tokens| {
+            let (mut out, mut st) = (Vec::<u8>::new(), v2());
+            let code = unsafe { aether_chat(s, msgs.as_ptr(), msgs.len(), 0.0, 0.9, max_tokens, 1, collect, &mut out as *mut _ as *mut c_void, &mut st) };
+            assert_eq!(code, AETHER_OK, "{:?}", unsafe { CStr::from_ptr(aether_last_error()) });
+            (CString::new(out).unwrap(), st)
+        };
+        let len = |s, msgs: &[AetherMessage]| {
+            let mut n = 0usize;
+            assert_eq!(unsafe { aether_chat_prompt_len(s, msgs.as_ptr(), msgs.len(), &mut n) }, AETHER_OK);
+            n
+        };
+        let msg = |role, content: &CStr| AetherMessage { role, content: content.as_ptr() };
+        let s = open();
+        assert_eq!(unsafe { aether_n_ctx(s) }, 256);
+        let mut msgs = vec![msg(AETHER_ROLE_USER, c"Name a colour.")];
+        let (first, st) = chat(s, &msgs, 6);
+        assert_eq!((st.size, st.reused_tokens, st.prefill_tokens as usize), (size_of::<AetherStatsV2>(), 0, len(s, &msgs)));
+        assert_eq!(st.finish, AETHER_FINISH_LENGTH);
+        msgs.push(msg(AETHER_ROLE_ASSISTANT, &first));
+        msgs.push(msg(AETHER_ROLE_USER, c"Another one."));
+        let n = len(s, &msgs);
+        let (second, st) = chat(s, &msgs, 6);
+        assert!(st.reused_tokens > 10, "reused {}", st.reused_tokens);
+        assert_eq!((st.reused_tokens + st.prefill_tokens) as usize, n);
+        let fresh = open();
+        let (want, fresh_st) = chat(fresh, &msgs, 6);
+        assert_eq!(second, want);
+        assert_eq!(fresh_st.prefill_tokens as usize, n);
+        let (_, st) = chat(fresh, &msgs[..1], 6);
+        assert_eq!((st.finish, st.reply_tokens), (AETHER_FINISH_LENGTH, 6));
+        unsafe {
+            // A caller built against an older, shorter struct: only its bytes are written.
+            let mut short = [7u8; 24];
+            short[..8].copy_from_slice(&16usize.to_ne_bytes());
+            assert_eq!(aether_last_stats(fresh, short.as_mut_ptr().cast()), AETHER_OK);
+            assert_eq!(short[16..], [7u8; 8]);
+            assert_eq!(u32::from_ne_bytes(short[8..12].try_into().unwrap()), st.prefill_tokens);
+            let mut bad = AetherStatsV2::default();
+            assert_eq!(aether_last_stats(fresh, &mut bad), AETHER_ERR_ARGUMENT);
+            // aether_generate's full stats; stopping from the callback is "cancelled".
+            extern "C" fn stop(_: *const u8, _: usize, _: *mut c_void) -> c_int {
+                0
+            }
+            assert_eq!(aether_generate(fresh, c"Hello".as_ptr(), 1, -1.0, -1.0, 8, 3, stop, std::ptr::null_mut(), std::ptr::null_mut()), AETHER_OK);
+            let mut st = v2();
+            assert_eq!(aether_last_stats(fresh, &mut st), AETHER_OK);
+            assert_eq!((st.finish, st.reply_tokens), (AETHER_FINISH_CANCELLED, 1));
+            // Bad conversations are errors, not panics.
+            let mut n = 0usize;
+            assert_eq!(aether_chat_prompt_len(s, msgs.as_ptr(), 0, &mut n), AETHER_ERR_ARGUMENT);
+            let bad_role = [msg(9, c"hi")];
+            assert_eq!(aether_chat_prompt_len(s, bad_role.as_ptr(), 1, &mut n), AETHER_ERR_ARGUMENT);
+            assert!(CStr::from_ptr(aether_last_error()).to_str().unwrap().contains("role 9"));
+            let null_content = [AetherMessage { role: AETHER_ROLE_USER, content: std::ptr::null() }];
+            assert_eq!(aether_chat_prompt_len(s, null_content.as_ptr(), 1, &mut n), AETHER_ERR_ARGUMENT);
+            // Too long for the context.
+            let code = aether_chat(s, msgs.as_ptr(), msgs.len(), 0.0, 0.9, 250, 1, collect, std::ptr::null_mut(), std::ptr::null_mut());
+            assert_eq!(code, AETHER_ERR_ARGUMENT);
+            aether_close(s);
+            aether_close(fresh);
+        }
+    }
+
+    /// llama2.c has no chat template: `aether_chat` says so.
+    #[test]
+    fn c_abi_chat_without_template() {
+        let Some(model) = golden("models/stories15M/stories15M.bin") else { return };
+        let path = CString::new(model.to_str().unwrap()).unwrap();
+        let mut s: *mut AetherSession = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(aether_open(path.as_ptr(), std::ptr::null(), 64, &mut s), AETHER_OK);
+            let msgs = [AetherMessage { role: AETHER_ROLE_USER, content: c"hi".as_ptr() }];
+            let mut n = 0usize;
+            assert_eq!(aether_chat_prompt_len(s, msgs.as_ptr(), 1, &mut n), AETHER_ERR_LOAD);
+            assert!(CStr::from_ptr(aether_last_error()).to_str().unwrap().contains("chat template"));
             aether_close(s);
         }
     }

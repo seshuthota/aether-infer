@@ -16,14 +16,75 @@ class Aether private constructor(private var handle: Long) : AutoCloseable {
         fun onText(bytes: ByteArray): Boolean
     }
 
-    class Stats(val prefillTokens: Int, val prefillMs: Double, val decodeTokens: Int, val decodeMs: Double)
+    /** Who wrote a [Message]. The ordinals are the C ABI's `AETHER_ROLE_*`. */
+    enum class Role { SYSTEM, USER, ASSISTANT }
 
-    /** Generates a reply to [prompt]; [chat] uses the model's chat template. */
+    /** One message of a conversation for [chat]. */
+    data class Message(val role: Role, val content: String)
+
+    /** Why a reply ended. The ordinals are the C ABI's `AETHER_FINISH_*`. */
+    enum class Finish {
+        /** maxTokens, or the end of the context: the reply was cut off. */
+        LENGTH,
+        /** The model ended its turn. */
+        END_OF_TURN,
+        /** A stop string. */
+        STOP,
+        /** [OnText] returned false. */
+        CANCELLED,
+    }
+
+    /**
+     * What one [generate] or [chat] call did. [reusedTokens]: prompt tokens taken from the
+     * KV cache of the call before instead of run again (the next turn of a chat reuses the
+     * turns before it); [replyTokens]: tokens of the reply, an end token not counted.
+     */
+    class Stats(
+        val prefillTokens: Int, val prefillMs: Double, val decodeTokens: Int, val decodeMs: Double,
+        val reusedTokens: Int = 0, val replyTokens: Int = 0, val finish: Finish = Finish.LENGTH,
+    )
+
+    /**
+     * Generates a reply to [prompt]; [chat] uses the model's chat template (one user turn).
+     * A negative [temperature] or [topP] takes the model family's own (with [topP], its top-k too).
+     */
     fun generate(prompt: String, chat: Boolean, temperature: Float, topP: Float, maxTokens: Int, seed: Long, onText: OnText): Stats {
         check(handle != 0L) { "session is closed" }
-        val s = nativeGenerate(handle, prompt.toByteArray(), chat, temperature, topP, maxTokens, seed, onText)
-        return Stats(s[0].toInt(), s[1], s[2].toInt(), s[3])
+        return stats(nativeGenerate(handle, prompt.toByteArray(), chat, temperature, topP, maxTokens, seed, onText))
     }
+
+    /**
+     * Generates the assistant's next message of a conversation, rendered in the model
+     * family's chat template (with [setThinking]'s switch), and streams it as [generate] does.
+     * The session keeps its KV cache, so the same conversation sent again with the reply and a
+     * new user message appended runs only its new tokens ([Stats.reusedTokens]). The
+     * conversation plus [maxTokens] must fit the context ([promptLength], [contextLength]).
+     */
+    fun chat(messages: List<Message>, temperature: Float, topP: Float, maxTokens: Int, seed: Long, onText: OnText): Stats {
+        check(handle != 0L) { "session is closed" }
+        val (roles, contents) = encode(messages)
+        return stats(nativeChat(handle, roles, contents, temperature, topP, maxTokens, seed, onText))
+    }
+
+    /** The tokens [messages] take in the chat template, as [chat] would run them now. */
+    fun promptLength(messages: List<Message>): Int {
+        check(handle != 0L) { "session is closed" }
+        val (roles, contents) = encode(messages)
+        return nativeChatPromptLen(handle, roles, contents)
+    }
+
+    /** The context the session was opened with (maxSeq): prompt plus reply, in tokens. */
+    val contextLength: Int
+        get() {
+            check(handle != 0L) { "session is closed" }
+            return nativeContext(handle)
+        }
+
+    private fun encode(messages: List<Message>) =
+        IntArray(messages.size) { messages[it].role.ordinal } to Array(messages.size) { messages[it].content.toByteArray() }
+
+    private fun stats(s: DoubleArray) =
+        Stats(s[0].toInt(), s[1], s[2].toInt(), s[3], s[4].toInt(), s[5].toInt(), Finish.entries.getOrElse(s[6].toInt()) { Finish.LENGTH })
 
     /**
      * Prompt lookup decoding for later [generate] calls: up to [k] draft
@@ -95,6 +156,15 @@ class Aether private constructor(private var handle: Long) : AutoCloseable {
             handle: Long, prompt: ByteArray, chat: Boolean, temperature: Float, topP: Float,
             maxTokens: Int, seed: Long, onText: OnText,
         ): DoubleArray
+
+        @JvmStatic private external fun nativeChat(
+            handle: Long, roles: IntArray, contents: Array<ByteArray>, temperature: Float, topP: Float,
+            maxTokens: Int, seed: Long, onText: OnText,
+        ): DoubleArray
+
+        @JvmStatic private external fun nativeChatPromptLen(handle: Long, roles: IntArray, contents: Array<ByteArray>): Int
+
+        @JvmStatic private external fun nativeContext(handle: Long): Int
 
         @JvmStatic private external fun nativeSetLookup(handle: Long, k: Int, ngram: Int)
 
