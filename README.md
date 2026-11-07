@@ -148,9 +148,10 @@ OpenCL, and the DSP both ways.
 - CPU: all models above, all formats, NEON + i8mm fast paths, threads.
 - GPU (Vulkan): Qwen2.5/SmolLM2, Llama-style and Gemma 4 E2B, on an Adreno
   830; Q4_0 and Q4_K_M.
-- DSP (Hexagon v79): Qwen2.5 and SmolLM2 through the CLI, and Gemma 4's
-  element-wise kernels on the SDK simulator; Gemma 4's full DSP path and
-  the phone checks are still open (`plans/gemma4-phone-checks.md`).
+- DSP (Hexagon v79): Qwen2.5, SmolLM2 and Gemma 4 E2B on the phone
+  (Gemma 4 Q4_0: perplexity and KL against the GPU and llama.cpp's CPU,
+  `plans/gemma4-close.md`); its attention and element-wise kernels also on
+  the SDK simulator.
 - A C ABI (`crates/aether-capi/include/aether.h`, `libaether.so`) and an
   Android sample app.
 

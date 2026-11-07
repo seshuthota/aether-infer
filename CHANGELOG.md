@@ -7,6 +7,12 @@ change between minor versions.
 
 ## Unreleased
 
+- Gemma 4 E2B on the Hexagon DSP (`Backend::Dsp`, `-dev dsp`): its own
+  pass on the DSP (`dsp/gemma.c`: per-layer shapes, shared KV, per-layer
+  inputs from the CPU, HMX prompt products, attention streamed through
+  VTCM by blocks at long contexts). Checked on the phone: Q4_0 perplexity
+  and KL against the GPU and llama.cpp, decode 24.5 tok/s, prompt 193
+  tok/s at 128 tokens.
 - `aether run`, `bench`, `perplexity`, `quantize` and `imatrix`: the
   `aether` binary's subcommands, with the flags of `llama-completion`,
   `llama-bench`, `llama-perplexity`, `llama-quantize` and `llama-imatrix`
@@ -157,7 +163,3 @@ pass); the raw runs and their conditions are in the learning repository's
   shaders are compiled by `build.rs`); shipping compiled SPIR-V is planned.
 - The CLI on crates.io (`cargo install`); for now it is in the downloads,
   or built from the repository.
-- The AAR on a phone: `android/aether` builds it and the sample app builds
-  on it, but neither has run on a device since the move.
-- The phone checks of the restructure (REVIEW 3: `dsp_ppl` and the app
-  built from the workspace paths) and Gemma 4's full DSP path.
