@@ -578,8 +578,13 @@ static void gemma_thread(void *arg, uint32 t) {
             WAIT(S_POST);
             // This thread's query heads of every token, then quantized for wo.
             attend_all(st, L, t);
+            // The gate on this thread's own heads: attend_all wrote them,
+            // and another thread's heads may still be in flight (they are
+            // gated, then quantized, by that thread).
             if (L->gate.rows) {
-                ROWS gate_heads_hvx(ROW(G.att, G.att_stride, i), ROW(G.qkv, G.qkv_stride, i) + L->q_dim + 2 * L->kv_dim, G.heads, hs);
+                const uint32 h0 = gspan(G.heads, t, T), h1 = gspan(G.heads, t + 1, T);
+                for (uint32 i = 0; i < n && h0 < h1; i++)
+                    gate_heads_hvx(ROW(G.att, G.att_stride, i) + h0 * hs, ROW(G.qkv, G.qkv_stride, i) + L->q_dim + 2 * L->kv_dim + h0, h1 - h0, hs);
             }
             if (hvx)
                 for (uint32 i = 0; i < n; i++) quantize_q8_0(ROW(G.att, G.att_stride, i), L->q_dim / 32, gspan(G.heads, t, T) * hs / 32, gspan(G.heads, t + 1, T) * hs / 32, xq_row(i));
