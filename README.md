@@ -117,28 +117,42 @@ Q6_K read from GGUF files (Q4_K_M). GGUF (including Hugging Face's
 
 ## Backends, measured
 
-iQOO 13 (Snapdragon 8 Elite), Qwen2.5-0.5B Q4_0, against llama.cpp
-`d00685831` on the same phone, cooled below 40 °C, two rounds in opposite
-orders (tok/s, round 1 / round 2):
+iQOO 13 (Snapdragon 8 Elite), against llama.cpp on the same phone, by the
+method in [`docs/benchmarks.md`](docs/benchmarks.md): `aether bench` and
+`llama-bench` with the same flags (`-p 64,256,512 -n 128 -d 0,512 -r 5`),
+rounds in opposite engine order, cooled below 45 °C before every run.
+Median tok/s over every repetition (2026-11-06/07; llama.cpp `d02b4c0d6` on
+the CPU, `d00685831` OpenCL on the GPU; full tables with min–max in
+[`results/release/`](https://github.com/seshuthota/Aether/blob/main/results/release/README.md)).
 
-| | prefill | decode |
+**CPU** (6 threads, cores 2–7):
+
+| model | prompt 512 (aether / llama.cpp) | decode 128 (aether / llama.cpp) |
 | --- | --- | --- |
-| Aether, CPU (6 threads) | 973 / 852 (256 tok) | **192 / 194** |
-| llama.cpp, CPU (6 threads) | 937 / 843 (256 tok) | 172 / 166 |
-| Aether, Adreno GPU | 267 / 240 (345 tok) | **106.5 / 101.6** |
-| Aether, CPU prompt + GPU decode | 876 / 804 (345 tok) | 109.9 / 106.0 |
-| llama.cpp, Adreno GPU (OpenCL) | **1387 / 1216** (256 tok) | 58 / 49 |
-| Aether, Hexagon DSP | **755** (241 tok, HMX) | **123** |
-| llama.cpp, Hexagon NPU | 330 / 327 (256 tok) | 74.5 / 74.0 |
+| Qwen2.5-0.5B Q4_0 | 674 / **730** | 180.5 / 182.9 |
+| Qwen2.5-0.5B Q4_K_M | **482** / 168 | **113.4** / 94.7 |
+| LFM3-1.7B Q4_K_M | 132.6 / **139.1** | **45.7** / 41.6 |
+| Gemma 4 E2B Q4_K_M | **75.6** / 36.3 | **27.7** / 12.9 |
 
-Where llama.cpp is faster, it is faster: its Adreno prefill reached 1,387
-tok/s at 256 tokens. Our row is the f32 prompt pass of that run; the f16
-prompt pass measured after it reaches 812 tok/s at 128 tokens, which puts
-the gap at about 1.7×, not 5×
-([`results/phase-l3.md`, step 11](https://github.com/seshuthota/Aether/blob/main/results/phase-l3.md)).
-Its CPU prefill was ahead at 64-token prompts in round 1. Everything else
-above is ours: CPU decode 11–17 % faster, GPU decode ~2× llama.cpp's
-OpenCL, and the DSP both ways.
+**Adreno 830 GPU** (aether's Vulkan, llama.cpp's OpenCL with `-ngl 99`):
+
+| model | prompt 512 (aether / llama.cpp) | decode 128 (aether / llama.cpp) |
+| --- | --- | --- |
+| Qwen2.5-0.5B Q4_0 | **1315** / 1199 | **91.0** / 59.4 |
+| Qwen2.5-0.5B Q4_K_M | **959** / 124 | **72.1** / 9.8 |
+
+**Hexagon DSP** (aether only: llama.cpp's Hexagon build aborts on this phone
+and cannot load Gemma 4). Qwen2.5-0.5B Q4_0: prompt 755 tok/s (241
+tokens, HMX), decode 123 tok/s
+([phase-l5](https://github.com/seshuthota/Aether/blob/main/results/phase-l5.md)). Gemma 4 E2B Q4_0: prompt 193 tok/s at 128
+tokens, decode 24.5 tok/s ([phase-gemma4](https://github.com/seshuthota/Aether/blob/main/results/phase-gemma4.md)).
+
+Where llama.cpp is faster, it says so above: its CPU prompt on Qwen Q4_0
+(by about 8 % at 512 tokens) and on LFM3 (5–29 %, most at short
+prompts). Decode is level on Qwen Q4_0 and ours elsewhere. Gemma 4 on the
+Adreno (19.2 tok/s decode) is slower than on the CPU, so the CPU or the
+DSP is the backend to use for it. The Q4_K_M rows on the GPU compare
+against an OpenCL build without a fast Q4_K path.
 
 ## What is verified
 
