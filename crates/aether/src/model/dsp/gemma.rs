@@ -20,7 +20,7 @@ use crate::weight::Weight;
 /// compares).
 pub(super) mod g {
     #[cfg(test)]
-    pub const NAMES: [&str; 37] = [
+    pub const NAMES: [&str; 38] = [
         "G_DIM",
         "G_LAYERS",
         "G_HEADS",
@@ -58,6 +58,7 @@ pub(super) mod g {
         "G_HB_STRIDE",
         "G_ROT_STRIDE",
         "G_KV_STRIDE",
+        "G_CONV",
     ];
     pub const DIM: usize = 0;
     pub const LAYERS: usize = 1;
@@ -96,11 +97,28 @@ pub(super) mod g {
     pub const HB_STRIDE: usize = 34;
     pub const ROT_STRIDE: usize = 35;
     pub const KV_STRIDE: usize = 36;
-    pub const LAYER0: usize = 37;
+    pub const CONV: usize = 37;
+    pub const LAYER0: usize = 38;
     // Per layer (the C file's GL_ enum).
     #[cfg(test)]
-    pub const L_NAMES: [&str; 12] =
-        ["GL_HS", "GL_Q_DIM", "GL_KV_DIM", "GL_HIDDEN", "GL_OWN", "GL_WINDOW", "GL_ROT_OFF", "GL_PAIRS", "GL_QSCALE", "GL_OUT_SCALE", "GL_KC", "GL_VC"];
+    pub const L_NAMES: [&str; 16] = [
+        "GL_HS",
+        "GL_Q_DIM",
+        "GL_KV_DIM",
+        "GL_HIDDEN",
+        "GL_OWN",
+        "GL_WINDOW",
+        "GL_ROT_OFF",
+        "GL_PAIRS",
+        "GL_QSCALE",
+        "GL_OUT_SCALE",
+        "GL_KC",
+        "GL_VC",
+        "GL_KIND",
+        "GL_WIDTH",
+        "GL_CONV_STATE",
+        "GL_TAPS",
+    ];
     pub const L_HS: usize = 0;
     pub const L_Q_DIM: usize = 1;
     pub const L_KV_DIM: usize = 2;
@@ -113,9 +131,15 @@ pub(super) mod g {
     pub const L_OUT_SCALE: usize = 9;
     pub const L_KC: usize = 10;
     pub const L_VC: usize = 11;
+    pub const L_KIND: usize = 12;
+    pub const L_WIDTH: usize = 13;
+    pub const L_CONV_STATE: usize = 14;
+    pub const L_TAPS: usize = 15;
     /// Three runs of (offset, format, rows).
-    pub const L_QKV: usize = 12;
-    pub const L_WO: usize = L_QKV + 9;
+    pub const L_QKV: usize = 16;
+    /// The output gate's run (LFM3); zero rows without one.
+    pub const L_GATE: usize = L_QKV + 9;
+    pub const L_WO: usize = L_GATE + 3;
     /// Two runs.
     pub const L_GU: usize = L_WO + 2;
     pub const L_DOWN: usize = L_GU + 6;
@@ -134,8 +158,9 @@ pub(super) const PASS_STREAM: u32 = 4;
 /// The stages dsp/gemma.c times (its `S_` enum), each from the end of the
 /// one before to when every thread has finished it; the first layer's norm
 /// is in `thread start`.
-pub const GEMMA_STAGES: [&str; 17] = [
+pub const GEMMA_STAGES: [&str; 18] = [
     "q/k/v",
+    "short conv",
     "q/k/v norm + RoPE + cache",
     "attention + quantize",
     "wo",
@@ -181,6 +206,8 @@ pub(super) struct Plan<'a> {
     pub desc: Vec<u32>,
     pub mats: Vec<(usize, &'a Weight, usize)>,
     pub vecs: Vec<(usize, &'a [f32])>,
+    /// F32 vectors the layout builds itself (the transposed conv taps).
+    pub owned: Vec<(usize, Vec<f32>)>,
     pub w_bytes: usize,
     pub s_bytes: usize,
     pub batch: usize,
@@ -214,32 +241,50 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
     let mut max_nb = dim / 32;
     for (l, lw) in w.layers.iter().enumerate() {
         let what = |s: &str| format!("layer {l} {s}");
-        let LayerKind::Attention { rope, .. } = c.kind(l) else { return Err(what("is not attention")) };
-        let a = lw.attention().ok_or_else(|| what("is not attention"))?;
-        let hs = c.head_dim_of(l);
-        if !hs.is_multiple_of(64) || hs > 512 {
-            return Err(what(&format!("has head size {hs}; the DSP takes multiples of 64 up to 512")));
-        }
-        if rope.layout != RopeLayout::Halves || rope.pairs > hs / 2 {
-            return Err(what("rotates adjacent pairs; the DSP's Gemma path rotates halves"));
-        }
-        if a.bq.is_some() || a.bk.is_some() || a.bv.is_some() || a.gate.is_some() {
-            return Err(what("has q/k/v biases or an output gate, which the DSP's Gemma path does not"));
-        }
-        if a.q_norm.is_none() || (c.owns_kv(l) && a.k_norm.is_none()) || lw.post_attn_norm.is_none() || lw.post_ffn_norm.is_none() {
-            return Err(what("lacks a q/k norm or a post-norm"));
-        }
-        if c.owns_kv(l) && a.kv().is_none() {
-            return Err(what("owns its cache but has no K/V"));
-        }
-        let (q, kv, hid) = (c.q_dim(l), c.kv_dim_of(l), c.hidden_of(l));
+        let hid = c.hidden_of(l);
         if !hid.is_multiple_of(32) {
             return Err(what("has an FFN width that is not a multiple of 32"));
         }
-        max_q = max_q.max(q);
-        max_qkv = max_qkv.max(q + if c.owns_kv(l) { 2 * kv } else { 0 });
+        if lw.post_attn_norm.is_none() || lw.post_ffn_norm.is_none() {
+            return Err(what("lacks a post-norm"));
+        }
+        match c.kind(l) {
+            LayerKind::Attention { rope, .. } => {
+                let a = lw.attention().ok_or_else(|| what("is not attention"))?;
+                let hs = c.head_dim_of(l);
+                if !hs.is_multiple_of(64) || hs > 512 {
+                    return Err(what(&format!("has head size {hs}; the DSP takes multiples of 64 up to 512")));
+                }
+                if rope.layout != RopeLayout::Halves || rope.pairs > hs / 2 {
+                    return Err(what("rotates adjacent pairs; the DSP's per-layer path rotates halves"));
+                }
+                if a.bq.is_some() || a.bk.is_some() || a.bv.is_some() {
+                    return Err(what("has q/k/v biases, which the DSP's per-layer path does not"));
+                }
+                if a.q_norm.is_none() || (c.owns_kv(l) && a.k_norm.is_none()) {
+                    return Err(what("lacks a q/k norm"));
+                }
+                if c.owns_kv(l) && a.kv().is_none() {
+                    return Err(what("owns its cache but has no K/V"));
+                }
+                let (q, kv) = (c.q_dim(l), c.kv_dim_of(l));
+                // The gate is padded to a 32-row HMX tile.
+                let gate = if a.gate.is_some() { 32 } else { 0 };
+                max_q = max_q.max(q);
+                max_qkv = max_qkv.max(q + if c.owns_kv(l) { 2 * kv } else { 0 } + gate);
+                max_nb = max_nb.max(q / 32).max(hid / 32).max(pd / 32);
+            }
+            LayerKind::Conv { .. } => {
+                let cw = lw.conv().ok_or_else(|| what("is not a short convolution"))?;
+                if !matches!(cw.conv, Weight::F32(_)) {
+                    return Err(what("shortconv.conv is not f32"));
+                }
+                max_q = max_q.max(dim);
+                max_qkv = max_qkv.max(3 * dim);
+                max_nb = max_nb.max(dim / 32).max(hid / 32);
+            }
+        }
         max_hid = max_hid.max(hid);
-        max_nb = max_nb.max(q / 32).max(hid / 32).max(pd / 32);
     }
     let round32 = |n: usize| n.div_ceil(32) * 32;
     let (qkv_stride, att_stride, hb_stride) = (round32(max_qkv), round32(max_q), round32(2 * max_hid));
@@ -262,6 +307,7 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
     let mut desc = vec![0u32; g::LAYER0 + nl * g::L_N];
     let mut mats = Vec::new();
     let mut vecs: Vec<(usize, &[f32])> = Vec::new();
+    let mut owned: Vec<(usize, Vec<f32>)> = Vec::new();
     let mut hmx = true;
     // Writes up to `max` runs into o; whether each dequantizes into HMX tiles.
     let put_runs = |o: &mut [u32], max: usize, r: Vec<[u32; 3]>| {
@@ -274,26 +320,97 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
         vecs.push((at, v));
         at as u32
     };
+    let put_owned = |wl: &mut Layout, owned: &mut Vec<(usize, Vec<f32>)>, v: Vec<f32>| {
+        let at = wl.take(4 * v.len());
+        owned.push((at, v));
+        at as u32
+    };
     for (l, lw) in w.layers.iter().enumerate() {
-        let a = lw.attention().unwrap();
         let p = if pd > 0 { Some(lw.ple.as_ref().ok_or_else(|| format!("layer {l} has no per-layer block"))?) } else { None };
-        let (hs, q, kv, hid, own) = (c.head_dim_of(l), c.q_dim(l), c.kv_dim_of(l), c.hidden_of(l), c.owns_kv(l));
+        let hid = c.hidden_of(l);
         let what = format!("layer {l}'s matrices");
         let o = &mut desc[g::LAYER0 + l * g::L_N..][..g::L_N];
-        let mut qkv = vec![(&a.wq, q)];
-        if own {
-            let (wk, wv) = a.kv().unwrap();
-            qkv.extend([(wk, kv), (wv, kv)]);
-        }
-        hmx &= put_runs(&mut o[g::L_QKV..], 3, place(&mut wl, &mut mats, &qkv, dim, &what)?);
         let one = |o: &mut [u32], r: Vec<[u32; 3]>| {
             assert_eq!(r.len(), 1);
             o[0] = r[0][0];
             o[1] = r[0][1];
             r
         };
-        let r = one(&mut o[g::L_WO..], place(&mut wl, &mut mats, &[(&a.wo, dim)], q, &what)?);
-        hmx &= DspFormat::on_hmx(r[0][1]);
+        let attn_norm = put_vec(&mut wl, &mut vecs, &lw.attn_norm);
+        let post_attn = put_vec(&mut wl, &mut vecs, lw.post_attn_norm.as_ref().unwrap());
+        let ffn_norm = put_vec(&mut wl, &mut vecs, &lw.ffn_norm);
+        let post_ffn = put_vec(&mut wl, &mut vecs, lw.post_ffn_norm.as_ref().unwrap());
+        let (kind, width, taps, q_norm, k_norm) = match c.kind(l) {
+            LayerKind::Attention { rope, .. } => {
+                let a = lw.attention().ok_or_else(|| format!("layer {l} is not attention"))?;
+                let (hs, q, kv, own) = (c.head_dim_of(l), c.q_dim(l), c.kv_dim_of(l), c.owns_kv(l));
+                let mut qkv = vec![(&a.wq, q)];
+                if own {
+                    let (wk, wv) = a.kv().unwrap();
+                    qkv.extend([(wk, kv), (wv, kv)]);
+                }
+                hmx &= put_runs(&mut o[g::L_QKV..], 3, place(&mut wl, &mut mats, &qkv, dim, &what)?);
+                match &a.gate {
+                    Some(g) => {
+                        let r = place(&mut wl, &mut mats, &[(g, c.n_heads)], dim, &what)?;
+                        o[g::L_GATE..][..3].copy_from_slice(&r[0]);
+                        o[g::L_GATE + 2] = 32;
+                        hmx &= DspFormat::on_hmx(r[0][1]);
+                    }
+                    None => o[g::L_GATE..][..3].fill(0),
+                }
+                let r = one(&mut o[g::L_WO..], place(&mut wl, &mut mats, &[(&a.wo, dim)], q, &what)?);
+                hmx &= DspFormat::on_hmx(r[0][1]);
+                let q_norm = put_vec(&mut wl, &mut vecs, a.q_norm.as_ref().unwrap());
+                let k_norm = match &a.k_norm {
+                    Some(n) if own => put_vec(&mut wl, &mut vecs, n),
+                    _ => q_norm,
+                };
+                let rot_off = rot_kinds.iter().find(|&&(h, t, _)| h == hs && t == rope.theta).unwrap().2;
+                o[g::L_HS] = hs as u32;
+                o[g::L_Q_DIM] = q as u32;
+                o[g::L_KV_DIM] = kv as u32;
+                o[g::L_OWN] = own as u32;
+                o[g::L_WINDOW] = c.window(l).unwrap_or(0) as u32;
+                o[g::L_ROT_OFF] = rot_off as u32;
+                o[g::L_PAIRS] = rope.pairs as u32;
+                // The kernels' 1/√hs, times this, is the model's score scale.
+                o[g::L_QSCALE] = c.attn_scale.map_or(1.0, |s| s * (hs as f32).sqrt()).to_bits();
+                (0, 0, 0, q_norm, k_norm)
+            }
+            LayerKind::Conv { width } => {
+                let cw = lw.conv().ok_or_else(|| format!("layer {l} is not a short convolution"))?;
+                let r = place(&mut wl, &mut mats, &[(&cw.in_proj, 3 * dim)], dim, &what)?;
+                o[g::L_QKV..][..3].copy_from_slice(&r[0]);
+                o[g::L_QKV + 3..][..6].fill(0);
+                hmx &= DspFormat::on_hmx(r[0][1]);
+                o[g::L_GATE..][..3].fill(0);
+                let r = one(&mut o[g::L_WO..], place(&mut wl, &mut mats, &[(&cw.out_proj, dim)], dim, &what)?);
+                hmx &= DspFormat::on_hmx(r[0][1]);
+                // The HVX kernel reads tap k for 32 channels at a time.
+                let taps = match &cw.conv {
+                    Weight::F32(f) => {
+                        let mut t = vec![0.0; width * dim];
+                        for ch in 0..dim {
+                            for k in 0..width {
+                                t[k * dim + ch] = f[ch * width + k];
+                            }
+                        }
+                        put_owned(&mut wl, &mut owned, t)
+                    }
+                    _ => unreachable!(),
+                };
+                o[g::L_HS] = 0;
+                o[g::L_Q_DIM] = 0;
+                o[g::L_KV_DIM] = 0;
+                o[g::L_OWN] = 0;
+                o[g::L_WINDOW] = 0;
+                o[g::L_ROT_OFF] = 0;
+                o[g::L_PAIRS] = 0;
+                o[g::L_QSCALE] = 1.0f32.to_bits();
+                (1, width, taps, attn_norm, attn_norm)
+            }
+        };
         hmx &= put_runs(&mut o[g::L_GU..], 2, place(&mut wl, &mut mats, &[(&lw.w_gate, hid), (&lw.w_up, hid)], dim, &what)?);
         let r = one(&mut o[g::L_DOWN..], place(&mut wl, &mut mats, &[(&lw.w_down, dim)], hid, &what)?);
         hmx &= DspFormat::on_hmx(r[0][1]);
@@ -310,38 +427,20 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
                 o[g::L_PROJ..][..2].fill(0);
             }
         }
-        let q_norm = put_vec(&mut wl, &mut vecs, a.q_norm.as_ref().unwrap());
-        let k_norm = match &a.k_norm {
-            Some(n) if own => put_vec(&mut wl, &mut vecs, n),
-            _ => q_norm,
-        };
         let post_ple = match p {
             Some(p) => put_vec(&mut wl, &mut vecs, &p.post_norm),
             None => q_norm,
         };
-        let norms = [
-            put_vec(&mut wl, &mut vecs, &lw.attn_norm),
-            put_vec(&mut wl, &mut vecs, lw.post_attn_norm.as_ref().unwrap()),
-            put_vec(&mut wl, &mut vecs, &lw.ffn_norm),
-            put_vec(&mut wl, &mut vecs, lw.post_ffn_norm.as_ref().unwrap()),
-            q_norm,
-            k_norm,
-            post_ple,
-        ];
+        let norms = [attn_norm, post_attn, ffn_norm, post_ffn, q_norm, k_norm, post_ple];
         o[g::L_NORMS..][..7].copy_from_slice(&norms);
-        let rope = c.rope(l);
-        let rot_off = rot_kinds.iter().find(|&&(h, t, _)| h == hs && t == rope.theta).unwrap().2;
-        o[g::L_HS] = hs as u32;
-        o[g::L_Q_DIM] = q as u32;
-        o[g::L_KV_DIM] = kv as u32;
         o[g::L_HIDDEN] = hid as u32;
-        o[g::L_OWN] = own as u32;
-        o[g::L_WINDOW] = c.window(l).unwrap_or(0) as u32;
-        o[g::L_ROT_OFF] = rot_off as u32;
-        o[g::L_PAIRS] = rope.pairs as u32;
-        // The kernels' 1/√hs, times this, is the model's score scale.
-        o[g::L_QSCALE] = c.attn_scale.map_or(1.0, |s| s * (hs as f32).sqrt()).to_bits();
+        o[g::L_KIND] = kind;
+        o[g::L_WIDTH] = width as u32;
+        o[g::L_TAPS] = taps;
+        o[g::L_CONV_STATE] = 0;
         o[g::L_OUT_SCALE] = lw.out_scale.unwrap_or(1.0).to_bits();
+        o[g::L_KC] = 0;
+        o[g::L_VC] = 0;
     }
     desc[g::FINAL_NORM] = put_vec(&mut wl, &mut vecs, &w.final_norm);
     let cls = w.classifier.as_ref().unwrap_or(&w.token_embedding);
@@ -357,6 +456,14 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
     // The state buffer: `rows` rows of each activation (at least MAX_FEW,
     // a few-token pass's), the cache, scores for every DSP thread.
     let rows = b.max(MAX_FEW);
+    let mut conv_off = vec![0usize; nl];
+    let mut conv_total = 0usize;
+    for l in 0..nl {
+        if !c.is_attention(l) {
+            conv_off[l] = conv_total;
+            conv_total += 6 * dim;
+        }
+    }
     let round = seq.div_ceil(64) * 64;
     let s_stride = if round.is_power_of_two() { round + 64 } else { round };
     let mut sl = Layout::default();
@@ -374,15 +481,21 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
         (g::ROT, 4 * rot_stride * rows),
         (g::SCORES, 4 * s_stride * 8),
         (g::PROF, 8 * GEMMA_STAGES.len()),
+        (g::CONV, 4 * conv_total),
     ] {
         desc[i] = u32::try_from(sl.take(n)).map_err(|_| "the DSP's state does not fit 4 GB")?;
+    }
+    for l in 0..nl {
+        if !c.is_attention(l) {
+            desc[g::LAYER0 + l * g::L_N + g::L_CONV_STATE] = desc[g::CONV] / 4 + conv_off[l] as u32;
+        }
     }
     // The cache: the layers that own one, keys transposed (kv_dim rows of
     // s_stride positions), values position-major; a sharing layer points
     // at its source's.
     let mut cache = vec![(0u32, 0u32); nl];
     for (l, entry) in cache.iter_mut().enumerate() {
-        if c.owns_kv(l) {
+        if c.is_attention(l) && c.owns_kv(l) {
             let kv = c.kv_dim_of(l);
             let kc = sl.take(2 * kv * s_stride);
             let vc = sl.take(2 * kv * seq);
@@ -390,6 +503,9 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
         }
     }
     for l in 0..nl {
+        if !c.is_attention(l) {
+            continue;
+        }
         let src = c.kv_source_of(l);
         if !c.owns_kv(src) || (src != l && c.kv_dim_of(src) != c.kv_dim_of(l)) {
             return Err(format!("layer {l} reads layer {src}'s cache, which has another shape"));
@@ -422,7 +538,7 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
     desc[g::KV_STRIDE] = s_stride as u32;
     let at = |i: usize| desc[i] as usize;
     let rows = Rows { x_at: at(g::X), ple_at: at(g::PLE_IN), rot_at: at(g::ROT), logits_at: at(g::LOGITS), prof_at: at(g::PROF), rot_stride, rot_kinds };
-    Ok(Plan { desc, mats, vecs, w_bytes: wl.0, s_bytes: sl.0, batch: b, hmx, rows })
+    Ok(Plan { desc, mats, vecs, owned, w_bytes: wl.0, s_bytes: sl.0, batch: b, hmx, rows })
 }
 
 #[cfg(test)]
@@ -453,15 +569,35 @@ mod tests {
         assert_eq!(top.get(g::LAYER0).map(String::as_str), Some("G_LAYER0"));
         let per = c_enum("GL_HS");
         assert_eq!(per[..g::L_NAMES.len()], g::L_NAMES.map(String::from), "dsp/gemma.c's per-layer enum");
-        let after = ["GL_QKV", "GL_WO", "GL_GU", "GL_DOWN", "GL_INP_GATE", "GL_PROJ", "GL_ATTN_NORM"];
-        assert_eq!(per[g::L_NAMES.len()..][..after.len()], after.map(String::from));
-        // The run slots are spaced as here (`GL_WO = GL_QKV + 9`, ...).
+        let after = [
+            "GL_QKV",
+            "GL_GATE",
+            "GL_WO",
+            "GL_GU",
+            "GL_DOWN",
+            "GL_INP_GATE",
+            "GL_PROJ",
+            "GL_ATTN_NORM",
+            "GL_POST_ATTN",
+            "GL_FFN_NORM",
+            "GL_POST_FFN",
+            "GL_Q_NORM",
+            "GL_K_NORM",
+            "GL_POST_PLE",
+            "GL_N",
+        ];
+        assert_eq!(per[g::L_NAMES.len()..], after.map(String::from));
+        // The run slots are spaced as here.
         let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/dsp/gemma.c")).unwrap();
-        for (line, want) in [("GL_WO = GL_QKV + ", g::L_WO - g::L_QKV), ("GL_GU = GL_WO + ", g::L_GU - g::L_WO), ("GL_DOWN = GL_GU + ", g::L_DOWN - g::L_GU)] {
+        for (line, want) in [
+            ("GL_GATE = GL_QKV + ", g::L_GATE - g::L_QKV),
+            ("GL_WO = GL_GATE + ", g::L_WO - g::L_GATE),
+            ("GL_GU = GL_WO + ", g::L_GU - g::L_WO),
+            ("GL_DOWN = GL_GU + ", g::L_DOWN - g::L_GU),
+        ] {
             assert!(src.contains(&format!("{line}{want},")), "dsp/gemma.c: {line}{want}");
         }
         assert_eq!(per.last().map(String::as_str), Some("GL_N"));
-        assert_eq!(per.len() - 1 - after.len() - g::L_NAMES.len() + 1, 7, "seven norms");
         let stages = c_enum("S_QKV");
         assert_eq!(stages.len(), GEMMA_STAGES.len() + 1, "dsp/gemma.c's stages: {stages:?}");
     }
@@ -534,13 +670,54 @@ mod tests {
         }
     }
 
-    /// What the per-layer path refuses, it says: SmolLM2 rotates adjacent
-    /// pairs, which this path does not implement.
+    /// LFM3's three official files: 13 conv / 11 attention layers, the conv
+    /// matrices and state, the gate's run, and the prompt batch HMX's
+    /// 192-token limit allows.
+    #[test]
+    fn lfm3_layout() {
+        for file in ["gguf/LFM3-1.7B-Q4_K_M.gguf", "gguf/LFM3-1.7B-Q8_0.gguf", "gguf/LFM3-1.7B-QAD-Q4_0.gguf"] {
+            let Some(path) = crate::testutil::golden(file) else { continue };
+            let (c, w, _) = crate::model::gguf::load(&path, 4096).unwrap();
+            let p = plan(&c, &w, 192, false).unwrap_or_else(|e| panic!("{file}: {e}"));
+            assert!(p.hmx && p.batch == 192, "{file}: hmx {} batch {}", p.hmx, p.batch);
+            assert_eq!(p.desc[g::FLAGS] & 2, 2, "{file}: SwiGLU");
+            assert_eq!(p.rows.rot_kinds.len(), 2, "{file}: two RoPE tables");
+            let d = &p.desc;
+            assert_eq!(d[g::QKV_STRIDE] as usize, 3 * c.dim, "{file}: the conv in_proj's row");
+            let mut conv = 0;
+            let mut attn = 0;
+            for l in 0..c.n_layers {
+                let o = &d[g::LAYER0 + l * g::L_N..][..g::L_N];
+                if c.is_attention(l) {
+                    attn += 1;
+                    assert_eq!(o[g::L_KIND], 0);
+                    let q_rows: u32 = (0..3).map(|r| o[g::L_QKV + 3 * r + 2]).sum();
+                    assert_eq!(q_rows as usize, c.q_dim(l) + 2 * c.kv_dim_of(l), "{file}: layer {l} q/k/v");
+                    assert_eq!(o[g::L_GATE + 2], 32, "{file}: layer {l} gate rows");
+                    continue;
+                }
+                conv += 1;
+                assert_eq!(o[g::L_KIND], 1);
+                assert_eq!(o[g::L_WIDTH], 7);
+                assert_eq!(o[g::L_QKV + 2] as usize, 3 * c.dim, "{file}: layer {l} in_proj");
+                assert_eq!(o[g::L_QKV + 5], 0, "{file}: layer {l}'s empty qkv runs");
+                assert_eq!(o[g::L_QKV + 8], 0, "{file}: layer {l}'s empty qkv runs");
+                assert_ne!(o[g::L_TAPS], 0);
+                let state = o[g::L_CONV_STATE] as usize;
+                assert!(state >= d[g::CONV] as usize / 4 && state + 6 * c.dim <= (d[g::CONV] as usize + 4 * 13 * 6 * c.dim) / 4);
+            }
+            assert_eq!((conv, attn), (13, 11), "{file}");
+            assert!(p.w_bytes < 2 << 30 && p.s_bytes < 256 << 20, "{file}: weights {} MB, state {} MB", p.w_bytes >> 20, p.s_bytes >> 20);
+        }
+    }
+
+    /// What the per-layer path refuses, it says: SmolLM2 has no post-norms,
+    /// which this path needs.
     #[test]
     fn refuses_other_models() {
         let Some(path) = crate::testutil::golden("gguf/smollm2-135m-q4_0.gguf") else { return };
         let (c, w, _) = crate::model::gguf::load(&path, 64).unwrap();
         let e = plan(&c, &w, 32, false).err().unwrap();
-        assert!(e.contains("rotates adjacent pairs"), "{e}");
+        assert!(e.contains("lacks a post-norm"), "{e}");
     }
 }

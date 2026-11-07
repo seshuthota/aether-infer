@@ -1246,7 +1246,7 @@ impl GpuNet {
         match self {
             GpuNet::Uniform(m) => m.forward_few(gpu, tokens, pos),
             GpuNet::Gemma(m) if tokens.len() == 1 => m.forward(gpu, tokens[0], pos),
-            GpuNet::Gemma(_) => Err("Gemma 4 on the GPU has no few-token pass yet".into()),
+            GpuNet::Gemma(_) => Err("the per-layer GPU path (Gemma 4, LFM3) has no few-token pass yet".into()),
         }
     }
 
@@ -1258,7 +1258,7 @@ impl GpuNet {
                 m.load_kv(keys, values, seq_len, n);
                 Ok(())
             }
-            GpuNet::Gemma(_) => Err("Gemma 4 on the GPU runs its prompt on the GPU (no CPU prefill yet)".into()),
+            GpuNet::Gemma(_) => Err("the per-layer GPU path runs its prompt on the GPU (no CPU prefill yet)".into()),
         }
     }
 }

@@ -89,6 +89,7 @@ enum {
     G_HB_STRIDE,
     G_ROT_STRIDE,
     G_KV_STRIDE,  // positions per key row of the cache (S of gemma_attn.h)
+    G_CONV,       // S: the conv layers' state, 6 · dim floats each
     G_LAYER0,
 };
 // Per layer, from G_LAYER0 on.
@@ -105,8 +106,13 @@ enum {
     GL_OUT_SCALE,  // f32 bits: the layer output's factor
     GL_KC,         // S: the keys this layer reads (its own or its source's)
     GL_VC,         // S: the values
-    GL_QKV,        // three runs of (offset, format, rows): q, k, v (k, v: 0 rows when shared)
-    GL_WO = GL_QKV + 9,  // offset, format
+    GL_KIND,       // 0: attention, 1: short convolution
+    GL_WIDTH,      // conv taps
+    GL_CONV_STATE, // S: this layer's 6 · dim state floats
+    GL_TAPS,       // W: the conv taps, f32
+    GL_QKV,        // attention: q, k, v; conv: in_proj (three runs)
+    GL_GATE = GL_QKV + 9,  // offset, format, rows: LFM3's output gate (0 rows without)
+    GL_WO = GL_GATE + 3,   // offset, format
     GL_GU = GL_WO + 2,   // two runs: gate, up
     GL_DOWN = GL_GU + 6,
     GL_INP_GATE = GL_DOWN + 2,
@@ -130,6 +136,7 @@ enum {
 // Stages thread 0 times; the CPU's names are GEMMA_STAGES in dsp.rs.
 enum {
     S_QKV,
+    S_CONV,
     S_POST,
     S_ATTEND,
     S_WO,
@@ -162,9 +169,11 @@ struct grun {
 
 struct glayer {
     uint32 hs, q_dim, kv_dim, hid, own, window, rot_off, pairs;
+    uint32 kind, width, conv_state;
     float qscale, out_scale;
     uint16 *kc, *vc;
-    struct grun qkv[3], wo, gu[2], down, inp_gate, proj;
+    struct grun qkv[3], gate, wo, gu[2], down, inp_gate, proj;
+    const float *taps;
     const float *attn_norm, *post_attn, *ffn_norm, *post_ffn, *q_norm, *k_norm, *post_ple;
 };
 
@@ -172,7 +181,7 @@ static struct gemma {
     int loaded;
     uint32 dim, layers, heads, kv_heads, vocab, seq_len, pd, batch, v_norm, swiglu;
     float eps, cap;
-    uint32 xq_stride, qkv_stride, att_stride, hb_stride, rot_stride, S;
+    uint32 xq_stride, qkv_stride, att_stride, hb_stride, rot_stride, S, conv;
     int w_fd, s_fd;
     char *w, *s;
     float *x, *xb, *tmp, *qkv, *att, *hb, *pg, *ple_in, *logits, *rot, *scores;
@@ -252,21 +261,37 @@ AEEResult aether_dsp_gemma_load(remote_handle64 h, const uint32 *d, int n) {
         struct glayer *L = &G.l[l];
         L->hs = o[GL_HS], L->q_dim = o[GL_Q_DIM], L->kv_dim = o[GL_KV_DIM], L->hid = o[GL_HIDDEN], L->own = o[GL_OWN];
         L->window = o[GL_WINDOW], L->rot_off = o[GL_ROT_OFF], L->pairs = o[GL_PAIRS];
+        L->kind = o[GL_KIND], L->width = o[GL_WIDTH], L->conv_state = o[GL_CONV_STATE];
+        L->taps = (const float *) (w + o[GL_TAPS]);
         memcpy(&L->qscale, &o[GL_QSCALE], 4);
         memcpy(&L->out_scale, &o[GL_OUT_SCALE], 4);
-        // Whole f16 vectors a head (a value row starts on a vector, and the
-        // attention output is whole Q8_0 blocks); the attention's value
-        // loop takes up to 512.
-        ok = L->hs && L->hs % 64 == 0 && L->hs <= 512 && L->q_dim == G.heads * L->hs && L->kv_dim == G.kv_heads * L->hs && L->hid && L->hid % 32 == 0;
-        ok = ok && L->q_dim <= G.att_stride && L->q_dim + 2 * L->kv_dim <= G.qkv_stride && 2 * L->hid <= G.hb_stride;
-        ok = ok && 2 * (L->rot_off + L->hs / 2) <= G.rot_stride && L->pairs <= L->hs / 2 && o[GL_KC] < s_bytes && o[GL_VC] < s_bytes;
-        if (!ok) break;
-        L->kc = (uint16 *) (s + o[GL_KC]), L->vc = (uint16 *) (s + o[GL_VC]);
-        uint32 kvr = L->own ? L->kv_dim : 0;
         uint32 wo[3] = {o[GL_WO], o[GL_WO + 1], G.dim}, down[3] = {o[GL_DOWN], o[GL_DOWN + 1], G.dim};
         uint32 ig[3] = {o[GL_INP_GATE], o[GL_INP_GATE + 1], G.pd}, pj[3] = {o[GL_PROJ], o[GL_PROJ + 1], G.dim};
-        ok = g_runs(L->qkv, o + GL_QKV, 3, L->q_dim + 2 * kvr, G.dim / 32);
-        ok = ok && g_runs(&L->wo, wo, 1, G.dim, L->q_dim / 32) && g_runs(L->gu, o + GL_GU, 2, 2 * L->hid, G.dim / 32);
+        if (L->kind == 0) {
+            // Whole f16 vectors a head (a value row starts on a vector, and
+            // the attention output is whole Q8_0 blocks); the attention's
+            // value loop takes up to 512.
+            ok = L->hs && L->hs % 64 == 0 && L->hs <= 512 && L->q_dim == G.heads * L->hs && L->kv_dim == G.kv_heads * L->hs && L->hid && L->hid % 32 == 0;
+            ok = ok && L->q_dim <= G.att_stride && L->q_dim + 2 * L->kv_dim + o[GL_GATE + 2] <= G.qkv_stride && 2 * L->hid <= G.hb_stride;
+            ok = ok && 2 * (L->rot_off + L->hs / 2) <= G.rot_stride && L->pairs <= L->hs / 2 && o[GL_KC] < s_bytes && o[GL_VC] < s_bytes;
+            if (!ok) break;
+            L->kc = (uint16 *) (s + o[GL_KC]), L->vc = (uint16 *) (s + o[GL_VC]);
+            uint32 kvr = L->own ? L->kv_dim : 0;
+            ok = g_runs(L->qkv, o + GL_QKV, 3, L->q_dim + 2 * kvr, G.dim / 32);
+            ok = ok && g_runs(&L->gate, o + GL_GATE, 1, o[GL_GATE + 2], G.dim / 32);
+            ok = ok && g_runs(&L->wo, wo, 1, G.dim, L->q_dim / 32);
+        } else {
+            // A short convolution: in_proj in the qkv slot, out_proj in wo.
+            ok = L->width >= 1 && L->width <= 7 && !L->q_dim && !L->kv_dim && !L->own && L->hid && L->hid % 32 == 0;
+            ok = ok && 3 * G.dim <= G.qkv_stride && G.dim <= G.att_stride && 2 * L->hid <= G.hb_stride;
+            ok = ok && L->conv_state < s_bytes / 4 && L->conv_state + 6 * G.dim <= s_bytes / 4;
+            if (!ok) break;
+            L->kc = L->vc = NULL;
+            ok = g_runs(L->qkv, o + GL_QKV, 3, 3 * G.dim, G.dim / 32);
+            ok = ok && g_runs(&L->gate, o + GL_GATE, 1, 0, G.dim / 32);
+            ok = ok && g_runs(&L->wo, wo, 1, G.dim, G.dim / 32);
+        }
+        ok = ok && g_runs(L->gu, o + GL_GU, 2, 2 * L->hid, G.dim / 32);
         ok = ok && g_runs(&L->down, down, 1, G.dim, L->hid / 32);
         if (G.pd) ok = ok && g_runs(&L->inp_gate, ig, 1, G.pd, G.dim / 32) && g_runs(&L->proj, pj, 1, G.dim, G.pd / 32);
         const float *f[7];
@@ -538,15 +563,29 @@ static void gemma_thread(void *arg, uint32 t) {
         const uint32 hs = L->hs, hid = L->hid;
         g_product(st, L->qkv, 3, G.xb, dim, dim / 32, G.qkv, G.qkv_stride, 0, t);
         WAIT(S_QKV);
-        const uint32 heads = G.heads + (L->own ? 2 * G.kv_heads : 0);
-        for (uint32 k = gspan(n * heads, t, T); k < gspan(n * heads, t + 1, T); k++) post_item(L, st->pos + k / heads, k / heads, k % heads);
-        WAIT(S_POST);
-        // This thread's query heads of every token, then quantized for wo.
-        attend_all(st, L, t);
-        if (hvx)
-            for (uint32 i = 0; i < n; i++) quantize_q8_0(ROW(G.att, G.att_stride, i), L->q_dim / 32, gspan(G.heads, t, T) * hs / 32, gspan(G.heads, t + 1, T) * hs / 32, xq_row(i));
-        WAIT(S_ATTEND);
-        g_product(st, &L->wo, 1, G.att, G.att_stride, L->q_dim / 32, G.tmp, dim, 1, t);
+        if (L->kind) {
+            short_conv_range(G.qkv, L->taps, (float *) (G.s + 4 * (size_t) L->conv_state), dim, L->width, n, G.att, gspan(dim / 32, t, T),
+                gspan(dim / 32, t + 1, T), st->pos == 0);
+            WAIT(S_CONV);
+            if (hvx) ROWS quantize_q8_0(ROW(G.att, G.att_stride, i), dim / 32, 0, dim / 32, xq_row(i));
+            WAIT(S_ATTEND);
+        } else {
+            // The output gate reads the same normed input as q/k/v; its
+            // rows follow v in the qkv slot (a 32-row HMX tile).
+            if (L->gate.rows) g_product(st, &L->gate, 1, G.xb, dim, dim / 32, G.qkv + L->q_dim + 2 * L->kv_dim, G.qkv_stride, 2, t);
+            const uint32 heads = G.heads + (L->own ? 2 * G.kv_heads : 0);
+            for (uint32 k = gspan(n * heads, t, T); k < gspan(n * heads, t + 1, T); k++) post_item(L, st->pos + k / heads, k / heads, k % heads);
+            WAIT(S_POST);
+            // This thread's query heads of every token, then quantized for wo.
+            attend_all(st, L, t);
+            if (L->gate.rows) {
+                ROWS gate_heads_hvx(ROW(G.att, G.att_stride, i), ROW(G.qkv, G.qkv_stride, i) + L->q_dim + 2 * L->kv_dim, G.heads, hs);
+            }
+            if (hvx)
+                for (uint32 i = 0; i < n; i++) quantize_q8_0(ROW(G.att, G.att_stride, i), L->q_dim / 32, gspan(G.heads, t, T) * hs / 32, gspan(G.heads, t + 1, T) * hs / 32, xq_row(i));
+            WAIT(S_ATTEND);
+        }
+        g_product(st, &L->wo, 1, G.att, G.att_stride, L->kind ? dim / 32 : L->q_dim / 32, G.tmp, dim, 1, t);
         WAIT(S_WO);
         // x += post_attn ⊙ norm(wo · att), then the FFN's norm.
         ROWS {

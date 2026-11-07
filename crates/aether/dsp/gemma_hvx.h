@@ -105,3 +105,36 @@ static inline void norm_add(float *x, const float *t, const float *w, uint32 n, 
 }
 
 #endif
+
+// One vector group of LFM3's short convolution over n tokens: `u` holds
+// the in_proj rows B, C, x per token (`3 · dim`), `taps` is transposed to
+// [tap][channel], `state` is the same channel group's six rows. `zero`
+// clears the state first (a pass starting at position 0).
+static inline void short_conv_range(const float *u, const float *taps, float *state, uint32 dim, uint32 width, uint32 n, float *out, uint32 g0, uint32 g1, int zero) {
+    for (uint32 g = g0; g < g1; g++) {
+        HVX_Vector s[6];
+        for (uint32 k = 0; k < 6; k++) s[k] = zero ? Q6_V_vzero() : *(const HVX_Vector *) (state + k * dim + 32 * g);
+        for (uint32 i = 0; i < n; i++) {
+            const float *row = u + (size_t) i * 3 * dim + 32 * g;
+            HVX_Vector b = *(const HVX_Vector *) row, c = *(const HVX_Vector *) (row + dim), x = *(const HVX_Vector *) (row + 2 * dim);
+            HVX_Vector ut = VMUL(b, x), y = Q6_V_vzero();
+            for (uint32 k = 0; k + 1 < width; k++) y = VADD(y, VMUL(s[k], *(const HVX_Vector *) (taps + k * dim + 32 * g)));
+            y = VADD(y, VMUL(ut, *(const HVX_Vector *) (taps + (width - 1) * dim + 32 * g)));
+            for (uint32 k = 0; k < 5; k++) s[k] = s[k + 1];
+            s[5] = ut;
+            *(HVX_Vector *) (out + (size_t) i * dim + 32 * g) = VMUL(c, y);
+        }
+        for (uint32 k = 0; k < 6; k++) *(HVX_Vector *) (state + k * dim + 32 * g) = s[k];
+    }
+}
+
+// LFM3's output gate on one token: head h times sigmoid(gate[h]).
+static inline void gate_heads_hvx(float *att, const float *g, uint32 heads, uint32 hs) {
+    for (uint32 h = 0; h < heads; h++) {
+        HVX_Vector s = splat_f(1.0f / (1.0f + expf(-g[h])));
+        for (uint32 v = 0; v < hs / 32; v++) {
+            HVX_Vector *p = (HVX_Vector *) (att + h * hs + 32 * v);
+            *p = VMUL(*p, s);
+        }
+    }
+}

@@ -902,6 +902,95 @@ mod tests {
         assert!(n_cases >= 40, "only {n_cases} cases");
     }
 
+    /// LFM3's short convolution and output gate on HVX (dsp/gemma_hvx.h),
+    /// against the numpy goldens: the goldens' u as B⊙x (B = u, C = x = 1),
+    /// the taps transposed to [tap][channel], the state carried, and the
+    /// gate on the 64/128-wide cases.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn sim_lfm3_conv_matches_numpy() {
+        let Some(root) = crate::testutil::golden("kernels") else { return };
+        let Some(run) = sim_program("gemma_conv") else { return };
+        let dir = std::env::temp_dir().join(format!("aether-sim-{}-gemma_conv", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let arr = |d: &Path, n: &str| crate::testutil::read_npy(&d.join(format!("{n}.npy"))).1;
+        let file = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p.to_str().unwrap().to_string()
+        };
+        let bytes = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let out = dir.join("out.bin");
+        let state_out = dir.join("state_out.bin");
+        let (o, so) = (out.to_str().unwrap().to_string(), state_out.to_str().unwrap().to_string());
+        let run_cmd = |args: &[&str]| {
+            run(args);
+        };
+        let cases = |prefix: &str| {
+            let mut v: Vec<_> =
+                std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with(prefix)).collect();
+            v.sort();
+            v
+        };
+        let mut n_cases = 0;
+        for d in cases("shortconv_") {
+            let name = d.file_name().unwrap().to_str().unwrap().to_string();
+            let f: Vec<usize> =
+                name["shortconv_d".len()..].split('_').enumerate().map(|(i, x)| if i == 0 { x.parse().unwrap() } else { x[1..].parse().unwrap() }).collect();
+            let (dim, width, t) = (f[0], f[1], f[2]);
+            if !dim.is_multiple_of(32) {
+                continue;
+            }
+            let (u, w, state, want, end) = (arr(&d, "u"), arr(&d, "weight"), arr(&d, "state"), arr(&d, "out"), arr(&d, "state_out"));
+            // B = u, C = x = 1, interleaved per token.
+            let mut x = vec![0.0f32; t * 3 * dim];
+            for i in 0..t {
+                x[i * 3 * dim..i * 3 * dim + dim].copy_from_slice(&u[i * dim..(i + 1) * dim]);
+                x[i * 3 * dim + dim..(i + 1) * 3 * dim].fill(1.0);
+            }
+            let mut taps = vec![0.0f32; width * dim];
+            for ch in 0..dim {
+                for k in 0..width {
+                    taps[k * dim + ch] = w[ch * width + k];
+                }
+            }
+            run_cmd(&[
+                "conv",
+                &file("u.bin", &bytes(&x)),
+                &file("taps.bin", &bytes(&taps)),
+                &file("state.bin", &bytes(&state)),
+                &o,
+                &so,
+                &t.to_string(),
+                &dim.to_string(),
+                &width.to_string(),
+            ]);
+            let got: Vec<f32> = std::fs::read(&out).unwrap().as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+            let got_state: Vec<f32> = std::fs::read(&state_out).unwrap().as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+            let (_, rel) = crate::testutil::max_errors(&got, &want);
+            assert!(rel < 1e-5, "{name}: out rel {rel:.2e}");
+            let (_, rel) = crate::testutil::max_errors(&got_state, &end);
+            assert!(rel < 1e-5, "{name}: state rel {rel:.2e}");
+            n_cases += 1;
+        }
+        for d in cases("gate_") {
+            let name = d.file_name().unwrap().to_str().unwrap().to_string();
+            let f: Vec<usize> = name["gate_".len()..].split('x').map(|x| x.parse().unwrap()).collect();
+            let (heads, hs) = (f[0], f[1]);
+            if !hs.is_multiple_of(32) {
+                continue;
+            }
+            let (x, g, want) = (arr(&d, "x"), arr(&d, "gates"), arr(&d, "out"));
+            run_cmd(&["gate", &file("x.bin", &bytes(&x)), &file("g.bin", &bytes(&g)), &o, &heads.to_string(), &hs.to_string()]);
+            let got: Vec<f32> = std::fs::read(&out).unwrap().as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+            let (_, rel) = crate::testutil::max_errors(&got, &want);
+            assert!(rel < 1e-6, "{name}: gate rel {rel:.2e}");
+            n_cases += 1;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(n_cases >= 10, "only {n_cases} cases");
+    }
+
     /// Gemma 4's attention on HVX (`dsp/gemma_attn.h`, what dsp/gemma.c
     /// runs) on the Hexagon simulator against the numpy goldens of
     /// tools/gen_kernels.py: the causal cases with head sizes 64 to 512

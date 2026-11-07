@@ -37,21 +37,22 @@ use std::ops::Range;
 /// attention.
 const PARTS_BUDGET: usize = 32 << 20;
 
-/// One layer's buffers and bound kernels.
-struct Layer {
+/// What a layer does between the residual stream and the MLP.
+enum Mixer {
+    Attn(Attn),
+    Conv(Conv),
+}
+
+/// An attention layer's matrices, cache position and bound kernels.
+struct Attn {
     /// q (and k, v when the layer owns its cache) stacked, one part per
-    /// format with the byte offset of its rows in `qkv`.
+    /// format with the byte offset of its rows in `qkv`; the gate's rows
+    /// (LFM3) follow v.
     qkv: Vec<(Mat, usize)>,
     wo: Mat,
-    gate_up: Vec<(Mat, usize)>,
-    down: Mat,
-    /// The per-layer block's matrices (Gemma 4; absent without PLE).
-    inp_gate: Option<Mat>,
-    proj: Option<Mat>,
-    /// Row length of q/k/v in `qkv` (q only for a layer sharing K/V).
+    /// Row length of q/k/v (and the gate's rows) in `qkv`.
     qkv_dim: usize,
     hs: usize,
-    hidden: usize,
     /// Float offset of the cache this layer reads (its own or its source's).
     cache_off: usize,
     own: bool,
@@ -59,9 +60,6 @@ struct Layer {
     /// This layer's rotation table: first pair in a token's tables, pairs.
     rot_off: usize,
     pairs: usize,
-    out_scale: f32,
-    // Bound kernels: decode (GEMV) and prompt (GEMM) products per part.
-    norm1: Bound,
     qkv_v: Vec<Bound>,
     qkv_m: Vec<Bound>,
     post: Bound,
@@ -69,6 +67,34 @@ struct Layer {
     merge: Bound,
     wo_v: Bound,
     wo_m: Bound,
+    /// The output gate's kernel and its float offset in a token's `qkv` row.
+    gate: Option<(Bound, usize)>,
+}
+
+/// A gated short-convolution layer (LFM3): in_proj, the taps and the state,
+/// out_proj.
+struct Conv {
+    inp: Mat,
+    out: Mat,
+    _taps: Buffer,
+    /// Float offset of this layer's 6 × dim state rows.
+    state_off: usize,
+    width: usize,
+    in_v: Bound,
+    in_m: Bound,
+    out_v: Bound,
+    out_m: Bound,
+    conv: Bound,
+}
+
+/// One layer's common buffers and bound kernels.
+struct Layer {
+    mixer: Mixer,
+    gate_up: Vec<(Mat, usize)>,
+    down: Mat,
+    hidden: usize,
+    out_scale: f32,
+    norm1: Bound,
     add_attn: Bound,
     norm2: Bound,
     gate_up_v: Vec<Bound>,
@@ -77,6 +103,9 @@ struct Layer {
     down_v: Bound,
     down_m: Bound,
     add_ffn: Bound,
+    /// The per-layer block's matrices (Gemma 4; absent without PLE).
+    inp_gate: Option<Mat>,
+    proj: Option<Mat>,
     /// The per-layer block's bindings (Gemma 4; absent without PLE).
     has_ple: bool,
     pg_v: Option<Bound>,
@@ -94,6 +123,7 @@ pub struct GemmaGpu {
     weights: Weights,
     x: Buffer,
     ple_in: Buffer,
+    _conv_state: Buffer,
     logits: Buffer,
     logits_all: Option<Buffer>,
     params: Buffer,
@@ -131,9 +161,6 @@ impl GemmaGpu {
         weights.ple_to_q8_0(&config);
         let c = &config;
         let dim = c.dim;
-        if c.layers.iter().any(|l| matches!(l, crate::model::config::LayerKind::Conv { .. })) {
-            return Err("LFM3's hybrid conv/attention stack is CPU-only; the GPU path is a later plan".into());
-        }
         // PLE is Gemma 4's; LFM3 has none (`ple_dim == 0`).
         let (nl, pd) = (c.n_layers, c.ple_dim);
         let has_ple = pd > 0;
@@ -143,7 +170,12 @@ impl GemmaGpu {
         let max_hs = (0..nl).map(|l| c.head_dim_of(l)).max().unwrap();
         let max_q = c.max_q_dim();
         let max_hid = c.max_hidden();
-        let max_qkv = (0..nl).map(|l| c.q_dim(l) + if c.owns_kv(l) { 2 * c.kv_dim_of(l) } else { 0 }).max().unwrap();
+        // LFM3's gate rows follow k and v in the qkv row.
+        let gate_rows = |l: usize| if weights.layers[l].attention().and_then(|a| a.gate.as_ref()).is_some() { c.n_heads } else { 0 };
+        let max_qkv =
+            (0..nl).filter(|&l| c.is_attention(l)).map(|l| c.q_dim(l) + if c.owns_kv(l) { 2 * c.kv_dim_of(l) } else { 0 } + gate_rows(l)).max().unwrap();
+        // A conv layer's in_proj writes 3 · dim rows per token.
+        let max_work = max_qkv.max(if c.has_conv() { 3 * dim } else { 0 });
         // Prompt batch: as many tokens as PARTS_BUDGET holds partial
         // results for (every head and 64-position chunk), at most 128.
         let chunks_all = c.seq_len.div_ceil(64);
@@ -163,7 +195,7 @@ impl GemmaGpu {
         let xb = zeros(batch * dim)?;
         let att = zeros(batch * max_q)?;
         let tmp = zeros(batch * dim)?;
-        let qkv = zeros(batch * max_qkv)?;
+        let qkv = zeros(batch * max_work)?;
         let hb12 = zeros(batch * 2 * max_hid)?;
         let hg = zeros(batch * max_hid)?;
         let (pg, pg2) = (zeros(batch * pd)?, zeros(batch * pd)?);
@@ -178,20 +210,34 @@ impl GemmaGpu {
         let logits = cached(c.vocab_size)?;
         let logits_all = if opt.all_logits { Some(cached(batch * c.vocab_size)?) } else { None };
 
-        // The cache: full length for every layer that owns one (sliding
-        // layers too: the window is a start position, not a ring).
+        // The cache: full length for every attention layer that owns one
+        // (sliding layers too: the window is a start position, not a ring).
+        // Conv layers have none.
         let mut cache_off = vec![0usize; nl];
         let mut total = 0;
         for l in 0..nl {
-            if c.owns_kv(l) {
+            if c.is_attention(l) && c.owns_kv(l) {
                 cache_off[l] = total;
                 total += c.seq_len * c.kv_dim_of(l);
             }
         }
         for l in 0..nl {
-            cache_off[l] = cache_off[c.kv_source_of(l)];
+            if c.is_attention(l) {
+                cache_off[l] = cache_off[c.kv_source_of(l)];
+            }
         }
         let (kc, vc) = (zeros(total)?, zeros(total)?);
+
+        // The conv state: six rows per channel per conv layer.
+        let mut conv_off = vec![0usize; nl];
+        let mut conv_total = 0;
+        for l in 0..nl {
+            if !c.is_attention(l) {
+                conv_off[l] = conv_total;
+                conv_total += 6 * dim;
+            }
+        }
+        let conv_state = zeros(conv_total)?;
         let parts_buf = zeros(batch * parts_per_token)?;
 
         // RoPE tables per token: one per distinct (head size, θ).
@@ -213,6 +259,8 @@ impl GemmaGpu {
         let geglu = Kernel::new(gpu, crate::spirv!("geglu"), 3, 16)?;
         let silu = u32::from(c.activation == crate::model::config::Activation::SwiGlu);
         let glu = Kernel::with_spec(gpu, crate::spirv!("geglu"), 3, 16, &[silu])?;
+        let conv = Kernel::new(gpu, crate::spirv!("short_conv"), 5, 16)?;
+        let gate = Kernel::new(gpu, crate::spirv!("gate_heads"), 2, 16)?;
         let norm_add = Kernel::new(gpu, crate::spirv!("norm_add"), 3, 12)?;
         let softcap = Kernel::new(gpu, crate::spirv!("softcap"), 1, 8)?;
         let argmax = Kernel::new(gpu, crate::spirv!("argmax"), 3, 8)?;
@@ -247,15 +295,7 @@ impl GemmaGpu {
         let mut keep_norms = Vec::new();
         for (l, lw) in weights.layers.iter().enumerate() {
             let what = |s: &str| format!("layer {l} {s}");
-            let a = lw.attention().ok_or_else(|| what("is not attention"))?;
-            let (hs, qd, kvd, hid, own) = (c.head_dim_of(l), c.q_dim(l), c.kv_dim_of(l), c.hidden_of(l), c.owns_kv(l));
-            let mut ws = vec![(&a.wq, qd)];
-            if own {
-                let (wk, wv) = a.kv().ok_or_else(|| what("owns its cache but has no K/V"))?;
-                ws.extend([(wk, kvd), (wv, kvd)]);
-            }
-            let qkv_parts = parts(gpu, &ws, &what("wq/wk/wv"), |ws| mat(gpu, ws, "wq/wk/wv"))?;
-            let gate_up = parts(gpu, &[(&lw.w_gate, hid), (&lw.w_up, hid)], &what("w_gate/w_up"), |ws| mat(gpu, ws, "w_gate/w_up"))?;
+            let hid = c.hidden_of(l);
             let p = if has_ple { Some(lw.ple.as_ref().ok_or_else(|| what("has no per-layer block"))?) } else { None };
             let need = |n: &Option<crate::aligned::AlignedBuf>, s: &str| n.as_ref().ok_or_else(|| what(s)).and_then(|b| f32buf(b));
             let (attn_norm, ffn_norm) = (f32buf(&lw.attn_norm)?, f32buf(&lw.ffn_norm)?);
@@ -265,13 +305,8 @@ impl GemmaGpu {
                 Some(p) => Some(f32buf(&p.post_norm)?),
                 None => None,
             };
-            let q_norm = need(&a.q_norm, "has no q norm")?;
-            // A layer sharing K/V has no k norm (and qkv_norm does not read it).
-            let k_norm = match &a.k_norm {
-                Some(n) => f32buf(n)?,
-                None => zeros(1)?,
-            };
-            let (wo, down) = (mat(gpu, &[(&a.wo, dim)], &what("wo"))?, mat(gpu, &[(&lw.w_down, dim)], &what("w_down"))?);
+            let gate_up = parts(gpu, &[(&lw.w_gate, hid), (&lw.w_up, hid)], &what("w_gate/w_up"), |ws| mat(gpu, ws, "w_gate/w_up"))?;
+            let down = mat(gpu, &[(&lw.w_down, dim)], &what("w_down"))?;
             let inp_gate = match p {
                 Some(p) => Some(mat(gpu, &[(&p.inp_gate, pd)], &what("inp_gate"))?),
                 None => None,
@@ -280,25 +315,92 @@ impl GemmaGpu {
                 Some(p) => Some(mat(gpu, &[(&p.proj, dim)], &what("proj"))?),
                 None => None,
             };
-            let rope = c.rope(l);
-            let rot_off = rot_kinds.iter().find(|&&(h, t, _)| h == hs && t == rope.theta).unwrap().2;
-            let qkv_dim = qd + if own { 2 * kvd } else { 0 };
+            let gate_up_v = gate_up.iter().map(|(m, at)| gemv(m, &xb, (&hb12, *at))).collect::<Result<_>>()?;
+            let gate_up_m = gate_up.iter().map(|(m, at)| gemm(m, &xb, (&hb12, *at))).collect::<Result<_>>()?;
+            let glu_b = glu.bind_at(gpu, &[(&hb12, 0), (&hb12, 4 * hid), (&hg, 0)])?;
+            let down_v = gemv(&down, &hg, (&tmp, 0))?;
+            let down_m = gemm(&down, &hg, (&tmp, 0))?;
+
+            let mixer = match c.kind(l) {
+                crate::model::config::LayerKind::Attention { .. } => {
+                    let a = lw.attention().ok_or_else(|| what("is not attention"))?;
+                    let (hs, qd, kvd, own) = (c.head_dim_of(l), c.q_dim(l), c.kv_dim_of(l), c.owns_kv(l));
+                    let mut ws = vec![(&a.wq, qd)];
+                    if own {
+                        let (wk, wv) = a.kv().ok_or_else(|| what("owns its cache but has no K/V"))?;
+                        ws.extend([(wk, kvd), (wv, kvd)]);
+                    }
+                    let gr = gate_rows(l);
+                    if gr > 0 {
+                        ws.push((a.gate.as_ref().unwrap(), gr));
+                    }
+                    let qkv_parts = parts(gpu, &ws, &what("wq/wk/wv"), |ws| mat(gpu, ws, "wq/wk/wv"))?;
+                    let rope = c.rope(l);
+                    let rot_off = rot_kinds.iter().find(|&&(h, t, _)| h == hs && t == rope.theta).unwrap().2;
+                    let q_norm = need(&a.q_norm, "has no q norm")?;
+                    // A layer sharing K/V has no k norm (and qkv_norm does not read it).
+                    let k_norm = match &a.k_norm {
+                        Some(n) => f32buf(n)?,
+                        None => zeros(1)?,
+                    };
+                    let wo = mat(gpu, &[(&a.wo, dim)], &what("wo"))?;
+                    let qkv_dim = qd + if own { 2 * kvd } else { 0 } + gr;
+                    let gate_b = match &a.gate {
+                        Some(_) => Some((gate.bind(gpu, &[&att, &qkv])?, qd + if own { 2 * kvd } else { 0 })),
+                        None => None,
+                    };
+                    let attn_layer = Attn {
+                        qkv_v: qkv_parts.iter().map(|(m, at)| gemv(m, &xb, (&qkv, *at))).collect::<Result<_>>()?,
+                        qkv_m: qkv_parts.iter().map(|(m, at)| gemm(m, &xb, (&qkv, *at))).collect::<Result<_>>()?,
+                        post: post.bind(gpu, &[&qkv, &q_norm, &k_norm, &kc, &vc, &params])?,
+                        attn: attn.bind(gpu, &[&qkv, &kc, &vc, &parts_buf, &params])?,
+                        merge: merge.bind(gpu, &[&parts_buf, &att, &params])?,
+                        wo_v: gemv(&wo, &att, (&tmp, 0))?,
+                        wo_m: gemm(&wo, &att, (&tmp, 0))?,
+                        qkv: qkv_parts,
+                        wo,
+                        qkv_dim,
+                        hs,
+                        cache_off: cache_off[l],
+                        own,
+                        window: c.window(l).unwrap_or(0),
+                        rot_off,
+                        pairs: rope.pairs,
+                        gate: gate_b,
+                    };
+                    keep_norms.extend([q_norm, k_norm]);
+                    Mixer::Attn(attn_layer)
+                }
+                crate::model::config::LayerKind::Conv { width } => {
+                    let cw = lw.conv().ok_or_else(|| what("is not conv"))?;
+                    let inp = mat(gpu, &[(&cw.in_proj, 3 * dim)], &what("shortconv.in_proj"))?;
+                    let out = mat(gpu, &[(&cw.out_proj, dim)], &what("shortconv.out_proj"))?;
+                    let taps = match &cw.conv {
+                        Weight::F32(f) => f32buf(&f[..dim * width])?,
+                        other => return Err(what(&format!("shortconv.conv is {}", other.format_name()))),
+                    };
+                    let in_v = gemv(&inp, &xb, (&qkv, 0))?;
+                    let in_m = gemm(&inp, &xb, (&qkv, 0))?;
+                    let conv_b = conv.bind(gpu, &[&qkv, &taps, &conv_state, &att, &params])?;
+                    let out_v = gemv(&out, &att, (&tmp, 0))?;
+                    let out_m = gemm(&out, &att, (&tmp, 0))?;
+                    Mixer::Conv(Conv { inp, out, _taps: taps, state_off: conv_off[l], width, in_v, in_m, out_v, out_m, conv: conv_b })
+                }
+            };
             let ly = Layer {
+                mixer,
+                gate_up,
+                down,
+                hidden: hid,
+                out_scale: lw.out_scale.unwrap_or(1.0),
                 norm1: rms.bind(gpu, &[&x, &attn_norm, &xb])?,
-                qkv_v: qkv_parts.iter().map(|(m, at)| gemv(m, &xb, (&qkv, *at))).collect::<Result<_>>()?,
-                qkv_m: qkv_parts.iter().map(|(m, at)| gemm(m, &xb, (&qkv, *at))).collect::<Result<_>>()?,
-                post: post.bind(gpu, &[&qkv, &q_norm, &k_norm, &kc, &vc, &params])?,
-                attn: attn.bind(gpu, &[&qkv, &kc, &vc, &parts_buf, &params])?,
-                merge: merge.bind(gpu, &[&parts_buf, &att, &params])?,
-                wo_v: gemv(&wo, &att, (&tmp, 0))?,
-                wo_m: gemm(&wo, &att, (&tmp, 0))?,
                 add_attn: norm_add.bind(gpu, &[&x, &tmp, &post_attn])?,
                 norm2: rms.bind(gpu, &[&x, &ffn_norm, &xb])?,
-                gate_up_v: gate_up.iter().map(|(m, at)| gemv(m, &xb, (&hb12, *at))).collect::<Result<_>>()?,
-                gate_up_m: gate_up.iter().map(|(m, at)| gemm(m, &xb, (&hb12, *at))).collect::<Result<_>>()?,
-                glu: glu.bind_at(gpu, &[(&hb12, 0), (&hb12, 4 * hid), (&hg, 0)])?,
-                down_v: gemv(&down, &hg, (&tmp, 0))?,
-                down_m: gemm(&down, &hg, (&tmp, 0))?,
+                gate_up_v,
+                gate_up_m,
+                glu: glu_b,
+                down_v,
+                down_m,
                 add_ffn: norm_add.bind(gpu, &[&x, &tmp, &post_ffn])?,
                 has_ple: p.is_some(),
                 pg_v: match &inp_gate {
@@ -327,23 +429,10 @@ impl GemmaGpu {
                     Some(w) => Some(norm_add.bind(gpu, &[&x, &tmp, w])?),
                     None => None,
                 },
-                qkv: qkv_parts,
-                wo,
-                gate_up,
-                down,
                 inp_gate,
                 proj,
-                qkv_dim,
-                hs,
-                hidden: hid,
-                cache_off: cache_off[l],
-                own,
-                window: c.window(l).unwrap_or(0),
-                rot_off,
-                pairs: rope.pairs,
-                out_scale: lw.out_scale.unwrap_or(1.0),
             };
-            keep_norms.extend([attn_norm, ffn_norm, post_attn, post_ffn, q_norm, k_norm]);
+            keep_norms.extend([attn_norm, ffn_norm, post_attn, post_ffn]);
             if let Some(b) = post_ple {
                 keep_norms.push(b);
             }
@@ -367,7 +456,7 @@ impl GemmaGpu {
 
         let mut keep = vec![xb, att, tmp, qkv, hb12, hg, pg, pg2, kc, vc, parts_buf, final_norm, amax_parts];
         keep.extend(keep_norms);
-        let mut kernels = vec![rms, post, attn, merge, geglu, glu, norm_add, softcap, argmax];
+        let mut kernels = vec![rms, post, attn, merge, geglu, glu, conv, gate, norm_add, softcap, argmax];
         kernels.extend(gemv_ks.into_iter().map(|(_, k)| k));
         kernels.extend(gemm_ks.into_iter().map(|(_, k)| k));
         let mut m = GemmaGpu {
@@ -376,6 +465,7 @@ impl GemmaGpu {
             weights,
             x,
             ple_in,
+            _conv_state: conv_state,
             logits,
             logits_all,
             params,
@@ -421,6 +511,7 @@ impl GemmaGpu {
     fn record_pass(&self, r: &mut Recorder, n: usize, pos0: usize, all: bool, layers: Range<usize>, head: bool, stages: &mut Vec<&'static str>) {
         let c = &self.config;
         let (dim, pd) = (c.dim, c.ple_dim);
+        let max_q = c.max_q_dim();
         let eps = c.norm_eps;
         let nt = n as u32;
         let chunks = if n == 1 { c.seq_len.div_ceil(64) } else { (pos0 + n).div_ceil(64) } as u32;
@@ -458,40 +549,56 @@ impl GemmaGpu {
         for ly in &self.layers[layers.clone()] {
             norm(r, &ly.norm1);
             end(r, "rmsnorm");
-            product(r, &ly.qkv_v, &ly.qkv_m, &mats(&ly.qkv), ly.qkv_dim);
-            end(r, "q/k/v");
-            let qscale = c.attn_scale.map_or(1.0, |s| s * (ly.hs as f32).sqrt());
-            let heads = c.n_heads + if ly.own { 2 * c.n_kv_heads } else { 0 };
-            r.dispatch(
-                &ly.post,
-                &fpush(
-                    &[
-                        ly.hs as u32,
-                        c.n_heads as u32,
-                        c.n_kv_heads as u32,
-                        ly.qkv_dim as u32,
-                        ly.cache_off as u32,
-                        ly.rot_off as u32,
-                        self.rot_stride as u32,
-                        ly.pairs as u32,
-                        ly.own.into(),
-                        c.v_norm.into(),
-                    ],
-                    &[qscale, eps],
-                ),
-                [nt, heads as u32, 1],
-            );
-            end(r, "q/k/v norm + RoPE + cache");
-            r.dispatch(
-                &ly.attn,
-                &push(&[c.n_heads as u32, c.n_kv_heads as u32, ly.hs as u32, chunks, ly.cache_off as u32, ly.qkv_dim as u32, ly.window as u32]),
-                [c.n_heads as u32, chunks, nt],
-            );
-            end(r, "attention");
-            r.dispatch(&ly.merge, &push(&[ly.hs as u32, chunks, ly.window as u32]), [c.n_heads as u32, nt, 1]);
-            end(r, "attention merge");
-            product(r, std::slice::from_ref(&ly.wo_v), std::slice::from_ref(&ly.wo_m), &[&ly.wo], dim);
-            end(r, "wo");
+            match &ly.mixer {
+                Mixer::Attn(a) => {
+                    product(r, &a.qkv_v, &a.qkv_m, &mats(&a.qkv), a.qkv_dim);
+                    end(r, "q/k/v");
+                    let qscale = c.attn_scale.map_or(1.0, |s| s * (a.hs as f32).sqrt());
+                    let heads = c.n_heads + if a.own { 2 * c.n_kv_heads } else { 0 };
+                    r.dispatch(
+                        &a.post,
+                        &fpush(
+                            &[
+                                a.hs as u32,
+                                c.n_heads as u32,
+                                c.n_kv_heads as u32,
+                                a.qkv_dim as u32,
+                                a.cache_off as u32,
+                                a.rot_off as u32,
+                                self.rot_stride as u32,
+                                a.pairs as u32,
+                                a.own.into(),
+                                c.v_norm.into(),
+                            ],
+                            &[qscale, eps],
+                        ),
+                        [nt, heads as u32, 1],
+                    );
+                    end(r, "q/k/v norm + RoPE + cache");
+                    r.dispatch(
+                        &a.attn,
+                        &push(&[c.n_heads as u32, c.n_kv_heads as u32, a.hs as u32, chunks, a.cache_off as u32, a.qkv_dim as u32, a.window as u32]),
+                        [c.n_heads as u32, chunks, nt],
+                    );
+                    end(r, "attention");
+                    r.dispatch(&a.merge, &push(&[a.hs as u32, chunks, a.window as u32]), [c.n_heads as u32, nt, 1]);
+                    end(r, "attention merge");
+                    if let Some((gb, goff)) = &a.gate {
+                        r.dispatch(gb, &push(&[a.hs as u32, a.qkv_dim as u32, *goff as u32, max_q as u32]), [c.n_heads as u32, nt, 1]);
+                        end(r, "output gate");
+                    }
+                    product(r, std::slice::from_ref(&a.wo_v), std::slice::from_ref(&a.wo_m), &[&a.wo], dim);
+                    end(r, "wo");
+                }
+                Mixer::Conv(cv) => {
+                    product(r, std::slice::from_ref(&cv.in_v), std::slice::from_ref(&cv.in_m), &[&cv.inp], 3 * dim);
+                    end(r, "in_proj");
+                    r.dispatch(&cv.conv, &push(&[dim as u32, cv.width as u32, nt, cv.state_off as u32]), [dim.div_ceil(256) as u32, 1, 1]);
+                    end(r, "short conv");
+                    product(r, std::slice::from_ref(&cv.out_v), std::slice::from_ref(&cv.out_m), &[&cv.out], dim);
+                    end(r, "out_proj");
+                }
+            }
             add(r, &ly.add_attn, 1.0);
             end(r, "post-attention norm + add");
             norm(r, &ly.norm2);
@@ -607,6 +714,23 @@ impl GemmaGpu {
         Ok(&self.logits.as_slice::<f32>()[..self.config.vocab_size])
     }
 
+    /// Debug: writes one token's embedding/RoPE and sets the position.
+    #[doc(hidden)]
+    pub fn debug_token(&mut self, token: usize, pos: usize) {
+        self.set_token(0, token, pos);
+        self.params.as_mut_slice::<u32>()[0] = pos as u32;
+    }
+
+    /// Debug: records and runs layers `l .. l + 1` for the token set by
+    /// [`GemmaGpu::debug_token`], leaving the residual in `x`.
+    #[doc(hidden)]
+    pub fn debug_layer(&mut self, gpu: &Gpu, l: usize, pos: usize) -> Result<&[f32]> {
+        let mut stages = Vec::new();
+        let cmds = gpu.record(|r| self.record_pass(r, 1, pos, false, l..l + 1, false, &mut stages))?;
+        gpu.submit(&cmds, false)?;
+        Ok(&self.x.as_slice::<f32>()[..self.config.dim])
+    }
+
     /// The most likely next token after the last pass that wrote only the
     /// last token's logits.
     pub fn greedy(&self) -> usize {
@@ -660,5 +784,98 @@ impl GemmaGpu {
     /// empty unless made with `profile`.
     pub fn profile(&self, gpu: &Gpu) -> Result<Vec<(&'static str, f64)>> {
         Ok(per_stage(&self.stages, &gpu.stamps(&self.step)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// LFM3's three official files build the per-layer layout: 13 conv
+    /// layers with in_proj/out_proj/taps and state, 11 attention layers
+    /// with q/k/v, a 16-row gate and a full-length cache; the prompt batch
+    /// is what PARTS_BUDGET gives at 4096 (63 tokens).
+    #[test]
+    fn lfm3_layout() {
+        let Ok(gpu) = Gpu::new() else { return };
+        for file in ["gguf/LFM3-1.7B-Q4_K_M.gguf", "gguf/LFM3-1.7B-Q8_0.gguf", "gguf/LFM3-1.7B-QAD-Q4_0.gguf"] {
+            let Some(path) = crate::testutil::golden(file) else { continue };
+            let (c, w, _) = crate::model::gguf::load(&path, 4096).unwrap();
+            let m = GemmaGpu::with(&gpu, c.clone(), w, crate::model::gpu::Options::default()).unwrap_or_else(|e| panic!("{file}: {e}"));
+            assert_eq!(m.batch, 63, "{file}");
+            let (mut conv, mut attn) = (0, 0);
+            for (l, ly) in m.layers.iter().enumerate() {
+                match &ly.mixer {
+                    Mixer::Conv(cv) => {
+                        conv += 1;
+                        assert_eq!(cv.width, 7);
+                        assert_eq!(cv.state_off, (conv - 1) * 6 * c.dim, "{file}: layer {l}");
+                        assert!(cv.inp.rows() == 3 * c.dim && cv.out.rows() == c.dim, "{file}: layer {l}");
+                    }
+                    Mixer::Attn(a) => {
+                        attn += 1;
+                        assert_eq!(a.qkv_dim, c.q_dim(l) + 2 * c.kv_dim_of(l) + c.n_heads, "{file}: layer {l}");
+                        assert!(a.gate.is_some(), "{file}: layer {l} gate");
+                        assert_eq!(a.qkv.iter().map(|(m, _)| m.rows()).sum::<usize>(), a.qkv_dim, "{file}: layer {l} qkv");
+                    }
+                }
+            }
+            assert_eq!((conv, attn), (13, 11), "{file}");
+            assert_eq!(m._conv_state.size, 13 * 6 * c.dim * 4, "{file}: conv state");
+            assert_eq!(m.rot_kinds.len(), 2, "{file}: two RoPE tables");
+            assert_eq!(m.rot_stride, 128, "{file}");
+        }
+    }
+
+    /// LFM3 Q8_0 on a 320-token HF prompt: the selected logits past the
+    /// sliding window agree with `transformers` (f32). The bound is the
+    /// Q8_0 weights' error, not the BF16 CPU test's 1e-3.
+    #[test]
+    fn lfm3_long_prompt_matches_transformers() {
+        let Ok(gpu) = Gpu::new() else { return };
+        let Some(path) = crate::testutil::golden("gguf/LFM3-1.7B-Q8_0.gguf") else { return };
+        let Some(refp) = crate::testutil::host_golden("lfm3/ref.safetensors") else { return };
+        let (c, w, _) = crate::model::gguf::load(&path, 320).unwrap();
+        let mut m = GemmaGpu::with(&gpu, c.clone(), w, crate::model::gpu::Options { all_logits: true, ..Default::default() }).unwrap();
+        let st = crate::format::safetensors::SafeTensors::open(refp).unwrap();
+        let arr = |n: &str| {
+            let v = st.get(n).unwrap();
+            let mut out = vec![0.0; v.numel()];
+            v.to_f32(&mut out);
+            out
+        };
+        let ids: Vec<usize> = arr("long_ids").into_iter().map(|x| x as usize).collect();
+        let positions: Vec<usize> = arr("long_positions").into_iter().map(|x| x as usize).collect();
+        let want = arr("long_logits");
+        let v = c.vocab_size;
+        let mut got = vec![0.0f32; ids.len() * v];
+        let b = m.batch;
+        for (i, part) in ids.chunks(b).enumerate() {
+            let rows = m.forward_batch(&gpu, part, i * b).unwrap();
+            got[i * b * v..][..part.len() * v].copy_from_slice(&rows[..part.len() * v]);
+        }
+        for (r, &pos) in positions.iter().enumerate() {
+            let (_, rel) = crate::testutil::max_errors(&got[pos * v..(pos + 1) * v], &want[r * v..(r + 1) * v]);
+            assert!(rel < 2e-1, "position {pos}: rel {rel:.2e}");
+        }
+    }
+
+    /// LFM3's prompt pass and decode step agree: the same 29 tokens through
+    /// `forward_batch` (qx_gemm, the batch conv) and one at a time
+    /// (qx_gemv, the same conv step), position by position.
+    #[test]
+    fn lfm3_prompt_matches_decode() {
+        let Ok(gpu) = Gpu::new() else { return };
+        let Some(path) = crate::testutil::golden("gguf/LFM3-1.7B-Q4_K_M.gguf") else { return };
+        let (c, w, _) = crate::model::gguf::load(&path, 64).unwrap();
+        let mut m = GemmaGpu::with(&gpu, c.clone(), w, crate::model::gpu::Options { all_logits: true, ..Default::default() }).unwrap();
+        let ids: Vec<usize> = (0..29).map(|i| 100 + (i * 37) % 5000).collect();
+        let batch = m.forward_batch(&gpu, &ids, 0).unwrap().to_vec();
+        let v = c.vocab_size;
+        for (p, &t) in ids.iter().enumerate() {
+            let one = m.forward(&gpu, t, p).unwrap().to_vec();
+            let (_, rel) = crate::testutil::max_errors(&one, &batch[p * v..(p + 1) * v]);
+            assert!(rel < 2e-3, "pos {p}: rel {rel:.2e}");
+        }
     }
 }

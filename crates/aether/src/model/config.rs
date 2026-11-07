@@ -153,10 +153,23 @@ impl Config {
         (0..self.n_layers).map(|l| self.hidden_of(l)).max().unwrap_or(0).max(self.hidden_dim)
     }
 
-    /// Whether every layer has the same shape and none of Gemma's extras,
-    /// as the GPU and DSP paths assume.
+    /// Whether the uniform device paths' assumptions hold: every layer the
+    /// same shape and attention, and none of the per-layer path's extras
+    /// (per-layer embeddings, shared K/V, norms, a gate, a window, scales).
     pub fn uniform(&self) -> bool {
-        self.head_dims.is_empty() && self.hidden_dims.is_empty() && self.kv_source.is_empty() && self.ple_dim == 0
+        self.head_dims.is_empty()
+            && self.hidden_dims.is_empty()
+            && self.kv_source.is_empty()
+            && self.ple_dim == 0
+            && self.layers.iter().all(|l| matches!(l, LayerKind::Attention { window: None, .. }))
+            && !self.qk_norm
+            && !self.output_gate
+            && !self.sandwich_norm
+            && !self.v_norm
+            && self.activation == Activation::SwiGlu
+            && self.attn_scale.is_none()
+            && self.embed_scale == 1.0
+            && self.logit_softcap.is_none()
     }
 
     pub fn has_window(&self) -> bool {
