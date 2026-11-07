@@ -285,6 +285,20 @@ PPL and KL against the 8-chunk base, `AETHER_DSP_STREAM=0` first (one
 chunk, the DDR reference; Gemma's hang risk), then the stream; context
 2048; greedy text; every guard. Peak PSS.
 
+**C3 status (2026-11-07): done.** The one-token gap (streamed 10.9642,
+DDR 16.6889 against the HMX prompt pass's 10.3570) was a race, not the
+Q8_0 activations: `gate_heads_hvx` ran under `ROWS` on all 16 heads right
+after `attend_all`, without a barrier, while other threads were still
+writing their heads and quantizing them for `wo`. Each thread now gates
+its own heads (`840f12c`). Phone, after the fix: chunk 1 streamed
+10.3672, DDR 10.4069; `dsp_ppl` 20 × 512 decode Q4_K_M 24.8266
+(llama.cpp 24.8278), QAD-Q4_0 27.1670 (27.1383), Q8_0 23.5837 (23.5508);
+8 chunks with the KL base 18.3469 / KL 0.093721 (GPU 18.3443 / 0.092680);
+context 2048, 1 chunk, 13.7980 (PC: llama.cpp 13.9561, our CPU 14.0234);
+Gemma 4 DSP guards unchanged (24.6625 / 0.332917 streamed, 24.4392 /
+0.331835 DDR); decode 26 tok/s, unchanged. Numbers are in
+`../Aether/results/phase-lfm3-devices.md`.
+
 **C4. HMX prefill.** Batch ≤ 192 (decision 7). Checks: prefill logits
 equal the decode step's (the `hmx_prefill` tests' pattern), and `dsp_ppl`
 through the prefill equal to decode's within the f16 bound.
