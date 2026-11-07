@@ -90,3 +90,7 @@ required-features = ["vulkan"]
 
 [lints]
 workspace = true
+
+[[example]]
+name = "profile_lfm3"
+required-features = ["vulkan"]
