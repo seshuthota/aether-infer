@@ -146,8 +146,8 @@ and cannot load Gemma 4). Qwen2.5-0.5B Q4_0: prompt 755 tok/s (241
 tokens, HMX), decode 123 tok/s
 ([phase-l5](https://github.com/seshuthota/Aether/blob/main/results/phase-l5.md)). Gemma 4 E2B Q4_0: prompt 193 tok/s at 128
 tokens, decode 24.5 tok/s ([phase-gemma4](https://github.com/seshuthota/Aether/blob/main/results/phase-gemma4.md)).
-LFM3-1.7B Q4_K_M: prompt 370 tok/s at 192 tokens (HMX), decode 15 tok/s,
-PPL 24.8928 against llama.cpp's 24.8278
+LFM3-1.7B Q4_K_M: prompt 370 tok/s at 192 tokens (HMX), decode 26 tok/s,
+PPL 24.8266 (decode) / 24.8928 (HMX prompt) against llama.cpp's 24.8278
 ([phase-lfm3-devices](https://github.com/seshuthota/Aether/blob/main/results/phase-lfm3-devices.md)).
 
 LFM3 on the Adreno 830 GPU: decode 24.7 tok/s (Q4_K_M, 1.1 GB a token)
