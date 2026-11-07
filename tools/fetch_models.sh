@@ -3,7 +3,7 @@
 # GGUF files with llama.cpp's own tools (so both engines read the same bytes).
 # Files that already exist are skipped, so it is safe to re-run.
 #
-#   tools/fetch_models.sh [stories15m|smollm2-135m|smollm2-360m|qwen2.5|lfm3|gguf|wikitext|all]
+#   tools/fetch_models.sh [stories15m|smollm2-135m|smollm2-360m|qwen2.5|lfm3|decision|gguf|wikitext|all]
 #
 # Fetch only what the phase being worked on needs: the full set is ~14 GB.
 #
@@ -18,6 +18,12 @@
 #                  Q8_0 / Q4_0 / Q5_0 GGUFs in testdata/gguf/ (`llama-quantize
 #                  --pure`) plus llama.cpp's usual Q4_K_M mix, for SmolLM2-135M
 #                  and Qwen2.5 (Phases 6-7)
+#   decision       Intern-Decision-0.8B (plans/new-architectures.md, A0): the
+#                  HF checkpoint in hostdata/Intern-Decision-0.8B/ (~1.8 GB,
+#                  host-only), its tokenizer and config in
+#                  testdata/models/Intern-Decision-0.8B/, and GGUFs made
+#                  with llama.cpp's converter: F32 in hostdata/gguf/,
+#                  Q8_0 / Q4_K_M in testdata/gguf/
 #   wikitext       testdata/wikitext/wikitext-2-raw/wiki.test.raw (perplexity)
 #   imatrix        hostdata/imatrix/ (host-only, ~1.3 GB; needs gguf and
 #                  wikitext): llama-imatrix importance matrices on the second
@@ -74,6 +80,36 @@ lfm3() {
     fetch "$HF/$g/resolve/$LFM3_GGUF_REV/LFM3-1.7B-$f.gguf" "testdata/gguf/LFM3-1.7B-$f.gguf"
   done
   fetch "$HF/$g/resolve/$LFM3_GGUF_REV/LFM3-1.7B-BF16.gguf" hostdata/gguf/LFM3-1.7B-BF16.gguf
+}
+
+# Intern-Decision-0.8B (plans/new-architectures.md, A0): a Qwen3.5-0.8B
+# fine-tune. Revision pinned 2026-11-08. The GGUFs are our own conversion
+# (the community ones are checked against them, not trusted).
+IDEC_REV=42457fafd13d10d0b0d9be46cb30a23caa409994
+decision() {
+  local h=hostdata/Intern-Decision-0.8B t=testdata/models/Intern-Decision-0.8B r=internlm/Intern-Decision-0.8B
+  local small=(config.json added_tokens.json chat_template.jinja special_tokens_map.json tokenizer.json tokenizer_config.json
+    vocab.json merges.txt preprocessor_config.json video_preprocessor_config.json inference.py LICENSE LICENSE-QWEN)
+  for f in "${small[@]}" model.safetensors.index.json model-language-0001-save_rank0.safetensors \
+    model-projector-0001-save_rank0.safetensors model-vision-0001-save_rank0.safetensors; do
+    fetch "$HF/$r/resolve/$IDEC_REV/$f" "$h/$f"
+  done
+  for f in "${small[@]}"; do [ -f "$t/$f" ] || { mkdir -p "$t"; cp "$h/$f" "$t/$f"; }; done
+  local f32=hostdata/gguf/Intern-Decision-0.8B-f32.gguf
+  mkdir -p hostdata/gguf testdata/gguf
+  if [ ! -f "$f32" ]; then
+    echo "convert $f32"
+    tools/.venv/bin/python "$LLAMA_CPP/convert_hf_to_gguf.py" "$h" --outtype f32 --outfile "$f32"
+  fi
+  local mm=testdata/gguf/mmproj-Intern-Decision-0.8B-f16.gguf
+  if [ ! -f "$mm" ]; then
+    echo "convert $mm"
+    tools/.venv/bin/python "$LLAMA_CPP/convert_hf_to_gguf.py" "$h" --mmproj --outtype f16 --outfile "$mm"
+  fi
+  for q in Q8_0 Q4_K_M; do
+    local out=testdata/gguf/Intern-Decision-0.8B-${q,,}.gguf
+    [ -f "$out" ] || { echo "quantize $out"; "$LLAMA_BIN/llama-quantize" "$f32" "$out" "$q"; }
+  done
 }
 
 # gguf_of HF_DIR NAME: NAME-f32.gguf (host-only), NAME-{q8_0,q4_0,q5_0}.gguf
@@ -152,9 +188,10 @@ case "${1:-all}" in
   smollm2-360m) smollm2_360m ;;
   qwen2.5) qwen25 ;;
   lfm3) lfm3 ;;
+  decision) decision ;;
   gguf) gguf ;;
   wikitext) wikitext ;;
   imatrix) imatrix ;;
   all) stories15m; smollm2_135m; smollm2_360m; qwen25; lfm3; gguf; wikitext ;;
-  *) sed -n 2,25p "$0"; exit 1 ;;
+  *) sed -n 2,31p "$0"; exit 1 ;;
 esac
