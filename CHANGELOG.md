@@ -7,6 +7,17 @@ change between minor versions.
 
 ## Unreleased
 
+- LFM3-1.7B on the GPU (`Backend::Gpu`, `-dev gpu`) and the Hexagon DSP
+  (`Backend::Dsp`, `-dev dsp`): the per-layer device paths gain a gated
+  short-conv mixer, its 6-row state, LFM3's output gate and SwiGLU, with
+  PLE, shared KV, layer scale and soft-cap now optional per model. Phone:
+  GPU Q4_K_M 8 chunks PPL 18.3443 / KL 0.09268, Q8_0 17.2892 / 0.000704;
+  DSP Q4_K_M 24.8928, Q8_0 23.4725, QAD-Q4_0 27.1759 (llama.cpp 24.8278 /
+  23.5508 / 27.1383), and the existing Gemma 4 / Qwen guards unchanged.
+  `GpuWithCpuPrompt` refuses LFM3 (`Unsupported`); the DSP lookup pass
+  decodes one token at a time for it. The DSP one-token decode matches its
+  HMX prompt pass (20 × 512 decode: Q4_K_M 24.8266, QAD-Q4_0 27.1670,
+  Q8_0 23.5837) after a fix to the output gate's threading.
 - Gemma 4 E2B on the Hexagon DSP (`Backend::Dsp`, `-dev dsp`): its own
   pass on the DSP (`dsp/gemma.c`: per-layer shapes, shared KV, per-layer
   inputs from the CPU, HMX prompt products, attention streamed through

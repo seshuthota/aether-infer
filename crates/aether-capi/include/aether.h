@@ -72,6 +72,15 @@ int aether_generate(AetherSession *session, const char *prompt, int chat,
                     float temperature, float top_p, uint32_t max_tokens, uint64_t seed,
                     AetherTokenCallback on_text, void *user, AetherStats *stats);
 
+/* Keeps a reasoning span (LFM3's and Gemma 4's ` thinking` … `</think>`)
+ * out of aether_generate's callback. Off by default. */
+int aether_set_hide_think(AetherSession *session, int hide);
+
+/* The chat template's reasoning switch: 0 renders the prompt without a
+ * reasoning span (LFM3 then answers directly), 1 with one, -1 the family's
+ * default (the initial state). Changes the prompt, not just the callback. */
+int aether_set_thinking(AetherSession *session, int thinking);
+
 /* Prompt lookup decoding for later aether_generate calls: up to k draft
  * tokens copied from the last earlier match of the last `ngram` tokens,
  * checked in one batched pass. Faster when the reply repeats the prompt

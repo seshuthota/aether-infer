@@ -5,9 +5,9 @@ One `Model::load` call, the backend as an option (`aether::Backend`):
 | Backend | Build | Runs | Model files |
 | --- | --- | --- | --- |
 | `Cpu { cores }` | default | any target; NEON, dotprod, i8mm picked at run time on arm64 | every format and family |
-| `Gpu` | `--features vulkan` | a Vulkan 1.1 GPU with compute; tuned on the Adreno 830 | quantized GGUF (Q4_0, Q5_0, Q8_0, Q4_K, Q6_K), not LFM3 |
-| `GpuWithCpuPrompt { cores }` | `--features vulkan` | prompt batched on the CPU, its KV cache copied to the GPU, decode on the GPU | as `Gpu`; not Gemma 4 (`Unsupported`) |
-| `Dsp { dir, threads }` | `--features hexagon` | Hexagon v79 cDSP (Snapdragon 8 Elite) through FastRPC | `--pure` Q4_0 GGUF, or Q4_K_M; not LFM3 |
+| `Gpu` | `--features vulkan` | a Vulkan 1.1 GPU with compute; tuned on the Adreno 830 | quantized GGUF (Q4_0, Q5_0, Q8_0, Q4_K, Q6_K), including LFM3 |
+| `GpuWithCpuPrompt { cores }` | `--features vulkan` | prompt batched on the CPU, its KV cache copied to the GPU, decode on the GPU | as `Gpu`; not Gemma 4 or LFM3 (`Unsupported`) |
+| `Dsp { dir, threads }` | `--features hexagon` | Hexagon v79 cDSP (Snapdragon 8 Elite) through FastRPC | `--pure` Q4_0 GGUF, or Q4_K_M; including LFM3 |
 
 A build without a backend's feature loads to an `ErrorKind::Unsupported`
 error; so does a model the backend has no path for.

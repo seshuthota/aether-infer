@@ -166,6 +166,8 @@ class MainActivity : Activity() {
                     ui { status.text = "Loaded in %.0f ms (%s)".format(ms, on) }
                 }
                 session!!.setLookup(draft)
+                session!!.setThinking(false)
+                session!!.setHideThink(true)
                 val utf8 = Utf8Stream()
                 val st = session!!.generate(text, asChat, 0.7f, 0.9f, MAX_TOKENS, System.nanoTime()) { bytes ->
                     val piece = utf8.feed(bytes)

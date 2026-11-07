@@ -622,7 +622,7 @@ impl GpuSession {
             }
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "Gemma 4 on the GPU runs its prompt on the GPU; a CPU prefill (cores) is not supported yet",
+                "the per-layer GPU path (Gemma 4, LFM3) runs its prompt on the GPU; a CPU prefill (cores) is not supported yet",
             ));
         }
         let mut s = GpuSession::open_with(path, max_seq, crate::model::gpu::Options { f32_gemm: true, ..Default::default() })?;
@@ -822,7 +822,8 @@ impl DspSession {
         let (config, weights, g) = gguf::load(path, max_seq)?;
         let text = Text::from_gguf(&g)?;
         let dsp = crate::kernels::hexagon::Dsp::open(dir).map_err(io::Error::other)?;
-        let batch = Self::BATCH.min(config.seq_len);
+        // The per-layer path caps by what HMX fits (LFM3: 192, Gemma: 128).
+        let batch = if config.uniform() { Self::BATCH } else { 192 }.min(config.seq_len);
         let model = crate::model::dsp::DspModel::new(&dsp, config, weights, threads, batch, false).map_err(io::Error::other)?;
         Ok(DspSession { model, dsp, text: Arc::new(text), lookup_fixed: false })
     }
@@ -902,7 +903,8 @@ impl DspSession {
         mut emit: impl FnMut(&[u8]) -> bool,
     ) -> Result<(Stats, Lookup), String> {
         let steps = steps.min(self.model.config.seq_len);
-        let k = k.min(crate::kernels::hexagon::MAX_FEW - 1);
+        // LFM3's conv state cannot roll back a rejected draft.
+        let k = if self.model.config.has_conv() { 0 } else { k.min(crate::kernels::hexagon::MAX_FEW - 1) };
         let mut hist = self.text.encode(prompt);
         let (mut stats, mut look) = (Stats::default(), Lookup::default());
         let mut len = DraftLen::new(k);

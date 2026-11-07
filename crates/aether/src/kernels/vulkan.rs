@@ -2220,6 +2220,101 @@ mod tests {
         assert!(tested >= 100 && windows >= 16, "only {tested} cases, {windows} windowed");
     }
 
+    /// LFM3's new shaders against numpy: `short_conv.comp` on the
+    /// `shortconv_*` goldens (in_proj rows B, C, x; B = u, C = x = 1 makes
+    /// u = B⊙x), including a state carried across two dispatches, and
+    /// `gate_heads.comp` on `gate_*`.
+    #[test]
+    fn lfm3_shaders_match_numpy() {
+        let Ok(gpu) = Gpu::new() else { return };
+        let Some(root) = crate::testutil::golden("kernels") else { return };
+        let arr = |d: &std::path::Path, n: &str| crate::testutil::read_npy(&d.join(format!("{n}.npy"))).1;
+        let buf = |data: &[f32]| {
+            let mut b = gpu.buffer(data.len().max(1) * 4).unwrap();
+            b.as_mut_slice::<f32>()[..data.len()].copy_from_slice(data);
+            b
+        };
+        let cases = |prefix: &str| -> Vec<std::path::PathBuf> {
+            let mut v: Vec<_> =
+                std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with(prefix)).collect();
+            v.sort();
+            v
+        };
+        let conv = Kernel::new(&gpu, crate::spirv!("short_conv"), 5, 16).unwrap();
+        let mut n = 0;
+        for d in cases("shortconv_") {
+            let name = d.file_name().unwrap().to_str().unwrap().to_string();
+            let f: Vec<usize> =
+                name["shortconv_d".len()..].split('_').enumerate().map(|(i, x)| if i == 0 { x.parse().unwrap() } else { x[1..].parse().unwrap() }).collect();
+            let (dim, width, t) = (f[0], f[1], f[2]);
+            let u = arr(&d, "u");
+            let w = arr(&d, "weight");
+            let st = arr(&d, "state");
+            let want = arr(&d, "out");
+            let end = arr(&d, "state_out");
+            // B = u, C = x = 1, interleaved per token as in_proj writes them.
+            let mut x = vec![0.0f32; t * 3 * dim];
+            for i in 0..t {
+                x[i * 3 * dim..i * 3 * dim + dim].copy_from_slice(&u[i * dim..(i + 1) * dim]);
+                x[i * 3 * dim + dim..(i + 1) * 3 * dim].fill(1.0);
+            }
+            let xb = buf(&x);
+            let wb = buf(&w);
+            let sb = buf(&st);
+            let ob = buf(&vec![f32::NAN; t * dim]);
+            let mut params = gpu.buffer(4).unwrap();
+            let bound = conv.bind(&gpu, &[&xb, &wb, &sb, &ob, &params]).unwrap();
+            params.as_mut_slice::<u32>()[0] = 1;
+            let p = push_u32(&[dim as u32, width as u32, t as u32, 0, 0]);
+            gpu.submit(&gpu.record(|r| r.dispatch(&bound, &p, [dim.div_ceil(256) as u32, 1, 1])).unwrap(), false).unwrap();
+            let (_, rel) = crate::testutil::max_errors(ob.as_slice::<f32>(), &want);
+            assert!(rel < 1e-5, "{name}: out rel {rel:.2e}");
+            let (_, rel) = crate::testutil::max_errors(sb.as_slice::<f32>(), &end);
+            assert!(rel < 1e-5, "{name}: state rel {rel:.2e}");
+            // The same inputs as 3 + (t - 3) tokens: the state carries.
+            if t > 3 {
+                let sb = buf(&st);
+                let oa = buf(&vec![f32::NAN; 3 * dim]);
+                let b2 = conv.bind(&gpu, &[&xb, &wb, &sb, &oa, &params]).unwrap();
+                params.as_mut_slice::<u32>()[0] = 1;
+                let p = push_u32(&[dim as u32, width as u32, 3, 0, 0]);
+                gpu.submit(&gpu.record(|r| r.dispatch(&b2, &p, [dim.div_ceil(256) as u32, 1, 1])).unwrap(), false).unwrap();
+                let x2 = buf(&x[3 * 3 * dim..]);
+                let ob2 = buf(&vec![f32::NAN; (t - 3) * dim]);
+                let b3 = conv.bind(&gpu, &[&x2, &wb, &sb, &ob2, &params]).unwrap();
+                params.as_mut_slice::<u32>()[0] = 4;
+                let p = push_u32(&[dim as u32, width as u32, (t - 3) as u32, 0, 0]);
+                gpu.submit(&gpu.record(|r| r.dispatch(&b3, &p, [dim.div_ceil(256) as u32, 1, 1])).unwrap(), false).unwrap();
+                let mut got = oa.as_slice::<f32>().to_vec();
+                got.extend_from_slice(ob2.as_slice::<f32>());
+                let (_, rel) = crate::testutil::max_errors(&got, &want);
+                assert!(rel < 1e-5, "{name}: split out rel {rel:.2e}");
+                let (_, rel) = crate::testutil::max_errors(sb.as_slice::<f32>(), &end);
+                assert!(rel < 1e-5, "{name}: split state rel {rel:.2e}");
+            }
+            n += 1;
+        }
+        let gate = Kernel::new(&gpu, crate::spirv!("gate_heads"), 2, 16).unwrap();
+        for d in cases("gate_") {
+            let name = d.file_name().unwrap().to_str().unwrap().to_string();
+            let f: Vec<usize> = name["gate_".len()..].split('x').map(|x| x.parse().unwrap()).collect();
+            let (heads, hs) = (f[0], f[1]);
+            let (x, g, want) = (arr(&d, "x"), arr(&d, "gates"), arr(&d, "out"));
+            let ab = buf(&x);
+            let mut q = vec![0.0f32; heads];
+            q.copy_from_slice(&g);
+            let qb = buf(&q);
+            let b = gate.bind(&gpu, &[&ab, &qb]).unwrap();
+            let p = push_u32(&[hs as u32, heads as u32, 0, (heads * hs) as u32]);
+            gpu.submit(&gpu.record(|r| r.dispatch(&b, &p, [heads as u32, 1, 1])).unwrap(), false).unwrap();
+            let (_, rel) = crate::testutil::max_errors(ab.as_slice::<f32>(), &want);
+            assert!(rel < 1e-6, "{name}: gate rel {rel:.2e}");
+            n += 1;
+        }
+        println!("LFM3 shaders: {n} cases vs numpy");
+        assert!(n >= 24, "only {n} cases");
+    }
+
     /// Gemma 4's element-wise shaders against numpy (tools/gen_kernels.py):
     /// `geglu` on the `gelu_` cases, `softcap` on `softcap_`, `qkv_norm`
     /// (per-head norms, partial RoPE from numpy's table, q × √hs, k and v
@@ -2268,28 +2363,53 @@ mod tests {
         let qkv_norm = Kernel::new(&gpu, crate::spirv!("qkv_norm"), 6, 48).unwrap();
         // One token: q (n_q heads), k, v (one head each) in a row; the cache
         // holds `pos + 1` positions, the token's at `pos`.
-        let norm_case = |q: &[f32], k: &[f32], v: &[f32], qn: &[f32], kn: &[f32], rot: &[f32], hs: usize, pairs: usize, pos: usize, vnorm: bool| {
-            let n_q = q.len() / hs;
-            let row: Vec<f32> = [q, k, v].concat();
-            let (qkv, qnb, knb) = (buf(&row), buf(qn), buf(kn));
-            let (kc, vc) = (buf(&vec![f32::NAN; (pos + 1) * hs]), buf(&vec![f32::NAN; (pos + 1) * hs]));
-            let mut params = gpu.buffer((4 + rot.len()) * 4).unwrap();
-            params.as_mut_slice::<u32>()[0] = pos as u32;
-            params.as_mut_slice::<f32>()[4..].copy_from_slice(rot);
-            let b = qkv_norm.bind(&gpu, &[&qkv, &qnb, &knb, &kc, &vc, &params]).unwrap();
-            let mut p = push_u32(&[hs as u32, n_q as u32, 1, row.len() as u32, 0, 0, (rot.len() / 2) as u32, pairs as u32, 1, vnorm as u32]);
-            p.extend(((hs as f32).sqrt()).to_le_bytes());
-            p.extend(1e-6f32.to_le_bytes());
-            run(&b, &p, [1, n_q as u32 + 2, 1]);
-            let at = pos * hs;
-            (qkv.as_slice::<f32>()[..n_q * hs].to_vec(), kc.as_slice::<f32>()[at..at + hs].to_vec(), vc.as_slice::<f32>()[at..at + hs].to_vec())
-        };
+        let norm_case =
+            |q: &[f32], k: &[f32], v: &[f32], qn: &[f32], kn: &[f32], rot: &[f32], hs: usize, pairs: usize, pos: usize, vnorm: bool, qscale: f32| {
+                let n_q = q.len() / hs;
+                let row: Vec<f32> = [q, k, v].concat();
+                let (qkv, qnb, knb) = (buf(&row), buf(qn), buf(kn));
+                let (kc, vc) = (buf(&vec![f32::NAN; (pos + 1) * hs]), buf(&vec![f32::NAN; (pos + 1) * hs]));
+                let mut params = gpu.buffer((4 + rot.len()) * 4).unwrap();
+                params.as_mut_slice::<u32>()[0] = pos as u32;
+                params.as_mut_slice::<f32>()[4..].copy_from_slice(rot);
+                let b = qkv_norm.bind(&gpu, &[&qkv, &qnb, &knb, &kc, &vc, &params]).unwrap();
+                let mut p = push_u32(&[hs as u32, n_q as u32, 1, row.len() as u32, 0, 0, (rot.len() / 2) as u32, pairs as u32, 1, vnorm as u32]);
+                p.extend(qscale.to_le_bytes());
+                p.extend(1e-6f32.to_le_bytes());
+                run(&b, &p, [1, n_q as u32 + 2, 1]);
+                let at = pos * hs;
+                (qkv.as_slice::<f32>()[..n_q * hs].to_vec(), kc.as_slice::<f32>()[at..at + hs].to_vec(), vc.as_slice::<f32>()[at..at + hs].to_vec())
+            };
         for d in cases("qknorm_") {
             let name = d.file_name().unwrap().to_str().unwrap().to_string();
             let f: Vec<usize> = name["qknorm_".len()..].split('_').map(|x| x.parse().unwrap()).collect();
             let (hs, pairs) = (f[0], f[1]);
             let pos = if hs == 256 { 37 } else { 600 };
-            let (q, k, v) = norm_case(&arr(&d, "q"), &arr(&d, "k"), &arr(&d, "v"), &arr(&d, "qn"), &arr(&d, "kn"), &arr(&d, "rot"), hs, pairs, pos, true);
+            let (q, k, v) = norm_case(
+                &arr(&d, "q"),
+                &arr(&d, "k"),
+                &arr(&d, "v"),
+                &arr(&d, "qn"),
+                &arr(&d, "kn"),
+                &arr(&d, "rot"),
+                hs,
+                pairs,
+                pos,
+                true,
+                (hs as f32).sqrt(),
+            );
+            for (what, got, want) in [("q", q, arr(&d, "q_out")), ("k", k, arr(&d, "k_out")), ("v", v, arr(&d, "v_out"))] {
+                let (_, rel) = crate::testutil::max_errors(&got, &want);
+                assert!(rel < 1e-5, "{name} {what}: rel {rel:.2e}");
+            }
+            n += 1;
+        }
+        for d in cases("lfm3qknorm_") {
+            let name = d.file_name().unwrap().to_str().unwrap().to_string();
+            let f: Vec<usize> = name["lfm3qknorm_".len()..].split('_').map(|x| x.parse().unwrap()).collect();
+            let (hs, pairs) = (f[0], f[1]);
+            let pos = 600;
+            let (q, k, v) = norm_case(&arr(&d, "q"), &arr(&d, "k"), &arr(&d, "v"), &arr(&d, "qn"), &arr(&d, "kn"), &arr(&d, "rot"), hs, pairs, pos, true, 1.0);
             for (what, got, want) in [("q", q, arr(&d, "q_out")), ("k", k, arr(&d, "k_out")), ("v", v, arr(&d, "v_out"))] {
                 let (_, rel) = crate::testutil::max_errors(&got, &want);
                 assert!(rel < 1e-5, "{name} {what}: rel {rel:.2e}");
@@ -2306,7 +2426,7 @@ mod tests {
             let (x, want) = (arr(&d, "x"), arr(&d, "out"));
             for (h, (xh, wh)) in x.chunks(hs).zip(want.chunks(hs)).enumerate() {
                 let ones = vec![1.0; hs];
-                let (_, _, v) = norm_case(&vec![0.0; hs], &vec![0.0; hs], xh, &ones, &ones, &vec![0.0; hs], hs, 0, 0, true);
+                let (_, _, v) = norm_case(&vec![0.0; hs], &vec![0.0; hs], xh, &ones, &ones, &vec![0.0; hs], hs, 0, 0, true, (hs as f32).sqrt());
                 let (_, rel) = crate::testutil::max_errors(&v, wh);
                 assert!(rel < 1e-5, "{name} head {h}: rel {rel:.2e}");
             }

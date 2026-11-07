@@ -1,0 +1,33 @@
+#version 450
+// LFM3's gated short convolution: one thread per channel, tokens in order.
+// `u` holds the `in_proj` output of every token as B, C, x (the CPU's
+// split order), `w` the taps as w[channel * width + tap] with the last tap
+// on the current token, and `state` six rows of `dim` floats, row 0 the
+// oldest (`short_conv_step` in kernels/mod.rs). At position 0 the state is
+// zero, as on the CPU; otherwise it carries in from the previous pass.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer U { float u[]; };
+layout(std430, binding = 1) readonly buffer W { float w[]; };
+layout(std430, binding = 2) buffer S { float state[]; };
+layout(std430, binding = 3) writeonly buffer O { float o[]; };
+layout(std430, binding = 4) readonly buffer Pm { uint pos; };
+layout(push_constant) uniform P { uint dim; uint width; uint tokens; uint state_off; };
+
+void main() {
+    uint ch = gl_GlobalInvocationID.x;
+    if (ch >= dim) return;
+    float s[6];
+    for (uint k = 0; k < 6; k++) s[k] = pos == 0 ? 0.0 : state[state_off + k * dim + ch];
+    for (uint t = 0; t < tokens; t++) {
+        uint at = t * 3 * dim;
+        float b = u[at + ch], c = u[at + dim + ch], x = u[at + 2 * dim + ch];
+        float ut = b * x;
+        float y = 0.0;
+        for (uint k = 0; k + 1 < width; k++) y += s[k] * w[ch * width + k];
+        y += ut * w[ch * width + width - 1];
+        for (uint k = 0; k < 5; k++) s[k] = s[k + 1];
+        s[5] = ut;
+        o[t * dim + ch] = c * y;
+    }
+    for (uint k = 0; k < 6; k++) state[state_off + k * dim + ch] = s[k];
+}

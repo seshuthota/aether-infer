@@ -173,9 +173,6 @@ impl DspModel {
     /// every prefill token's logits (for perplexity), else the last's.
     pub fn new(dsp: &Dsp, config: Config, weights: Weights, threads: u32, batch: usize, all_logits: bool) -> Result<DspModel> {
         let c = &config;
-        if c.layers.iter().any(|l| matches!(l, crate::model::config::LayerKind::Conv { .. })) {
-            return Err("LFM3's hybrid conv/attention stack is CPU-only; the DSP path is a later plan".into());
-        }
         if !c.uniform() {
             return Self::new_gemma(dsp, config, weights, threads, batch, all_logits);
         }
@@ -329,6 +326,11 @@ impl DspModel {
                     out[at + 4 * i..][..4].copy_from_slice(&x.to_le_bytes());
                 }
             }
+            for (at, v) in &p.owned {
+                for (i, x) in v.iter().enumerate() {
+                    out[at + 4 * i..][..4].copy_from_slice(&x.to_le_bytes());
+                }
+            }
             let state = dsp.shared(p.s_bytes)?;
             (p.desc, w, state, p.batch, p.hmx, p.rows)
         };
@@ -402,9 +404,11 @@ impl DspModel {
             if c.embed_scale != 1.0 {
                 crate::kernels::scale_inplace(x, c.embed_scale);
             }
-            let e = x.to_vec();
-            let ple = self.weights.ple.as_ref().expect("Gemma's per-layer table");
-            crate::model::transformer::ple_inputs(None, c, ple, token, &e, &mut s[g.ple_at / 4 + i * n..][..n]);
+            if n > 0 {
+                let e = x.to_vec();
+                let ple = self.weights.ple.as_ref().expect("a model with `ple_dim` has the per-layer table");
+                crate::model::transformer::ple_inputs(None, c, ple, token, &e, &mut s[g.ple_at / 4 + i * n..][..n]);
+            }
             let rot = g.rot_at / 4 + i * g.rot_stride;
             for &(hs, theta, first) in &g.rot_kinds {
                 for (k, (sin, cos)) in crate::kernels::scalar::rotations(pos, hs, theta).into_iter().enumerate() {
@@ -465,6 +469,11 @@ impl DspModel {
         let n = tokens.len();
         assert!((1..=MAX_FEW).contains(&n) && pos + n <= c.seq_len);
         assert!(tokens.iter().all(|&t| t < c.vocab_size));
+        // A conv layer's state cannot roll back with the cache when a
+        // draft is rejected.
+        if self.gemma.is_some() && c.has_conv() && n > 1 {
+            return Err("LFM3 on the DSP has no few-token pass: its conv state cannot roll back".into());
+        }
         for (i, &t) in tokens.iter().enumerate() {
             self.put_row(i, t, pos + i);
         }

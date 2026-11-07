@@ -31,6 +31,10 @@ pub struct AetherSession {
     session: Session,
     lookup_k: usize,
     lookup_ngram: usize,
+    /// `aether_set_hide_think`: keep a reasoning span out of the callback.
+    hide_think: bool,
+    /// `aether_set_thinking`: the template's reasoning switch; -1 = the family's default.
+    thinking: c_int,
 }
 
 /// Timings of one `aether_generate` call (milliseconds).
@@ -187,7 +191,7 @@ unsafe fn open(path: *const c_char, out: *mut *mut AetherSession, max_seq: u32, 
                 Ok(s) => s,
                 Err(e) => return error_code(&e),
             };
-            let s = AetherSession { session, lookup_k: 0, lookup_ngram: 2 };
+            let s = AetherSession { session, lookup_k: 0, lookup_ngram: 2, hide_think: false, thinking: -1 };
             // SAFETY: `out` is non-null and writable (caller's contract).
             unsafe { *out = Box::into_raw(Box::new(s)) };
             AETHER_OK
@@ -243,7 +247,7 @@ pub unsafe extern "C" fn aether_generate(
 ) -> c_int {
     guard(|| {
         // SAFETY: caller's contract.
-        let AetherSession { session, lookup_k, lookup_ngram } = match unsafe { session_arg(session) } {
+        let AetherSession { session, lookup_k, lookup_ngram, hide_think, thinking } = match unsafe { session_arg(session) } {
             Ok(s) => s,
             Err(code) => return code,
         };
@@ -261,6 +265,12 @@ pub unsafe extern "C" fn aether_generate(
             max_tokens: max_tokens as usize,
             lookup: *lookup_k,
             ngram: *lookup_ngram,
+            hide_think: *hide_think,
+            thinking: match *thinking {
+                -1 => None,
+                0 => Some(false),
+                _ => Some(true),
+            },
             ..Default::default()
         };
         // The C ABI promises the whole reply fits: a request past the
@@ -340,6 +350,51 @@ pub unsafe extern "C" fn aether_open_dsp(path: *const c_char, dir: *const c_char
         };
         // SAFETY: caller's contract.
         unsafe { open(path, out, max_seq, Backend::Dsp { dir: Some(dir), threads: 6 }, None) }
+    })
+}
+
+/// Keeps a reasoning span (LFM3's and Gemma 4's ` thinking` … `</think>`)
+/// out of `aether_generate`'s callback. Off by default.
+///
+/// # Safety
+/// `session` must come from `aether_open` and not be closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_set_hide_think(session: *mut AetherSession, hide: c_int) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        match unsafe { session_arg(session) } {
+            Ok(s) => {
+                s.hide_think = hide != 0;
+                AETHER_OK
+            }
+            Err(code) => code,
+        }
+    })
+}
+
+/// The chat template's reasoning switch: 0 renders the prompt without a
+/// reasoning span (LFM3 then answers directly), 1 with one, -1 the model
+/// family's default (also the initial state). Unlike `aether_set_hide_think`,
+/// this changes the prompt, not just the callback.
+///
+/// # Safety
+/// `session` must come from `aether_open` and not be closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_set_thinking(session: *mut AetherSession, thinking: c_int) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        match unsafe { session_arg(session) } {
+            Ok(s) => {
+                s.thinking = match thinking {
+                    0 => 0,
+                    1 => 1,
+                    -1 => -1,
+                    _ => return AETHER_ERR_ARGUMENT,
+                };
+                AETHER_OK
+            }
+            Err(code) => code,
+        }
     })
 }
 
@@ -668,6 +723,31 @@ mod tests {
         }
         assert!(texts[0].starts_with(" the capital of the"), "{}", texts[0]);
         assert!(texts[1].starts_with(" the capital of the"), "{}", texts[1]);
+    }
+
+    /// LFM3 on the GPU through the C ABI as the app opens it, with
+    /// `cores`: its conv state has no CPU-prompt transfer, so the fallback
+    /// runs the prompt on the GPU (`aether_prompt_on_cpu` 0).
+    #[test]
+    fn c_abi_gpu_lfm3() {
+        let Some(model) = golden("gguf/LFM3-1.7B-Q4_K_M.gguf") else { return };
+        let path = CString::new(model.to_str().unwrap()).unwrap();
+        let mut s: *mut AetherSession = std::ptr::null_mut();
+        unsafe {
+            if aether_open_gpu(path.as_ptr(), c"0-1".as_ptr(), 256, &mut s) != AETHER_OK {
+                assert!(!cfg!(all(feature = "vulkan", target_os = "android")), "{:?}", CStr::from_ptr(aether_last_error()));
+                return;
+            }
+            assert_eq!(aether_prompt_on_cpu(s), 0);
+            assert_eq!(aether_set_hide_think(s, 1), AETHER_OK);
+            assert_eq!(aether_set_thinking(s, 0), AETHER_OK);
+            let (mut out, mut stats) = (Vec::<u8>::new(), AetherStats::default());
+            let prompt = CString::new("Once upon a time, in a small village by the sea, there lived").unwrap();
+            assert_eq!(aether_generate(s, prompt.as_ptr(), 0, 0.0, 0.9, 8, 1, collect, &mut out as *mut _ as *mut c_void, &mut stats), AETHER_OK);
+            aether_close(s);
+            assert!(!out.is_empty() && stats.decode_tokens == 7, "decode {} out {}", stats.decode_tokens, out.len());
+            assert!(!out.windows(8).any(|w| w == b"</think"), "the thinking span leaked: {:?}", String::from_utf8_lossy(&out));
+        }
     }
 
     /// Gemma 4 on the GPU through the C ABI as the app opens it, with

@@ -11,11 +11,19 @@ layout(std430, binding = 0) readonly buffer A { float a[]; };
 layout(std430, binding = 1) readonly buffer B { float b[]; };
 layout(std430, binding = 2) writeonly buffer O { float o[]; };
 layout(push_constant) uniform P { uint n; uint as_; uint bs; uint os; };
+// 0: GELU (tanh form), 1: SiLU (LFM3's FFN).
+layout(constant_id = 0) const uint ACT = 0;
 
 void main() {
     uint i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
     if (i >= n) return;
     float x = a[t * as_ + i];
-    float z = 0.7978846 * x * (1.0 + 0.044715 * x * x);
-    o[t * os + i] = x / (1.0 + exp(-2.0 * z)) * b[t * bs + i];
+    float y;
+    if (ACT == 0) {
+        float z = 0.7978846 * x * (1.0 + 0.044715 * x * x);
+        y = x / (1.0 + exp(-2.0 * z));
+    } else {
+        y = x / (1.0 + exp(-x));
+    }
+    o[t * os + i] = y * b[t * bs + i];
 }

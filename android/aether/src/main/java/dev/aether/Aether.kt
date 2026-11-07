@@ -35,6 +35,18 @@ class Aether private constructor(private var handle: Long) : AutoCloseable {
         nativeSetLookup(handle, k, ngram)
     }
 
+    /** Keeps a ` thinking` … `</think>` span out of [generate]'s callback. */
+    fun setHideThink(hide: Boolean) {
+        check(handle != 0L) { "session is closed" }
+        nativeSetHideThink(handle, hide)
+    }
+
+    /** The chat template's reasoning switch: null = the family's default. */
+    fun setThinking(thinking: Boolean?) {
+        check(handle != 0L) { "session is closed" }
+        nativeSetThinking(handle, if (thinking == null) -1 else if (thinking) 1 else 0)
+    }
+
     /**
      * Whether prompts run on the CPU: a CPU session, or a GPU one opened with cores for a
      * model that takes a CPU prompt (not Gemma 4: its GPU prompt runs on the GPU).
@@ -85,6 +97,10 @@ class Aether private constructor(private var handle: Long) : AutoCloseable {
         ): DoubleArray
 
         @JvmStatic private external fun nativeSetLookup(handle: Long, k: Int, ngram: Int)
+
+        @JvmStatic private external fun nativeSetHideThink(handle: Long, hide: Boolean)
+
+        @JvmStatic private external fun nativeSetThinking(handle: Long, thinking: Int)
 
         @JvmStatic private external fun nativePromptOnCpu(handle: Long): Boolean
 
