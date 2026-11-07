@@ -120,6 +120,13 @@ Java_dev_aether_Aether_nativeSetHideThink(JNIEnv *env, jclass cls, jlong handle,
 }
 
 JNIEXPORT void JNICALL
+Java_dev_aether_Aether_nativeSetThinking(JNIEnv *env, jclass cls, jlong handle, jint thinking) {
+    (void)env;
+    (void)cls;
+    if (aether_set_thinking((AetherSession *)(intptr_t)handle, thinking) != AETHER_OK) throw_error(env);
+}
+
+JNIEXPORT void JNICALL
 Java_dev_aether_Aether_nativeSetLookup(JNIEnv *env, jclass cls, jlong handle, jint k, jint ngram) {
     (void)cls;
     if (aether_set_lookup((AetherSession *)(intptr_t)handle, (uint32_t)k, (uint32_t)ngram) != AETHER_OK) throw_error(env);
