@@ -274,6 +274,7 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
                 max_qkv = max_qkv.max(q + if c.owns_kv(l) { 2 * kv } else { 0 } + gate);
                 max_nb = max_nb.max(q / 32).max(hid / 32).max(pd / 32);
             }
+            LayerKind::DeltaNet { .. } => return Err(format!("layer {l} is Gated DeltaNet, which is CPU-only")),
             LayerKind::Conv { .. } => {
                 let cw = lw.conv().ok_or_else(|| what("is not a short convolution"))?;
                 if !matches!(cw.conv, Weight::F32(_)) {
@@ -378,6 +379,7 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
                 o[g::L_QSCALE] = c.attn_scale.map_or(1.0, |s| s * (hs as f32).sqrt()).to_bits();
                 (0, 0, 0, q_norm, k_norm)
             }
+            LayerKind::DeltaNet { .. } => return Err(format!("layer {l} is Gated DeltaNet, which is CPU-only")),
             LayerKind::Conv { width } => {
                 let cw = lw.conv().ok_or_else(|| format!("layer {l} is not a short convolution"))?;
                 let r = place(&mut wl, &mut mats, &[(&cw.in_proj, 3 * dim)], dim, &what)?;

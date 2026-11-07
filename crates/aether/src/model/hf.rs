@@ -61,6 +61,8 @@ pub fn load_config(dir: &Path, max_seq: usize) -> io::Result<Config> {
         layers: Vec::new(),
         qk_norm: false,
         output_gate: false,
+        q_gate: false,
+        delta: Default::default(),
         sandwich_norm: false,
         head_dims: Vec::new(),
         hidden_dims: Vec::new(),

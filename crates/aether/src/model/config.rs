@@ -7,6 +7,11 @@ pub enum RopeLayout {
     AdjacentPairs,
     /// `(x[i], x[i + d/2])` ("rotate_half"): HF transformers, Qwen2 GGUF.
     Halves,
+    /// Rotate-half within the first `2 · pairs` elements of the head, as if
+    /// they were a head of that size: pairs `(x[i], x[i + pairs])`, angle
+    /// `pos · θ^(−i/pairs)`; the rest is left as it is (Qwen3.5's partial
+    /// RoPE, `partial_rotary_factor` 0.25 of 256).
+    HalvesPrefix,
 }
 
 /// Rotary embedding of one attention layer: the angle of pair `i` is
@@ -27,6 +32,39 @@ pub enum LayerKind {
     Attention { window: Option<usize>, rope: Rope },
     /// A depthwise causal short convolution with `width` taps.
     Conv { width: usize },
+    /// Gated DeltaNet (Qwen3.5's linear attention): a causal depthwise conv
+    /// of `width` taps over q/k/v, then a fixed-size state per head updated
+    /// by the gated delta rule. Shapes in [`Config::delta`].
+    DeltaNet { width: usize },
+}
+
+/// Shapes of the Gated DeltaNet layers (all of them alike).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DeltaShape {
+    /// Heads of q/k and of v (equal: models with more v heads than k heads
+    /// are refused at load).
+    pub heads: usize,
+    /// Width of one q/k head (the state's rows).
+    pub k_dim: usize,
+    /// Width of one v head (the state's columns).
+    pub v_dim: usize,
+}
+
+impl DeltaShape {
+    /// Channels of the q/k/v projection and of its convolution.
+    pub fn conv_dim(&self) -> usize {
+        self.heads * (2 * self.k_dim + self.v_dim)
+    }
+
+    /// Width of the output before `out_proj` (and of the z gate).
+    pub fn value_dim(&self) -> usize {
+        self.heads * self.v_dim
+    }
+
+    /// Floats of one layer's recurrent state.
+    pub fn state_len(&self) -> usize {
+        self.heads * self.k_dim * self.v_dim
+    }
 }
 
 /// The MLP's nonlinearity on the gate branch, multiplied by the up branch.
@@ -68,6 +106,12 @@ pub struct Config {
     pub qk_norm: bool,
     /// A sigmoid gate per attention head on the attention output.
     pub output_gate: bool,
+    /// The q projection also emits a sigmoid gate per element of the
+    /// attention output, interleaved per head (`[q_h, gate_h]` for each head
+    /// h; Qwen3.5's `attn_output_gate`), so `wq` has `2 · q_dim` rows.
+    pub q_gate: bool,
+    /// Gated DeltaNet shapes (zero when there are no such layers).
+    pub delta: DeltaShape,
     /// RMSNorm on the mixer and FFN outputs before they enter the residual.
     pub sandwich_norm: bool,
     /// Per-layer head size when layers differ (Gemma 4: 256 on sliding
@@ -164,6 +208,7 @@ impl Config {
             && self.layers.iter().all(|l| matches!(l, LayerKind::Attention { window: None, .. }))
             && !self.qk_norm
             && !self.output_gate
+            && !self.q_gate
             && !self.sandwich_norm
             && !self.v_norm
             && self.activation == Activation::SwiGlu
@@ -188,19 +233,29 @@ impl Config {
         self.layers.iter().any(|l| matches!(l, LayerKind::Conv { .. }))
     }
 
+    pub fn has_delta(&self) -> bool {
+        self.layers.iter().any(|l| matches!(l, LayerKind::DeltaNet { .. }))
+    }
+
+    /// A state besides the KV cache that a pass carries forward (conv or
+    /// DeltaNet layers): the cache cannot simply be rewound.
+    pub fn has_recurrent(&self) -> bool {
+        self.has_conv() || self.has_delta()
+    }
+
     /// The positions a token at `i` can see in this layer, or `None` for all
     /// of `0..=i`.
     pub fn window(&self, layer: usize) -> Option<usize> {
         match self.layers[layer] {
             LayerKind::Attention { window, .. } => window,
-            LayerKind::Conv { .. } => None,
+            LayerKind::Conv { .. } | LayerKind::DeltaNet { .. } => None,
         }
     }
 
     pub fn rope(&self, layer: usize) -> Rope {
         match self.layers[layer] {
             LayerKind::Attention { rope, .. } => rope,
-            LayerKind::Conv { .. } => Rope { theta: self.rope_theta, pairs: self.head_dim / 2, layout: self.rope_layout },
+            LayerKind::Conv { .. } | LayerKind::DeltaNet { .. } => Rope { theta: self.rope_theta, pairs: self.head_dim / 2, layout: self.rope_layout },
         }
     }
 

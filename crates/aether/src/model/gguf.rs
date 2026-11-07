@@ -1,5 +1,5 @@
 //! Loader for GGUF model files (llama.cpp's format): `llama`, `qwen2`,
-//! `lfm3` and `gemma4` architectures, tensors in f32 / f16 / bf16 / Q8_0 /
+//! `lfm3`, `gemma4` and `qwen35` architectures, tensors in f32 / f16 / bf16 / Q8_0 /
 //! Q4_0 / Q5_0 / Q4_K / Q6_K (and Q5_K for Gemma 4's per-layer embedding
 //! table, which is only looked up).
 //!
@@ -20,8 +20,8 @@
 //! pressure); f16/bf16 matrices are widened to owned f32. Norm gains and
 //! biases (small, always f32) are copied.
 
-use super::config::{Activation, Config, RopeLayout};
-use super::transformer::{AttentionWeights, ConvWeights, LayerWeights, Mixer, PleTable, PleWeights, Weights};
+use super::config::{Activation, Config, DeltaShape, LayerKind, RopeLayout};
+use super::transformer::{AttentionWeights, ConvWeights, DeltaNetWeights, LayerWeights, Mixer, PleTable, PleWeights, Weights};
 use crate::aligned::AlignedBuf;
 use crate::format::gguf::{GgmlType, Gguf, Value};
 use crate::format::safetensors::{bf16_to_f32, f16_to_f32};
@@ -40,16 +40,22 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
     let rope_layout = match arch.as_str() {
         "llama" => RopeLayout::AdjacentPairs,
         "qwen2" | "lfm3" | "gemma4" => RopeLayout::Halves,
-        other => return Err(bad(format!("architecture {other:?} is not supported (llama, qwen2, lfm3, gemma4)"))),
+        // Rotate-half on the first `rope.dimension_count` elements.
+        "qwen35" => RopeLayout::HalvesPrefix,
+        other => return Err(bad(format!("architecture {other:?} is not supported (llama, qwen2, lfm3, gemma4, qwen35)"))),
     };
     let key = |k: &str| g.get(&format!("{arch}.{k}"));
     let num = |k: &str| key(k).and_then(Value::as_u64).map(|v| v as usize).ok_or_else(|| bad(format!("missing {arch}.{k}")));
     let arr = |k: &str| key(k).and_then(Value::as_array);
     let lfm3 = arch == "lfm3";
     let gemma4 = arch == "gemma4";
+    let qwen35 = arch == "qwen35";
     let n_heads = num("attention.head_count")?;
     let dim = num("embedding_length")?;
-    let n_layers = num("block_count")?;
+    // `block_count` includes the multi-token-prediction layers at the end
+    // (Qwen3.5: one), which llama.cpp's converter leaves out of the file
+    // and a plain forward pass does not run.
+    let n_layers = num("block_count")? - key("nextn_predict_layers").and_then(Value::as_u64).unwrap_or(0) as usize;
     let embd = g.tensor("token_embd.weight").ok_or_else(|| bad("no token_embd.weight".into()))?;
     let head_dim = key("attention.key_length").and_then(Value::as_u64).map(|v| v as usize).unwrap_or(dim / n_heads);
     let kv_arr: Option<Vec<usize>> = arr("attention.head_count_kv").map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0) as usize).collect());
@@ -67,8 +73,30 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
             let factors = widen(g.data(t)?, t.ty, head_dim / 2);
             factors.iter().filter(|&&f| f < 1e29).count()
         }
+        _ if qwen35 => num("rope.dimension_count")? / 2,
         _ => head_dim / 2,
     };
+    // Qwen3.5: which layers are Gated DeltaNet, and their shapes. llama.cpp
+    // calls the q/k heads `ssm.group_count`, the v heads
+    // `ssm.time_step_rank`, the q/k head width `ssm.state_size` and the v
+    // width of all heads `ssm.inner_size`.
+    let recurrent: Vec<bool> = if qwen35 {
+        let a = arr("attention.recurrent_layers").ok_or_else(|| bad(format!("missing {arch}.attention.recurrent_layers")))?;
+        a.iter().take(n_layers).map(|v| matches!(v, Value::Bool(true))).collect()
+    } else {
+        Vec::new()
+    };
+    let delta = if qwen35 {
+        let (k_heads, v_heads) = (num("ssm.group_count")?, num("ssm.time_step_rank")?);
+        if k_heads != v_heads {
+            // llama.cpp reorders the v heads of such files; not done here yet.
+            return Err(bad(format!("Gated DeltaNet with {v_heads} v heads over {k_heads} q/k heads is not supported yet")));
+        }
+        DeltaShape { heads: k_heads, k_dim: num("ssm.state_size")?, v_dim: num("ssm.inner_size")? / v_heads }
+    } else {
+        DeltaShape::default()
+    };
+    let delta_width = if qwen35 { num("ssm.conv_kernel")? } else { 0 };
     // Gemma 4: sliding layers have their own head size; the last
     // `shared_kv_layers` layers read the cache of the last layer of the same
     // kind before them that has one (llama.cpp's `kv_source`).
@@ -94,15 +122,14 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
     let layers = (0..n_layers)
         .map(|l| {
             let is_conv = lfm3 && kv_arr.as_ref().is_some_and(|a| a.get(l).copied().unwrap_or(0) == 0);
-            if is_conv {
-                crate::model::config::LayerKind::Conv { width: conv_width }
+            if recurrent.get(l).copied().unwrap_or(false) {
+                LayerKind::DeltaNet { width: delta_width }
+            } else if is_conv {
+                LayerKind::Conv { width: conv_width }
             } else {
                 let sl = is_sliding(l);
                 let (theta, pairs) = if sl { (theta_swa, head_dim_swa / 2) } else { (theta_full, pairs_full) };
-                crate::model::config::LayerKind::Attention {
-                    window: if sl { Some(window) } else { None },
-                    rope: crate::model::config::Rope { theta, pairs, layout: rope_layout },
-                }
+                LayerKind::Attention { window: if sl { Some(window) } else { None }, rope: crate::model::config::Rope { theta, pairs, layout: rope_layout } }
             }
         })
         .collect::<Vec<_>>();
@@ -119,8 +146,10 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
         rope_layout,
         norm_eps: key("attention.layer_norm_rms_epsilon").and_then(Value::as_f64).ok_or_else(|| bad("missing rms epsilon".into()))? as f32,
         layers,
-        qk_norm: lfm3 || gemma4,
+        qk_norm: lfm3 || gemma4 || qwen35,
         output_gate: lfm3,
+        q_gate: qwen35,
+        delta,
         sandwich_norm: lfm3 || gemma4,
         head_dims: if gemma4 { (0..n_layers).map(|l| if is_sliding(l) { head_dim_swa } else { head_dim }).collect() } else { Vec::new() },
         hidden_dims: if ffn.iter().any(|&f| f != ffn[0]) { ffn.clone() } else { Vec::new() },
@@ -209,8 +238,8 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
             let own_matrix = |name: &str| if own { matrix(name, kv_dim, dim).map(Some) } else { Ok(None) };
             let own_vector = |name: &str, n: usize| if own { vector(name, n) } else { Ok(None) };
             let mixer = match c.kind(l) {
-                crate::model::config::LayerKind::Attention { .. } => Mixer::Attention(AttentionWeights {
-                    wq: matrix(&format!("{p}.attn_q.weight"), qd, dim)?,
+                LayerKind::Attention { .. } => Mixer::Attention(AttentionWeights {
+                    wq: matrix(&format!("{p}.attn_q.weight"), if c.q_gate { 2 * qd } else { qd }, dim)?,
                     wk: own_matrix(&format!("{p}.attn_k.weight"))?,
                     wv: own_matrix(&format!("{p}.attn_v.weight"))?,
                     wo: matrix(&format!("{p}.attn_output.weight"), dim, qd)?,
@@ -221,7 +250,25 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
                     k_norm: own_vector(&format!("{p}.attn_k_norm.weight"), hd)?,
                     gate: optional_matrix(&format!("{p}.attn_gate.weight"), n_heads, dim)?,
                 }),
-                crate::model::config::LayerKind::Conv { width } => Mixer::Conv(ConvWeights {
+                LayerKind::DeltaNet { width } => {
+                    let d = c.delta;
+                    Mixer::DeltaNet(DeltaNetWeights {
+                        qkv: matrix(&format!("{p}.attn_qkv.weight"), d.conv_dim(), dim)?,
+                        z: matrix(&format!("{p}.attn_gate.weight"), d.value_dim(), dim)?,
+                        a: matrix(&format!("{p}.ssm_alpha.weight"), d.heads, dim)?,
+                        b: matrix(&format!("{p}.ssm_beta.weight"), d.heads, dim)?,
+                        conv: match matrix(&format!("{p}.ssm_conv1d.weight"), d.conv_dim(), width)? {
+                            w @ Weight::F32(_) => w,
+                            _ => return Err(bad(format!("{p}.ssm_conv1d.weight: the conv kernel must be F32, F16 or BF16"))),
+                        },
+                        dt_bias: required(&format!("{p}.ssm_dt.bias"), d.heads)?,
+                        // The converter stores −exp(A_log).
+                        neg_a: required(&format!("{p}.ssm_a"), d.heads)?,
+                        norm: required(&format!("{p}.ssm_norm.weight"), d.v_dim)?,
+                        out: matrix(&format!("{p}.ssm_out.weight"), dim, d.value_dim())?,
+                    })
+                }
+                LayerKind::Conv { width } => Mixer::Conv(ConvWeights {
                     in_proj: matrix(&format!("{p}.shortconv.in_proj.weight"), 3 * dim, dim)?,
                     conv: match matrix(&format!("{p}.shortconv.conv.weight"), dim, width)? {
                         w @ Weight::F32(_) => w,
@@ -233,8 +280,10 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
             Ok(LayerWeights {
                 attn_norm: required(&format!("{p}.attn_norm.weight"), dim)?,
                 mixer,
-                post_attn_norm: vector(&format!("{p}.post_attention_norm.weight"), dim)?,
-                ffn_norm: required(&format!("{p}.ffn_norm.weight"), dim)?,
+                // Qwen3.5's `post_attention_norm` is its pre-MLP norm (HF's
+                // `post_attention_layernorm`), not a sandwich norm.
+                post_attn_norm: if qwen35 { None } else { vector(&format!("{p}.post_attention_norm.weight"), dim)? },
+                ffn_norm: required(&format!("{p}.{}.weight", if qwen35 { "post_attention_norm" } else { "ffn_norm" }), dim)?,
                 post_ffn_norm: vector(&format!("{p}.post_ffw_norm.weight"), dim)?,
                 w_gate: matrix(&format!("{p}.ffn_gate.weight"), hidden, dim)?,
                 w_up: matrix(&format!("{p}.ffn_up.weight"), hidden, dim)?,
@@ -514,6 +563,104 @@ mod tests {
             logits.copy_from_slice(t.forward(next, ids.len() + k));
         }
         println!("Gemma 4: {} short + {} long logits, every layer (worst {worst:.2e}) and 16 greedy tokens match HF", ids.len(), posv.len());
+    }
+
+    /// Qwen3.5-0.8B's shapes (Intern-Decision-0.8B, our llama.cpp Q8_0
+    /// conversion): 18 Gated DeltaNet and 6 gated full-attention layers,
+    /// the MTP layer left out, partial RoPE on 64 of 256.
+    #[test]
+    fn qwen35_loads() {
+        let Some(p) = crate::testutil::golden("gguf/Intern-Decision-0.8B-q8_0.gguf") else { return };
+        let (c, w, _) = load(p, 1024).unwrap();
+        assert_eq!((c.n_layers, c.dim, c.n_heads, c.n_kv_heads, c.head_dim, c.vocab_size), (24, 1024, 8, 2, 256, 248320));
+        assert_eq!(c.delta, DeltaShape { heads: 16, k_dim: 128, v_dim: 128 });
+        for l in 0..24 {
+            let full = l % 4 == 3;
+            assert_eq!(c.is_attention(l), full, "layer {l}");
+            if !full {
+                assert_eq!(c.kind(l), LayerKind::DeltaNet { width: 4 });
+            }
+        }
+        assert_eq!((c.rope(3).pairs, c.rope(3).theta, c.rope(3).layout), (32, 1e7, RopeLayout::HalvesPrefix));
+        assert!(c.qk_norm && c.q_gate && !c.output_gate && !c.sandwich_norm && c.has_delta() && c.has_recurrent());
+        assert!(matches!(w.layers[0].mixer, Mixer::DeltaNet(_)) && w.layers[0].post_attn_norm.is_none());
+        assert!(w.layers[3].attention().unwrap().gate.is_none() && w.classifier.is_none());
+    }
+
+    /// Qwen3.5 (Intern-Decision-0.8B, our F32 conversion) against
+    /// transformers' f32 run (`tools/hf_dump_qwen35.py`): layer 0's DeltaNet
+    /// internals (conv output, decay, β, the rule's output: ours runs the
+    /// recurrent form, HF's prompt pass the chunked one), the mixer outputs
+    /// of layers 0 and 3, every layer's output, the short prompt's logits by
+    /// the batched and the one-token paths, a 1100-token prompt's logits on
+    /// both sides of 64-token chunk edges (run through our 256-token prefill
+    /// chunks), and 16 greedy tokens.
+    #[test]
+    fn qwen35_matches_transformers() {
+        let (Some(p), Some(refp)) = (host_golden("gguf/Intern-Decision-0.8B-f32.gguf"), host_golden("qwen35/ref.safetensors")) else { return };
+        let (c, w, _) = load(p, 1120).unwrap();
+        let mut t = Transformer::new(c.clone(), w);
+        let st = SafeTensors::open(refp).unwrap();
+        let vocab = c.vocab_size;
+        let as_ids = |v: Vec<f32>| -> Vec<usize> { v.into_iter().map(|x| x as usize).collect() };
+        let check = |label: &str, got: &[f32], want: &[f32]| {
+            let (_, rel) = max_errors(got, want);
+            assert!(rel < 1e-3, "{label}: relative error {rel:.2e}");
+            rel
+        };
+
+        let ids = as_ids(ref_tensor(&st, "short_ids").1);
+        let mut obs = Collect::default();
+        t.forward_batch_traced(&ids, 0, &mut obs);
+        let tap = |name: &str, l: i32, pos: usize| obs.0.get(&(name.to_string(), l, pos)).unwrap_or_else(|| panic!("no tap {name} L{l} pos {pos}")).clone();
+        let d = c.delta;
+        let mut worst = 0f32;
+        for pos in 0..ids.len() {
+            let mut qkv = ref_row(&st, "L0.q", pos, d.heads * d.k_dim);
+            qkv.extend(ref_row(&st, "L0.k", pos, d.heads * d.k_dim));
+            qkv.extend(ref_row(&st, "L0.v", pos, d.value_dim()));
+            check(&format!("L0 delta_qkv pos {pos}"), &tap("delta_qkv", 0, pos), &qkv);
+            check(&format!("L0 delta_g pos {pos}"), &tap("delta_g", 0, pos), &ref_row(&st, "L0.g", pos, d.heads));
+            check(&format!("L0 delta_beta pos {pos}"), &tap("delta_beta", 0, pos), &ref_row(&st, "L0.beta", pos, d.heads));
+            check(&format!("L0 delta_core pos {pos}"), &tap("delta_core", 0, pos), &ref_row(&st, "L0.core", pos, d.value_dim()));
+            for l in [0, 3] {
+                check(&format!("L{l} mixer pos {pos}"), &tap("attn_out", l, pos), &ref_row(&st, &format!("L{l}.mixer"), pos, c.dim));
+            }
+            for l in 0..c.n_layers {
+                worst = worst.max(check(&format!("L{l}.resid pos {pos}"), &tap("resid_ffn", l as i32, pos), &ref_row(&st, &format!("L{l}.resid"), pos, c.dim)));
+            }
+        }
+        let (_, want) = ref_tensor(&st, "short_logits");
+        let ours = t.forward_batch_logits(&ids, 0, 0).to_vec();
+        for pos in 0..ids.len() {
+            check_logits(&format!("short logits pos {pos}"), &ours[pos * vocab..(pos + 1) * vocab], &want[pos * vocab..(pos + 1) * vocab]);
+        }
+        for (pos, &tok) in ids.iter().enumerate() {
+            let one = t.forward(tok, pos).to_vec();
+            check_logits(&format!("one-token logits pos {pos}"), &one, &want[pos * vocab..(pos + 1) * vocab]);
+        }
+
+        let long = as_ids(ref_tensor(&st, "long_ids").1);
+        let (_, posv) = ref_tensor(&st, "long_positions");
+        let (_, want_long) = ref_tensor(&st, "long_logits");
+        let long_logits = t.forward_batch_logits(&long, 0, 0).to_vec();
+        for (r, pv) in posv.iter().enumerate() {
+            let pos = *pv as usize;
+            check_logits(&format!("long logits pos {pos}"), &long_logits[pos * vocab..(pos + 1) * vocab], &want_long[r * vocab..(r + 1) * vocab]);
+        }
+
+        let greedy = as_ids(ref_tensor(&st, "greedy_ids").1);
+        let mut logits = t.forward_batch(&ids, 0).to_vec();
+        for k in 0..16 {
+            let next = crate::kernels::argmax(&logits);
+            assert_eq!(next, greedy[ids.len() + k], "greedy token {k}");
+            logits.copy_from_slice(t.forward(next, ids.len() + k));
+        }
+        println!(
+            "Qwen3.5: DeltaNet internals, {} short + {} long logits, every layer (worst {worst:.2e}) and 16 greedy tokens match HF",
+            ids.len(),
+            posv.len()
+        );
     }
 
     /// Speculative decoding must roll the conv state back with the KV cache:

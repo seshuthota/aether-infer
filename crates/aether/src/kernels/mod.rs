@@ -190,6 +190,84 @@ pub fn short_conv_step(u: &[f32], weight: &[f32], state: &mut [f32], dim: usize,
     state[5 * dim..].copy_from_slice(u);
 }
 
+/// [`short_conv_step`] with a state of exactly `width − 1` rows (Qwen3.5's
+/// Gated DeltaNet conv over q/k/v: width 4, 3 saved rows).
+pub fn causal_conv_step(u: &[f32], weight: &[f32], state: &mut [f32], dim: usize, width: usize, out: &mut [f32]) {
+    assert_eq!((u.len(), out.len(), weight.len(), state.len()), (dim, dim, dim * width, (width - 1) * dim));
+    for ch in 0..dim {
+        let mut acc = 0.0;
+        for k in 0..width - 1 {
+            acc += state[k * dim + ch] * weight[ch * width + k];
+        }
+        acc += u[ch] * weight[ch * width + width - 1];
+        out[ch] = acc;
+    }
+    if width > 1 {
+        state.copy_within(dim.., 0);
+        state[(width - 2) * dim..].copy_from_slice(u);
+    }
+}
+
+/// `x = silu(x) = x · sigmoid(x)` in place.
+pub fn silu_inplace(x: &mut [f32]) {
+    for v in x {
+        *v /= 1.0 + (-*v).exp();
+    }
+}
+
+/// `x = x / sqrt(Σ x² + eps)` (the L2 norm of FLA and transformers'
+/// Gated DeltaNet, eps 1e-6 inside the root).
+pub fn l2norm_inplace(x: &mut [f32], eps: f32) {
+    let ss: f32 = x.iter().map(|v| v * v).sum();
+    let s = 1.0 / (ss + eps).sqrt();
+    for v in x {
+        *v *= s;
+    }
+}
+
+/// Multiply each element of `x` by `sigmoid(gates[i])` (Qwen3.5's attention
+/// output gate, one per element).
+pub fn gate_elems(x: &mut [f32], gates: &[f32]) {
+    assert_eq!(x.len(), gates.len());
+    for (v, &g) in x.iter_mut().zip(gates) {
+        *v /= 1.0 + (-g).exp();
+    }
+}
+
+/// One token of the gated delta rule for one head. `state` is `[k_dim,
+/// v_dim]` row-major (row i: key element i), `q` and `k` already
+/// L2-normalized and `q` scaled by 1/√k_dim:
+///
+/// ```text
+/// S ← decay · S
+/// δ = β · (v − Sᵀk)           (Sᵀk: what S recalls for k)
+/// S ← S + k δᵀ
+/// out = Sᵀq
+/// ```
+pub fn delta_rule_step(state: &mut [f32], q: &[f32], k: &[f32], v: &[f32], decay: f32, beta: f32, out: &mut [f32]) {
+    let (kd, vd) = (k.len(), v.len());
+    assert_eq!((state.len(), q.len(), out.len()), (kd * vd, kd, vd));
+    assert!(vd <= 256, "v heads wider than 256");
+    let mut delta = [0f32; 256];
+    let delta = &mut delta[..vd];
+    for (row, &ki) in state.chunks_exact_mut(vd).zip(k) {
+        for (s, d) in row.iter_mut().zip(delta.iter_mut()) {
+            *s *= decay;
+            *d += *s * ki;
+        }
+    }
+    for (d, &vj) in delta.iter_mut().zip(v) {
+        *d = (vj - *d) * beta;
+    }
+    out.fill(0.0);
+    for ((row, &ki), &qi) in state.chunks_exact_mut(vd).zip(k).zip(q) {
+        for ((s, &d), o) in row.iter_mut().zip(delta.iter()).zip(out.iter_mut()) {
+            *s += ki * d;
+            *o += *s * qi;
+        }
+    }
+}
+
 /// [`short_conv_step`] for `t` consecutive tokens.
 pub fn short_conv_rows(u: &[f32], weight: &[f32], state: &mut [f32], dim: usize, width: usize, out: &mut [f32], t: usize) {
     assert_eq!((u.len(), out.len()), (t * dim, t * dim));

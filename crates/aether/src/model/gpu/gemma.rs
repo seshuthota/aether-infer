@@ -371,6 +371,7 @@ impl GemmaGpu {
                     keep_norms.extend([q_norm, k_norm]);
                     Mixer::Attn(attn_layer)
                 }
+                crate::model::config::LayerKind::DeltaNet { .. } => return Err(format!("layer {l} is Gated DeltaNet, which is CPU-only")),
                 crate::model::config::LayerKind::Conv { width } => {
                     let cw = lw.conv().ok_or_else(|| what("is not conv"))?;
                     let inp = mat(gpu, &[(&cw.in_proj, 3 * dim)], &what("shortconv.in_proj"))?;

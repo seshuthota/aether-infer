@@ -17,7 +17,7 @@
 //! token's k and v, so a new token costs one pass over the weights plus a
 //! read of the cache, instead of recomputing the whole prefix.
 
-use super::config::{Activation, Config, RopeLayout};
+use super::config::{Activation, Config, LayerKind, RopeLayout};
 use crate::aligned::AlignedBuf;
 use crate::format::imatrix::Imatrix;
 use crate::kernels as k;
@@ -64,9 +64,33 @@ pub struct ConvWeights {
     pub out_proj: Weight,
 }
 
+/// One Gated DeltaNet layer (Qwen3.5's linear attention), in llama.cpp's
+/// tensor terms. `d = config.delta`.
+pub struct DeltaNetWeights {
+    /// `[conv_dim, dim]`: q, k and v of every head, in that order.
+    pub qkv: Weight,
+    /// `[value_dim, dim]`: the output gate z (HF `in_proj_z`).
+    pub z: Weight,
+    /// `[heads, dim]`: the decay input a (HF `in_proj_a`).
+    pub a: Weight,
+    /// `[heads, dim]`: the write strength β before its sigmoid (`in_proj_b`).
+    pub b: Weight,
+    /// `[conv_dim, width]`, f32: the depthwise causal conv over q/k/v.
+    pub conv: Weight,
+    /// `[heads]`: added to a before the softplus.
+    pub dt_bias: AlignedBuf,
+    /// `[heads]`: −exp(A_log), the decay rate per head.
+    pub neg_a: AlignedBuf,
+    /// `[v_dim]`: the gated RMSNorm's gain, shared by the heads.
+    pub norm: AlignedBuf,
+    /// `[dim, value_dim]`.
+    pub out: Weight,
+}
+
 pub enum Mixer {
     Attention(AttentionWeights),
     Conv(ConvWeights),
+    DeltaNet(DeltaNetWeights),
 }
 
 /// One layer's weights.
@@ -116,14 +140,14 @@ impl LayerWeights {
     pub fn attention(&self) -> Option<&AttentionWeights> {
         match &self.mixer {
             Mixer::Attention(a) => Some(a),
-            Mixer::Conv(_) => None,
+            _ => None,
         }
     }
 
     pub fn conv(&self) -> Option<&ConvWeights> {
         match &self.mixer {
             Mixer::Conv(c) => Some(c),
-            Mixer::Attention(_) => None,
+            _ => None,
         }
     }
 
@@ -142,6 +166,9 @@ impl LayerWeights {
                 }
             }
             Mixer::Conv(c) => v.extend([("shortconv.in_proj", &c.in_proj), ("shortconv.conv", &c.conv), ("shortconv.out_proj", &c.out_proj)]),
+            Mixer::DeltaNet(d) => {
+                v.extend([("attn_qkv", &d.qkv), ("attn_gate", &d.z), ("ssm_alpha", &d.a), ("ssm_beta", &d.b), ("ssm_conv1d", &d.conv), ("ssm_out", &d.out)])
+            }
         }
         if let Some(p) = &self.ple {
             v.extend([("inp_gate", &p.inp_gate), ("proj", &p.proj)]);
@@ -241,6 +268,18 @@ impl Weights {
                             in_proj: g(cw.in_proj, dim, "shortconv.in_proj"),
                             conv: cw.conv,
                             out_proj: g(cw.out_proj, dim, "shortconv.out_proj"),
+                        }),
+                        // The conv taps and the per-head vectors stay f32.
+                        Mixer::DeltaNet(d) => Mixer::DeltaNet(DeltaNetWeights {
+                            qkv: g(d.qkv, dim, "attn_qkv"),
+                            z: g(d.z, dim, "attn_gate"),
+                            a: g(d.a, dim, "ssm_alpha"),
+                            b: g(d.b, dim, "ssm_beta"),
+                            conv: d.conv,
+                            dt_bias: d.dt_bias,
+                            neg_a: d.neg_a,
+                            norm: d.norm,
+                            out: g(d.out, c.delta.value_dim(), "ssm_out"),
                         }),
                     };
                     LayerWeights {
@@ -520,6 +559,154 @@ fn conv_batch(pool: Option<&ThreadPool>, c: &Config, s: &mut State, b: &mut Batc
     b.xb2[..t * dim].copy_from_slice(&b.xb[..t * dim]);
 }
 
+/// The decay and write strength of one token's heads, in place: `a` becomes
+/// `g = −exp(A_log) · softplus(a + dt_bias)` (the state is multiplied by
+/// `e^g`) and `b` becomes `β = sigmoid(b)`. Softplus as torch's: `x` itself
+/// above 20.
+fn delta_gates(dw: &DeltaNetWeights, a: &mut [f32], b: &mut [f32]) {
+    for h in 0..a.len() {
+        let x = a[h] + dw.dt_bias[h];
+        let sp = if x > 20.0 { x } else { x.exp().ln_1p() };
+        a[h] = dw.neg_a[h] * sp;
+        b[h] = 1.0 / (1.0 + (-b[h]).exp());
+    }
+}
+
+/// One head of one token through the gated delta rule: q and k of this
+/// head are copied out of the conv output, L2-normalized (q also scaled by
+/// 1/√k_dim), and the head's state is advanced; `out` gets `Sᵀq`.
+#[allow(clippy::too_many_arguments)]
+fn delta_head(c: &Config, h: usize, qkv: &[f32], g: f32, beta: f32, state: &mut [f32], out: &mut [f32]) {
+    let d = c.delta;
+    let (kd, vd, nh) = (d.k_dim, d.v_dim, d.heads);
+    let mut q = [0f32; 256];
+    let mut kk = [0f32; 256];
+    let (q, kk) = (&mut q[..kd], &mut kk[..kd]);
+    q.copy_from_slice(&qkv[h * kd..(h + 1) * kd]);
+    kk.copy_from_slice(&qkv[nh * kd + h * kd..nh * kd + (h + 1) * kd]);
+    let v = &qkv[2 * nh * kd + h * vd..2 * nh * kd + (h + 1) * vd];
+    k::l2norm_inplace(q, 1e-6);
+    k::l2norm_inplace(kk, 1e-6);
+    k::scale_inplace(q, 1.0 / (kd as f32).sqrt());
+    k::delta_rule_step(state, q, kk, v, g.exp(), beta, out);
+}
+
+/// The gated RMSNorm of one token's DeltaNet output, per head:
+/// `rmsnorm(o_h) · w · silu(z_h)`.
+fn delta_norm(c: &Config, dw: &DeltaNetWeights, o: &mut [f32], z: &[f32]) {
+    let vd = c.delta.v_dim;
+    for (oh, zh) in o.chunks_exact_mut(vd).zip(z.chunks_exact(vd)) {
+        k::rmsnorm_inplace(oh, &dw.norm, c.norm_eps);
+        for (v, &g) in oh.iter_mut().zip(zh) {
+            *v *= g / (1.0 + (-g).exp());
+        }
+    }
+}
+
+/// One token through a Gated DeltaNet layer (Qwen3.5's linear attention):
+/// q/k/v, z, a, b from the normed input; a causal conv of `width` taps and
+/// SiLU over q/k/v; per head the gated delta rule on a fixed `[k_dim,
+/// v_dim]` state; the gated RMSNorm; `out`. Writes the mixer output to
+/// `s.xb2`.
+#[allow(clippy::too_many_arguments)]
+fn delta_token<O: Observer>(pool: Option<&ThreadPool>, c: &Config, s: &mut State, l: usize, dw: &DeltaNetWeights, width: usize, pos: usize, obs: &mut O) {
+    let d = c.delta;
+    let (cd, vdim, nh) = (d.conv_dim(), d.value_dim(), d.heads);
+    let outs: &mut [&mut [f32]] = &mut [&mut s.dqkv[..cd], &mut s.dz[..vdim], &mut s.da[..nh], &mut s.db[..nh]];
+    k::linear_many_on(pool, outs, &s.xb[..c.dim], &[&dw.qkv, &dw.z, &dw.a, &dw.b]);
+    let w = match &dw.conv {
+        Weight::F32(f) => &f[..],
+        _ => panic!("the DeltaNet conv kernel must be f32"),
+    };
+    let (co, so) = (s.dconv_off[l], s.delta_off[l]);
+    k::causal_conv_step(&s.dqkv[..cd], w, &mut s.delta_conv[co..co + (width - 1) * cd], cd, width, &mut s.dmix[..cd]);
+    k::silu_inplace(&mut s.dmix[..cd]);
+    delta_gates(dw, &mut s.da[..nh], &mut s.db[..nh]);
+    obs.tap("delta_qkv", Some(l), pos, &s.dmix[..cd]);
+    obs.tap("delta_g", Some(l), pos, &s.da[..nh]);
+    obs.tap("delta_beta", Some(l), pos, &s.db[..nh]);
+    let state = &mut s.delta_state[so..so + d.state_len()];
+    for (h, st) in state.chunks_exact_mut(d.k_dim * d.v_dim).enumerate() {
+        delta_head(c, h, &s.dmix[..cd], s.da[h], s.db[h], st, &mut s.dout[h * d.v_dim..(h + 1) * d.v_dim]);
+    }
+    obs.tap("delta_core", Some(l), pos, &s.dout[..vdim]);
+    delta_norm(c, dw, &mut s.dout[..vdim], &s.dz[..vdim]);
+    k::linear_on(pool, &mut s.xb2, &s.dout[..vdim], &dw.out);
+}
+
+/// [`delta_token`] for `t` tokens: the projections batched, the conv and
+/// the recurrence token by token (the recurrence on all heads in parallel:
+/// each head's state is its own), the norm and `out` batched.
+#[allow(clippy::too_many_arguments)]
+fn delta_batch<O: Observer>(
+    pool: Option<&ThreadPool>,
+    c: &Config,
+    s: &mut State,
+    b: &mut Batch,
+    l: usize,
+    dw: &DeltaNetWeights,
+    width: usize,
+    start: usize,
+    t: usize,
+    obs: &mut O,
+) {
+    let d = c.delta;
+    let (cd, vdim, nh, dim) = (d.conv_dim(), d.value_dim(), d.heads, c.dim);
+    let outs: &mut [&mut [f32]] = &mut [&mut b.dqkv[..t * cd], &mut b.dz[..t * vdim], &mut b.da[..t * nh], &mut b.db[..t * nh]];
+    k::linear_many_batch_on(pool, outs, &b.xb[..t * dim], &[&dw.qkv, &dw.z, &dw.a, &dw.b], t);
+    let w = match &dw.conv {
+        Weight::F32(f) => &f[..],
+        _ => panic!("the DeltaNet conv kernel must be f32"),
+    };
+    let (co, so) = (s.dconv_off[l], s.delta_off[l]);
+    let cstate = &mut s.delta_conv[co..co + (width - 1) * cd];
+    for i in 0..t {
+        k::causal_conv_step(&b.dqkv[i * cd..(i + 1) * cd], w, cstate, cd, width, &mut b.dmix[i * cd..(i + 1) * cd]);
+    }
+    par_chunks_mut(pool, &mut b.dmix[..t * cd], cd, &|_, r| k::silu_inplace(r));
+    for i in 0..t {
+        let (a, bb) = (&mut b.da[i * nh..(i + 1) * nh], &mut b.db[i * nh..(i + 1) * nh]);
+        delta_gates(dw, a, bb);
+        obs.tap("delta_qkv", Some(l), start + i, &b.dmix[i * cd..(i + 1) * cd]);
+        obs.tap("delta_g", Some(l), start + i, a);
+        obs.tap("delta_beta", Some(l), start + i, bb);
+    }
+    let (mix, ga, be) = (&b.dmix, &b.da, &b.db);
+    let o = SharedOut(b.dout.as_mut_ptr());
+    let vd = d.v_dim;
+    assert!(b.dout.len() >= t * vdim);
+    par_chunks_mut(pool, &mut s.delta_state[so..so + d.state_len()], d.k_dim * vd, &|h, st| {
+        for i in 0..t {
+            // SAFETY: head h writes only its own v_dim slice of each token's
+            // output row, and every head is handed to exactly one thread
+            // (length checked above).
+            let out = unsafe { std::slice::from_raw_parts_mut(o.ptr().add(i * vdim + h * vd), vd) };
+            delta_head(c, h, &mix[i * cd..(i + 1) * cd], ga[i * nh + h], be[i * nh + h], st, out);
+        }
+    });
+    for i in 0..t {
+        obs.tap("delta_core", Some(l), start + i, &b.dout[i * vdim..(i + 1) * vdim]);
+    }
+    let z = &b.dz;
+    par_chunks_mut(pool, &mut b.dout[..t * vdim], vdim, &|i, r| delta_norm(c, dw, r, &z[i * vdim..(i + 1) * vdim]));
+    k::linear_batch_on(pool, &mut b.xb2[..t * dim], &b.dout[..t * vdim], &dw.out, t);
+}
+
+/// Splits `t` tokens' q-and-gate rows (`wq`'s output when `config.q_gate`:
+/// per head `[q_h, gate_h]`) into compact q rows at the front of `qg` and
+/// the gates into `gate`, both `[t, n_heads · hs]`. In place, in order:
+/// every write lands at or before what is still to be read.
+fn split_q_gate(qg: &mut [f32], gate: &mut [f32], t: usize, nh: usize, hs: usize) {
+    let qd = nh * hs;
+    for i in 0..t {
+        for h in 0..nh {
+            let src = i * 2 * qd + 2 * h * hs;
+            gate[i * qd + h * hs..i * qd + (h + 1) * hs].copy_from_slice(&qg[src + hs..src + 2 * hs]);
+            qg.copy_within(src..src + hs, i * qd + h * hs);
+        }
+    }
+}
+
 /// One token's Q or K row: `+= bias` (if any), then this layer's RoPE at
 /// `pos`.
 fn bias_rope(c: &Config, layer: usize, v: &mut [f32], bias: Option<&AlignedBuf>, pos: usize) {
@@ -528,6 +715,12 @@ fn bias_rope(c: &Config, layer: usize, v: &mut [f32], bias: Option<&AlignedBuf>,
     match rope.layout {
         RopeLayout::AdjacentPairs => k::rope_adjacent(v, pos, hs, rope.theta),
         RopeLayout::Halves => k::rope_halves_pairs(v, pos, hs, rope.theta, rope.pairs),
+        RopeLayout::HalvesPrefix => {
+            let rd = 2 * rope.pairs;
+            for head in v.chunks_exact_mut(hs) {
+                k::rope_halves(&mut head[..rd], pos, rd, rope.theta);
+            }
+        }
     }
 }
 
@@ -625,6 +818,19 @@ struct State {
     /// ple_dim]`, and one layer's gate `[ple_dim]`.
     ple_in: AlignedBuf,
     ple_g: AlignedBuf,
+    /// Gated DeltaNet: every such layer's `[heads, k_dim, v_dim]` state and
+    /// its conv's last `width − 1` q/k/v rows, concatenated, with each
+    /// layer's offsets; and one token's scratch.
+    delta_state: AlignedBuf,
+    delta_off: Vec<usize>,
+    delta_conv: AlignedBuf,
+    dconv_off: Vec<usize>,
+    dqkv: AlignedBuf, // [conv_dim]
+    dmix: AlignedBuf, // [conv_dim] after the conv and SiLU
+    dz: AlignedBuf,   // [value_dim]
+    da: AlignedBuf,   // [heads]
+    db: AlignedBuf,   // [heads]
+    dout: AlignedBuf, // [value_dim]
 }
 
 /// Buffers for [`Transformer::forward_batch`]: the single-token buffers,
@@ -643,6 +849,24 @@ struct Batch {
     conv: AlignedBuf,   // [cap, 3·dim]
     ple_in: AlignedBuf, // [cap, n_layers · ple_dim]
     ple_g: AlignedBuf,  // [cap, ple_dim]
+    dqkv: AlignedBuf,   // [cap, conv_dim]
+    dmix: AlignedBuf,   // [cap, conv_dim]
+    dz: AlignedBuf,     // [cap, value_dim]
+    da: AlignedBuf,     // [cap, heads]
+    db: AlignedBuf,     // [cap, heads]
+    dout: AlignedBuf,   // [cap, value_dim]
+}
+
+/// Floats of the q buffer per token: `wq`'s rows (twice q_dim with
+/// Qwen3.5's interleaved gate).
+fn q_rows(c: &Config) -> usize {
+    c.max_q_dim() * if c.q_gate { 2 } else { 1 }
+}
+
+/// Floats of the gate buffer per token: one per head (LFM3) or one per
+/// attention output element (Qwen3.5).
+fn gate_len(c: &Config) -> usize {
+    if c.q_gate { c.max_q_dim() } else { c.n_heads }
 }
 
 impl Batch {
@@ -654,13 +878,19 @@ impl Batch {
             x: z(c.dim),
             xb: z(c.dim.max(c.max_q_dim())),
             xb2: z(c.dim),
-            q: z(c.max_q_dim()),
-            gate: z(c.n_heads),
+            q: z(q_rows(c)),
+            gate: z(gate_len(c)),
             hb: z(c.max_hidden()),
             hb2: z(c.max_hidden()),
             conv: z(3 * c.dim),
             ple_in: z(c.n_layers * c.ple_dim),
             ple_g: z(c.ple_dim),
+            dqkv: z(c.delta.conv_dim()),
+            dmix: z(c.delta.conv_dim()),
+            dz: z(c.delta.value_dim()),
+            da: z(c.delta.heads),
+            db: z(c.delta.heads),
+            dout: z(c.delta.value_dim()),
         }
     }
 }
@@ -714,10 +944,19 @@ impl Transformer {
         let max_window = (0..c.n_layers).filter_map(|l| c.window(l)).max().unwrap_or(0);
         let mut conv_off = Vec::with_capacity(c.n_layers);
         let mut conv_total = 0;
+        let (mut delta_off, mut dconv_off) = (Vec::with_capacity(c.n_layers), Vec::with_capacity(c.n_layers));
+        let (mut delta_total, mut dconv_total) = (0, 0);
         for l in 0..c.n_layers {
             conv_off.push(conv_total);
-            if let crate::model::config::LayerKind::Conv { .. } = c.kind(l) {
-                conv_total += 6 * c.dim;
+            delta_off.push(delta_total);
+            dconv_off.push(dconv_total);
+            match c.kind(l) {
+                LayerKind::Conv { .. } => conv_total += 6 * c.dim,
+                LayerKind::DeltaNet { width } => {
+                    delta_total += c.delta.state_len();
+                    dconv_total += (width - 1) * c.delta.conv_dim();
+                }
+                LayerKind::Attention { .. } => {}
             }
         }
         let state = State {
@@ -727,9 +966,9 @@ impl Transformer {
             hb: AlignedBuf::zeros(c.max_hidden()),
             hb2: AlignedBuf::zeros(c.max_hidden()),
             conv: AlignedBuf::zeros(3 * c.dim),
-            q: AlignedBuf::zeros(c.max_q_dim()),
+            q: AlignedBuf::zeros(q_rows(c)),
             att: AlignedBuf::zeros(c.n_heads * c.seq_len),
-            gate: AlignedBuf::zeros(c.n_heads),
+            gate: AlignedBuf::zeros(gate_len(c)),
             logits: AlignedBuf::zeros(c.vocab_size),
             key_cache: AlignedBuf::zeros(total),
             value_cache: AlignedBuf::zeros(total),
@@ -742,6 +981,16 @@ impl Transformer {
             slide_v: AlignedBuf::zeros(if max_window > 0 { (max_window + PREFILL_CHUNK) * c.max_kv_dim() } else { 0 }),
             ple_in: AlignedBuf::zeros(c.n_layers * c.ple_dim),
             ple_g: AlignedBuf::zeros(c.ple_dim),
+            delta_state: AlignedBuf::zeros(delta_total),
+            delta_off,
+            delta_conv: AlignedBuf::zeros(dconv_total),
+            dconv_off,
+            dqkv: AlignedBuf::zeros(c.delta.conv_dim()),
+            dmix: AlignedBuf::zeros(c.delta.conv_dim()),
+            dz: AlignedBuf::zeros(c.delta.value_dim()),
+            da: AlignedBuf::zeros(c.delta.heads),
+            db: AlignedBuf::zeros(c.delta.heads),
+            dout: AlignedBuf::zeros(c.delta.value_dim()),
         };
         let batch = Batch::new(&config, 0);
         Transformer { config, weights, state, batch, pool: None }
@@ -766,9 +1015,12 @@ impl Transformer {
     /// are simply overwritten later.
     pub fn restore_conv(&mut self, pos: usize) {
         let c = &self.config;
+        // A DeltaNet state is 1 MB per layer: no snapshots are kept, and the
+        // API refuses what would need them (speculative decoding, rewinding).
+        assert!(!c.has_delta(), "a Gated DeltaNet state cannot be rolled back");
         let s = &mut self.state;
         for l in 0..c.n_layers {
-            if c.is_attention(l) {
+            if !matches!(c.kind(l), LayerKind::Conv { .. }) {
                 continue;
             }
             let off = s.conv_off[l];
@@ -808,6 +1060,8 @@ impl Transformer {
 
         if pos == 0 {
             s.conv_state.fill(0.0);
+            s.delta_state.fill(0.0);
+            s.delta_conv.fill(0.0);
         }
         w.token_embedding.row_f32(token, &mut s.x);
         if c.embed_scale != 1.0 {
@@ -855,7 +1109,8 @@ impl Transformer {
                         Some(_) => (&mut s.slide_k[..], &mut s.slide_v[..]),
                         None => (&mut s.key_cache[layer_off..], &mut s.value_cache[layer_off..]),
                     };
-                    let q = &mut s.q[..qd];
+                    let qr = if c.q_gate { 2 * qd } else { qd };
+                    let q = &mut s.q[..qr];
                     match (&a.wk, &a.wv) {
                         (Some(wk), Some(wv)) if own => {
                             let qkv: &mut [&mut [f32]] = &mut [&mut *q, &mut k[at..at + kv_dim], &mut v[at..at + kv_dim]];
@@ -863,6 +1118,10 @@ impl Transformer {
                         }
                         _ => k::linear_on(pool, q, &s.xb[..dim], &a.wq),
                     }
+                    if c.q_gate {
+                        split_q_gate(q, &mut s.gate[..qd], 1, c.n_heads, hs);
+                    }
+                    let q = &mut s.q[..qd];
                     add_bias(q, a.bq.as_ref());
                     if let Some(n) = &a.q_norm {
                         k::rmsnorm_heads(q, n, hs, c.norm_eps);
@@ -893,6 +1152,9 @@ impl Transformer {
                     if a.gate.is_some() {
                         k::gate_heads(&mut s.xb[..qd], &s.gate, hs);
                     }
+                    if c.q_gate {
+                        k::gate_elems(&mut s.xb[..qd], &s.gate[..qd]);
+                    }
 
                     if window.is_some() && own {
                         let ring = s.cache_rows[l];
@@ -905,10 +1167,14 @@ impl Transformer {
                 }
                 Mixer::Conv(cw) => {
                     let width = match c.kind(l) {
-                        crate::model::config::LayerKind::Conv { width } => width,
+                        LayerKind::Conv { width } => width,
                         _ => unreachable!(),
                     };
                     conv_token(pool, c, s, l, cw, width, pos);
+                }
+                Mixer::DeltaNet(dw) => {
+                    let LayerKind::DeltaNet { width } = c.kind(l) else { unreachable!() };
+                    delta_token(pool, c, s, l, dw, width, pos, obs);
                 }
             }
             if let Some(n) = &lw.post_attn_norm {
@@ -974,7 +1240,7 @@ impl Transformer {
     /// [`Transformer::forward_traced`].
     pub fn forward_batch_traced<O: Observer>(&mut self, tokens: &[usize], start: usize, obs: &mut O) -> &[f32] {
         let t = tokens.len();
-        if t <= PREFILL_CHUNK || !(self.config.has_conv() || self.config.has_window()) {
+        if t <= PREFILL_CHUNK || !(self.config.has_recurrent() || self.config.has_window()) {
             return self.batch_impl(tokens, start, t - 1, obs);
         }
         let mut last = Vec::new();
@@ -993,7 +1259,7 @@ impl Transformer {
     pub fn forward_batch_logits(&mut self, tokens: &[usize], start: usize, from: usize) -> &[f32] {
         assert!(from < tokens.len());
         let t = tokens.len();
-        if t <= PREFILL_CHUNK || !(self.config.has_conv() || self.config.has_window()) {
+        if t <= PREFILL_CHUNK || !(self.config.has_recurrent() || self.config.has_window()) {
             return self.batch_impl(tokens, start, from, &mut NoTrace);
         }
         let vocab = self.config.vocab_size;
@@ -1025,6 +1291,8 @@ impl Transformer {
         let (s, b, pool) = (&mut self.state, &mut self.batch, self.pool.as_ref());
         if start == 0 {
             s.conv_state.fill(0.0);
+            s.delta_state.fill(0.0);
+            s.delta_conv.fill(0.0);
         }
         let dim = c.dim;
 
@@ -1083,7 +1351,8 @@ impl Transformer {
                         Some(_) => (&mut s.slide_k[..], &mut s.slide_v[..]),
                         None => (&mut s.key_cache[layer_off..], &mut s.value_cache[layer_off..]),
                     };
-                    let q = &mut b.q[..t * qd];
+                    let qr = if c.q_gate { 2 * qd } else { qd };
+                    let q = &mut b.q[..t * qr];
                     match (&a.wk, &a.wv) {
                         (Some(wk), Some(wv)) if own => {
                             let qkv: &mut [&mut [f32]] = &mut [&mut *q, &mut k[c0..c1], &mut v[c0..c1]];
@@ -1091,6 +1360,10 @@ impl Transformer {
                         }
                         _ => k::linear_batch_on(pool, q, &b.xb[..t * dim], &a.wq, t),
                     }
+                    if c.q_gate {
+                        split_q_gate(q, &mut b.gate[..t * qd], t, c.n_heads, hs);
+                    }
+                    let q = &mut b.q[..t * qd];
                     par_chunks_mut(pool, q, qd, &|_, q| add_bias(q, a.bq.as_ref()));
                     if let Some(n) = &a.q_norm {
                         par_chunks_mut(pool, q, qd, &|_, q| k::rmsnorm_heads(q, n, hs, c.norm_eps));
@@ -1128,6 +1401,9 @@ impl Transformer {
                         if a.gate.is_some() {
                             k::gate_heads(&mut b.xb[i * qd..(i + 1) * qd], &b.gate[i * c.n_heads..(i + 1) * c.n_heads], hs);
                         }
+                        if c.q_gate {
+                            k::gate_elems(&mut b.xb[i * qd..(i + 1) * qd], &b.gate[i * qd..(i + 1) * qd]);
+                        }
                     }
                     if window.is_some() && own {
                         let ring = s.cache_rows[l];
@@ -1141,10 +1417,14 @@ impl Transformer {
                 }
                 Mixer::Conv(cw) => {
                     let width = match c.kind(l) {
-                        crate::model::config::LayerKind::Conv { width } => width,
+                        LayerKind::Conv { width } => width,
                         _ => unreachable!(),
                     };
                     conv_batch(pool, c, s, b, l, cw, width, start, t);
+                }
+                Mixer::DeltaNet(dw) => {
+                    let LayerKind::DeltaNet { width } = c.kind(l) else { unreachable!() };
+                    delta_batch(pool, c, s, b, l, dw, width, start, t, obs);
                 }
             }
             if let Some(n) = &lw.post_attn_norm {

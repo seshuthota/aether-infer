@@ -675,6 +675,9 @@ impl Session {
             return Err(Error::invalid("lookup and a draft model cannot be used together"));
         }
         let speculative = opts.lookup > 0 || self.draft.is_some();
+        if speculative && self.engine.config().has_delta() {
+            return Err(Error::unsupported("lookup and draft models need a state that rolls back; Gated DeltaNet layers (Qwen3.5) keep none"));
+        }
         let text = Arc::clone(&self.shared.text);
         let mut sampler = sampler(&text, opts)?;
         if speculative && sampler.shapes_logits() {
@@ -1012,17 +1015,21 @@ impl Engine {
         }
     }
 
-    /// Whether a pass may start before the last filled position: true when
-    /// the KV cache is the whole state, and it is a plain array.
-    fn can_rewind(&self) -> bool {
-        let c = match self {
+    fn config(&self) -> &crate::model::Config {
+        match self {
             Engine::Cpu(s) => &s.model.config,
             #[cfg(feature = "vulkan")]
             Engine::Gpu(s) => s.model.config(),
             #[cfg(feature = "hexagon")]
             Engine::Dsp(s) => &s.model.config,
-        };
-        !c.has_conv() && !c.has_window()
+        }
+    }
+
+    /// Whether a pass may start before the last filled position: true when
+    /// the KV cache is the whole state, and it is a plain array.
+    fn can_rewind(&self) -> bool {
+        let c = self.config();
+        !c.has_recurrent() && !c.has_window()
     }
 
     /// Tokens one batched pass may carry: the CPU has no fixed limit, the GPU
