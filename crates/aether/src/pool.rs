@@ -93,7 +93,10 @@ impl ThreadPool {
         // Stable: equal-speed cores keep the order they were given in.
         cores.sort_by_key(|&c| std::cmp::Reverse(crate::sys::sysfs::cpu_max_freq_khz(c).unwrap_or(0)));
         let cores = &cores[..];
-        affinity::pin_current_thread(&cores[..1])?;
+        // As in `worker`: a refused pin (an Android app in the background
+        // cpuset may not use the cores it asked for) leaves the thread
+        // unpinned, slower but correct, instead of failing the model load.
+        let _ = affinity::pin_current_thread(&cores[..1]);
         let shared = Arc::new(Shared {
             epoch: Line(AtomicU64::new(0)),
             done: Line(AtomicUsize::new(0)),
@@ -306,6 +309,25 @@ mod tests {
                 pool.for_blocks(len, block_size(len, 4, 16), &|r| r.for_each(|i| _ = seen[i].fetch_add(1, Ordering::Relaxed)));
                 assert!(seen.iter().all(|c| c.load(Ordering::Relaxed) == 1), "len {len}");
             }
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// A core the kernel refuses (here one that does not exist; on Android,
+    /// one outside a background app's cpuset) leaves threads unpinned
+    /// instead of failing: the pool still runs every share.
+    #[test]
+    fn a_refused_pin_still_runs() {
+        thread::spawn(|| {
+            assert!(affinity::pin_current_thread(&[1000]).is_err(), "core 1000 should be refused");
+            let pool = ThreadPool::new(&[1000, 1001]).unwrap();
+            let ran: Vec<AtomicUsize> = (0..2).map(|_| AtomicUsize::new(0)).collect();
+            pool.run(&|share, n| {
+                assert_eq!(n, 2);
+                ran[share].fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(ran.iter().all(|c| c.load(Ordering::Relaxed) == 1));
         })
         .join()
         .unwrap();

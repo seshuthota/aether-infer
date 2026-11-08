@@ -7,6 +7,10 @@ change between minor versions.
 
 ## Unreleased
 
+- Fixed: a refused core pin (an Android app in the background cpuset may
+  not use the cores it asks for) failed the model load with "Invalid
+  argument"; the calling thread now stays unpinned, as the workers already
+  did, and the load goes on.
 - Chat templates come from the model: the engine reads the GGUF's (or HF
   directory's) `chat_template` and renders ChatML with that template's own
   default system message (SmolLM2-Instruct no longer gets Qwen's and so no
