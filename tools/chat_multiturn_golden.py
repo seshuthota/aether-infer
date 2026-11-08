@@ -2,11 +2,17 @@
 renders (text and token ids, add_generation_prompt=True) for whole
 conversations, for crates/aether/src/chat.rs to match.
 
-    tools/.venv/bin/python -I tools/chat_multiturn_golden.py MODEL_DIR OUT.jsonl [--thinking]
+    tools/.venv/bin/python -I tools/chat_multiturn_golden.py MODEL_DIR OUT.jsonl [--thinking] [--tokenizer-json]
 
 One JSON object per line: {"messages": [...], "thinking": bool|null,
 "text": "...", "ids": [...]}. With --thinking each conversation is rendered
 with enable_thinking false and true; without, the template's default.
+
+With --tokenizer-json the ids are the rendered text through the model's own
+tokenizer.json (the `tokenizers` library, no special tokens added) instead of
+transformers' tokenizer. transformers 5 loads SmolLM2's as a GPT2Tokenizer
+rebuilt from vocab and merges, which drops tokenizer.json's Digits
+pre-tokenizer (`"\n\n9"` becomes two newline tokens, not one).
 """
 
 import json
@@ -55,6 +61,11 @@ CONVERSATIONS = [
 
 def main():
     tok = AutoTokenizer.from_pretrained(sys.argv[1])
+    raw = None
+    if "--tokenizer-json" in sys.argv:
+        from tokenizers import Tokenizer
+
+        raw = Tokenizer.from_file(f"{sys.argv[1]}/tokenizer.json")
     flags = [False, True] if "--thinking" in sys.argv else [None]
     with open(sys.argv[2], "w") as f:
         n = 0
@@ -65,6 +76,8 @@ def main():
                 ids = tok.apply_chat_template(conv, add_generation_prompt=True, tokenize=True, **kw)
                 if isinstance(ids, dict) or hasattr(ids, "input_ids"):
                     ids = ids["input_ids"]
+                if raw is not None:
+                    ids = raw.encode(text, add_special_tokens=False).ids
                 f.write(json.dumps({"messages": conv, "thinking": think, "text": text, "ids": list(ids)}, ensure_ascii=False) + "\n")
                 n += 1
     print(f"{n} conversations")

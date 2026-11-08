@@ -142,6 +142,13 @@ int aether_set_hide_think(AetherSession *session, int hide);
  * default (the initial state). Changes the prompt, not just the callback. */
 int aether_set_thinking(AetherSession *session, int thinking);
 
+/* Sampling beyond the calls' temperature and top_p, for later calls: top_k
+ * (-1: as top_p says, 0: off), min_p (0..1, 0 off) and llama.cpp's
+ * repetition penalty (repeat_penalty > 0, 1 off, over the last
+ * repeat_last_n tokens, prompt included). Min-p and the penalty cannot be
+ * combined with prompt lookup. */
+int aether_set_sampling(AetherSession *session, int top_k, float min_p, float repeat_penalty, uint32_t repeat_last_n);
+
 /* Prompt lookup decoding for later aether_generate calls: up to k draft
  * tokens copied from the last earlier match of the last `ngram` tokens,
  * checked in one batched pass. Faster when the reply repeats the prompt

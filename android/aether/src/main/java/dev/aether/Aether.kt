@@ -96,6 +96,17 @@ class Aether private constructor(private var handle: Long) : AutoCloseable {
         nativeSetLookup(handle, k, ngram)
     }
 
+    /**
+     * Sampling beyond [chat]'s temperature and top-p, for later calls: [topK] (-1: as top-p
+     * says, 0: off), [minP] (0..1, 0 off) and the repetition penalty ([repeatPenalty] > 0, 1
+     * off, over the last [repeatLastN] tokens). Min-p and the penalty cannot be combined with
+     * [setLookup].
+     */
+    fun setSampling(topK: Int = -1, minP: Float = 0f, repeatPenalty: Float = 1f, repeatLastN: Int = 64) {
+        check(handle != 0L) { "session is closed" }
+        nativeSetSampling(handle, topK, minP, repeatPenalty, repeatLastN)
+    }
+
     /** Keeps a ` thinking` … `</think>` span out of [generate]'s callback. */
     fun setHideThink(hide: Boolean) {
         check(handle != 0L) { "session is closed" }
@@ -179,6 +190,8 @@ class Aether private constructor(private var handle: Long) : AutoCloseable {
         @JvmStatic private external fun nativeContext(handle: Long): Int
 
         @JvmStatic private external fun nativeSetLookup(handle: Long, k: Int, ngram: Int)
+
+        @JvmStatic private external fun nativeSetSampling(handle: Long, topK: Int, minP: Float, repeatPenalty: Float, repeatLastN: Int)
 
         @JvmStatic private external fun nativeSetHideThink(handle: Long, hide: Boolean)
 

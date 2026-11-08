@@ -7,6 +7,18 @@ change between minor versions.
 
 ## Unreleased
 
+- Chat templates come from the model: the engine reads the GGUF's (or HF
+  directory's) `chat_template` and renders ChatML with that template's own
+  default system message (SmolLM2-Instruct no longer gets Qwen's and so no
+  longer calls itself Qwen), Qwen3.5's template (thinking off by default),
+  LFM3's and Gemma 4's. A template it does not render (Llama 3's) is an
+  error from `render_chat`/`chat` instead of a silent ChatML. Every family's
+  multi-turn rendering matches `apply_chat_template` in text and ids.
+- Fixed: with the reasoning span hidden (`aether_set_hide_think`, which the
+  app always sets), the last bytes of the prompt (`stant\n` of
+  `<|im_start|>assistant\n`) were emitted at the start of every ChatML reply.
+- C ABI: `aether_set_sampling(session, top_k, min_p, repeat_penalty,
+  repeat_last_n)`; the AAR mirrors it as `Aether.setSampling(...)`.
 - C ABI: multi-turn chat and richer stats, the slice of C API v2 a chat
   app needs. `aether_chat(session, msgs, n, …)` takes an `AetherMessage`
   list (`AETHER_ROLE_*`), renders it in the family's chat template and

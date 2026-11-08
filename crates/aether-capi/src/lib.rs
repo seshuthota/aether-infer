@@ -13,7 +13,7 @@
 //! - **Borrowed strings**: C strings passed in must be NUL-terminated UTF-8
 //!   and are only read during the call.
 
-use aether::{Backend, Error, ErrorKind, Finish, GenerateOptions, LoadOptions, Message, Model, Role, Session, Stats};
+use aether::{Backend, Error, ErrorKind, Finish, GenerateOptions, LoadOptions, Message, Model, Penalties, Role, Session, Stats};
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -44,6 +44,11 @@ pub struct AetherSession {
     hide_think: bool,
     /// `aether_set_thinking`: the template's reasoning switch; -1 = the family's default.
     thinking: c_int,
+    /// `aether_set_sampling`: top-k (None: as the call's top-p says), min-p
+    /// and the repetition penalty (off by default).
+    top_k: Option<usize>,
+    min_p: f32,
+    penalties: Penalties,
     /// What the last `aether_generate` or `aether_chat` did (`aether_last_stats`).
     last: Stats,
     /// The JSON answer of the last `aether_decide`, owned until the next one.
@@ -135,13 +140,15 @@ unsafe fn write_stats(st: &Stats, out: *mut AetherStatsV2) -> c_int {
 /// The options of `aether_generate` / `aether_chat`: the session's settings
 /// plus the call's sampling. A negative `temperature` or `top_p` takes the
 /// model family's (with a negative `top_p`, its top-k too); otherwise top-k
-/// is off.
+/// is off. `aether_set_sampling`'s top-k, min-p and penalty apply either way.
 fn options(s: &AetherSession, temperature: f32, top_p: f32, max_tokens: u32, seed: u64) -> GenerateOptions {
     let family = |v: f32| (v >= 0.0 || v.is_nan()).then_some(v);
     GenerateOptions {
         temperature: family(temperature),
         top_p: family(top_p),
-        top_k: family(top_p).map(|_| 0),
+        top_k: s.top_k.or(family(top_p).map(|_| 0)),
+        min_p: s.min_p,
+        penalties: s.penalties,
         seed: seed.max(1),
         max_tokens: max_tokens as usize,
         lookup: s.lookup_k,
@@ -335,8 +342,18 @@ unsafe fn open(path: *const c_char, out: *mut *mut AetherSession, max_seq: u32, 
                 Ok(s) => s,
                 Err(e) => return error_code(&e),
             };
-            let s =
-                AetherSession { session, lookup_k: 0, lookup_ngram: 2, hide_think: false, thinking: -1, last: Stats::default(), decision: CString::default() };
+            let s = AetherSession {
+                session,
+                lookup_k: 0,
+                lookup_ngram: 2,
+                hide_think: false,
+                thinking: -1,
+                top_k: None,
+                min_p: 0.0,
+                penalties: Penalties::default(),
+                last: Stats::default(),
+                decision: CString::default(),
+            };
             // SAFETY: `out` is non-null and writable (caller's contract).
             unsafe { *out = Box::into_raw(Box::new(s)) };
             AETHER_OK
@@ -643,6 +660,35 @@ pub unsafe extern "C" fn aether_set_thinking(session: *mut AetherSession, thinki
                     -1 => -1,
                     _ => return AETHER_ERR_ARGUMENT,
                 };
+                AETHER_OK
+            }
+            Err(code) => code,
+        }
+    })
+}
+
+/// Sampling beyond `aether_generate`'s temperature and top-p, for later
+/// calls: `top_k` (-1: as the call's top-p says, 0: off), `min_p` (0..=1, 0
+/// off) and llama.cpp's repetition penalty (`repeat_penalty` > 0, 1 off,
+/// over the last `repeat_last_n` tokens, prompt included). Small chat models
+/// loop without some penalty; their model cards give the values. Min-p and
+/// the penalty cannot be used with prompt lookup (`aether_generate` fails).
+///
+/// # Safety
+/// `session` must come from `aether_open` and not be closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_set_sampling(session: *mut AetherSession, top_k: c_int, min_p: f32, repeat_penalty: f32, repeat_last_n: u32) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        match unsafe { session_arg(session) } {
+            Ok(s) => {
+                if top_k < -1 || !(0.0..=1.0).contains(&min_p) || !(repeat_penalty.is_finite() && repeat_penalty > 0.0) {
+                    set_error(format!("bad sampling: top_k {top_k} (>= -1), min_p {min_p} (0..=1), repeat_penalty {repeat_penalty} (> 0)"));
+                    return AETHER_ERR_ARGUMENT;
+                }
+                s.top_k = usize::try_from(top_k).ok();
+                s.min_p = min_p;
+                s.penalties = Penalties { last_n: repeat_last_n as usize, repeat: repeat_penalty, ..Penalties::default() };
                 AETHER_OK
             }
             Err(code) => code,
@@ -1142,6 +1188,57 @@ mod tests {
         }
         assert!(texts[0].starts_with(" the capital of the"), "{}", texts[0]);
         assert!(texts[1].starts_with(" the capital of the"), "{}", texts[1]);
+    }
+
+    /// `aether_set_sampling`: bad values are refused; a repetition penalty
+    /// changes greedy text that repeats; min-p with prompt lookup fails; and
+    /// SmolLM2-Instruct's chat gets its own default system message (it
+    /// answers as SmolLM, not as Qwen), with reasoning hidden too.
+    #[test]
+    fn c_abi_sampling_and_smollm2_chat() {
+        let Some(model) = golden("gguf/smollm2-360m-instruct-q8_0.gguf") else { return };
+        let path = CString::new(model.to_str().unwrap()).unwrap();
+        let mut s: *mut AetherSession = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(aether_open(path.as_ptr(), std::ptr::null(), 512, &mut s), AETHER_OK);
+            assert_eq!(aether_set_sampling(s, -2, 0.0, 1.0, 64), AETHER_ERR_ARGUMENT);
+            assert_eq!(aether_set_sampling(s, -1, 1.5, 1.0, 64), AETHER_ERR_ARGUMENT);
+            assert_eq!(aether_set_sampling(s, -1, 0.0, 0.0, 64), AETHER_ERR_ARGUMENT);
+            let prompt = CString::new("1, 2, 3, 1, 2, 3, 1, 2, 3,").unwrap();
+            let run = |s: *mut AetherSession| {
+                let mut out = Vec::<u8>::new();
+                let mut stats = AetherStats::default();
+                let rc = aether_generate(s, prompt.as_ptr(), 0, 0.0, 0.9, 24, 1, collect, &mut out as *mut _ as *mut c_void, &mut stats);
+                (rc, String::from_utf8_lossy(&out).into_owned())
+            };
+            let (rc, plain) = run(s);
+            assert_eq!(rc, AETHER_OK);
+            assert_eq!(aether_set_sampling(s, 40, 0.05, 1.5, 64), AETHER_OK);
+            let (rc, penalized) = run(s);
+            assert_eq!(rc, AETHER_OK);
+            assert_ne!(plain, penalized, "the penalty changed nothing");
+            assert_eq!(aether_set_lookup(s, 4, 2), AETHER_OK);
+            assert_eq!(run(s).0, AETHER_ERR_ARGUMENT);
+            assert_eq!(aether_set_lookup(s, 0, 2), AETHER_OK);
+            assert_eq!(aether_set_sampling(s, -1, 0.0, 1.0, 64), AETHER_OK);
+
+            let q = CString::new("What is your name? Answer in one short sentence.").unwrap();
+            let msgs = [AetherMessage { role: AETHER_ROLE_USER, content: q.as_ptr() }];
+            let mut out = Vec::<u8>::new();
+            let rc = aether_chat(s, msgs.as_ptr(), 1, 0.0, 0.9, 32, 1, collect, &mut out as *mut _ as *mut c_void, std::ptr::null_mut());
+            assert_eq!(rc, AETHER_OK);
+            let reply = String::from_utf8_lossy(&out).into_owned();
+            assert!(reply.contains("SmolLM") && !reply.contains("Qwen"), "{reply}");
+            // As the app chats: reasoning hidden. The filter sees the prompt,
+            // and its held-back tail (`stant\n`) must not start the reply.
+            assert_eq!(aether_set_hide_think(s, 1), AETHER_OK);
+            let mut out = Vec::<u8>::new();
+            let rc = aether_chat(s, msgs.as_ptr(), 1, 0.0, 0.9, 32, 1, collect, &mut out as *mut _ as *mut c_void, std::ptr::null_mut());
+            aether_close(s);
+            assert_eq!(rc, AETHER_OK);
+            let hidden = String::from_utf8_lossy(&out);
+            assert!(!hidden.starts_with("stant") && hidden.contains("SmolLM"), "{hidden:?} (visible: {reply:?})");
+        }
     }
 
     /// LFM3 on the GPU through the C ABI as the app opens it, with

@@ -211,6 +211,14 @@ Java_dev_aether_Aether_nativeSetThinking(JNIEnv *env, jclass cls, jlong handle, 
 }
 
 JNIEXPORT void JNICALL
+Java_dev_aether_Aether_nativeSetSampling(JNIEnv *env, jclass cls, jlong handle, jint top_k, jfloat min_p, jfloat repeat_penalty,
+                                         jint repeat_last_n) {
+    (void)cls;
+    if (aether_set_sampling((AetherSession *)(intptr_t)handle, top_k, min_p, repeat_penalty, (uint32_t)repeat_last_n) != AETHER_OK)
+        throw_error(env);
+}
+
+JNIEXPORT void JNICALL
 Java_dev_aether_Aether_nativeSetLookup(JNIEnv *env, jclass cls, jlong handle, jint k, jint ngram) {
     (void)cls;
     if (aether_set_lookup((AetherSession *)(intptr_t)handle, (uint32_t)k, (uint32_t)ngram) != AETHER_OK) throw_error(env);

@@ -2,15 +2,93 @@
 //! fixed text format; a plain question without it gets plain continuation
 //! instead of an answer.
 //!
-//! Qwen2.5 (and SmolLM2-Instruct) use **ChatML**: every turn is
+//! Qwen2.5 and SmolLM2-Instruct use **ChatML**: every turn is
 //! `<|im_start|>{role}\n{text}<|im_end|>\n`, and the prompt ends with an
 //! open assistant turn for the model to complete. `<|im_start|>` and
 //! `<|im_end|>` are special tokens (one id each), which the tokenizer
 //! matches before splitting the text. The model ends its answer by
-//! producing `<|im_end|>`.
+//! producing `<|im_end|>`. The two differ in the system message they put
+//! first when the conversation has none, which the GGUF's
+//! `tokenizer.chat_template` names ([`ChatTemplate::detect`]).
 
 /// The system message Qwen2.5's template uses when none is given.
 pub const QWEN_DEFAULT_SYSTEM: &str = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
+
+/// Which template a byte-level BPE model's conversations are rendered in
+/// (Gemma 4 has its own tokenizer and template, [`gemma4_messages`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatTemplate {
+    /// Plain ChatML ([`chatml_messages`]), with the system message the
+    /// template puts first when the conversation has none.
+    ChatMl { default_system: Option<String> },
+    /// Qwen3.5's ChatML with a reasoning block ([`qwen35_messages`]).
+    Qwen35,
+    /// LFM3's ([`lfm3_messages`]).
+    Lfm3,
+    /// A template the engine does not render (Llama 3's, for example):
+    /// rendering it as ChatML would give the model text it was never
+    /// trained on, so chat is refused instead.
+    Unsupported,
+}
+
+impl ChatTemplate {
+    /// The template a model's Jinja `tokenizer.chat_template` describes.
+    /// Without one, plain ChatML with no default system message (the format
+    /// every byte-level BPE chat model the engine loads uses). The Jinja is
+    /// not run: the engine's renderers are checked against HF
+    /// `apply_chat_template`, and this only picks one of them.
+    pub fn detect(jinja: Option<&str>, lfm3: bool) -> ChatTemplate {
+        if lfm3 {
+            return ChatTemplate::Lfm3;
+        }
+        let Some(t) = jinja else { return ChatTemplate::ChatMl { default_system: None } };
+        if !t.contains("<|im_start|>") {
+            return ChatTemplate::Unsupported;
+        }
+        // Qwen3.5's generation prompt: an empty reasoning block unless
+        // `enable_thinking` is set.
+        if t.contains("<think>\\n\\n</think>\\n\\n") || t.contains("<think>\n\n</think>\n\n") {
+            return ChatTemplate::Qwen35;
+        }
+        ChatTemplate::ChatMl { default_system: default_system(t) }
+    }
+
+    /// Whether the template reasons unless told not to (LFM3 does; Qwen3.5's
+    /// `enable_thinking` is off unless set).
+    pub fn thinks_by_default(&self) -> bool {
+        matches!(self, ChatTemplate::Lfm3)
+    }
+
+    /// The conversation in this template, ready for the assistant's next
+    /// message; `None` for [`ChatTemplate::Unsupported`].
+    pub fn render(&self, messages: &[Message], thinking: bool) -> Option<String> {
+        Some(match self {
+            ChatTemplate::ChatMl { default_system } => chatml_messages(messages, default_system.as_deref()),
+            ChatTemplate::Qwen35 => qwen35_messages(messages, thinking),
+            ChatTemplate::Lfm3 => lfm3_messages(messages, thinking),
+            ChatTemplate::Unsupported => return None,
+        })
+    }
+}
+
+/// The literal system message a ChatML template writes when the
+/// conversation has none: the text of a `<|im_start|>system\n...<|im_end|>`
+/// string constant in the Jinja (with a `\n` escape or a real newline after
+/// `system`), skipping the ones built from the messages.
+fn default_system(jinja: &str) -> Option<String> {
+    const OPEN: &str = "<|im_start|>system";
+    let mut rest = jinja;
+    while let Some(p) = rest.find(OPEN) {
+        rest = &rest[p + OPEN.len()..];
+        let Some(body) = rest.strip_prefix("\\n").or_else(|| rest.strip_prefix('\n')) else { continue };
+        let Some(end) = body.find("<|im_end|>") else { continue };
+        let text = &body[..end];
+        if !text.is_empty() && !text.contains(['\'', '"', '{', '}', '+']) {
+            return Some(text.replace("\\n", "\n"));
+        }
+    }
+    None
+}
 
 /// Who wrote a message of a conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,14 +131,17 @@ impl Message {
     }
 }
 
-/// The conversation in ChatML (Qwen2.5's template, text only): every
-/// message is `<|im_start|>{role}\n{content}<|im_end|>\n`, Qwen's default
-/// system message goes first when the conversation does not start with
-/// one, and an open assistant turn ends it.
-pub fn chatml_messages(messages: &[Message], default_system: &str) -> String {
+/// The conversation in ChatML (Qwen2.5's and SmolLM2's templates, text
+/// only): every message is `<|im_start|>{role}\n{content}<|im_end|>\n`, the
+/// template's default system message (if it has one) goes first when the
+/// conversation does not start with one, and an open assistant turn ends
+/// it.
+pub fn chatml_messages(messages: &[Message], default_system: Option<&str>) -> String {
     let mut s = String::new();
-    if messages.first().is_none_or(|m| m.role != Role::System) {
-        s.push_str(&format!("<|im_start|>system\n{default_system}<|im_end|>\n"));
+    if let Some(d) = default_system
+        && messages.first().is_none_or(|m| m.role != Role::System)
+    {
+        s.push_str(&format!("<|im_start|>system\n{d}<|im_end|>\n"));
     }
     for m in messages {
         s.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", m.role.name(), m.content));
@@ -71,7 +152,46 @@ pub fn chatml_messages(messages: &[Message], default_system: &str) -> String {
 
 /// A one-question ChatML prompt, ready for the assistant's answer.
 pub fn chatml(system: &str, user: &str) -> String {
-    chatml_messages(&[Message::system(system), Message::user(user)], QWEN_DEFAULT_SYSTEM)
+    chatml_messages(&[Message::system(system), Message::user(user)], None)
+}
+
+/// Qwen3.5's template (text only; checked against HF
+/// `apply_chat_template`): no default system message; every content is
+/// trimmed; an assistant message keeps its reasoning, as
+/// `<think>\n{reasoning}\n</think>\n\n{answer}`, only after the last user
+/// message (before it, only the answer after its last `</think>`); the
+/// open assistant turn starts with `<think>\n` with thinking on, and with an
+/// empty `<think>\n\n</think>\n\n` block with it off (the default). HF
+/// refuses a system message after the first, or a conversation without a
+/// user message; these render them as ChatML turns as they are.
+pub fn qwen35_messages(messages: &[Message], thinking: bool) -> String {
+    let mut s = String::new();
+    let last_user = messages.iter().rposition(|m| m.role == Role::User);
+    for (i, m) in messages.iter().enumerate() {
+        let content = m.content.trim();
+        s.push_str(&format!("<|im_start|>{}\n", m.role.name()));
+        if m.role == Role::Assistant {
+            let (reasoning, answer) = match content.split_once("</think>") {
+                Some((before, _)) => {
+                    let reasoning = before.trim_end_matches('\n');
+                    let reasoning = reasoning.rsplit_once("<think>").map_or(reasoning, |(_, r)| r).trim_start_matches('\n');
+                    let after = content.rsplit_once("</think>").map_or("", |(_, a)| a);
+                    (reasoning.trim(), after.trim_start_matches('\n'))
+                }
+                None => ("", content),
+            };
+            if last_user.is_some_and(|u| i > u) {
+                s.push_str(&format!("<think>\n{reasoning}\n</think>\n\n"));
+            }
+            s.push_str(answer);
+        } else {
+            s.push_str(content);
+        }
+        s.push_str("<|im_end|>\n");
+    }
+    s.push_str("<|im_start|>assistant\n");
+    s.push_str(if thinking { "<think>\n" } else { "<think>\n\n</think>\n\n" });
+    s
 }
 
 /// LFM3's template (text only): a BOS, the first message as the system
@@ -247,6 +367,19 @@ impl ThinkFilter {
         out
     }
 
+    /// Feeds the prompt: what it lets through is the prompt's visible text
+    /// (for an echo), held-back bytes included. The prompt is complete, so
+    /// none of it can begin a tag the reply finishes; keeping its last bytes
+    /// would put the template's tail (`stant\n` of `<|im_start|>assistant\n`)
+    /// at the start of the reply. A span the prompt opens stays open.
+    pub fn prompt(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut out = self.feed(bytes);
+        if !self.hiding {
+            out.append(&mut self.buf);
+        }
+        out
+    }
+
     pub fn finish(&mut self) -> Vec<u8> {
         if !self.hide || self.hiding {
             self.buf.clear();
@@ -279,15 +412,19 @@ mod tests {
     }
 
     /// Whole conversations render as HF `apply_chat_template(...,
-    /// add_generation_prompt=True)` renders them (transformers 5.20.2,
-    /// `tools/chat_multiturn_golden.py`), text and token ids: Qwen2.5's
-    /// ChatML, LFM3 and Gemma 4, with thinking off and on for the last two.
-    /// The tokenizers are the GGUFs' own.
+    /// add_generation_prompt=True)` renders them (transformers 5.20.2, 5.22.1
+    /// for SmolLM2-Instruct and Qwen3.5; `tools/chat_multiturn_golden.py`),
+    /// text and token ids: Qwen2.5's and SmolLM2's ChatML (each with its own
+    /// default system message, read from the GGUF), Qwen3.5, LFM3 and
+    /// Gemma 4, with thinking off and on for the last three. The tokenizers
+    /// and templates are the GGUFs' own.
     #[test]
     fn multi_turn_matches_hf_apply_chat_template() {
         use crate::format::json::Json;
         for (gguf, cases) in [
             ("gguf/qwen2.5-0.5b-q4_0.gguf", "qwen2.5-0.5b/chat_multiturn.jsonl"),
+            ("gguf/smollm2-360m-instruct-q8_0.gguf", "smollm2-360m-instruct/chat_multiturn.jsonl"),
+            ("gguf/Intern-Decision-0.8B-q8_0.gguf", "qwen35/chat_multiturn.jsonl"),
             ("gguf/LFM3-1.7B-Q4_K_M.gguf", "lfm3/chat_multiturn.jsonl"),
             ("gguf/gemma-4-E2B-it-Q4_K_M.gguf", "gemma4/chat_multiturn.jsonl"),
         ] {
@@ -321,6 +458,50 @@ mod tests {
         }
     }
 
+    /// The template each family's own `chat_template` names: the default
+    /// system message out of the Jinja, Qwen3.5 by its empty reasoning
+    /// block, and a non-ChatML template (Llama 3's) refused.
+    #[test]
+    fn detects_templates_from_jinja() {
+        let qwen = "{%- else %}{{- '<|im_start|>system\\n' + messages[0]['content'] + '<|im_end|>\\n' }}{%- else %}\
+                    {{- '<|im_start|>system\\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\\n' }}";
+        assert_eq!(ChatTemplate::detect(Some(qwen), false), ChatTemplate::ChatMl { default_system: Some(QWEN_DEFAULT_SYSTEM.into()) });
+        let smol = "{% if loop.first and messages[0]['role'] != 'system' %}{{ '<|im_start|>system\nYou are a helpful AI assistant named SmolLM, \
+                    trained by Hugging Face<|im_end|>\n' }}{% endif %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n'}}";
+        let want = "You are a helpful AI assistant named SmolLM, trained by Hugging Face";
+        assert_eq!(ChatTemplate::detect(Some(smol), false), ChatTemplate::ChatMl { default_system: Some(want.into()) });
+        let plain = "{{'<|im_start|>' + message['role'] + '\\n' + message['content'] + '<|im_end|>\\n'}}";
+        assert_eq!(ChatTemplate::detect(Some(plain), false), ChatTemplate::ChatMl { default_system: None });
+        assert_eq!(ChatTemplate::detect(None, false), ChatTemplate::ChatMl { default_system: None });
+        let qwen35 = "{{- '<|im_start|>assistant\\n' }}{%- if enable_thinking %}{{- '<think>\\n' }}{%- else %}{{- '<think>\\n\\n</think>\\n\\n' }}";
+        assert_eq!(ChatTemplate::detect(Some(qwen35), false), ChatTemplate::Qwen35);
+        let llama3 = "{{- '<|start_header_id|>' + message['role'] + '<|end_header_id|>\\n\\n' + message['content'] | trim + '<|eot_id|>' }}";
+        assert_eq!(ChatTemplate::detect(Some(llama3), false), ChatTemplate::Unsupported);
+        assert_eq!(ChatTemplate::detect(Some(llama3), true), ChatTemplate::Lfm3);
+        assert_eq!(ChatTemplate::Unsupported.render(&[Message::user("hi")], false), None);
+        assert!(!ChatTemplate::Qwen35.thinks_by_default() && ChatTemplate::Lfm3.thinks_by_default());
+    }
+
+    /// The templates of the GGUFs the engine ships checks for name the
+    /// expected renderer (the multi-turn test then checks the rendering).
+    #[test]
+    fn gguf_templates_are_detected() {
+        let cases = [
+            ("gguf/qwen2.5-0.5b-q4_0.gguf", ChatTemplate::ChatMl { default_system: Some(QWEN_DEFAULT_SYSTEM.into()) }),
+            (
+                "gguf/smollm2-360m-instruct-q8_0.gguf",
+                ChatTemplate::ChatMl { default_system: Some("You are a helpful AI assistant named SmolLM, trained by Hugging Face".into()) },
+            ),
+            ("gguf/Intern-Decision-0.8B-q8_0.gguf", ChatTemplate::Qwen35),
+            ("gguf/LFM3-1.7B-Q4_K_M.gguf", ChatTemplate::Lfm3),
+        ];
+        for (gguf, want) in cases {
+            let Some(gguf) = crate::testutil::optional_golden(gguf) else { continue };
+            let text = crate::session::Text::from_gguf(&crate::format::gguf::Gguf::open(&gguf).unwrap()).unwrap();
+            assert_eq!(text.chat_template(), Some(&want), "{}", gguf.display());
+        }
+    }
+
     #[test]
     fn think_filter_hides_split_spans() {
         let mut f = ThinkFilter::new(true);
@@ -338,6 +519,27 @@ mod tests {
         }
         out.extend(g.finish());
         assert_eq!(out, b"4");
+    }
+
+    /// The prompt's tail is not held back into the reply; a span the prompt
+    /// opens (LFM3's `<think>`) is still hidden.
+    #[test]
+    fn think_filter_keeps_the_prompt_out_of_the_reply() {
+        let mut f = ThinkFilter::new(true);
+        assert_eq!(f.prompt(b"<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"), b"<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n");
+        let mut out = f.feed(b"Hello");
+        out.extend(f.finish());
+        assert_eq!(out, b"Hello");
+        let mut f = ThinkFilter::new(true);
+        f.prompt(b"<|im_start|>assistant\n<think>");
+        let mut out = f.feed(b"hmm</think>Hi");
+        out.extend(f.finish());
+        assert_eq!(out, b"Hi");
+        let mut g = ThinkFilter::tags(true, b"<|channel>", b"<channel|>");
+        g.prompt(b"<|turn>user\nHi<turn|>\n<|turn>model\n");
+        let mut out = g.feed(b"Hello");
+        out.extend(g.finish());
+        assert_eq!(out, b"Hello");
     }
 
     /// LFM3's template: BOS, optional system, and `<think>` (or an empty

@@ -750,7 +750,7 @@ impl Session {
         // (LFM3 ends the assistant turn with `<think>`), so the filter has
         // to see it. With `echo`, what it lets through is emitted first.
         let ids32: Vec<u32> = prompt_ids.iter().map(|&t| t as u32).collect();
-        let echoed = filter.feed(&detokenize(&text, &ids32)?);
+        let echoed = filter.prompt(&detokenize(&text, &ids32)?);
         if opts.echo && !echoed.is_empty() && !emit(&echoed) {
             return Ok(Stats { finish: Finish::Stopped, ..Stats::default() });
         }
@@ -1295,7 +1295,10 @@ fn render_chat(text: &Text, messages: &[Message], thinking: Option<bool>) -> Res
     if messages.is_empty() {
         return Err(Error::invalid("a chat needs at least one message"));
     }
-    text.render_chat(messages, thinking.unwrap_or(text.thinks_by_default())).ok_or_else(|| Error::unsupported("this model has no chat template"))
+    text.render_chat(messages, thinking.unwrap_or(text.thinks_by_default())).ok_or_else(|| match text.chat_template() {
+        Some(_) => Error::unsupported("this model's chat template is not one the engine renders (ChatML, Qwen3.5, LFM3, Gemma 4)"),
+        None => Error::unsupported("this model has no chat template"),
+    })
 }
 
 /// The prompt as the model sees it: in the family's chat template when

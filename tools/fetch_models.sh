@@ -3,7 +3,7 @@
 # GGUF files with llama.cpp's own tools (so both engines read the same bytes).
 # Files that already exist are skipped, so it is safe to re-run.
 #
-#   tools/fetch_models.sh [stories15m|smollm2-135m|smollm2-360m|qwen2.5|lfm3|decision|gguf|wikitext|all]
+#   tools/fetch_models.sh [stories15m|smollm2-135m|smollm2-360m|smollm2-instruct|qwen2.5|lfm3|decision|gguf|wikitext|all]
 #
 # Fetch only what the phase being worked on needs: the full set is ~14 GB.
 #
@@ -18,6 +18,9 @@
 #                  Q8_0 / Q4_0 / Q5_0 GGUFs in testdata/gguf/ (`llama-quantize
 #                  --pure`) plus llama.cpp's usual Q4_K_M mix, for SmolLM2-135M
 #                  and Qwen2.5 (Phases 6-7)
+#   smollm2-instruct  SmolLM2-360M-Instruct's tokenizer in
+#                  testdata/models/SmolLM2-360M-Instruct/ and its official
+#                  Q8_0 GGUF in testdata/gguf/ (~390 MB): the chat template
 #   decision       Intern-Decision-0.8B (plans/new-architectures.md, A0): the
 #                  HF checkpoint in hostdata/Intern-Decision-0.8B/ (~1.8 GB,
 #                  host-only), its tokenizer and config in
@@ -65,6 +68,18 @@ stories15m() {
 }
 smollm2_135m() { hf_model HuggingFaceTB/SmolLM2-135M testdata/models/SmolLM2-135M "${HF_FILES[@]}" special_tokens_map.json; }
 smollm2_360m() { hf_model HuggingFaceTB/SmolLM2-360M testdata/models/SmolLM2-360M "${HF_FILES[@]}" special_tokens_map.json; }
+# SmolLM2-360M-Instruct: the base checkpoints above have no chat template.
+# Revisions pinned 2026-11-08 (the GGUF's is the Android app's catalog's).
+SMOL_INSTRUCT_REV=a10cc1512eabd3dde888204e902eca88bddb4951
+SMOL_INSTRUCT_GGUF_REV=593b5a2e04c8f3e4ee880263f93e0bd2901ad47f
+smollm2_instruct() {
+  local d=testdata/models/SmolLM2-360M-Instruct
+  for f in tokenizer.json tokenizer_config.json special_tokens_map.json; do
+    fetch "$HF/HuggingFaceTB/SmolLM2-360M-Instruct/resolve/$SMOL_INSTRUCT_REV/$f" "$d/$f"
+  done
+  fetch "$HF/HuggingFaceTB/SmolLM2-360M-Instruct-GGUF/resolve/$SMOL_INSTRUCT_GGUF_REV/smollm2-360m-instruct-q8_0.gguf" \
+    testdata/gguf/smollm2-360m-instruct-q8_0.gguf
+}
 qwen25() { hf_model Qwen/Qwen2.5-0.5B-Instruct testdata/models/Qwen2.5-0.5B-Instruct "${HF_FILES[@]}"; }
 
 # LFM3 (plans/lfm3.md, A0): the official GGUFs, not a local quantization.
@@ -186,12 +201,13 @@ case "${1:-all}" in
   stories15m) stories15m ;;
   smollm2-135m) smollm2_135m ;;
   smollm2-360m) smollm2_360m ;;
+  smollm2-instruct) smollm2_instruct ;;
   qwen2.5) qwen25 ;;
   lfm3) lfm3 ;;
   decision) decision ;;
   gguf) gguf ;;
   wikitext) wikitext ;;
   imatrix) imatrix ;;
-  all) stories15m; smollm2_135m; smollm2_360m; qwen25; lfm3; gguf; wikitext ;;
-  *) sed -n 2,31p "$0"; exit 1 ;;
+  all) stories15m; smollm2_135m; smollm2_360m; smollm2_instruct; qwen25; lfm3; gguf; wikitext ;;
+  *) sed -n 2,34p "$0"; exit 1 ;;
 esac
