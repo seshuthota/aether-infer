@@ -20,9 +20,14 @@ use std::fmt;
 pub enum Json {
     Null,
     Bool(bool),
-    /// JSON has one number type; f64 holds every integer up to 2^53 exactly,
-    /// which covers token ids, shapes and byte offsets of files < 8 PB.
+    /// A number with a fraction or an exponent. f64 holds every integer up
+    /// to 2^53 exactly, which covers token ids, shapes and byte offsets of
+    /// files < 8 PB.
     Num(f64),
+    /// A number written without a fraction or exponent, kept as its digits
+    /// (`-0` becomes `0`): Python's `json` reads it as an exact int and
+    /// writes it back as such, `3` and not `3.0` (see [`Json::to_python`]).
+    Int(String),
     Str(String),
     Arr(Vec<Json>),
     Obj(Vec<(String, Json)>),
@@ -66,7 +71,11 @@ impl Json {
     }
 
     pub fn as_f64(&self) -> Option<f64> {
-        if let Json::Num(n) = self { Some(*n) } else { None }
+        match self {
+            Json::Num(n) => Some(*n),
+            Json::Int(digits) => digits.parse().ok(),
+            _ => None,
+        }
     }
 
     /// The number as a `usize`, if it is a non-negative integer.
@@ -89,6 +98,111 @@ impl Json {
 
     pub fn is_null(&self) -> bool {
         matches!(self, Json::Null)
+    }
+
+    /// The text Python's `json.dumps(value, ensure_ascii=False, indent=n)`
+    /// writes for this value (Decision prompts embed it, and one differing
+    /// byte changes the prompt): keys in order, `": "` and `","` with a
+    /// newline and `n` more spaces per level, `{}` / `[]` when empty, ints
+    /// as written, floats as Python's `repr`, `Infinity` / `NaN`, and only
+    /// `"`, `\\` and control characters escaped.
+    pub fn to_python(&self, indent: usize) -> String {
+        let mut out = String::new();
+        self.python_into(&mut out, indent, 0);
+        out
+    }
+
+    fn python_into(&self, out: &mut String, indent: usize, level: usize) {
+        let newline = |out: &mut String, level: usize| {
+            out.push('\n');
+            out.extend(std::iter::repeat_n(' ', indent * level));
+        };
+        match self {
+            Json::Null => out.push_str("null"),
+            Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Json::Int(digits) => out.push_str(digits),
+            Json::Num(n) => out.push_str(&python_float(*n)),
+            Json::Str(s) => python_string(out, s),
+            Json::Arr(items) if items.is_empty() => out.push_str("[]"),
+            Json::Obj(pairs) if pairs.is_empty() => out.push_str("{}"),
+            Json::Arr(items) => {
+                out.push('[');
+                for (i, v) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    newline(out, level + 1);
+                    v.python_into(out, indent, level + 1);
+                }
+                newline(out, level);
+                out.push(']');
+            }
+            Json::Obj(pairs) => {
+                out.push('{');
+                for (i, (k, v)) in pairs.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    newline(out, level + 1);
+                    python_string(out, k);
+                    out.push_str(": ");
+                    v.python_into(out, indent, level + 1);
+                }
+                newline(out, level);
+                out.push('}');
+            }
+        }
+    }
+}
+
+/// A JSON string as Python's `json` writes it with `ensure_ascii=False`.
+pub fn python_string(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Python's `repr` of a float (what `json.dumps` writes): the shortest
+/// digits that read back to the same value, positional when the decimal
+/// exponent is in -4..16 (with `.0` if there is no fraction), else
+/// `d.ddde±XX` with at least two exponent digits.
+pub fn python_float(x: f64) -> String {
+    if x.is_nan() {
+        return "NaN".into();
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { "Infinity" } else { "-Infinity" }.into();
+    }
+    // Rust's `{:e}` gives the same shortest round-trip digits: "1.2345e-7".
+    let e = format!("{:e}", x.abs());
+    let (mant, exp) = e.split_once('e').unwrap();
+    let exp: i32 = exp.parse().unwrap();
+    let digits: String = mant.chars().filter(|c| c.is_ascii_digit()).collect();
+    let sign = if x.is_sign_negative() { "-" } else { "" };
+    let n = digits.len() as i32;
+    if (-4..16).contains(&exp) {
+        if exp < 0 {
+            format!("{sign}0.{}{digits}", "0".repeat((-exp - 1) as usize))
+        } else if n <= exp + 1 {
+            format!("{sign}{digits}{}.0", "0".repeat((exp + 1 - n) as usize))
+        } else {
+            format!("{sign}{}.{}", &digits[..(exp + 1) as usize], &digits[(exp + 1) as usize..])
+        }
+    } else {
+        let frac = if n > 1 { format!(".{}", &digits[1..]) } else { String::new() };
+        format!("{sign}{}{frac}e{}{:02}", &digits[..1], if exp < 0 { '-' } else { '+' }, exp.abs())
     }
 }
 
@@ -200,7 +314,13 @@ impl Parser<'_> {
         }
         // The input is &str, so this slice of ASCII bytes is valid UTF-8.
         let text = std::str::from_utf8(&self.s[start..self.at]).unwrap();
-        text.parse().map(Json::Num).map_err(|_| Error { at: start, msg: format!("bad number {text:?}") })
+        let bad = || Error { at: start, msg: format!("bad number {text:?}") };
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        // A leading zero (`01`, not JSON) still reads as before, as a float.
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && (digits == "0" || !digits.starts_with('0')) {
+            return Ok(Json::Int(if digits == "0" { digits.to_string() } else { text.to_string() }));
+        }
+        text.parse().map(Json::Num).map_err(|_| bad())
     }
 
     fn hex4(&mut self) -> Result<u32, Error> {
@@ -269,6 +389,38 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Python 3's `repr(float)` / `json.dumps` of the same values.
+    #[test]
+    fn python_floats() {
+        let cases = [
+            (1e-5, "1e-05"),
+            (1e-4, "0.0001"),
+            (1e16, "1e+16"),
+            (1e15, "1000000000000000.0"),
+            (129.99, "129.99"),
+            (-0.5, "-0.5"),
+            (4.0, "4.0"),
+            (-0.0, "-0.0"),
+            (1.5e300, "1.5e+300"),
+            (5e-324, "5e-324"),
+            (0.1 + 0.2, "0.30000000000000004"),
+            (123456.789, "123456.789"),
+            (f64::INFINITY, "Infinity"),
+            (f64::NAN, "NaN"),
+        ];
+        for (x, want) in cases {
+            assert_eq!(python_float(x), want);
+        }
+    }
+
+    /// `json.dumps(v, ensure_ascii=False, indent=2)` of
+    /// `{"a": [1, {}, 2.0, -0], "b": "é\n\u0001\"", "c": None}`.
+    #[test]
+    fn python_dumps() {
+        let v = Json::parse(r#"{"a": [1, {}, 2.0, -0], "b": "é\n\u0001\"", "c": null}"#).unwrap();
+        assert_eq!(v.to_python(2), "{\n  \"a\": [\n    1,\n    {},\n    2.0,\n    0\n  ],\n  \"b\": \"é\\n\\u0001\\\"\",\n  \"c\": null\n}");
+    }
 
     #[test]
     fn scalars_and_nesting() {

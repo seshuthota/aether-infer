@@ -27,6 +27,14 @@
 #                 (default: this machine's /sys/class/thermal zones)
 #   COOL_C        wait until the hottest zone is below this (default 40)
 #   ROUNDS        rounds, each in the opposite order to the one before (default 2)
+#   WAKE_CMD      run before every run and every 20 s during it, to hold the
+#                 screen on; on a phone, "adb shell input keyevent KEYCODE_WAKEUP".
+#                 With the screen off the vendor lowers the CPU clock caps (iQOO 13
+#                 on battery: cpu0 1.79 / cpu7 1.02 GHz off, 2.00 / 2.25 GHz on),
+#                 and a 30 s screen timeout turns it off part-way through a run.
+#   STATE_CMD     prints the state to record before and after every run in
+#                 conditions.txt (clock caps, screen); run with eval, e.g.
+#                 "adb shell 'cat /sys/devices/system/cpu/cpu{0,7}/cpufreq/scaling_max_freq; dumpsys power | grep -o mWakefulness=.*'"
 #
 # Writes OUT/round<N>-<engine>-<model>.json, OUT/conditions.txt and
 # OUT/table.md.
@@ -46,6 +54,8 @@ AETHER_ARGS=${AETHER_ARGS:-}
 TEMP_CMD=${TEMP_CMD:-cat /sys/class/thermal/thermal_zone*/temp}
 COOL_C=${COOL_C:-40}
 ROUNDS=${ROUNDS:-2}
+WAKE_CMD=${WAKE_CMD:-}
+STATE_CMD=${STATE_CMD:-}
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$out"
 
@@ -65,6 +75,27 @@ cool() {
   echo "$t"
 }
 
+state() {
+  [[ -n $STATE_CMD ]] && echo "  $1: $(eval "$STATE_CMD" 2>/dev/null | tr -s '\r\n' ' ')" >>"$out/conditions.txt"
+  return 0
+}
+
+keepalive=
+wake() {
+  # Holds the screen on for one run: once now, then every 20 s.
+  [[ -z $WAKE_CMD ]] && return 0
+  eval "$WAKE_CMD" >/dev/null 2>&1 || true
+  ( while :; do sleep 20; eval "$WAKE_CMD" >/dev/null 2>&1; done ) >/dev/null 2>&1 &
+  keepalive=$!
+  sleep 2
+}
+unwake() {
+  [[ -n $keepalive ]] && kill "$keepalive" 2>/dev/null
+  keepalive=
+  return 0
+}
+trap unwake EXIT
+
 {
   echo "date: $(date -u +%FT%TZ)"
   echo "host: $(uname -a)"
@@ -72,6 +103,7 @@ cool() {
   echo "aether: $AETHER bench $AETHER_ARGS"
   echo "args: $ARGS"
   echo "rounds: $ROUNDS, cooled below $COOL_C °C before each run"
+  echo "wake: ${WAKE_CMD:-none (screen state not held)}"
   for m in "$@"; do echo "model: $m"; done
 } >"$out/conditions.txt"
 
@@ -84,6 +116,8 @@ for ((round = 1; round <= ROUNDS; round++)); do
       t=$(cool)
       f="$out/round$round-$engine-$name.json"
       echo "round $round, $engine, $name (start ${t} °C)" | tee -a "$out/conditions.txt" >&2
+      wake
+      state before
       # The commands are words on purpose (an adb prefix splits into words).
       # shellcheck disable=SC2086
       if [[ $engine == llama.cpp ]]; then
@@ -91,6 +125,8 @@ for ((round = 1; round <= ROUNDS; round++)); do
       else
         $AETHER bench -m "$model" $ARGS $AETHER_ARGS -o json >"$f"
       fi
+      state after
+      unwake
       echo "  end ${t} -> $(hottest) °C" >>"$out/conditions.txt"
       files+=("$engine:$f")
     done

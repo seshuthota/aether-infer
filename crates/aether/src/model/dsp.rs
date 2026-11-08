@@ -173,6 +173,9 @@ impl DspModel {
     /// every prefill token's logits (for perplexity), else the last's.
     pub fn new(dsp: &Dsp, config: Config, weights: Weights, threads: u32, batch: usize, all_logits: bool) -> Result<DspModel> {
         let c = &config;
+        if c.has_delta() {
+            return Err("Gated DeltaNet layers (Qwen3.5) are CPU-only; the DSP path is a later plan (plans/new-architectures.md)".into());
+        }
         if !c.uniform() {
             return Self::new_gemma(dsp, config, weights, threads, batch, all_logits);
         }

@@ -211,6 +211,9 @@ fn now() -> u64 {
 enum Prompt {
     Chat(Vec<Message>),
     Text(String),
+    /// A decision request's JSON (`POST /v1/decide`): the answer comes back
+    /// as one `Event::Text` holding the answer's JSON.
+    Decide(String),
 }
 
 struct Job {
@@ -343,6 +346,10 @@ fn run(session: &mut aether::Session, job: &Job) -> String {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &job.prompt {
         Prompt::Chat(m) => session.chat(m, &job.opts, &mut emit),
         Prompt::Text(p) => session.generate(p, &job.opts, &mut emit),
+        Prompt::Decide(r) => session.decide(r).map(|d| {
+            let _ = tx.send(Event::Text(d.to_json()));
+            Stats::default()
+        }),
     }));
     let tail = utf8.finish();
     reply.push_str(&tail);
@@ -485,6 +492,7 @@ fn handle(app: &App, mut request: Request) {
         (Method::Post, "/v1/completions" | "/completions") => return completion(app, request, false),
         (Method::Post, "/tokenize") => body(&mut request).and_then(|b| tokenize(app, &b)),
         (Method::Post, "/detokenize") => body(&mut request).and_then(|b| detokenize(app, &b)),
+        (Method::Post, "/v1/decide" | "/decide") => return decide(app, request),
         _ => Err(ApiError { status: 404, kind: "not_found_error", message: "File Not Found".into() }),
     };
     match result {
@@ -501,6 +509,41 @@ fn body(request: &mut Request) -> Result<Map<String, Value>, ApiError> {
         Ok(Value::Object(m)) => Ok(m),
         Ok(_) => Err(ApiError::bad("the body must be a JSON object")),
         Err(e) => Err(ApiError::bad(format!("the body is not valid JSON: {e}"))),
+    }
+}
+
+/// `POST /v1/decide`: a decision request (`aether decide`'s JSON, read as
+/// sent: its key order is the question order) on a free slot; the answer's
+/// JSON as it comes from `Decision::to_json`.
+fn decide(app: &App, mut request: Request) {
+    let mut text = String::new();
+    if let Err(e) = request.as_reader().take(64 << 20).read_to_string(&mut text) {
+        let e = ApiError::bad(format!("reading the body: {e}"));
+        return respond_json(request, e.status, &e.body());
+    }
+    let (tx, rx) = mpsc::channel();
+    let job = Job { prompt: Prompt::Decide(text), opts: app.defaults.clone(), rendered: String::new(), reuse: false, events: tx };
+    if app.slots.submit(job).is_none() {
+        let e = ApiError { status: 503, kind: "unavailable_error", message: "all slots are busy and the queue is full".into() };
+        return respond_json(request, 503, &e.body());
+    }
+    match rx.recv() {
+        Ok(Event::Text(json)) => {
+            let mut response = Response::from_string(json).with_status_code(200);
+            for h in common_headers() {
+                response.add_header(h);
+            }
+            response.add_header(header("Content-Type", "application/json; charset=utf-8"));
+            let _ = request.respond(response);
+        }
+        Ok(Event::Failed(e)) => {
+            let e = ApiError::from(e);
+            respond_json(request, e.status, &e.body())
+        }
+        _ => {
+            let e = ApiError::from(Error::new(ErrorKind::Backend, "the slot went away"));
+            respond_json(request, e.status, &e.body())
+        }
     }
 }
 

@@ -23,7 +23,7 @@
 //! Decoding concatenates the tokens' stand-in characters and maps them back
 //! to bytes.
 
-use super::unicode_tables::LETTER;
+use super::unicode_tables::{LETTER, MARK};
 use crate::format::json::Json;
 use std::collections::HashMap;
 use std::io;
@@ -31,8 +31,17 @@ use std::path::Path;
 
 /// `\p{L}`: binary search in the generated letter ranges.
 pub fn is_letter(c: char) -> bool {
+    in_ranges(LETTER, c)
+}
+
+/// `\p{M}` (combining marks: Mn, Mc, Me).
+fn is_mark(c: char) -> bool {
+    in_ranges(MARK, c)
+}
+
+fn in_ranges(ranges: &[(u32, u32)], c: char) -> bool {
     let c = c as u32;
-    LETTER
+    ranges
         .binary_search_by(|&(lo, hi)| {
             if hi < c {
                 std::cmp::Ordering::Less
@@ -131,16 +140,28 @@ pub fn gpt2_split(s: &str) -> Vec<(usize, usize)> {
 /// one preceding punctuation or space character (`(hello` is one piece);
 /// numbers are always single digits; newline runs are grouped.
 pub fn qwen2_split(s: &str) -> Vec<(usize, usize)> {
-    qwen_like_split(s, 1)
+    qwen_like_split(s, 1, false)
+}
+
+/// Qwen3.5's pre-tokenizer: Qwen2's regex with combining marks counted as
+/// part of a word, `[\p{L}\p{M}]+` instead of `\p{L}+`, and kept out of
+/// symbol runs, `[^\s\p{L}\p{M}\p{N}]` instead of `[^\s\p{L}\p{N}]`.
+/// The optional leading character `[^\r\n\p{L}\p{N}]` still admits a
+/// mark, but a mark there starts a word run anyway, so the span is the same.
+pub fn qwen35_split(s: &str) -> Vec<(usize, usize)> {
+    qwen_like_split(s, 1, true)
 }
 
 /// LFM3's pre-tokenizer: Qwen2's regex with `\p{N}{1,3}` instead of
 /// `\p{N}` (digits in groups of up to three).
 pub fn lfm2_split(s: &str) -> Vec<(usize, usize)> {
-    qwen_like_split(s, 3)
+    qwen_like_split(s, 3, false)
 }
 
-fn qwen_like_split(s: &str, max_digits: usize) -> Vec<(usize, usize)> {
+/// `marks`: `\p{M}` belongs to words (Qwen3.5), not to symbols.
+fn qwen_like_split(s: &str, max_digits: usize, marks: bool) -> Vec<(usize, usize)> {
+    let is_letter = |c: char| is_letter(c) || (marks && is_mark(c));
+    let is_other = |c: char| !c.is_whitespace() && !is_letter(c) && !is_number(c);
     let cs: Vec<(usize, char)> = s.char_indices().collect();
     let end = s.len();
     let at = |i: usize| cs.get(i).map(|&(b, _)| b).unwrap_or(end);
@@ -227,6 +248,9 @@ fn qwen_like_split(s: &str, max_digits: usize) -> Vec<(usize, usize)> {
 /// The exact regex Qwen2's tokenizer.json declares (recognised verbatim).
 const QWEN2_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+/// The exact regex Qwen3.5's tokenizer.json declares (recognised verbatim).
+const QWEN35_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
 /// The exact regex LFM3's tokenizer.json declares (recognised verbatim).
 const LFM2_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
@@ -237,6 +261,8 @@ enum PreTokenizer {
     Gpt2 { split_digits: bool },
     /// Qwen2 regex.
     Qwen2,
+    /// Qwen3.5: Qwen2's regex with combining marks joined to letters.
+    Qwen35,
     /// LFM3: Qwen2's regex with digit runs of up to three.
     Lfm2,
 }
@@ -342,7 +368,7 @@ impl Tokenizer {
             Some("Sequence") => pre_json.get("pretokenizers").and_then(Json::as_array).unwrap_or(&[]).iter().collect(),
             _ => vec![pre_json],
         };
-        let (mut split_digits, mut gpt2, mut qwen2, mut lfm2) = (false, false, false, false);
+        let (mut split_digits, mut gpt2, mut qwen2, mut qwen35, mut lfm2) = (false, false, false, false, false);
         for step in steps {
             let flag = |k: &str| step.get(k).and_then(Json::as_bool);
             match step.get("type").and_then(Json::as_str) {
@@ -351,6 +377,7 @@ impl Tokenizer {
                 Some("Split") if step.get("behavior").and_then(Json::as_str) == Some("Isolated") => {
                     match step.get("pattern").and_then(|p| p.get("Regex")).and_then(Json::as_str) {
                         Some(QWEN2_REGEX) => qwen2 = true,
+                        Some(QWEN35_REGEX) => qwen35 = true,
                         Some(LFM2_REGEX) => lfm2 = true,
                         other => return Err(bad(format!("unsupported split regex {other:?}"))),
                     }
@@ -358,10 +385,11 @@ impl Tokenizer {
                 other => return Err(bad(format!("unsupported pre-tokenizer step {other:?}"))),
             }
         }
-        let pre = match (gpt2, qwen2, lfm2) {
-            (true, false, false) => PreTokenizer::Gpt2 { split_digits },
-            (false, true, false) if !split_digits => PreTokenizer::Qwen2,
-            (false, false, true) if !split_digits => PreTokenizer::Lfm2,
+        let pre = match (gpt2, qwen2, qwen35, lfm2) {
+            (true, false, false, false) => PreTokenizer::Gpt2 { split_digits },
+            (false, true, false, false) if !split_digits => PreTokenizer::Qwen2,
+            (false, false, true, false) if !split_digits => PreTokenizer::Qwen35,
+            (false, false, false, true) if !split_digits => PreTokenizer::Lfm2,
             _ => return Err(bad("unsupported combination of pre-tokenizers".into())),
         };
         let ignore_merges = model.get("ignore_merges").and_then(Json::as_bool).unwrap_or(false);
@@ -394,6 +422,7 @@ impl Tokenizer {
         let (pre, nfc, ignore_merges) = match g.get("tokenizer.ggml.pre").and_then(Value::as_str).unwrap_or("default") {
             "smollm" => (PreTokenizer::Gpt2 { split_digits: true }, false, false),
             "qwen2" => (PreTokenizer::Qwen2, true, false),
+            "qwen35" => (PreTokenizer::Qwen35, true, false),
             "lfm2" => (PreTokenizer::Lfm2, false, true),
             "gpt-2" | "default" => (PreTokenizer::Gpt2 { split_digits: false }, false, false),
             other => return Err(bad(format!("GGUF pre-tokenizer {other:?} is not supported"))),
@@ -459,8 +488,12 @@ impl Tokenizer {
     fn encode_plain(&self, text: &str, out: &mut Vec<usize>) {
         let normalized = if self.nfc { super::nfc::nfc(text) } else { std::borrow::Cow::Borrowed(text) };
         let text: &str = &normalized;
-        if matches!(self.pre, PreTokenizer::Qwen2 | PreTokenizer::Lfm2) {
-            let spans = if self.pre == PreTokenizer::Qwen2 { qwen2_split(text) } else { lfm2_split(text) };
+        if matches!(self.pre, PreTokenizer::Qwen2 | PreTokenizer::Qwen35 | PreTokenizer::Lfm2) {
+            let spans = match self.pre {
+                PreTokenizer::Qwen2 => qwen2_split(text),
+                PreTokenizer::Qwen35 => qwen35_split(text),
+                _ => lfm2_split(text),
+            };
             for (a, b) in spans {
                 self.bpe(&text[a..b], out);
             }
@@ -580,6 +613,33 @@ mod tests {
     #[test]
     fn qwen2_matches_hf_tokenizers_on_corpus() {
         check_corpus("models/Qwen2.5-0.5B-Instruct/tokenizer.json", "qwen2.5-0.5b");
+    }
+
+    /// Hand-checked splits of Qwen3.5's regex: marks stay in words.
+    #[test]
+    fn qwen35_regex_cases() {
+        let w = |s: &'static str| qwen35_split(s).into_iter().map(|(a, b)| &s[a..b]).collect::<Vec<_>>();
+        assert_eq!(w("Hello world"), ["Hello", " world"]);
+        assert_eq!(w("हिन्दी में"), ["हिन्दी", " में"]);
+        assert_eq!(w("!\u{301}?"), ["!\u{301}", "?"]);
+        assert_eq!(w("1\u{301}"), ["1", "\u{301}"]);
+        // Qwen2's regex treats the same marks as symbols.
+        let q2 = |s: &'static str| qwen2_split(s).into_iter().map(|(a, b)| &s[a..b]).collect::<Vec<_>>();
+        assert_eq!(q2("हिन्दी"), ["ह", "िन", "्द", "ी"]);
+    }
+
+    /// Qwen3.5's tokenizer (Intern-Decision-0.8B's copy: NFC, the regex
+    /// with `\p{M}`, 248k vocabulary, `<decision>`) against HF tokenizers.
+    #[test]
+    fn qwen35_matches_hf_tokenizers_on_corpus() {
+        check_corpus("models/Intern-Decision-0.8B/tokenizer.json", "qwen35");
+    }
+
+    /// The tokenizer in our llama.cpp conversion (`tokenizer.ggml.pre`
+    /// `qwen35`) must behave the same as the tokenizer.json.
+    #[test]
+    fn qwen35_gguf_tokenizer_matches_hf_tokenizers() {
+        check_corpus("gguf/Intern-Decision-0.8B-q8_0.gguf", "qwen35");
     }
 
     /// LFM3's tokenizer: no normalizer, `\p{N}{1,3}`, `ignore_merges`, 140

@@ -7,6 +7,32 @@ change between minor versions.
 
 ## Unreleased
 
+- Chat templates come from the model: the engine reads the GGUF's (or HF
+  directory's) `chat_template` and renders ChatML with that template's own
+  default system message (SmolLM2-Instruct no longer gets Qwen's and so no
+  longer calls itself Qwen), Qwen3.5's template (thinking off by default),
+  LFM3's and Gemma 4's. A template it does not render (Llama 3's) is an
+  error from `render_chat`/`chat` instead of a silent ChatML. Every family's
+  multi-turn rendering matches `apply_chat_template` in text and ids.
+- Fixed: with the reasoning span hidden (`aether_set_hide_think`, which the
+  app always sets), the last bytes of the prompt (`stant\n` of
+  `<|im_start|>assistant\n`) were emitted at the start of every ChatML reply.
+- C ABI: `aether_set_sampling(session, top_k, min_p, repeat_penalty,
+  repeat_last_n)`; the AAR mirrors it as `Aether.setSampling(...)`.
+- C ABI: multi-turn chat and richer stats, the slice of C API v2 a chat
+  app needs. `aether_chat(session, msgs, n, …)` takes an `AetherMessage`
+  list (`AETHER_ROLE_*`), renders it in the family's chat template and
+  reuses the KV cache of the turns before; `aether_chat_prompt_len` counts
+  a conversation's tokens and `aether_n_ctx` gives the context, so an app
+  knows when to drop old turns; `AetherStatsV2` (size-prefixed) adds
+  `reused_tokens`, `reply_tokens` and `finish` (`AETHER_FINISH_*`), and
+  `aether_last_stats` gives it after `aether_generate` too. A negative
+  temperature or top-p now takes the family's sampling defaults (it was an
+  error). `aether_generate` and `AetherStats` are unchanged. The AAR
+  mirrors it: `Aether.chat(messages, …)`, `promptLength(messages)`,
+  `contextLength`, and `Stats` gains `reusedTokens`, `replyTokens` and
+  `finish`; the sample app's chat mode is now one conversation (New starts
+  another). Example: `crates/aether-capi/examples/c/chat.c`.
 - LFM3-1.7B on the GPU (`Backend::Gpu`, `-dev gpu`) and the Hexagon DSP
   (`Backend::Dsp`, `-dev dsp`): the per-layer device paths gain a gated
   short-conv mixer, its 6-row state, LFM3's output gate and SwiGLU, with

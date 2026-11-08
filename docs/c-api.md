@@ -34,12 +34,17 @@ cc -O2 -Icrates/aether-capi/include app.c -Ltarget/release -laether
 | `aether_open_gpu(path, cores, max_seq, &s)` | load for the GPU; with `cores`, prompts on the CPU |
 | `aether_open_dsp(path, dir, max_seq, &s)` | load for the Hexagon DSP (`dir`: writable) |
 | `aether_generate(s, prompt, chat, temperature, top_p, max_tokens, seed, cb, user, &stats)` | generate and stream the reply |
+| `aether_chat(s, msgs, n, temperature, top_p, max_tokens, seed, cb, user, &stats_v2)` | the assistant's next message of a conversation, in the chat template |
+| `aether_chat_prompt_len(s, msgs, n, &len)` | the tokens a conversation takes in the template |
+| `aether_last_stats(s, &stats_v2)` | the full stats of the last `aether_generate` / `aether_chat` |
+| `aether_n_ctx(s)` | the context the session was opened with (`max_seq`) |
 | `aether_set_lookup(s, k, ngram)` | prompt lookup decoding for later `aether_generate` calls |
 | `aether_prompt_on_cpu(s)` | 1 if prompts run on the CPU |
 | `aether_vocab_size(s)` | the length of the logits |
 | `aether_tokenize(s, text, tokens, cap, &n)` | text to token ids |
 | `aether_detokenize(s, tokens, n, buf, cap, &n_bytes)` | token ids to bytes |
 | `aether_eval(s, tokens, n, pos, logits, cap)` | one pass; the last token's logits |
+| `aether_decide(s, request, &json)` | a decision model's typed answers, JSON in and out ([decision.md](decision.md)) |
 | `aether_last_error()` | the last error's message on this thread |
 | `aether_close(s)` | free the session |
 
@@ -47,9 +52,34 @@ cc -O2 -Icrates/aether-capi/include app.c -Ltarget/release -laether
 positions already run, and LFM3 and Gemma 4 (conv layers, sliding windows)
 cannot step back except to 0. `aether_generate` starts over at 0.
 
+## Chat
+
+A conversation is an array of `AetherMessage { int role; const char *content; }`
+(`AETHER_ROLE_SYSTEM`, `_USER`, `_ASSISTANT`). Send the whole conversation
+each turn: the session keeps its KV cache, so the turns it already ran are
+reused (`reused_tokens`) and only the new part runs. Models whose state is
+all KV cache (Qwen, SmolLM2) reuse any common prefix; LFM3 and Gemma 4
+(conv layers, sliding windows) reuse only a conversation that continues the
+cache exactly, and start over otherwise. Before a turn, check
+`aether_chat_prompt_len` + `max_tokens` against `aether_n_ctx` and drop old
+turns if it does not fit (`aether_chat` refuses it).
+
+`AetherStatsV2` starts with `size`: set it to `sizeof(AetherStatsV2)`.
+Fields are only added at the end and only `size` bytes are written, so a
+program built against an older header keeps working. `finish` is one of
+`AETHER_FINISH_LENGTH` (`max_tokens` or the context: the reply was cut),
+`_EOG` (the model ended its turn), `_STOP` (a stop string) and `_CANCELLED`
+(the callback returned 0).
+
+Sampling: temperature 0 is greedy; a negative temperature or top-p takes
+the model family's defaults (LFM3's differ: temperature 0.1, top-p 1.0,
+top-k 50; a negative top-p brings the family's top-k too).
+
 ## Examples
 
 - `crates/aether-capi/examples/c/smoke.c`: open, generate, print the stats.
+- `crates/aether-capi/examples/c/chat.c`: two turns of a chat, with the
+  length check and the reused tokens.
 - `crates/aether-capi/examples/c/logits.c`: a greedy loop of one's own with
   `aether_tokenize`, `aether_eval` and `aether_detokenize`.
 - `android/aether/`: the Android library (AAR): `dev.aether.Aether` in Kotlin and its JNI shim, `src/main/cpp/aether_jni.c`.

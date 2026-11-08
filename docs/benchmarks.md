@@ -38,8 +38,16 @@ engines run the same command line (`docs/llama-cpp-migration.md`).
   2–7 on the Snapdragon 8 Elite) in both commands; the same backend class
   (CPU against CPU, Adreno against Adreno, Hexagon against Hexagon).
 - **Conditions:** the SoC below 40 °C before each run, the battery level
-  and whether it charges, screen off, airplane mode; on a desktop, the CPU
-  governor and whether anything else runs.
+  and whether it charges, airplane mode; on a desktop, the CPU governor and
+  whether anything else runs.
+- **The screen held on** for every run of both engines (`compare.sh`'s
+  `WAKE_CMD`), and the clock caps recorded before and after each run
+  (`STATE_CMD`). With the screen off the iQOO 13 lowers its CPU caps (on
+  battery: cpu0 1.79 / cpu7 1.02 GHz, against 2.00 / 2.25 GHz with the
+  screen on), and a 30 s timeout turns the screen off part-way through a
+  run, so an unheld screen gives runs on two different clocks. Measured
+  2026-11-07: Adreno decode, Qwen Q4_K_M tg128, 88 and 80 tok/s with the
+  screen held on against 79 and 51 with it off.
 
 ### What is measured
 

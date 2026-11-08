@@ -41,6 +41,7 @@
 
 use crate::chat::ThinkFilter;
 pub use crate::chat::{Message, Role};
+pub use crate::decision::{Answer, Decision, QuestionKind};
 use crate::model::Transformer;
 use crate::model::config::Config;
 pub use crate::model::sampler::{Penalties, Sampler};
@@ -520,6 +521,15 @@ impl Session {
         self.engine.text().encode(&render(self.engine.text(), prompt, opts)).len()
     }
 
+    /// The positions a conversation takes once [`Session::chat`] has put it
+    /// in the chat template (with `opts.thinking`): what a chat app checks
+    /// against [`Session::context`] before it sends the next turn, to know
+    /// when to drop old ones. Errors as [`Model::render_chat`].
+    pub fn chat_prompt_len(&self, messages: &[Message], opts: &GenerateOptions) -> Result<usize, Error> {
+        let text = self.engine.text();
+        Ok(text.encode(&render_chat(text, messages, opts.thinking)?).len())
+    }
+
     /// The bytes token `next` adds after token `prev`, which is what
     /// [`Session::generate`] streams: a piece depends on its predecessor (a
     /// llama2.c token's leading space, a BPE merge across the boundary), so a
@@ -644,6 +654,56 @@ impl Session {
         self.run(&text.encode(&rendered), opts, emit)
     }
 
+    /// Whether the model answers decision requests ([`Session::decide`]).
+    pub fn is_decision_model(&self) -> bool {
+        self.shared.text.decision().is_some()
+    }
+
+    /// Answers a decision request: typed answers (`choice`, `score`,
+    /// `noul`) with a calibrated probability for every option, from one
+    /// forward pass and no generated text. `request` is JSON:
+    ///
+    /// ```json
+    /// {"state": "The customer was charged twice and wants the money back.",
+    ///  "questions": {
+    ///    "team": {"type": "choice", "instructions": "Which team?",
+    ///             "criteria": {"billing": "Payments", "delivery": "Shipping"}},
+    ///    "urgency": {"type": "score", "criteria": ["Low", "Medium", "High"]},
+    ///    "refund": {"type": "noul", "instructions": "Is it a refund request?"}}}
+    /// ```
+    ///
+    /// The state may be any JSON value; 1 to 16 questions with 1 to 62
+    /// options each. [`Decision::to_json`] gives the answer in the shape of
+    /// the model's reference `DecisionEngine.predict`.
+    ///
+    /// Only a decision model can answer ([`ErrorKind::Unsupported`]
+    /// otherwise, and on the GPU and the DSP for now); a malformed request
+    /// or one longer than the context is [`ErrorKind::InvalidInput`]. The
+    /// pass starts at position 0, so the session's cache is replaced.
+    pub fn decide(&mut self, request: &str) -> Result<Decision, Error> {
+        let t0 = Instant::now();
+        let text = Arc::clone(&self.shared.text);
+        let profile = text.decision().ok_or_else(|| Error::unsupported("this model is not a decision model"))?;
+        let req = crate::format::json::Json::parse(request).map_err(|e| Error::invalid(format!("the request is not JSON: {e}")))?;
+        let compiled = crate::decision::compile(&req).map_err(Error::invalid)?;
+        let ids = text.encode(&compiled.prompt);
+        let rows = crate::decision::read_positions(&ids, profile.marker, compiled.fields.len()).map_err(Error::invalid)?;
+        let limit = self.engine.seq_len();
+        if ids.len() > limit {
+            return Err(Error::invalid(format!("the request is {} tokens, more than the {limit}-position context", ids.len())));
+        }
+        let vocab = self.engine.vocab_size();
+        self.history.clear();
+        let logits = match &mut *self.engine {
+            Engine::Cpu(s) => s.model.forward_batch_rows(&ids, 0, &rows).to_vec(),
+            #[allow(unreachable_patterns)]
+            _ => return Err(Error::unsupported("decision requests run on the CPU backend only, for now")),
+        };
+        self.history.extend(ids.iter().map(|&t| t as u32));
+        let answers = crate::decision::read(profile, &compiled, &logits, vocab);
+        Ok(Decision { answers, model: profile.name.clone(), input_tokens: ids.len(), temperature: profile.temperature, elapsed: t0.elapsed() })
+    }
+
     /// Forgets what the KV cache holds, so the next [`Session::generate`] or
     /// [`Session::chat`] runs its whole prompt from position 0 (as
     /// `llama-server`'s `cache_prompt: false`). A reused prompt runs its new
@@ -666,6 +726,9 @@ impl Session {
             return Err(Error::invalid("lookup and a draft model cannot be used together"));
         }
         let speculative = opts.lookup > 0 || self.draft.is_some();
+        if speculative && self.engine.config().has_delta() {
+            return Err(Error::unsupported("lookup and draft models need a state that rolls back; Gated DeltaNet layers (Qwen3.5) keep none"));
+        }
         let text = Arc::clone(&self.shared.text);
         let mut sampler = sampler(&text, opts)?;
         if speculative && sampler.shapes_logits() {
@@ -687,7 +750,7 @@ impl Session {
         // (LFM3 ends the assistant turn with `<think>`), so the filter has
         // to see it. With `echo`, what it lets through is emitted first.
         let ids32: Vec<u32> = prompt_ids.iter().map(|&t| t as u32).collect();
-        let echoed = filter.feed(&detokenize(&text, &ids32)?);
+        let echoed = filter.prompt(&detokenize(&text, &ids32)?);
         if opts.echo && !echoed.is_empty() && !emit(&echoed) {
             return Ok(Stats { finish: Finish::Stopped, ..Stats::default() });
         }
@@ -1003,17 +1066,21 @@ impl Engine {
         }
     }
 
-    /// Whether a pass may start before the last filled position: true when
-    /// the KV cache is the whole state, and it is a plain array.
-    fn can_rewind(&self) -> bool {
-        let c = match self {
+    fn config(&self) -> &crate::model::Config {
+        match self {
             Engine::Cpu(s) => &s.model.config,
             #[cfg(feature = "vulkan")]
             Engine::Gpu(s) => s.model.config(),
             #[cfg(feature = "hexagon")]
             Engine::Dsp(s) => &s.model.config,
-        };
-        !c.has_conv() && !c.has_window()
+        }
+    }
+
+    /// Whether a pass may start before the last filled position: true when
+    /// the KV cache is the whole state, and it is a plain array.
+    fn can_rewind(&self) -> bool {
+        let c = self.config();
+        !c.has_recurrent() && !c.has_window()
     }
 
     /// Tokens one batched pass may carry: the CPU has no fixed limit, the GPU
@@ -1228,7 +1295,10 @@ fn render_chat(text: &Text, messages: &[Message], thinking: Option<bool>) -> Res
     if messages.is_empty() {
         return Err(Error::invalid("a chat needs at least one message"));
     }
-    text.render_chat(messages, thinking.unwrap_or(text.thinks_by_default())).ok_or_else(|| Error::unsupported("this model has no chat template"))
+    text.render_chat(messages, thinking.unwrap_or(text.thinks_by_default())).ok_or_else(|| match text.chat_template() {
+        Some(_) => Error::unsupported("this model's chat template is not one the engine renders (ChatML, Qwen3.5, LFM3, Gemma 4)"),
+        None => Error::unsupported("this model has no chat template"),
+    })
 }
 
 /// The prompt as the model sees it: in the family's chat template when
@@ -1646,6 +1716,8 @@ mod tests {
             let (fresh, fresh_stats) = reply(&mut model.session().unwrap(), &chat);
             assert_eq!(second, fresh, "{file}");
             assert_eq!(stats.reused_tokens + stats.prefill_tokens, fresh_stats.prefill_tokens);
+            // The conversation's length is what the turn ran.
+            assert_eq!(session.chat_prompt_len(&chat, &opts).unwrap(), fresh_stats.prefill_tokens, "{file}");
             if file.contains("smollm2") {
                 assert!(stats.reused_tokens > 10, "{file}: {stats:?}");
             }

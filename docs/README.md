@@ -3,6 +3,7 @@
 - [Getting started](getting-started.md): build, fetch a model, run the CLI, call the library from Rust.
 - [Moving from llama.cpp](llama-cpp-migration.md): the `aether run` / `bench` / `perplexity` / `quantize` / `imatrix` commands with llama.cpp's flags, side by side with llama.cpp's, and where the engines differ.
 - [`aether serve`](serve.md): the OpenAI-compatible server (`llama-server`'s endpoints and flags), its slots and what it does not do yet.
+- [Decision models](decision.md): typed answers (choice, score, yes/no) with calibrated probabilities from one forward pass: `aether decide`, `POST /v1/decide`, `Session::decide`, `aether_decide`.
 - [Backends](backends.md): CPU, Adreno GPU (Vulkan), Hexagon DSP; what each needs and which phones they run on.
 - [Architecture](architecture.md): how a request goes from `Model::load` to a kernel, and where each part lives.
 - [C API](c-api.md): `libaether.so` and `aether.h`, for apps and bindings.

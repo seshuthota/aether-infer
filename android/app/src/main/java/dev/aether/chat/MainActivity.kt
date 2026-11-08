@@ -23,7 +23,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * One screen: pick a model, type a prompt, watch the reply stream in with
- * prefill and decode speeds underneath.
+ * prefill and decode speeds underneath. With "chat" checked the messages
+ * form one conversation (sent whole each turn; the engine reuses the cache
+ * of the turns before, shown as "reused"); "New" starts another.
  *
  * Models are .gguf files in the app's own storage: files/ (internal) or
  * Android/data/dev.aether.chat/files/ (shared storage); see android/README.md.
@@ -35,6 +37,8 @@ class MainActivity : Activity() {
     private var loaded = "" // "path|cores" of the open session
     private val stop = AtomicBoolean(false)
     private var running = false
+    // The conversation so far (chat mode); touched on the engine thread only.
+    private val conversation = mutableListOf<Aether.Message>()
 
     private lateinit var models: Spinner
     private lateinit var cores: EditText
@@ -43,6 +47,7 @@ class MainActivity : Activity() {
     private lateinit var backend: Spinner
     private lateinit var prompt: EditText
     private lateinit var go: Button
+    private lateinit var fresh: Button
     private lateinit var output: TextView
     private lateinit var status: TextView
     private lateinit var scroll: ScrollView
@@ -77,6 +82,15 @@ class MainActivity : Activity() {
             text = "Generate"
             setOnClickListener { if (running) stop.set(true) else start() }
         }
+        fresh = Button(this).apply {
+            text = "New"
+            setOnClickListener {
+                if (running) return@setOnClickListener
+                engine.execute { conversation.clear() }
+                output.text = ""
+                status.text = ""
+            }
+        }
         output = TextView(this).apply {
             setTextIsSelectable(true)
             textSize = 16f
@@ -96,6 +110,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             addView(prompt, LinearLayout.LayoutParams(0, -2, 1f))
             addView(go)
+            addView(fresh)
         }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -141,7 +156,8 @@ class MainActivity : Activity() {
         running = true
         stop.set(false)
         go.text = "Stop"
-        output.text = ""
+        if (!asChat) output.text = "" else output.append((if (output.text.isEmpty()) "" else "\n\n") + "> $text\n\n")
+        prompt.setText("")
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         engine.execute {
             try {
@@ -149,6 +165,7 @@ class MainActivity : Activity() {
                 if (session == null || loaded != key) {
                     session?.close()
                     session = null
+                    conversation.clear()
                     ui { status.text = "Loading ${file.name}…" }
                     val t0 = System.nanoTime()
                     session = when (where) {
@@ -169,13 +186,42 @@ class MainActivity : Activity() {
                 session!!.setThinking(false)
                 session!!.setHideThink(true)
                 val utf8 = Utf8Stream()
-                val st = session!!.generate(text, asChat, 0.7f, 0.9f, MAX_TOKENS, System.nanoTime()) { bytes ->
+                val reply = StringBuilder()
+                val onText = Aether.OnText { bytes ->
                     val piece = utf8.feed(bytes)
+                    reply.append(piece)
                     ui {
                         output.append(piece)
                         scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
                     }
                     !stop.get()
+                }
+                val seed = System.nanoTime()
+                val st = if (asChat) {
+                    conversation.add(Aether.Message(Aether.Role.USER, text))
+                    // Drop the oldest turns until the conversation and a whole reply fit.
+                    val s = session!!
+                    var dropped = 0
+                    while (conversation.size > 1 && s.promptLength(conversation) + MAX_TOKENS > s.contextLength) {
+                        // A user message and its reply go together.
+                        do {
+                            conversation.removeAt(0)
+                            dropped++
+                        } while (conversation.size > 1 && conversation[0].role != Aether.Role.USER)
+                    }
+                    if (dropped > 0) ui { status.text = "Dropped $dropped old messages to fit the context" }
+                    // A stopped reply stays in the conversation as far as it got; a failed
+                    // turn leaves it as it was.
+                    try {
+                        s.chat(conversation, 0.7f, 0.9f, MAX_TOKENS, seed, onText).also {
+                            conversation.add(Aether.Message(Aether.Role.ASSISTANT, reply.toString()))
+                        }
+                    } catch (e: Exception) {
+                        conversation.removeAt(conversation.lastIndex)
+                        throw e
+                    }
+                } else {
+                    session!!.generate(text, false, 0.7f, 0.9f, MAX_TOKENS, seed, onText)
                 }
                 ui { status.text = describe(st) }
             } catch (e: Exception) {
@@ -191,9 +237,15 @@ class MainActivity : Activity() {
     }
 
     private fun describe(s: Aether.Stats): String {
-        val pre = "prefill %d tok in %.0f ms (%.1f tok/s)".format(s.prefillTokens, s.prefillMs, s.prefillTokens * 1e3 / s.prefillMs)
-        if (s.decodeTokens == 0) return pre
-        return pre + " · decode %d tok at %.1f tok/s".format(s.decodeTokens, s.decodeTokens * 1e3 / s.decodeMs)
+        var pre = "prefill %d tok in %.0f ms (%.1f tok/s)".format(s.prefillTokens, s.prefillMs, s.prefillTokens * 1e3 / s.prefillMs)
+        if (s.reusedTokens > 0) pre += ", reused %d".format(s.reusedTokens)
+        val end = when (s.finish) {
+            Aether.Finish.LENGTH -> " · cut at the length limit"
+            Aether.Finish.CANCELLED -> " · stopped"
+            else -> ""
+        }
+        if (s.decodeTokens == 0) return pre + end
+        return pre + " · decode %d tok at %.1f tok/s".format(s.decodeTokens, s.decodeTokens * 1e3 / s.decodeMs) + end
     }
 
     private fun ui(block: () -> Unit) = runOnUiThread(block)

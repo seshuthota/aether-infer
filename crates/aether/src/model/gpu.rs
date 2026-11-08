@@ -1190,6 +1190,9 @@ pub enum GpuNet {
 
 impl GpuNet {
     pub fn with(gpu: &Gpu, config: Config, weights: Weights, opt: Options) -> Result<GpuNet> {
+        if config.has_delta() {
+            return Err("Gated DeltaNet layers (Qwen3.5) are CPU-only; the GPU path is a later plan (plans/new-architectures.md)".into());
+        }
         Ok(if config.uniform() {
             GpuNet::Uniform(GpuModel::with(gpu, config, weights, opt)?)
         } else {

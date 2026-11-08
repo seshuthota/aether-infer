@@ -2,6 +2,7 @@
 //! family turns text into tokens and back. Shared by the `aether` CLI and
 //! the C ABI (`ffi`) the Android app calls.
 
+use crate::chat::ChatTemplate;
 use crate::format::gguf::Value;
 use crate::format::imatrix::Imatrix;
 use crate::format::json::Json;
@@ -21,9 +22,11 @@ use std::time::{Duration, Instant};
 pub enum Text {
     /// llama2.c: BOS first; BOS again means "story over".
     Llama2c(l2c_tok::Tokenizer),
-    /// Hugging Face byte-level BPE (SmolLM2, Qwen2, LFM3): no BOS added;
-    /// stops at end-of-text or the chat end-of-turn token.
-    Hf { tok: Box<bytelevel::Tokenizer>, start: usize, stops: Vec<usize>, lfm3: bool },
+    /// Hugging Face byte-level BPE (SmolLM2, Qwen2, Qwen3.5, LFM3): no BOS
+    /// added; stops at end-of-text or the chat end-of-turn token; `chat` is
+    /// the template the model's own `chat_template` names. `decision` is set
+    /// for a decision model (Intern-Decision), which answers typed requests.
+    Hf { tok: Box<bytelevel::Tokenizer>, start: usize, stops: Vec<usize>, chat: ChatTemplate, decision: Option<Box<crate::decision::Profile>> },
     /// Gemma 4's SentencePiece-style BPE: BOS always first (llama.cpp
     /// forces it); stops at EOS or the end-of-turn `<turn|>`.
     Gemma4 { tok: Box<spm_bpe::Tokenizer>, bos: usize, stops: Vec<usize> },
@@ -46,7 +49,17 @@ impl Text {
         stops.extend(tok.token_id("<|endoftext|>"));
         let start = id("tokenizer.ggml.bos_token_id").or(stops.first().copied()).unwrap_or(0);
         let lfm3 = g.get("general.architecture").and_then(Value::as_str) == Some("lfm3");
-        Ok(Text::Hf { tok: Box::new(tok), start, stops, lfm3 })
+        let chat = ChatTemplate::detect(g.get("tokenizer.chat_template").and_then(Value::as_str), lfm3);
+        let decision = crate::decision::Profile::from_gguf(g, &tok).map(Box::new);
+        Ok(Text::Hf { tok: Box::new(tok), start, stops, chat, decision })
+    }
+
+    /// The decision profile, if the model answers decision requests.
+    pub fn decision(&self) -> Option<&crate::decision::Profile> {
+        match self {
+            Text::Hf { decision, .. } => decision.as_deref(),
+            _ => None,
+        }
     }
 
     pub fn encode(&self, prompt: &str) -> Vec<usize> {
@@ -118,13 +131,24 @@ impl Text {
     }
 
     pub fn is_lfm3(&self) -> bool {
-        matches!(self, Text::Hf { lfm3: true, .. })
+        matches!(self, Text::Hf { chat: ChatTemplate::Lfm3, .. })
     }
 
-    /// Whether this family's chat template reasons by default (LFM3 does;
-    /// Gemma 4's `enable_thinking` is off unless asked).
+    /// Whether this model's chat template reasons by default (LFM3 does;
+    /// Gemma 4's and Qwen3.5's `enable_thinking` is off unless asked).
     pub fn thinks_by_default(&self) -> bool {
-        !matches!(self, Text::Gemma4 { .. })
+        match self {
+            Text::Hf { chat, .. } => chat.thinks_by_default(),
+            _ => false,
+        }
+    }
+
+    /// The template a byte-level BPE model's chats are rendered in.
+    pub fn chat_template(&self) -> Option<&ChatTemplate> {
+        match self {
+            Text::Hf { chat, .. } => Some(chat),
+            _ => None,
+        }
     }
 
     /// The tags around a reasoning span in a reply.
@@ -135,15 +159,15 @@ impl Text {
         }
     }
 
-    /// A conversation in this model family's chat template, ready for the
-    /// assistant's next message; `None` for llama2.c, which has none.
+    /// A conversation in this model's chat template, ready for the
+    /// assistant's next message; `None` for llama2.c, which has none, and
+    /// for a template the engine does not render.
     pub fn render_chat(&self, messages: &[crate::chat::Message], thinking: bool) -> Option<String> {
-        Some(match self {
-            Text::Llama2c(_) => return None,
-            Text::Hf { lfm3: true, .. } => crate::chat::lfm3_messages(messages, thinking),
-            Text::Gemma4 { .. } => crate::chat::gemma4_messages(messages, thinking),
-            Text::Hf { .. } => crate::chat::chatml_messages(messages, crate::chat::QWEN_DEFAULT_SYSTEM),
-        })
+        match self {
+            Text::Llama2c(_) => None,
+            Text::Hf { chat, .. } => chat.render(messages, thinking),
+            Text::Gemma4 { .. } => Some(crate::chat::gemma4_messages(messages, thinking)),
+        }
     }
 
     /// The tokens [`Text::is_stop`] accepts.
@@ -154,14 +178,12 @@ impl Text {
         }
     }
 
-    /// The prompt for a one-turn chat, in this model family's template.
+    /// The prompt for a one-turn chat, in this model's template (the user
+    /// text as it is for llama2.c and a template the engine does not render).
     pub fn chat_prompt(&self, system: Option<&str>, user: &str, thinking: bool) -> String {
-        match self {
-            Text::Llama2c(_) => user.to_string(),
-            Text::Hf { lfm3: true, .. } => crate::chat::lfm3(system, user, thinking),
-            Text::Gemma4 { .. } => crate::chat::gemma4(system, user, thinking),
-            Text::Hf { .. } => crate::chat::chatml(system.unwrap_or(crate::chat::QWEN_DEFAULT_SYSTEM), user),
-        }
+        let system = system.filter(|s| !s.is_empty()).map(crate::chat::Message::system);
+        let messages: Vec<_> = system.into_iter().chain([crate::chat::Message::user(user)]).collect();
+        self.render_chat(&messages, thinking).unwrap_or_else(|| user.to_string())
     }
 }
 
@@ -294,7 +316,13 @@ impl Session {
             let mut stops: Vec<usize> = id("eos_token_id").into_iter().collect();
             stops.extend(tok.token_id("<|im_end|>"));
             let start = id("bos_token_id").or(stops.first().copied()).unwrap_or(0);
-            (config, weights, Text::Hf { tok: Box::new(tok), start, stops, lfm3: false })
+            // The template: chat_template.jinja, or tokenizer_config.json's.
+            let jinja = std::fs::read_to_string(path.join("chat_template.jinja")).ok().or_else(|| {
+                let c = Json::parse(&std::fs::read_to_string(path.join("tokenizer_config.json")).ok()?).ok()?;
+                c.get("chat_template").and_then(Json::as_str).map(str::to_string)
+            });
+            let chat = ChatTemplate::detect(jinja.as_deref(), false);
+            (config, weights, Text::Hf { tok: Box::new(tok), start, stops, chat, decision: None })
         } else {
             let (mut config, weights) = llama2c::load(path)?;
             config.seq_len = config.seq_len.min(max_seq);
