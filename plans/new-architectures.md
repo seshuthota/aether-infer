@@ -28,7 +28,7 @@ per step, each with its check.
 | B4 | done: `Session::decide` → `Decision` (`api.rs`), `aether_decide` (JSON in / out, owned by the session), `Aether.decide` in the AAR (Kotlin compiled, JNI checked with NDK clang; on the phone: pending) |
 | B5 | done, with one change: the endpoint is `POST /v1/decide` (body = the request), not `/v1/systemone`, whose request schema was not checked against OpenJev's. `aether decide -m … -f/-r` |
 | B6 | phone not connected yet |
-| B1/B3 against `inference.py` itself | **pending seshu's OK**: running the downloaded `inference.py` was refused by the session's permission check, so the goldens use transformers + a transcription of its logic |
+| B1/B3 against `inference.py` itself | done (`tools/check_decision_engine.py`, f32 CPU eager): `DecisionEngine.predict` equals the goldens to 1.2e-6 on the 21 requests, same token counts, every decision equal. The response now has its shape and key order (`temperature` a number, `model` `Intern-Decision-0.8B`, `source`, `backend`), checked by `response_has_the_reference_shape` and in the long checks |
 
 ## 0. What a decision model is, and which ones
 

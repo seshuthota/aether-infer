@@ -998,8 +998,8 @@ mod tests {
             assert_eq!(aether_decide(s, req.as_ptr(), &mut json), AETHER_OK);
             let out = CStr::from_ptr(json).to_str().unwrap().to_string();
             assert!(out.contains(r#""team": {"type": "choice", "probabilities": {"billing": "#), "{out}");
-            assert!(out.contains(r#""decision": "billing", "choice": "billing"}"#), "{out}");
-            assert!(out.contains(r#""decision": "yes", "noul": "#), "{out}");
+            assert!(out.contains(r#""choice": "billing", "source": "local", "decision": "billing"}"#), "{out}");
+            assert!(out.contains(r#""source": "local", "decision": "yes"}"#), "{out}");
             assert!(out.contains(r#""legend": {"0": "Low", "1": "Medium", "2": "High"}"#), "{out}");
             let bad = CString::new(r#"{"state": 1, "questions": {}}"#).unwrap();
             assert_eq!(aether_decide(s, bad.as_ptr(), &mut json), AETHER_ERR_ARGUMENT);

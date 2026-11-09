@@ -75,7 +75,8 @@ impl QuestionKind {
 /// How a loaded model answers decision requests.
 #[derive(Debug, Clone)]
 pub struct Profile {
-    /// What the readout calls the model (`general.name`).
+    /// What the readout calls the model, as the reference does:
+    /// `Intern-Decision-0.8B`.
     pub name: String,
     /// Calibration temperature per kind: choice, score, noul.
     pub temperature: [f64; 3],
@@ -108,12 +109,7 @@ impl Profile {
         let default = INTERN_DECISION_T.iter().find(|(l, _)| *l == size).map(|&(_, t)| t)?;
         let arch = s("general.architecture").unwrap_or("");
         let t = |kind: &str| g.get(&format!("{arch}.decision.temperature.{kind}")).and_then(Value::as_f64).unwrap_or(default);
-        Some(Profile {
-            name: s("general.name").unwrap_or("Intern-Decision").to_string(),
-            temperature: [t("choice"), t("score"), t("noul")],
-            marker,
-            symbols: symbols?,
-        })
+        Some(Profile { name: format!("Intern-Decision-{size}"), temperature: [t("choice"), t("score"), t("noul")], marker, symbols: symbols? })
     }
 
     fn temperature_of(&self, kind: QuestionKind) -> f64 {
@@ -341,8 +337,8 @@ impl Decision {
     /// with `type`, `probabilities`, `confidence`, `decision` and `choice` /
     /// `noul` / `score` + `legend`; `usage`; `timing`; `calibration`.
     pub fn to_json(&self) -> String {
-        use crate::format::json::python_string;
-        let num = |x: f64| if x.is_finite() { format!("{x}") } else { "null".into() };
+        use crate::format::json::{python_float, python_string};
+        let num = |x: f64| if x.is_finite() { python_float(x) } else { "NaN".into() };
         let mut o = String::from("{\"answers\": {");
         for (i, a) in self.answers.iter().enumerate() {
             if i > 0 {
@@ -360,8 +356,7 @@ impl Decision {
                 o.push_str(": ");
                 o.push_str(&num(*p));
             }
-            o.push_str(&format!("}}, \"confidence\": {}, \"decision\": ", num(a.confidence)));
-            python_string(&mut o, &a.decision);
+            o.push_str(&format!("}}, \"confidence\": {}", num(a.confidence)));
             match a.kind {
                 QuestionKind::Choice => {
                     o.push_str(", \"choice\": ");
@@ -381,23 +376,24 @@ impl Decision {
                     o.push('}');
                 }
             }
+            o.push_str(", \"source\": \"local\", \"decision\": ");
+            python_string(&mut o, &a.decision);
             o.push('}');
         }
+        let ms = (self.elapsed.as_secs_f64() * 1e5).round() / 100.0;
+        let n = self.answers.len();
         o.push_str(&format!(
-            "}}, \"usage\": {{\"input_tokens\": {}, \"output_tokens\": {}, \"decision_count\": {}}}, \"timing\": {{\"inference_ms\": {:.2}}}, \"model\": ",
+            "}}, \"usage\": {{\"input_tokens\": {}, \"output_tokens\": {n}, \"decision_count\": {n}}}, \"timing\": {{\"inference_ms\": {}}}",
             self.input_tokens,
-            self.answers.len(),
-            self.answers.len(),
-            self.elapsed.as_secs_f64() * 1e3
+            num(ms)
         ));
-        python_string(&mut o, &self.model);
+        // One temperature, as the reference writes it; per-kind ones (a GGUF
+        // may set them apart) as an object.
         let [tc, ts, tn] = self.temperature;
-        o.push_str(&format!(
-            ", \"calibration\": {{\"method\": \"temperature-scaling\", \"temperature\": {{\"choice\": {}, \"score\": {}, \"noul\": {}}}}}}}",
-            num(tc),
-            num(ts),
-            num(tn)
-        ));
+        let t = if tc == ts && ts == tn { num(tc) } else { format!("{{\"choice\": {}, \"score\": {}, \"noul\": {}}}", num(tc), num(ts), num(tn)) };
+        o.push_str(&format!(", \"calibration\": {{\"method\": \"temperature-scaling\", \"temperature\": {t}}}, \"model\": "));
+        python_string(&mut o, &self.model);
+        o.push_str(", \"backend\": \"aether\"}");
         o
     }
 }
@@ -457,8 +453,33 @@ mod tests {
     /// returns (worst probability error, decisions that differ, of how many).
     /// A differing decision must be a near tie in the reference: its top
     /// two probabilities within `tie`.
+    /// `a` has `b`'s shape: the same keys in the same order, a number where
+    /// it has a number, the same strings (but `backend`, the engine's name).
+    fn same_shape(a: &Json, b: &Json, at: &str) {
+        match (a, b) {
+            (Json::Obj(x), Json::Obj(y)) => {
+                let (kx, ky): (Vec<&str>, Vec<&str>) = (x.iter().map(|p| p.0.as_str()).collect(), y.iter().map(|p| p.0.as_str()).collect());
+                assert_eq!(kx, ky, "keys at {at}");
+                for ((k, v), (_, w)) in x.iter().zip(y) {
+                    same_shape(v, w, &format!("{at}.{k}"));
+                }
+            }
+            (Json::Arr(x), Json::Arr(y)) => {
+                assert_eq!(x.len(), y.len(), "length at {at}");
+                x.iter().zip(y).for_each(|(v, w)| same_shape(v, w, at));
+            }
+            (Json::Num(_) | Json::Int(_), Json::Num(_) | Json::Int(_)) => {}
+            (Json::Str(_), Json::Str(_)) if at == ".backend" => {}
+            _ => assert_eq!(a, b, "value at {at}"),
+        }
+    }
+
     fn check_model(path: std::path::PathBuf, tol: f64, tie: f64) {
         let Some(g) = goldens() else { return };
+        // The checkpoint's own `DecisionEngine.predict` on the same requests
+        // (`tools/check_decision_engine.py`), for the response's shape.
+        let predict: Option<Vec<Json>> = golden("decision/intern-decision-0.8b.predict.jsonl")
+            .map(|p| std::fs::read_to_string(p).unwrap().lines().filter(|l| !l.is_empty()).map(|l| Json::parse(l).unwrap()).collect());
         let model = Model::load(&path, &LoadOptions { backend: Backend::Cpu { cores: None }, context: 4096, ..Default::default() }).unwrap();
         let mut s = model.session().unwrap();
         assert!(s.is_decision_model());
@@ -470,6 +491,9 @@ mod tests {
             let req = line.get("request").unwrap().to_python(0);
             let d = s.decide(&req).unwrap_or_else(|e| panic!("request {i}: {e}"));
             assert_eq!(d.input_tokens, ids.len());
+            if let Some(p) = &predict {
+                same_shape(&Json::parse(&d.to_json()).unwrap(), &p[i], "");
+            }
             let want = line.get("answers").and_then(Json::as_object).unwrap();
             assert_eq!(d.answers.len(), want.len());
             for (a, (name, w)) in d.answers.iter().zip(want) {
@@ -510,6 +534,20 @@ mod tests {
         }
         eprintln!("{}: {} requests, {fields} fields, worst probability error {worst:.2e}, {flips} decisions differ", path.display(), g.len());
         assert!(worst <= tol, "worst probability error {worst:.2e} > {tol:.0e}");
+    }
+
+    /// The response has `DecisionEngine.predict`'s shape (request 0 alone:
+    /// the long checks below run every request).
+    #[test]
+    fn response_has_the_reference_shape() {
+        let (Some(g), Some(p), Some(m)) = (goldens(), golden("decision/intern-decision-0.8b.predict.jsonl"), golden("gguf/Intern-Decision-0.8B-q8_0.gguf"))
+        else {
+            return;
+        };
+        let want = Json::parse(std::fs::read_to_string(p).unwrap().lines().next().unwrap()).unwrap();
+        let model = Model::load(&m, &LoadOptions { backend: Backend::Cpu { cores: None }, context: 4096, ..Default::default() }).unwrap();
+        let d = model.session().unwrap().decide(&g[0].get("request").unwrap().to_python(0)).unwrap();
+        same_shape(&Json::parse(&d.to_json()).unwrap(), &want, "");
     }
 
     /// F32: the same probabilities as transformers to 1e-4 (measured on the

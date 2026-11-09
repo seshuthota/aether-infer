@@ -43,22 +43,23 @@ part of the prompt.
 ```json
 {"answers": {
    "team": {"type": "choice", "probabilities": {"billing": 0.9356, "delivery": 0.0644},
-            "confidence": 0.9356, "decision": "billing", "choice": "billing"},
+            "confidence": 0.9356, "choice": "billing", "source": "local", "decision": "billing"},
    "urgency": {"type": "score", "probabilities": {"0": 0.1497, "1": 0.4121, "2": 0.4382},
-               "confidence": 0.4382, "decision": "2", "score": 1.2884,
-               "legend": {"0": "Low", "1": "Medium", "2": "High"}},
+               "confidence": 0.4382, "score": 1.2884,
+               "legend": {"0": "Low", "1": "Medium", "2": "High"}, "source": "local", "decision": "2"},
    "refund_requested": {"type": "noul", "probabilities": {"no": 0.4622, "yes": 0.5378},
-              "confidence": 0.5378, "decision": "yes", "noul": 0.5378}},
+              "confidence": 0.5378, "noul": 0.5378, "source": "local", "decision": "yes"}},
  "usage": {"input_tokens": 276, "output_tokens": 3, "decision_count": 3},
  "timing": {"inference_ms": 412.0},
- "model": "Intern Decision 0.8B",
- "calibration": {"method": "temperature-scaling",
-                 "temperature": {"choice": 2.7478, "score": 2.7478, "noul": 2.7478}}}
+ "calibration": {"method": "temperature-scaling", "temperature": 2.747760550703},
+ "model": "Intern-Decision-0.8B", "backend": "aether"}
 ```
 
-The numbers above are transformers' answer for this request (the
-engine's F32 run matches it to 1e-4); the timing is only an example. This
-follows the model's reference `DecisionEngine.predict`. The
+The numbers above are the model's reference `DecisionEngine.predict`
+(`inference.py`) for this request; the timing is only an example. The
+response has its shape and key order (`backend` names the engine). On the
+21 test requests, `predict` agrees with the transformers goldens to 1.2e-6
+and the engine's F32 run with them to 5.3e-6 (`tools/check_decision_engine.py`). The
 probabilities are temperature-calibrated with the checkpoint's own
 temperature (2.7478 for the 0.8B). They are softer than a raw softmax: read
 `confidence` as a calibrated probability, not as a margin. A tie goes to the
