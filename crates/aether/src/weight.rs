@@ -138,7 +138,13 @@ pub enum Rows {
     Q4_0(Mapped<BlockQ4_0>),
     Q8_0(Mapped<BlockQ8_0>),
     #[allow(non_camel_case_types)] // ggml's names
+    Q4_K(Mapped<BlockQ4_K>),
+    #[allow(non_camel_case_types)]
     Q5_K(Mapped<BlockQ5_K>),
+    /// K-quant files keep some tables at Q6_K (Gemma 4's per-layer
+    /// embedding in a Q4_K_M).
+    #[allow(non_camel_case_types)]
+    Q6_K(Mapped<BlockQ6_K>),
     /// bf16 bits (the top half of an f32).
     BF16(Mapped<u16>),
     F32(Mapped<f32>),
@@ -151,7 +157,9 @@ impl Rows {
         match self {
             Rows::Q4_0(b) => quant::dequantize_q4_0(&b[i * cols / QK..(i + 1) * cols / QK], out),
             Rows::Q8_0(b) => quant::dequantize_q8_0(&b[i * cols / QK..(i + 1) * cols / QK], out),
+            Rows::Q4_K(b) => quant::dequantize_q4_k(&b[i * cols / QK_K..(i + 1) * cols / QK_K], out),
             Rows::Q5_K(b) => quant::dequantize_q5_k(&b[i * cols / QK_K..(i + 1) * cols / QK_K], out),
+            Rows::Q6_K(b) => quant::dequantize_q6_k(&b[i * cols / QK_K..(i + 1) * cols / QK_K], out),
             Rows::BF16(b) => {
                 for (o, &h) in out.iter_mut().zip(&b[i * cols..(i + 1) * cols]) {
                     *o = f32::from_bits((h as u32) << 16);
@@ -165,7 +173,9 @@ impl Rows {
         match self {
             Rows::Q4_0(_) => "q4_0",
             Rows::Q8_0(_) => "q8_0",
+            Rows::Q4_K(_) => "q4_k",
             Rows::Q5_K(_) => "q5_k",
+            Rows::Q6_K(_) => "q6_k",
             Rows::BF16(_) => "bf16",
             Rows::F32(_) => "f32",
         }
