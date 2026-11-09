@@ -149,6 +149,10 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
         qk_norm: lfm3 || gemma4 || qwen35,
         output_gate: lfm3,
         q_gate: qwen35,
+        mrope: match arr("rope.dimension_sections") {
+            Some(a) if qwen35 => [0, 1, 2].map(|i| a.get(i).and_then(Value::as_u64).unwrap_or(0) as usize),
+            _ => [0; 3],
+        },
         delta,
         sandwich_norm: lfm3 || gemma4,
         head_dims: if gemma4 { (0..n_layers).map(|l| if is_sliding(l) { head_dim_swa } else { head_dim }).collect() } else { Vec::new() },
@@ -181,25 +185,7 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
     }
     let dim = c.dim;
 
-    // A matrix `[rows, cols]` (GGUF dims [cols, rows]), in place if possible.
-    let matrix = |name: &str, rows: usize, cols: usize| -> io::Result<Weight> {
-        let t = g.tensor(name).ok_or_else(|| bad(format!("missing tensor {name}")))?;
-        if t.dims != [cols, rows] {
-            return Err(bad(format!("{name}: dims {:?}, expected [{cols}, {rows}]", t.dims)));
-        }
-        let n = rows * cols;
-        Ok(match t.ty {
-            GgmlType::F32 => Weight::F32(Floats::Mapped(Mapped::new(g.map.clone(), t.offset, n)?)),
-            GgmlType::Q8_0 => Weight::Q8_0(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 32)?)),
-            GgmlType::Q4_0 => Weight::Q4_0(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 32)?)),
-            GgmlType::Q5_0 => Weight::Q5_0(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 32)?)),
-            GgmlType::Q4_K => Weight::Q4_K(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 256)?)),
-            GgmlType::Q6_K => Weight::Q6_K(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 256)?)),
-            GgmlType::F16 | GgmlType::BF16 => Weight::from(widen(g.data(t)?, t.ty, n)),
-            GgmlType::Q5_K => return Err(bad(format!("{name}: Q5_K is only supported for lookup tables"))),
-            GgmlType::Other(id) => return Err(bad(format!("{name}: ggml type {id} is not supported"))),
-        })
-    };
+    let matrix = |name: &str, rows: usize, cols: usize| matrix(&g, name, rows, cols);
     // A table read a row at a time, left in the mapped file.
     let rows = |name: &str, rows: usize, cols: usize| -> io::Result<Rows> {
         let t = g.tensor(name).ok_or_else(|| bad(format!("missing tensor {name}")))?;
@@ -216,14 +202,7 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
             other => return Err(bad(format!("{name}: {other:?} is not supported for a lookup table"))),
         })
     };
-    // A small f32 vector, copied (norm gains, biases).
-    let vector = |name: &str, n: usize| -> io::Result<Option<AlignedBuf>> {
-        let Some(t) = g.tensor(name) else { return Ok(None) };
-        if t.dims != [n] {
-            return Err(bad(format!("{name}: dims {:?}, expected [{n}]", t.dims)));
-        }
-        Ok(Some(widen(g.data(t)?, t.ty, n)))
-    };
+    let vector = |name: &str, n: usize| vector(&g, name, n);
     let required = |name: &str, n: usize| vector(name, n)?.ok_or_else(|| bad(format!("missing tensor {name}")));
     let optional_matrix = |name: &str, rows: usize, cols: usize| -> io::Result<Option<Weight>> {
         if g.tensor(name).is_some() { matrix(name, rows, cols).map(Some) } else { Ok(None) }
@@ -318,6 +297,54 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
         },
     };
     Ok((config, weights, g))
+}
+
+/// A matrix `[rows, cols]` (GGUF dims [cols, rows]), in place if possible
+/// (F16 and BF16 are widened to f32).
+pub(crate) fn matrix(g: &Gguf, name: &str, rows: usize, cols: usize) -> io::Result<Weight> {
+    let t = g.tensor(name).ok_or_else(|| bad(format!("missing tensor {name}")))?;
+    if t.dims != [cols, rows] {
+        return Err(bad(format!("{name}: dims {:?}, expected [{cols}, {rows}]", t.dims)));
+    }
+    let n = rows * cols;
+    Ok(match t.ty {
+        GgmlType::F32 => Weight::F32(Floats::Mapped(Mapped::new(g.map.clone(), t.offset, n)?)),
+        GgmlType::Q8_0 => Weight::Q8_0(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 32)?)),
+        GgmlType::Q4_0 => Weight::Q4_0(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 32)?)),
+        GgmlType::Q5_0 => Weight::Q5_0(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 32)?)),
+        GgmlType::Q4_K => Weight::Q4_K(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 256)?)),
+        GgmlType::Q6_K => Weight::Q6_K(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 256)?)),
+        GgmlType::F16 | GgmlType::BF16 => Weight::from(widen(g.data(t)?, t.ty, n)),
+        GgmlType::Q5_K => return Err(bad(format!("{name}: Q5_K is only supported for lookup tables"))),
+        GgmlType::Other(id) => return Err(bad(format!("{name}: ggml type {id} is not supported"))),
+    })
+}
+
+/// A small f32 vector, copied (norm gains, biases); `None` if absent.
+pub(crate) fn vector(g: &Gguf, name: &str, n: usize) -> io::Result<Option<AlignedBuf>> {
+    let Some(t) = g.tensor(name) else { return Ok(None) };
+    if t.dims != [n] {
+        return Err(bad(format!("{name}: dims {:?}, expected [{n}]", t.dims)));
+    }
+    float_type(name, t.ty)?;
+    Ok(Some(widen(g.data(t)?, t.ty, n)))
+}
+
+/// Any float tensor of `n` elements, whatever its dims, as f32.
+pub(crate) fn floats(g: &Gguf, name: &str, n: usize) -> io::Result<AlignedBuf> {
+    let t = g.tensor(name).ok_or_else(|| bad(format!("missing tensor {name}")))?;
+    if t.numel() != n {
+        return Err(bad(format!("{name}: {} elements, expected {n}", t.numel())));
+    }
+    float_type(name, t.ty)?;
+    Ok(widen(g.data(t)?, t.ty, n))
+}
+
+fn float_type(name: &str, ty: GgmlType) -> io::Result<()> {
+    match ty {
+        GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 => Ok(()),
+        other => Err(bad(format!("{name}: {other:?}, expected a float type"))),
+    }
 }
 
 /// f32 / f16 / bf16 bytes → an owned f32 buffer.

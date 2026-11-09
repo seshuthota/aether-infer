@@ -93,6 +93,7 @@
 mod args;
 mod bench;
 mod decide;
+mod images;
 mod perplexity;
 mod quantize;
 mod run;
@@ -251,7 +252,7 @@ fn legacy(args: impl Iterator<Item = String>) {
         (false, true, None) => Backend::Gpu,
         (false, false, cores) => Backend::Cpu { cores },
     };
-    let load = LoadOptions { backend, context: steps, format, l2c_tokenizer: Some(tok_path), imatrix: imatrix_path, draft: draft_path };
+    let load = LoadOptions { backend, context: steps, format, l2c_tokenizer: Some(tok_path), imatrix: imatrix_path, draft: draft_path, ..Default::default() };
     let model = Model::load(&model_path, &load).unwrap_or_else(|e| die(e));
     eprintln!("{}", model.summary());
     let mut session = model.session().unwrap_or_else(|e| die(e));

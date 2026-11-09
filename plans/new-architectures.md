@@ -28,7 +28,13 @@ per step, each with its check.
 | B4 | done: `Session::decide` → `Decision` (`api.rs`), `aether_decide` (JSON in / out, owned by the session), `Aether.decide` in the AAR (Kotlin compiled, JNI checked with NDK clang; on the phone: pending) |
 | B5 | done, with one change: the endpoint is `POST /v1/decide` (body = the request), not `/v1/systemone`, whose request schema was not checked against OpenJev's. `aether decide -m … -f/-r` |
 | B6 | phone not connected yet |
-| B1/B3 against `inference.py` itself | **pending seshu's OK**: running the downloaded `inference.py` was refused by the session's permission check, so the goldens use transformers + a transcription of its logic |
+| B1/B3 against `inference.py` itself | done (`tools/check_decision_engine.py`, f32 CPU eager): `DecisionEngine.predict` equals the goldens to 1.2e-6 on the 21 requests, same token counts, every decision equal. The response now has its shape and key order (`temperature` a number, `model` `Intern-Decision-0.8B`, `source`, `backend`), checked by `response_has_the_reference_shape` and in the long checks |
+| C1 | done: `image::patches` (`smart_resize` with Python's rounding, torchvision's uint8 antialiased bicubic in fixed point, the fused normalize, merge-block order) equals the processor's `pixel_values` on every pixel of 4 images (scaled up, down, wide, capped) |
+| C2 | done: `model::vision::Vision::load` reads llama.cpp's mmproj (`qwen3vl_merger`); the two temporal patch kernels are summed at load. F16 for use, F32 (host) for the checks |
+| C3 | done: against transformers, relative to each tap's largest value: embedding 1.7e-6, blocks up to 6e-5, merged tokens up to 1.2e-4 (F32 and F16 alike: the checkpoint is bf16) |
+| C4 | done: `decision::expand_images` + `Transformer::forward_batch_rows_mm` (given embeddings, interleaved M-RoPE [11, 11, 10]); ids and all three position rows equal the processor's and `get_rope_index`'s on 5 requests (one with 2 images). Text against `llama-mtmd-cli`: not run (not built here; the HF reference covers it) |
+| C5 | done, against `DecisionEngine.predict` itself (5 requests, 9 fields, the pixel cap set to 256 tokens on both sides): F32 LM + F32 encoder worst probability error 1.5e-5, Q8_0 + F16 1.35e-2, every decision equal; the response shape equal. Callers: `Session::decide_images`, `aether decide --mmproj --image`, `/v1/decide` with data-URL images, `aether_open_vision` / `aether_decide_images`, `Aether.openVision` / `decide(request, images)` |
+| C6 | phone not connected yet |
 
 ## 0. What a decision model is, and which ones
 
@@ -176,6 +182,9 @@ the interleaved sections [11, 11, 10] stop being 1D.
 | **CHECKPOINT C** | | |
 
 ## 4. Part D — Llama 3.2 1B / 3B (text)
+
+Moved to `plans/architectures-and-audio.md` (Part D there, with the
+architecture table, Qwen3, Gemma 3, speech in and out). Kept here as written.
 
 1B: hidden 2048, 16 layers, 32 q / 8 kv heads, head_dim 64, vocab 128256,
 tied, rope_theta 5e5 with `rope_scaling` `llama3` (factor 32, low/high freq

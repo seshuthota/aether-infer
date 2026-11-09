@@ -320,6 +320,22 @@ unsafe fn cores_arg(cores: *const c_char) -> Result<Option<Vec<usize>>, c_int> {
 /// # Safety
 /// `path` must be null or NUL-terminated; `out` null or writable.
 unsafe fn open(path: *const c_char, out: *mut *mut AetherSession, max_seq: u32, backend: Backend, fallback: Option<Backend>) -> c_int {
+    // SAFETY: caller's contract.
+    unsafe { open_with(path, out, max_seq, backend, fallback, None) }
+}
+
+/// [`open`] with a vision encoder: (mmproj path, image token cap).
+///
+/// # Safety
+/// As [`open`].
+unsafe fn open_with(
+    path: *const c_char,
+    out: *mut *mut AetherSession,
+    max_seq: u32,
+    backend: Backend,
+    fallback: Option<Backend>,
+    vision: Option<(PathBuf, usize)>,
+) -> c_int {
     if out.is_null() {
         set_error("out is null");
         return AETHER_ERR_ARGUMENT;
@@ -329,7 +345,11 @@ unsafe fn open(path: *const c_char, out: *mut *mut AetherSession, max_seq: u32, 
         Ok(p) => p,
         Err(code) => return code,
     };
-    let load = |backend| Model::load(path, &LoadOptions { backend, context: max_seq as usize, ..Default::default() });
+    let (mmproj, image_max_tokens) = match vision {
+        Some((p, n)) => (Some(p), n),
+        None => (None, LoadOptions::default().image_max_tokens),
+    };
+    let load = |backend| Model::load(path, &LoadOptions { backend, context: max_seq as usize, mmproj: mmproj.clone(), image_max_tokens, ..Default::default() });
     let mut model = load(backend);
     if let (Err(e), Some(b)) = (&model, fallback)
         && e.kind() == ErrorKind::Unsupported
@@ -380,6 +400,34 @@ pub unsafe extern "C" fn aether_open(path: *const c_char, cores: *const c_char, 
         };
         // SAFETY: caller's contract.
         unsafe { open(path, out, max_seq, Backend::Cpu { cores }, None) }
+    })
+}
+
+/// [`aether_open`] with a vision encoder (`mmproj`, llama.cpp's mmproj GGUF)
+/// for [`aether_decide_images`]. `image_max_tokens`: the most tokens one
+/// image becomes (0: the default, 256). CPU only.
+///
+/// # Safety
+/// `path`, `mmproj` and `cores` (if non-null) must be NUL-terminated
+/// strings; `out` must point to writable memory for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_open_vision(
+    path: *const c_char,
+    mmproj: *const c_char,
+    cores: *const c_char,
+    max_seq: u32,
+    image_max_tokens: u32,
+    out: *mut *mut AetherSession,
+) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let (cores, mmproj) = match unsafe { (cores_arg(cores), str_arg(mmproj, "mmproj")) } {
+            (Ok(c), Ok(m)) => (c, m),
+            (Err(code), _) | (_, Err(code)) => return code,
+        };
+        let n = if image_max_tokens == 0 { LoadOptions::default().image_max_tokens } else { image_max_tokens as usize };
+        // SAFETY: caller's contract.
+        unsafe { open_with(path, out, max_seq, Backend::Cpu { cores }, None, Some((PathBuf::from(mmproj), n))) }
     })
 }
 
@@ -883,26 +931,86 @@ pub unsafe extern "C" fn aether_eval(session: *mut AetherSession, tokens: *const
 /// writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aether_decide(session: *mut AetherSession, request: *const c_char, json: *mut *const c_char) -> c_int {
+    // SAFETY: caller's contract.
+    guard(|| unsafe { decide_with(session, request, &[], json) })
+}
+
+/// The body of [`aether_decide`] and [`aether_decide_images`].
+///
+/// # Safety
+/// As [`aether_decide`].
+unsafe fn decide_with(session: *mut AetherSession, request: *const c_char, images: &[aether::Image], json: *mut *const c_char) -> c_int {
+    // SAFETY: caller's contract.
+    let (s, request) = match unsafe { (session_arg(session), str_arg(request, "request")) } {
+        (Ok(s), Ok(r)) => (s, r),
+        (Err(code), _) | (_, Err(code)) => return code,
+    };
+    if json.is_null() {
+        set_error("json is null");
+        return AETHER_ERR_ARGUMENT;
+    }
+    match s.session.decide_images(request, images) {
+        Ok(d) => {
+            // JSON escapes control characters, so there is no NUL inside.
+            s.decision = CString::new(d.to_json()).unwrap_or_default();
+            // SAFETY: non-null and writable (caller's contract).
+            unsafe { *json = s.decision.as_ptr() };
+            AETHER_OK
+        }
+        Err(e) => error_code(&e),
+    }
+}
+
+/// One decoded image: `width × height` pixels, RGB with 8 bits a channel,
+/// row-major, `3 · width · height` bytes at `rgb`.
+#[repr(C)]
+pub struct AetherImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: *const u8,
+}
+
+/// [`aether_decide`] with images (a session from [`aether_open_vision`]):
+/// `images[0..n]` become "Picture 1", "Picture 2", … of the request. The
+/// pixels are copied; the caller keeps them.
+///
+/// # Safety
+/// As [`aether_decide`]; `images` points to `n` valid `AetherImage`s (null
+/// if `n` is 0), each `rgb` to `3 · width · height` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_decide_images(
+    session: *mut AetherSession,
+    request: *const c_char,
+    images: *const AetherImage,
+    n: usize,
+    json: *mut *const c_char,
+) -> c_int {
     guard(|| {
-        // SAFETY: caller's contract.
-        let (s, request) = match unsafe { (session_arg(session), str_arg(request, "request")) } {
-            (Ok(s), Ok(r)) => (s, r),
-            (Err(code), _) | (_, Err(code)) => return code,
-        };
-        if json.is_null() {
-            set_error("json is null");
+        if n > 0 && images.is_null() {
+            set_error("images is null");
             return AETHER_ERR_ARGUMENT;
         }
-        match s.session.decide(request) {
-            Ok(d) => {
-                // JSON escapes control characters, so there is no NUL inside.
-                s.decision = CString::new(d.to_json()).unwrap_or_default();
-                // SAFETY: non-null and writable (caller's contract).
-                unsafe { *json = s.decision.as_ptr() };
-                AETHER_OK
+        let mut owned = Vec::with_capacity(n);
+        for k in 0..n {
+            // SAFETY: `images` holds `n` entries (caller's contract).
+            let im = unsafe { &*images.add(k) };
+            let len = (im.width as usize).saturating_mul(im.height as usize).saturating_mul(3);
+            if im.rgb.is_null() || len == 0 {
+                set_error(format!("image {}: no pixels", k + 1));
+                return AETHER_ERR_ARGUMENT;
             }
-            Err(e) => error_code(&e),
+            // SAFETY: `rgb` points to `len` readable bytes (caller's contract).
+            let rgb = unsafe { std::slice::from_raw_parts(im.rgb, len) }.to_vec();
+            match aether::Image::new(im.width as usize, im.height as usize, rgb) {
+                Ok(i) => owned.push(i),
+                Err(e) => {
+                    set_error(format!("image {}: {e}", k + 1));
+                    return AETHER_ERR_ARGUMENT;
+                }
+            }
         }
+        // SAFETY: caller's contract.
+        unsafe { decide_with(session, request, &owned, json) }
     })
 }
 
@@ -983,6 +1091,48 @@ mod tests {
     /// A decision request through the C ABI: the first request of
     /// `testdata/decision/intern-decision-0.8b.jsonl`, whose clear answers
     /// (transformers: billing 0.94, yes 0.54) Q8_0 keeps.
+    /// Image decisions through the C ABI: a red disc on blue, drawn here.
+    /// The probabilities are checked against the reference in the
+    /// library's tests; this checks the calls, the image passing and the
+    /// errors.
+    #[test]
+    fn c_abi_decide_images() {
+        let (Some(model), Some(mmproj)) = (golden("gguf/Intern-Decision-0.8B-q8_0.gguf"), golden("gguf/mmproj-Intern-Decision-0.8B-f16.gguf")) else { return };
+        let (path, mm) = (CString::new(model.to_str().unwrap()).unwrap(), CString::new(mmproj.to_str().unwrap()).unwrap());
+        let (w, h) = (200u32, 150u32);
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let (dx, dy) = (x as f32 - 100.0, y as f32 - 75.0);
+                rgb.extend_from_slice(if dx * dx + dy * dy < 40.0 * 40.0 { &[220, 20, 20] } else { &[30, 60, 200] });
+            }
+        }
+        let img = AetherImage { width: w, height: h, rgb: rgb.as_ptr() };
+        let req = CString::new(r#"{"state": "A drawing.", "questions": {"color": {"type": "choice", "instructions": "Color of the shape?", "criteria": {"red": "", "green": "", "blue": ""}}}}"#).unwrap();
+        let mut s: *mut AetherSession = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(aether_open_vision(path.as_ptr(), mm.as_ptr(), std::ptr::null(), 1024, 0, &mut s), AETHER_OK);
+            let mut json: *const c_char = std::ptr::null();
+            assert_eq!(aether_decide_images(s, req.as_ptr(), &img, 1, &mut json), AETHER_OK, "{:?}", CStr::from_ptr(aether_last_error()));
+            let out = CStr::from_ptr(json).to_str().unwrap().to_string();
+            assert!(out.contains(r#""choice": "red", "source": "local", "decision": "red"}"#), "{out}");
+            // 150 × 200 is scaled up to 224 × 320: 70 image tokens, plus the text.
+            let n: usize = out.split(r#""input_tokens": "#).nth(1).unwrap().split(',').next().unwrap().parse().unwrap();
+            assert!(n > 70 + 100, "{out}");
+            // Text alone still works on a vision session.
+            assert_eq!(aether_decide_images(s, req.as_ptr(), std::ptr::null(), 0, &mut json), AETHER_OK);
+            let bad = AetherImage { width: w, height: h, rgb: std::ptr::null() };
+            assert_eq!(aether_decide_images(s, req.as_ptr(), &bad, 1, &mut json), AETHER_ERR_ARGUMENT);
+            assert_eq!(aether_decide_images(s, req.as_ptr(), std::ptr::null(), 1, &mut json), AETHER_ERR_ARGUMENT);
+            aether_close(s);
+            // Without a vision encoder, images are refused.
+            assert_eq!(aether_open(path.as_ptr(), std::ptr::null(), 1024, &mut s), AETHER_OK);
+            assert_ne!(aether_decide_images(s, req.as_ptr(), &img, 1, &mut json), AETHER_OK);
+            assert!(CStr::from_ptr(aether_last_error()).to_str().unwrap().contains("vision encoder"));
+            aether_close(s);
+        }
+    }
+
     #[test]
     fn c_abi_decide() {
         let Some(model) = golden("gguf/Intern-Decision-0.8B-q8_0.gguf") else { return };
@@ -998,8 +1148,8 @@ mod tests {
             assert_eq!(aether_decide(s, req.as_ptr(), &mut json), AETHER_OK);
             let out = CStr::from_ptr(json).to_str().unwrap().to_string();
             assert!(out.contains(r#""team": {"type": "choice", "probabilities": {"billing": "#), "{out}");
-            assert!(out.contains(r#""decision": "billing", "choice": "billing"}"#), "{out}");
-            assert!(out.contains(r#""decision": "yes", "noul": "#), "{out}");
+            assert!(out.contains(r#""choice": "billing", "source": "local", "decision": "billing"}"#), "{out}");
+            assert!(out.contains(r#""source": "local", "decision": "yes"}"#), "{out}");
             assert!(out.contains(r#""legend": {"0": "Low", "1": "Medium", "2": "High"}"#), "{out}");
             let bad = CString::new(r#"{"state": 1, "questions": {}}"#).unwrap();
             assert_eq!(aether_decide(s, bad.as_ptr(), &mut json), AETHER_ERR_ARGUMENT);

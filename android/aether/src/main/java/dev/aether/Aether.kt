@@ -141,6 +141,48 @@ class Aether private constructor(private var handle: Long) : AutoCloseable {
         return String(nativeDecide(handle, request.toByteArray()), Charsets.UTF_8)
     }
 
+    /**
+     * [decide] with images (a session from [openVision]): they become "Picture 1",
+     * "Picture 2", … of the request, at most 8. If the request names its images in
+     * `"images"`, the count must match. Each image is scaled to fit the session's token cap.
+     */
+    fun decide(request: String, images: List<Image>): String {
+        check(handle != 0L) { "session is closed" }
+        val rgb = ByteArray(images.sumOf { it.rgb.size })
+        var off = 0
+        for (im in images) {
+            im.rgb.copyInto(rgb, off)
+            off += im.rgb.size
+        }
+        val widths = IntArray(images.size) { images[it].width }
+        val heights = IntArray(images.size) { images[it].height }
+        return String(nativeDecideImages(handle, request.toByteArray(), widths, heights, rgb), Charsets.UTF_8)
+    }
+
+    /** Decoded pixels for [decide]: [width] × [height], RGB, 3 bytes a pixel, row by row. */
+    class Image(val width: Int, val height: Int, val rgb: ByteArray) {
+        init {
+            require(width > 0 && height > 0 && rgb.size == width * height * 3) { "$width x $height RGB needs ${width * height * 3} bytes, not ${rgb.size}" }
+        }
+
+        companion object {
+            /** A Bitmap's pixels, alpha dropped. */
+            fun of(bitmap: android.graphics.Bitmap): Image {
+                val (w, h) = bitmap.width to bitmap.height
+                val argb = IntArray(w * h)
+                bitmap.getPixels(argb, 0, w, 0, 0, w, h)
+                val rgb = ByteArray(w * h * 3)
+                for (i in argb.indices) {
+                    val p = argb[i]
+                    rgb[3 * i] = (p shr 16).toByte()
+                    rgb[3 * i + 1] = (p shr 8).toByte()
+                    rgb[3 * i + 2] = p.toByte()
+                }
+                return Image(w, h, rgb)
+            }
+        }
+    }
+
     override fun close() {
         nativeClose(handle)
         handle = 0
@@ -153,6 +195,14 @@ class Aether private constructor(private var handle: Long) : AutoCloseable {
 
         /** Loads a .gguf file; [cores] like "2-7" (one thread per core). */
         fun open(path: String, cores: String, maxSeq: Int) = Aether(nativeOpen(path.toByteArray(), cores.toByteArray(), maxSeq))
+
+        /**
+         * [open] with a vision encoder ([mmproj], e.g. mmproj-Intern-Decision-0.8B-f16.gguf) for
+         * [decide] with images. [imageMaxTokens]: the most tokens one image becomes, each 32 × 32
+         * pixels (0: the default, 256). CPU.
+         */
+        fun openVision(path: String, mmproj: String, cores: String, maxSeq: Int, imageMaxTokens: Int = 0) =
+            Aether(nativeOpenVision(path.toByteArray(), mmproj.toByteArray(), cores.toByteArray(), maxSeq, imageMaxTokens))
 
         /**
          * Loads a Q4_0 or Q4_K_M .gguf to decode on the GPU (Vulkan). With [cores] (like "2-7"),
@@ -170,6 +220,8 @@ class Aether private constructor(private var handle: Long) : AutoCloseable {
         fun openDsp(path: String, dir: String, maxSeq: Int) = Aether(nativeOpenDsp(path.toByteArray(), dir.toByteArray(), maxSeq))
 
         @JvmStatic private external fun nativeOpen(path: ByteArray, cores: ByteArray, maxSeq: Int): Long
+
+        @JvmStatic private external fun nativeOpenVision(path: ByteArray, mmproj: ByteArray, cores: ByteArray, maxSeq: Int, imageMaxTokens: Int): Long
 
         @JvmStatic private external fun nativeOpenGpu(path: ByteArray, cores: ByteArray, maxSeq: Int): Long
 
@@ -200,6 +252,8 @@ class Aether private constructor(private var handle: Long) : AutoCloseable {
         @JvmStatic private external fun nativePromptOnCpu(handle: Long): Boolean
 
         @JvmStatic private external fun nativeDecide(handle: Long, request: ByteArray): ByteArray
+
+        @JvmStatic private external fun nativeDecideImages(handle: Long, request: ByteArray, widths: IntArray, heights: IntArray, rgb: ByteArray): ByteArray
 
         @JvmStatic private external fun nativeClose(handle: Long)
     }

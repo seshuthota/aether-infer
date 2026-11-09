@@ -28,7 +28,7 @@ print(r.choices[0].message.content)
 | `GET /health` | `{"status":"ok"}`; the server listens once the model is loaded |
 | `POST /tokenize` | `content`, `add_special`, `with_pieces` |
 | `POST /detokenize` | `tokens` |
-| `POST /v1/decide` | a decision request (decision models only; [decision.md](decision.md)); the answer's JSON |
+| `POST /v1/decide` | a decision request (decision models only; [decision.md](decision.md)); the answer's JSON. With `--mmproj`, its `"images"` are data URLs |
 
 The `/v1` prefix is optional, as in `llama-server`. Responses carry
 `usage` (with `prompt_tokens_details.cached_tokens`: the prompt tokens the
@@ -62,6 +62,8 @@ defaults, as `aether run` does. `llama-server`'s defaults differ (0.8 /
 --api-key-file FILE     the keys, one per line
 -np, --parallel N       slots: conversations served at once (default 1)
 -c, --ctx-size N        positions of each slot's KV cache (default 4096; 0 = the model's own)
+--mmproj FILE           a vision encoder: /v1/decide then takes images
+--image-max-tokens N    the most tokens one image becomes (default 256)
 -n, --n-predict N       a request's default max_tokens (default -1: until the context is full)
 -t, -C, --cores         the CPU cores, as for aether run
 -ngl, -dev, --cpu-prompt  the GPU (Vulkan builds) or the DSP; -np 1 there
