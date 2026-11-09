@@ -62,6 +62,7 @@ pub fn load_config(dir: &Path, max_seq: usize) -> io::Result<Config> {
         qk_norm: false,
         output_gate: false,
         q_gate: false,
+        mrope: [0; 3],
         delta: Default::default(),
         sandwich_norm: false,
         head_dims: Vec::new(),

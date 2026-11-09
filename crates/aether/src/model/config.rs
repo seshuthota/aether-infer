@@ -112,6 +112,12 @@ pub struct Config {
     pub q_gate: bool,
     /// Gated DeltaNet shapes (zero when there are no such layers).
     pub delta: DeltaShape,
+    /// Multimodal RoPE (Qwen3.5): of the rotated pairs, how many turn with
+    /// a token's time, height and width position, interleaved (pair `j`
+    /// takes height if `j % 3 == 1` and `j < 3 · sections[1]`, width if
+    /// `j % 3 == 2` and `j < 3 · sections[2]`, else time). A text token has
+    /// all three equal, which is plain RoPE. All zero: no image positions.
+    pub mrope: [usize; 3],
     /// RMSNorm on the mixer and FFN outputs before they enter the residual.
     pub sandwich_norm: bool,
     /// Per-layer head size when layers differ (Gemma 4: 256 on sliding

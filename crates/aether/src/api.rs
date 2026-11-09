@@ -42,10 +42,12 @@
 use crate::chat::ThinkFilter;
 pub use crate::chat::{Message, Role};
 pub use crate::decision::{Answer, Decision, QuestionKind};
+pub use crate::image::Image;
 use crate::model::Transformer;
 use crate::model::config::Config;
 pub use crate::model::sampler::{Penalties, Sampler};
 use crate::model::transformer::Weights;
+use crate::model::vision::Vision;
 use crate::pool::ThreadPool;
 #[cfg(feature = "hexagon")]
 use crate::session::DspSession;
@@ -228,11 +230,28 @@ pub struct LoadOptions {
     /// reused by every [`Session::generate`] that sets
     /// [`GenerateOptions::draft_k`].
     pub draft: Option<PathBuf>,
+    /// A vision encoder for image input (llama.cpp's `--mmproj` GGUF,
+    /// e.g. `mmproj-Intern-Decision-0.8B-f16.gguf`): loaded once with the
+    /// model, used by [`Session::decide_images`].
+    pub mmproj: Option<PathBuf>,
+    /// The most LM tokens one image becomes (each is 32 × 32 pixels): a
+    /// larger image is scaled down to fit. The checkpoint's own processor
+    /// allows 16 M pixels (16 384 tokens), far too many for a phone.
+    pub image_max_tokens: usize,
 }
 
 impl Default for LoadOptions {
     fn default() -> LoadOptions {
-        LoadOptions { backend: Backend::default(), context: 4096, format: Format::F32, l2c_tokenizer: None, imatrix: None, draft: None }
+        LoadOptions {
+            backend: Backend::default(),
+            context: 4096,
+            format: Format::F32,
+            l2c_tokenizer: None,
+            imatrix: None,
+            draft: None,
+            mmproj: None,
+            image_max_tokens: 256,
+        }
     }
 }
 
@@ -256,6 +275,8 @@ struct Shared {
     /// On the CPU, the parts a new session is built from: its own KV cache
     /// and threads around these weights.
     cpu: Option<CpuParts>,
+    /// The vision encoder from [`LoadOptions::mmproj`].
+    vision: Option<Arc<Vision>>,
     /// The engine loaded with the model, or one a dropped session left,
     /// ready for the next session. The GPU and the DSP have only the one;
     /// on the CPU it saves allocating a KV cache again.
@@ -287,6 +308,22 @@ impl Model {
             return Err(Error::unsupported("a draft model runs on the cpu backend only"));
         }
         let engine = load_engine(path, opts)?;
+        let vision = match &opts.mmproj {
+            None => None,
+            Some(p) => {
+                if opts.image_max_tokens == 0 {
+                    return Err(Error::invalid("image_max_tokens must be at least 1"));
+                }
+                if engine.config().mrope == [0; 3] {
+                    return Err(Error::unsupported("this model takes no images (no multimodal RoPE): an mmproj goes with a Qwen3.5 model"));
+                }
+                let v = Vision::load(p, opts.image_max_tokens).map_err(|e| Error::load(p, e))?;
+                if v.out_dim != engine.config().dim {
+                    return Err(Error::invalid(format!("the vision encoder gives {}-wide tokens, the model takes {}", v.out_dim, engine.config().dim)));
+                }
+                Some(Arc::new(v))
+            }
+        };
         let draft = match &opts.draft {
             None => None,
             Some(p) => {
@@ -312,6 +349,7 @@ impl Model {
             seq_len: engine.seq_len(),
             vocab_size: engine.vocab_size(),
             cpu,
+            vision,
             idle: Mutex::new(Some(Idle { engine, draft })),
         };
         Ok(Model { shared: Arc::new(shared) })
@@ -681,27 +719,78 @@ impl Session {
     /// or one longer than the context is [`ErrorKind::InvalidInput`]. The
     /// pass starts at position 0, so the session's cache is replaced.
     pub fn decide(&mut self, request: &str) -> Result<Decision, Error> {
+        self.decide_images(request, &[])
+    }
+
+    /// Whether the model was loaded with a vision encoder
+    /// ([`LoadOptions::mmproj`]) and so takes images.
+    pub fn has_vision(&self) -> bool {
+        self.shared.vision.is_some()
+    }
+
+    /// [`Session::decide`] with images: the pictures the request is about,
+    /// decoded to RGB by the caller (the library opens no files). They
+    /// lead the user turn as "Picture 1", "Picture 2", …; a request may
+    /// name them in `"images"` (as the reference's file paths), and then
+    /// the count must match. At most 8. Each image is scaled to fit
+    /// [`LoadOptions::image_max_tokens`] and encoded on the session's
+    /// threads; the timing includes the encoding.
+    pub fn decide_images(&mut self, request: &str, images: &[Image]) -> Result<Decision, Error> {
         let t0 = Instant::now();
         let text = Arc::clone(&self.shared.text);
         let profile = text.decision().ok_or_else(|| Error::unsupported("this model is not a decision model"))?;
         let req = crate::format::json::Json::parse(request).map_err(|e| Error::invalid(format!("the request is not JSON: {e}")))?;
-        let compiled = crate::decision::compile(&req).map_err(Error::invalid)?;
-        let ids = text.encode(&compiled.prompt);
-        let rows = crate::decision::read_positions(&ids, profile.marker, compiled.fields.len()).map_err(Error::invalid)?;
-        let limit = self.engine.seq_len();
-        if ids.len() > limit {
-            return Err(Error::invalid(format!("the request is {} tokens, more than the {limit}-position context", ids.len())));
-        }
-        let vocab = self.engine.vocab_size();
-        self.history.clear();
-        let logits = match &mut *self.engine {
-            Engine::Cpu(s) => s.model.forward_batch_rows(&ids, 0, &rows).to_vec(),
-            #[allow(unreachable_patterns)]
-            _ => return Err(Error::unsupported("decision requests run on the CPU backend only, for now")),
+        let compiled = crate::decision::compile(&req, images.len()).map_err(Error::invalid)?;
+        let mut ids = text.encode(&compiled.prompt);
+        let vision = match (images.is_empty(), &self.shared.vision) {
+            (true, _) => None,
+            (false, Some(v)) => Some(Arc::clone(v)),
+            (false, None) => return Err(Error::unsupported("this model was loaded without a vision encoder (LoadOptions::mmproj)")),
         };
-        self.history.extend(ids.iter().map(|&t| t as u32));
+        let vocab = self.engine.vocab_size();
+        let limit = self.engine.seq_len();
+        self.history.clear();
+        // The only engine of a CPU-only build.
+        #[allow(irrefutable_let_patterns)]
+        let Engine::Cpu(s) = &mut *self.engine else {
+            return Err(Error::unsupported("decision requests run on the CPU backend only, for now"));
+        };
+        let logits = match vision {
+            None => {
+                let rows = crate::decision::read_positions(&ids, profile.marker, compiled.fields.len()).map_err(Error::invalid)?;
+                if ids.len() > limit {
+                    return Err(Error::invalid(format!("the request is {} tokens, more than the {limit}-position context", ids.len())));
+                }
+                let logits = s.model.forward_batch_rows(&ids, 0, &rows).to_vec();
+                self.history.extend(ids.iter().map(|&t| t as u32));
+                (logits, ids.len())
+            }
+            Some(v) => {
+                let pad = profile.image_pad.ok_or_else(|| Error::unsupported("the tokenizer has no image token"))?;
+                let mut encoded = Vec::with_capacity(images.len());
+                for (k, img) in images.iter().enumerate() {
+                    let p = crate::image::patches(img, &v.geometry).map_err(|e| Error::invalid(format!("image {}: {e}", k + 1)))?;
+                    let (gh, gw) = (p.grid_h / v.geometry.merge, p.grid_w / v.geometry.merge);
+                    encoded.push((gh, gw, v.encode(&p, s.model.pool())));
+                }
+                let grids: Vec<(usize, usize)> = encoded.iter().map(|&(gh, gw, _)| (gh, gw)).collect();
+                let x = crate::decision::expand_images(&ids, pad, &grids).map_err(Error::invalid)?;
+                let spans: Vec<(usize, &[f32])> = x.firsts.iter().zip(&encoded).map(|(&f, (_, _, e))| (f, e.as_slice())).collect();
+                let pos = x.pos;
+                ids = x.ids;
+                let rows = crate::decision::read_positions(&ids, profile.marker, compiled.fields.len()).map_err(Error::invalid)?;
+                if ids.len() > limit {
+                    return Err(Error::invalid(format!("the request is {} tokens with its images, more than the {limit}-position context", ids.len())));
+                }
+                let mm = crate::model::Multimodal { pos: &pos, embeds: &spans };
+                // The cache now holds positions that are not token indices:
+                // nothing may continue from it, so the history stays empty.
+                (s.model.forward_batch_rows_mm(&ids, &rows, &mm).to_vec(), ids.len())
+            }
+        };
+        let (logits, n) = logits;
         let answers = crate::decision::read(profile, &compiled, &logits, vocab);
-        Ok(Decision { answers, model: profile.name.clone(), input_tokens: ids.len(), temperature: profile.temperature, elapsed: t0.elapsed() })
+        Ok(Decision { answers, model: profile.name.clone(), input_tokens: n, temperature: profile.temperature, elapsed: t0.elapsed() })
     }
 
     /// Forgets what the KV cache holds, so the next [`Session::generate`] or

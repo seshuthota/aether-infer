@@ -39,6 +39,12 @@ const SYMBOLS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234
 
 /// The most questions one request may ask.
 pub const MAX_QUESTIONS: usize = 16;
+/// The most images one request takes (the reference's limit).
+pub const MAX_IMAGES: usize = 8;
+/// The vision tokens of Qwen3.5's template.
+pub const VISION_START: &str = "<|vision_start|>";
+pub const IMAGE_PAD: &str = "<|image_pad|>";
+pub const VISION_END: &str = "<|vision_end|>";
 
 const SYSTEM_PROMPT: &str = "You are a careful decision assistant. Use the state and decision schema in the user message to make the requested decisions. \
 For every field, choose exactly one answer symbol (e.g. A, B, C, ...) from its listed options and return one valid JSON object mapping each field name \
@@ -82,6 +88,8 @@ pub struct Profile {
     pub temperature: [f64; 3],
     /// The `<decision>` token.
     pub marker: usize,
+    /// The image placeholder token, if the vocabulary has one.
+    pub image_pad: Option<usize>,
     /// The token of each option symbol, in order.
     pub symbols: Vec<usize>,
 }
@@ -109,7 +117,13 @@ impl Profile {
         let default = INTERN_DECISION_T.iter().find(|(l, _)| *l == size).map(|&(_, t)| t)?;
         let arch = s("general.architecture").unwrap_or("");
         let t = |kind: &str| g.get(&format!("{arch}.decision.temperature.{kind}")).and_then(Value::as_f64).unwrap_or(default);
-        Some(Profile { name: format!("Intern-Decision-{size}"), temperature: [t("choice"), t("score"), t("noul")], marker, symbols: symbols? })
+        Some(Profile {
+            name: format!("Intern-Decision-{size}"),
+            temperature: [t("choice"), t("score"), t("noul")],
+            marker,
+            image_pad: tok.token_id(IMAGE_PAD),
+            symbols: symbols?,
+        })
     }
 
     fn temperature_of(&self, kind: QuestionKind) -> f64 {
@@ -191,13 +205,24 @@ fn py_strip(s: &str) -> &str {
 
 /// Checks a request and builds its prompt. Errors name what is wrong.
 /// Images (the Jev `images` list) are not supported yet.
-pub fn compile(req: &Json) -> Result<Compiled, String> {
+pub fn compile(req: &Json, images: usize) -> Result<Compiled, String> {
     if !matches!(req, Json::Obj(_)) {
         return Err("a request is a JSON object with \"state\" and \"questions\"".into());
     }
     let state = req.get("state").ok_or("the request has no \"state\"")?;
-    if req.get("images").is_some_and(|i| !i.is_null() && i.as_array().is_none_or(|a| !a.is_empty())) {
-        return Err("image input to decision models is not supported yet".into());
+    let named = match req.get("images") {
+        None | Some(Json::Null) => 0,
+        Some(Json::Arr(a)) if a.is_empty() => 0,
+        Some(Json::Arr(a)) if a.len() <= MAX_IMAGES && a.iter().all(|i| i.as_str().is_some_and(|s| !s.is_empty())) => a.len(),
+        Some(_) => return Err(format!("\"images\" must be a list of 1 to {MAX_IMAGES} image names (files, URLs)")),
+    };
+    if images > MAX_IMAGES {
+        return Err(format!("{images} images: a request takes 1 to {MAX_IMAGES}"));
+    }
+    match (named, images) {
+        (n, 0) if n > 0 => return Err(format!("the request names {n} images but their pixels were not given (the caller decodes them)")),
+        (n, m) if n > 0 && n != m => return Err(format!("the request names {n} images but {m} were given")),
+        _ => {}
     }
     let questions = req.get("questions").and_then(Json::as_object).ok_or("\"questions\" must be an object of name: question")?;
     if !(1..=MAX_QUESTIONS).contains(&questions.len()) {
@@ -244,10 +269,57 @@ pub fn compile(req: &Json) -> Result<Compiled, String> {
     let skeleton = Json::Obj(fields.iter().map(|f| (f.name.clone(), Json::Str(MARKER.into()))).collect()).to_python(4);
     // The chat template trims every message (Jinja's `trim`).
     let (system, user, skeleton) = (py_strip(SYSTEM_PROMPT), py_strip(&user), py_strip(&skeleton));
+    // Images come first in the user turn, each named as the reference's
+    // template does with `add_vision_id`; the image's tokens replace its
+    // one placeholder later.
+    let pictures: String = (1..=images).map(|k| format!("Picture {k}: {VISION_START}{IMAGE_PAD}{VISION_END}")).collect();
+    let user = format!("{pictures}{user}");
     let prompt = format!(
         "<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n{skeleton}<|im_end|>\n"
     );
     Ok(Compiled { prompt, fields })
+}
+
+/// A prompt's token ids with each image placeholder (`pad`) replaced by
+/// its image's tokens, `gh × gw` merged patches in row order (`grids`, one
+/// per placeholder), and every token's (t, h, w) position: text counts on
+/// from 0; an image starting at `s` puts its token (r, c) at
+/// `(s, s + r, s + c)`, and the text after it resumes at `s + max(gh, gw)`.
+pub fn expand_images(ids: &[usize], pad: usize, grids: &[(usize, usize)]) -> Result<Expanded, String> {
+    let slots = ids.iter().filter(|&&t| t == pad).count();
+    if slots != grids.len() {
+        return Err(format!("the prompt has {slots} image placeholders for {} images", grids.len()));
+    }
+    let total = ids.len() - slots + grids.iter().map(|&(h, w)| h * w).sum::<usize>();
+    let (mut out, mut pos, mut firsts) = (Vec::with_capacity(total), Vec::with_capacity(total), Vec::with_capacity(grids.len()));
+    let (mut cur, mut next) = (0, grids.iter());
+    for &t in ids {
+        if t != pad {
+            out.push(t);
+            pos.push([cur; 3]);
+            cur += 1;
+            continue;
+        }
+        let &(gh, gw) = next.next().expect("counted above");
+        firsts.push(out.len());
+        for r in 0..gh {
+            for c in 0..gw {
+                out.push(pad);
+                pos.push([cur, cur + r, cur + c]);
+            }
+        }
+        cur += gh.max(gw);
+    }
+    Ok(Expanded { ids: out, pos, firsts })
+}
+
+/// A prompt with its images' tokens in place ([`expand_images`]).
+pub struct Expanded {
+    pub ids: Vec<usize>,
+    /// Each token's (t, h, w) position.
+    pub pos: Vec<[usize; 3]>,
+    /// Where each image's tokens start.
+    pub firsts: Vec<usize>,
 }
 
 /// The positions to read: the token before each marker, which must be one
@@ -417,7 +489,7 @@ mod tests {
     fn prompts_match_the_chat_template() {
         let Some(g) = goldens() else { return };
         for (i, line) in g.iter().enumerate() {
-            let c = compile(line.get("request").unwrap()).unwrap_or_else(|e| panic!("request {i}: {e}"));
+            let c = compile(line.get("request").unwrap(), 0).unwrap_or_else(|e| panic!("request {i}: {e}"));
             assert_eq!(c.prompt, line.get("prompt").and_then(Json::as_str).unwrap(), "request {i}");
             let want: Vec<&str> = line.get("answers").and_then(Json::as_object).unwrap().iter().map(|(k, _)| k.as_str()).collect();
             let got: Vec<&str> = c.fields.iter().map(|f| f.name.as_str()).collect();
@@ -438,15 +510,23 @@ mod tests {
             (r#"{"state": 1, "questions": {"a": {"type": "score", "criteria": {"inf": "?"}}}}"#, "finite numbers"),
             (r#"{"state": 1, "questions": {"a": {"type": "noul", "instructions": 3}}}"#, "instructions"),
             (r#"{"state": "<decision>", "questions": {"a": {"type": "noul"}}}"#, "reserved marker"),
-            (r#"{"state": 1, "images": ["x.png"], "questions": {"a": {"type": "noul"}}}"#, "image"),
+            (r#"{"state": 1, "images": ["x.png"], "questions": {"a": {"type": "noul"}}}"#, "pixels were not given"),
+            (r#"{"state": 1, "images": "x.png", "questions": {"a": {"type": "noul"}}}"#, "list of 1 to 8"),
+            (r#"{"state": 1, "images": [""], "questions": {"a": {"type": "noul"}}}"#, "list of 1 to 8"),
             (r#"{"state": 1, "questions": {"a": {"type": "noul"}, "a": {"type": "noul"}}}"#, "twice"),
         ];
         for (req, msg) in bad {
-            let e = compile(&Json::parse(req).unwrap()).unwrap_err();
+            let e = compile(&Json::parse(req).unwrap(), 0).unwrap_err();
             assert!(e.contains(msg), "{req}: {e:?} should mention {msg:?}");
         }
         let ok = r#"{"state": 1, "images": [], "questions": {"a": {"type": "score", "criteria": {" 2 ": "x", "1e1": "y"}}}}"#;
-        assert!(compile(&Json::parse(ok).unwrap()).is_ok());
+        assert!(compile(&Json::parse(ok).unwrap(), 0).is_ok());
+        let two = r#"{"state": 1, "images": ["a.png", "b.png"], "questions": {"a": {"type": "noul"}}}"#;
+        assert!(compile(&Json::parse(two).unwrap(), 1).unwrap_err().contains("names 2 images but 1 were given"));
+        assert!(compile(&Json::parse(ok).unwrap(), 9).unwrap_err().contains("1 to 8"));
+        // Images given without names: the pictures lead the user turn.
+        let p = compile(&Json::parse(ok).unwrap(), 2).unwrap().prompt;
+        assert!(p.contains("<|im_start|>user\nPicture 1: <|vision_start|><|image_pad|><|vision_end|>Picture 2: <|vision_start|><|image_pad|><|vision_end|>Return one answer"), "{p}");
     }
 
     /// Runs every golden request through [`crate::api::Session::decide`] and
@@ -534,6 +614,110 @@ mod tests {
         }
         eprintln!("{}: {} requests, {fields} fields, worst probability error {worst:.2e}, {flips} decisions differ", path.display(), g.len());
         assert!(worst <= tol, "worst probability error {worst:.2e} > {tol:.0e}");
+    }
+
+    fn image_goldens() -> Option<(Vec<Json>, crate::format::safetensors::SafeTensors)> {
+        let lines = std::fs::read_to_string(golden("decision/intern-decision-0.8b-images.jsonl")?).unwrap();
+        let st = crate::format::safetensors::SafeTensors::open(golden("decision/vision.safetensors")?).unwrap();
+        Some((lines.lines().filter(|l| !l.is_empty()).map(|l| Json::parse(l).unwrap()).collect(), st))
+    }
+
+    fn nums(j: &Json) -> Vec<usize> {
+        j.as_array().unwrap().iter().map(|x| x.as_f64().unwrap() as usize).collect()
+    }
+
+    /// The images a golden line names, from `vision.safetensors`.
+    fn line_images(line: &Json, st: &crate::format::safetensors::SafeTensors) -> Vec<crate::image::Image> {
+        nums(line.get("rgb").unwrap())
+            .into_iter()
+            .map(|i| {
+                let v = st.get(&format!("img{i}.rgb")).unwrap();
+                let mut px = vec![0f32; v.numel()];
+                v.to_f32(&mut px);
+                crate::image::Image::new(v.shape[1], v.shape[0], px.iter().map(|&x| x as u8).collect()).unwrap()
+            })
+            .collect()
+    }
+
+    /// C4: a request with images becomes the processor's token ids and
+    /// `get_rope_index`'s (t, h, w) positions, given its patch grids.
+    #[test]
+    fn image_prompts_match_the_processor() {
+        let (Some((g, _)), Some(m)) = (image_goldens(), golden("gguf/Intern-Decision-0.8B-q8_0.gguf")) else { return };
+        let model = Model::load(&m, &LoadOptions { backend: Backend::Cpu { cores: None }, context: 4096, ..Default::default() }).unwrap();
+        let pad = model.tokenize(IMAGE_PAD);
+        assert_eq!(pad.len(), 1);
+        for (i, line) in g.iter().enumerate() {
+            let images = line.get("rgb").and_then(Json::as_array).unwrap().len();
+            let c = compile(line.get("request").unwrap(), images).unwrap();
+            let ids: Vec<usize> = model.tokenize(&c.prompt).iter().map(|&t| t as usize).collect();
+            let grids: Vec<(usize, usize)> = line.get("grids").and_then(Json::as_array).unwrap().iter().map(|g| (nums(g)[1] / 2, nums(g)[2] / 2)).collect();
+            let Expanded { ids, pos, .. } = expand_images(&ids, pad[0] as usize, &grids).unwrap();
+            assert_eq!(ids, nums(line.get("ids").unwrap()), "request {i}: token ids");
+            let want: Vec<Vec<usize>> = line.get("positions").and_then(Json::as_array).unwrap().iter().map(nums).collect();
+            for (j, p) in pos.iter().enumerate() {
+                assert_eq!(*p, [want[0][j], want[1][j], want[2][j]], "request {i}: position of token {j}");
+            }
+        }
+    }
+
+    /// C5: image decisions against the checkpoint's own
+    /// `DecisionEngine.predict` (f32, CPU), with the same pixel cap.
+    fn check_images(lm: std::path::PathBuf, mmproj: std::path::PathBuf, tol: f64, tie: f64) {
+        let Some((g, st)) = image_goldens() else { return };
+        let opts = LoadOptions { backend: Backend::Cpu { cores: None }, context: 4096, mmproj: Some(mmproj.clone()), ..Default::default() };
+        let model = Model::load(&lm, &opts).unwrap();
+        let mut s = model.session().unwrap();
+        assert!(s.has_vision());
+        let (mut worst, mut flips, mut fields) = (0f64, 0, 0);
+        for (i, line) in g.iter().enumerate() {
+            let images = line_images(line, &st);
+            let req = line.get("request").unwrap().to_python(0);
+            let d = s.decide_images(&req, &images).unwrap_or_else(|e| panic!("request {i}: {e}"));
+            let want = line.get("predict").unwrap();
+            same_shape(&Json::parse(&d.to_json()).unwrap(), want, "");
+            assert_eq!(d.input_tokens, nums(line.get("ids").unwrap()).len(), "request {i}: tokens");
+            for a in &d.answers {
+                let w = want.get("answers").and_then(|x| x.get(&a.field)).unwrap();
+                let wp = w.get("probabilities").and_then(Json::as_object).unwrap();
+                let err = a.probabilities.iter().zip(wp).map(|((_, p), (_, q))| (p - q.as_f64().unwrap()).abs()).fold(0.0, f64::max);
+                eprintln!("request {i} {}: {:?} vs {wp:?}", a.field, a.probabilities);
+                worst = worst.max(err);
+                fields += 1;
+                let wd = w.get("decision").and_then(Json::as_str).unwrap();
+                if a.decision != wd {
+                    flips += 1;
+                    let mut ps: Vec<f64> = wp.iter().map(|(_, q)| q.as_f64().unwrap()).collect();
+                    ps.sort_by(|a, b| b.total_cmp(a));
+                    assert!(ps[0] - ps.get(1).copied().unwrap_or(0.0) < tie, "request {i} {}: {} vs {wd}", a.field, a.decision);
+                }
+            }
+        }
+        eprintln!(
+            "{} + {}: {} requests, {fields} fields, worst probability error {worst:.2e}, {flips} decisions differ",
+            lm.display(),
+            mmproj.display(),
+            g.len()
+        );
+        assert!(worst <= tol, "worst probability error {worst:.2e} > {tol:.0e}");
+    }
+
+    /// F32 LM and encoder. Measured on the PC: worst probability error
+    /// 1.5e-5 over 9 fields of 5 requests, every decision equal.
+    #[test]
+    fn f32_images_match_the_reference() {
+        let (Some(lm), Some(mm)) = (host_golden("gguf/Intern-Decision-0.8B-f32.gguf"), host_golden("gguf/mmproj-Intern-Decision-0.8B-f32.gguf")) else {
+            return;
+        };
+        check_images(lm, mm, 1e-4, 0.0);
+    }
+
+    /// The files users load: Q8_0 LM, F16 encoder. Measured: worst 1.35e-2,
+    /// every decision equal (the text-only Q8_0 check allows 5e-2).
+    #[test]
+    fn q8_0_images_match_the_reference() {
+        let (Some(lm), Some(mm)) = (golden("gguf/Intern-Decision-0.8B-q8_0.gguf"), golden("gguf/mmproj-Intern-Decision-0.8B-f16.gguf")) else { return };
+        check_images(lm, mm, 5e-2, 2e-2);
     }
 
     /// The response has `DecisionEngine.predict`'s shape (request 0 alone:

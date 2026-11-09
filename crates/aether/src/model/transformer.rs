@@ -724,6 +724,65 @@ fn bias_rope(c: &Config, layer: usize, v: &mut [f32], bias: Option<&AlignedBuf>,
     }
 }
 
+/// A prompt's image tokens for a batched pass ([`Transformer::forward_batch_rows_mm`]).
+pub struct Multimodal<'a> {
+    /// Each token's (t, h, w) position: `(p, p, p)` for text, the image's
+    /// start plus the patch row and column for an image token.
+    pub pos: &'a [[usize; 3]],
+    /// Runs of tokens whose embeddings are given: the first token and the
+    /// rows, `[n, dim]`.
+    pub embeds: &'a [(usize, &'a [f32])],
+}
+
+impl Multimodal<'_> {
+    fn embedding(&self, token: usize, dim: usize) -> Option<&[f32]> {
+        self.embeds.iter().find_map(|&(first, e)| {
+            let n = e.len() / dim;
+            (first..first + n).contains(&token).then(|| &e[(token - first) * dim..(token - first + 1) * dim])
+        })
+    }
+}
+
+/// Token `i`'s RoPE: plain at position `i`, or at its (t, h, w) position
+/// with multimodal sections when the pass has image positions.
+fn rope_at(c: &Config, layer: usize, v: &mut [f32], i: usize, mm: Option<&Multimodal>) {
+    match mm {
+        None => bias_rope(c, layer, v, None, i),
+        Some(m) => rope_mm(c, layer, v, m.pos[i]),
+    }
+}
+
+/// Multimodal RoPE (Qwen3.5): the halves-prefix rotation with pair `j`
+/// turning by the time, height or width position its interleaved section
+/// gives it ([`Config::mrope`]). With `t = h = w` this is [`bias_rope`].
+fn rope_mm(c: &Config, layer: usize, v: &mut [f32], p: [usize; 3]) {
+    let (rope, hs) = (c.rope(layer), c.head_dim_of(layer));
+    assert!(matches!(rope.layout, RopeLayout::HalvesPrefix), "multimodal RoPE is the halves-prefix layout");
+    let (half, rd) = (rope.pairs, 2 * rope.pairs);
+    let [_, sh, sw] = c.mrope;
+    let rot: Vec<(f32, f32)> = (0..half)
+        .map(|j| {
+            let axis = if j % 3 == 1 && j < 3 * sh {
+                1
+            } else if j % 3 == 2 && j < 3 * sw {
+                2
+            } else {
+                0
+            };
+            let freq = 1.0 / rope.theta.powf((2 * j) as f32 / rd as f32);
+            let a = p[axis] as f32 * freq;
+            (a.sin(), a.cos())
+        })
+        .collect();
+    for head in v.chunks_exact_mut(hs) {
+        for (j, &(sin, cos)) in rot.iter().enumerate() {
+            let (a, b) = (head[j], head[j + half]);
+            head[j] = a * cos - b * sin;
+            head[j + half] = a * sin + b * cos;
+        }
+    }
+}
+
 /// `x += bias` when the layer has one.
 fn add_bias(x: &mut [f32], bias: Option<&AlignedBuf>) {
     if let Some(b) = bias {
@@ -1003,6 +1062,12 @@ impl Transformer {
         };
         let batch = Batch::new(&config, 0);
         Transformer { config, weights, state, batch, pool: None }
+    }
+
+    /// The threads the matrix products run on, if any (the vision encoder
+    /// borrows them).
+    pub fn pool(&self) -> Option<&ThreadPool> {
+        self.pool.as_ref()
     }
 
     /// Splits every matrix product across `pool`'s threads from now on.
@@ -1293,6 +1358,23 @@ impl Transformer {
     /// `[rows.len(), vocab]`: the classifier runs on those rows only. A
     /// decision model reads a handful of positions out of a long prompt.
     pub fn forward_batch_rows(&mut self, tokens: &[usize], start: usize, rows: &[usize]) -> &[f32] {
+        self.rows_impl(tokens, start, rows, None)
+    }
+
+    /// [`Transformer::forward_batch_rows`] from position 0 for a prompt
+    /// with images: the tokens in `mm.embeds` take the given embeddings
+    /// instead of their own, and every token rotates by its (t, h, w)
+    /// position in `mm.pos` (the cache still holds token `i` in row `i`).
+    pub fn forward_batch_rows_mm(&mut self, tokens: &[usize], rows: &[usize], mm: &Multimodal) -> &[f32] {
+        assert_eq!(mm.pos.len(), tokens.len(), "one position per token");
+        assert!(self.config.mrope != [0; 3], "this model has no multimodal RoPE");
+        for &(first, e) in mm.embeds {
+            assert!(e.len() % self.config.dim == 0 && first + e.len() / self.config.dim <= tokens.len(), "embeddings beyond the tokens");
+        }
+        self.rows_impl(tokens, 0, rows, Some(mm))
+    }
+
+    fn rows_impl(&mut self, tokens: &[usize], start: usize, rows: &[usize], mm: Option<&Multimodal>) -> &[f32] {
         assert!(rows.windows(2).all(|w| w[0] < w[1]) && rows.last().is_none_or(|&r| r < tokens.len()), "rows must ascend within the tokens");
         let t = tokens.len();
         let chunk = if self.config.has_recurrent() || self.config.has_window() { PREFILL_CHUNK } else { t.max(1) };
@@ -1301,7 +1383,7 @@ impl Transformer {
         for a in (0..t).step_by(chunk) {
             let b = (a + chunk).min(t);
             let local: Vec<usize> = rows.iter().filter(|&&r| (a..b).contains(&r)).map(|&r| r - a).collect();
-            let got = self.batch_select(&tokens[a..b], start + a, &local, &mut NoTrace);
+            let got = self.batch_run(&tokens[a..b], start + a, Rows::Select(&local), mm, &mut NoTrace);
             out.extend_from_slice(got);
         }
         self.batch.logits = out;
@@ -1309,14 +1391,10 @@ impl Transformer {
     }
 
     fn batch_impl<O: Observer>(&mut self, tokens: &[usize], start: usize, logits_from: usize, obs: &mut O) -> &[f32] {
-        self.batch_run(tokens, start, Rows::From(logits_from), obs)
+        self.batch_run(tokens, start, Rows::From(logits_from), None, obs)
     }
 
-    fn batch_select<O: Observer>(&mut self, tokens: &[usize], start: usize, rows: &[usize], obs: &mut O) -> &[f32] {
-        self.batch_run(tokens, start, Rows::Select(rows), obs)
-    }
-
-    fn batch_run<O: Observer>(&mut self, tokens: &[usize], start: usize, want: Rows, obs: &mut O) -> &[f32] {
+    fn batch_run<O: Observer>(&mut self, tokens: &[usize], start: usize, want: Rows, mm: Option<&Multimodal>, obs: &mut O) -> &[f32] {
         let t = tokens.len();
         assert!(t > 0, "empty batch");
         assert!(start + t <= self.config.seq_len, "positions {start}..{} beyond seq_len {}", start + t, self.config.seq_len);
@@ -1336,6 +1414,11 @@ impl Transformer {
         for (i, &tok) in tokens.iter().enumerate() {
             assert!(tok < c.vocab_size, "token {tok} beyond vocab {}", c.vocab_size);
             let x = &mut b.x[i * dim..(i + 1) * dim];
+            if let Some(e) = mm.and_then(|m| m.embedding(start + i, dim)) {
+                x.copy_from_slice(e);
+                obs.tap("embed", None, start + i, x);
+                continue;
+            }
             w.token_embedding.row_f32(tok, x);
             if c.embed_scale != 1.0 {
                 k::scale_inplace(x, c.embed_scale);
@@ -1405,7 +1488,7 @@ impl Transformer {
                     if let Some(n) = &a.q_norm {
                         par_chunks_mut(pool, q, qd, &|_, q| k::rmsnorm_heads(q, n, hs, c.norm_eps));
                     }
-                    par_chunks_mut(pool, q, qd, &|i, q| bias_rope(c, l, q, None, start + i));
+                    par_chunks_mut(pool, q, qd, &|i, q| rope_at(c, l, q, start + i, mm));
                     if own {
                         par_chunks_mut(pool, &mut k[c0..c1], kv_dim, &|_, kr| add_bias(kr, a.bk.as_ref()));
                         par_chunks_mut(pool, &mut v[c0..c1], kv_dim, &|_, vv| add_bias(vv, a.bv.as_ref()));
@@ -1415,7 +1498,7 @@ impl Transformer {
                         if c.v_norm {
                             par_chunks_mut(pool, &mut v[c0..c1], kv_dim, &|_, vv| k::rmsnorm_heads_plain(vv, hs, c.norm_eps));
                         }
-                        par_chunks_mut(pool, &mut k[c0..c1], kv_dim, &|i, kr| bias_rope(c, l, kr, None, start + i));
+                        par_chunks_mut(pool, &mut k[c0..c1], kv_dim, &|i, kr| rope_at(c, l, kr, start + i, mm));
                     }
                     if let Some(g) = &a.gate {
                         k::linear_batch_on(pool, &mut b.gate[..t * c.n_heads], &b.xb[..t * dim], g, t);

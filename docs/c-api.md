@@ -45,6 +45,8 @@ cc -O2 -Icrates/aether-capi/include app.c -Ltarget/release -laether
 | `aether_detokenize(s, tokens, n, buf, cap, &n_bytes)` | token ids to bytes |
 | `aether_eval(s, tokens, n, pos, logits, cap)` | one pass; the last token's logits |
 | `aether_decide(s, request, &json)` | a decision model's typed answers, JSON in and out ([decision.md](decision.md)) |
+| `aether_open_vision(path, mmproj, cores, max_seq, image_max_tokens, &s)` | `aether_open` with a vision encoder (an mmproj GGUF), for images |
+| `aether_decide_images(s, request, images, n, &json)` | `aether_decide` with `n` `AetherImage`s (RGB pixels) |
 | `aether_last_error()` | the last error's message on this thread |
 | `aether_close(s)` | free the session |
 

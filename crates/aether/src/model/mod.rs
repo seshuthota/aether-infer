@@ -12,9 +12,10 @@ pub mod llama2c;
 pub(crate) mod reference;
 pub mod sampler;
 pub mod transformer;
+pub mod vision;
 
 pub use config::{Config, RopeLayout};
-pub use transformer::{NoTrace, Observer, Transformer};
+pub use transformer::{Multimodal, NoTrace, Observer, Transformer};
 
 /// Loads any supported model: a `.gguf` file, a Hugging Face checkpoint
 /// directory, or a llama2.c `.bin` file. The KV cache is sized for at most

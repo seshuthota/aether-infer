@@ -40,6 +40,23 @@ Java_dev_aether_Aether_nativeOpen(JNIEnv *env, jclass cls, jbyteArray path, jbyt
 }
 
 JNIEXPORT jlong JNICALL
+Java_dev_aether_Aether_nativeOpenVision(JNIEnv *env, jclass cls, jbyteArray path, jbyteArray mmproj, jbyteArray cores, jint max_seq,
+                                        jint image_max_tokens) {
+    (void)cls;
+    char *p = cstr(env, path), *m = cstr(env, mmproj), *c = cstr(env, cores);
+    AetherSession *s = NULL;
+    int code = aether_open_vision(p, m, c, (uint32_t)max_seq, (uint32_t)image_max_tokens, &s);
+    free(p);
+    free(m);
+    free(c);
+    if (code != AETHER_OK) {
+        throw_error(env);
+        return 0;
+    }
+    return (jlong)(intptr_t)s;
+}
+
+JNIEXPORT jlong JNICALL
 Java_dev_aether_Aether_nativeOpenGpu(JNIEnv *env, jclass cls, jbyteArray path, jbyteArray cores, jint max_seq) {
     (void)cls;
     char *p = cstr(env, path), *c = cstr(env, cores);
@@ -247,6 +264,57 @@ Java_dev_aether_Aether_nativeDecide(JNIEnv *env, jclass cls, jlong handle, jbyte
     jsize n = (jsize)strlen(json);
     jbyteArray out = (*env)->NewByteArray(env, n);
     if (out) (*env)->SetByteArrayRegion(env, out, 0, n, (const jbyte *)json);
+    return out;
+}
+
+/* aether_decide_images: the images arrive as one byte[] of RGB pixels, one
+ * image after another, with their widths and heights. */
+JNIEXPORT jbyteArray JNICALL
+Java_dev_aether_Aether_nativeDecideImages(JNIEnv *env, jclass cls, jlong handle, jbyteArray request, jintArray widths, jintArray heights,
+                                          jbyteArray rgb) {
+    (void)cls;
+    jsize n = (*env)->GetArrayLength(env, widths);
+    if (n != (*env)->GetArrayLength(env, heights)) {
+        jclass c = (*env)->FindClass(env, "java/lang/IllegalArgumentException");
+        (*env)->ThrowNew(env, c, "widths and heights differ in length");
+        return NULL;
+    }
+    jint *w = (*env)->GetIntArrayElements(env, widths, NULL);
+    jint *h = (*env)->GetIntArrayElements(env, heights, NULL);
+    jsize total = (*env)->GetArrayLength(env, rgb);
+    jbyte *px = (*env)->GetByteArrayElements(env, rgb, NULL);
+    AetherImage *images = calloc(n > 0 ? (size_t)n : 1, sizeof(AetherImage));
+    size_t off = 0;
+    int ok = 1;
+    for (jsize k = 0; k < n; k++) {
+        size_t len = (size_t)w[k] * (size_t)h[k] * 3;
+        if (w[k] <= 0 || h[k] <= 0 || off + len > (size_t)total) {
+            ok = 0;
+            break;
+        }
+        images[k] = (AetherImage){(uint32_t)w[k], (uint32_t)h[k], (const uint8_t *)px + off};
+        off += len;
+    }
+    char *r = cstr(env, request);
+    const char *json = NULL;
+    int code = ok ? aether_decide_images((AetherSession *)(intptr_t)handle, r, images, (size_t)n, &json) : AETHER_ERR_ARGUMENT;
+    free(r);
+    free(images);
+    (*env)->ReleaseByteArrayElements(env, rgb, px, JNI_ABORT);
+    (*env)->ReleaseIntArrayElements(env, heights, h, JNI_ABORT);
+    (*env)->ReleaseIntArrayElements(env, widths, w, JNI_ABORT);
+    if (!ok) {
+        jclass c = (*env)->FindClass(env, "java/lang/IllegalArgumentException");
+        (*env)->ThrowNew(env, c, "an image's size does not match its pixels");
+        return NULL;
+    }
+    if (code != AETHER_OK) {
+        throw_error(env);
+        return NULL;
+    }
+    jsize len = (jsize)strlen(json);
+    jbyteArray out = (*env)->NewByteArray(env, len);
+    if (out) (*env)->SetByteArrayRegion(env, out, 0, len, (const jbyte *)json);
     return out;
 }
 

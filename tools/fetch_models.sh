@@ -116,10 +116,15 @@ decision() {
     echo "convert $f32"
     tools/.venv/bin/python "$LLAMA_CPP/convert_hf_to_gguf.py" "$h" --outtype f32 --outfile "$f32"
   fi
-  local mm=testdata/gguf/mmproj-Intern-Decision-0.8B-f16.gguf
+  # The vision encoder (Part C): F16 for use, F32 (host-only) for the checks.
+  local mm=testdata/gguf/mmproj-Intern-Decision-0.8B-f16.gguf mm32=hostdata/gguf/mmproj-Intern-Decision-0.8B-f32.gguf
   if [ ! -f "$mm" ]; then
     echo "convert $mm"
     tools/.venv/bin/python "$LLAMA_CPP/convert_hf_to_gguf.py" "$h" --mmproj --outtype f16 --outfile "$mm"
+  fi
+  if [ ! -f "$mm32" ]; then
+    echo "convert $mm32"
+    tools/.venv/bin/python "$LLAMA_CPP/convert_hf_to_gguf.py" "$h" --mmproj --outtype f32 --outfile "$mm32"
   fi
   for q in Q8_0 Q4_K_M; do
     local out=testdata/gguf/Intern-Decision-0.8B-${q,,}.gguf

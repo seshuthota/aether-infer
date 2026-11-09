@@ -78,6 +78,14 @@ typedef int (*AetherTokenCallback)(const uint8_t *bytes, size_t len, void *user)
  * thread. max_seq: longest prompt + reply in tokens. */
 int aether_open(const char *path, const char *cores, uint32_t max_seq, AetherSession **out);
 
+/* aether_open with a vision encoder for aether_decide_images: mmproj is
+ * llama.cpp's mmproj GGUF of the model (e.g.
+ * mmproj-Intern-Decision-0.8B-f16.gguf). image_max_tokens: the most tokens
+ * one image becomes, each 32 x 32 pixels (larger images are scaled down);
+ * 0 means the default, 256. CPU only. */
+int aether_open_vision(const char *path, const char *mmproj, const char *cores, uint32_t max_seq, uint32_t image_max_tokens,
+                       AetherSession **out);
+
 /* Loads a Q4_0 or Q4_K_M .gguf for decoding on the GPU (Vulkan). cores as in
  * aether_open: if given, a second copy of the model on those CPU cores runs
  * each prompt as one batch and hands its KV cache to the GPU (the CPU runs
@@ -191,6 +199,21 @@ int aether_eval(AetherSession *session, const uint32_t *tokens, size_t n, uint32
  * is AETHER_ERR_ARGUMENT; a model that is not a decision model, or a GPU or
  * DSP session, AETHER_ERR_LOAD. */
 int aether_decide(AetherSession *session, const char *request, const char **json);
+
+/* One decoded image: width x height pixels, RGB, 8 bits a channel,
+ * row-major (3 * width * height bytes). */
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    const uint8_t *rgb;
+} AetherImage;
+
+/* aether_decide with images (a session from aether_open_vision): images[0]
+ * .. images[n-1] become "Picture 1" .. "Picture n" of the request, at most
+ * 8. A request's own "images" list, if any, must name as many. The pixels
+ * are copied during the call. A session without a vision encoder is
+ * AETHER_ERR_LOAD; a bad image AETHER_ERR_ARGUMENT. */
+int aether_decide_images(AetherSession *session, const char *request, const AetherImage *images, size_t n, const char **json);
 
 /* Message for the last error on this thread; valid until the next call. */
 const char *aether_last_error(void);

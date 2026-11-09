@@ -48,6 +48,8 @@ llama-server's flags:
   -np, --parallel N         slots: conversations served at once (default 1). On the CPU
                             the cores are dealt out among the slots, each its own
   -c, --ctx-size N          context positions of each slot (default 4096; 0 = the model's own)
+  --mmproj FILE             a vision encoder: /v1/decide then takes images (data URLs)
+  --image-max-tokens N      the most tokens one image becomes (default 256)
   -n, --n-predict N         a request's default max_tokens (default -1: until the context is full)
   -t, --threads N           CPU threads, one per core (default: one per physical core)
   -C, --cpu-mask M          the cores, as a hex mask (0xfc = cores 2-7)
@@ -87,6 +89,7 @@ pub fn main(items: Vec<String>) {
     let mut model = None::<PathBuf>;
     let (mut alias, mut host, mut port) = (None::<String>, "127.0.0.1".to_string(), 8080u16);
     let (mut keys, mut parallel, mut ctx, mut n_predict, mut queue) = (Vec::<String>::new(), 1usize, 4096usize, -1i64, 64usize);
+    let (mut mmproj, mut image_max_tokens) = (None::<PathBuf>, 256usize);
     let mut defaults = GenerateOptions::default();
     while let Some(flag) = args.next() {
         if dev.take(&flag, &mut args) || args.ignored(&flag) || ignored(&flag, &mut args) {
@@ -109,6 +112,8 @@ pub fn main(items: Vec<String>) {
             }
             "-np" | "--parallel" => parallel = args.parse(&flag),
             "-c" | "--ctx-size" => ctx = args.parse(&flag),
+            "--mmproj" => mmproj = Some(args.value(&flag).into()),
+            "--image-max-tokens" => image_max_tokens = args.parse(&flag),
             "-n" | "--n-predict" | "--predict" => n_predict = args.parse(&flag),
             "--queue" => queue = args.parse(&flag),
             "--temp" => defaults.temperature = Some(args.parse(&flag)),
@@ -147,7 +152,7 @@ pub fn main(items: Vec<String>) {
     let groups: Vec<Option<Vec<usize>>> =
         (0..parallel).map(|i| (dev.kind == Kind::Cpu).then(|| cores.iter().skip(i).step_by(parallel).copied().collect())).collect();
 
-    let load = LoadOptions { backend: dev.backend(), context: if ctx == 0 { usize::MAX } else { ctx }, ..Default::default() };
+    let load = LoadOptions { backend: dev.backend(), context: if ctx == 0 { usize::MAX } else { ctx }, mmproj, image_max_tokens, ..Default::default() };
     let model = Model::load(&model_path, &load).unwrap_or_else(|e| crate::die(e));
     eprintln!("{}", model.summary());
     let slots = Slots::start(&model, groups, queue).unwrap_or_else(|e| crate::die(e));
@@ -213,7 +218,8 @@ enum Prompt {
     Text(String),
     /// A decision request's JSON (`POST /v1/decide`): the answer comes back
     /// as one `Event::Text` holding the answer's JSON.
-    Decide(String),
+    /// A decision request and its decoded images.
+    Decide(String, Vec<aether::Image>),
 }
 
 struct Job {
@@ -346,7 +352,7 @@ fn run(session: &mut aether::Session, job: &Job) -> String {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &job.prompt {
         Prompt::Chat(m) => session.chat(m, &job.opts, &mut emit),
         Prompt::Text(p) => session.generate(p, &job.opts, &mut emit),
-        Prompt::Decide(r) => session.decide(r).map(|d| {
+        Prompt::Decide(r, images) => session.decide_images(r, images).map(|d| {
             let _ = tx.send(Event::Text(d.to_json()));
             Stats::default()
         }),
@@ -514,15 +520,30 @@ fn body(request: &mut Request) -> Result<Map<String, Value>, ApiError> {
 
 /// `POST /v1/decide`: a decision request (`aether decide`'s JSON, read as
 /// sent: its key order is the question order) on a free slot; the answer's
-/// JSON as it comes from `Decision::to_json`.
+/// JSON as it comes from `Decision::to_json`. Its `"images"` are data URLs
+/// (`data:image/png;base64,...`): a server opens no files a request names.
 fn decide(app: &App, mut request: Request) {
     let mut text = String::new();
     if let Err(e) = request.as_reader().take(64 << 20).read_to_string(&mut text) {
         let e = ApiError::bad(format!("reading the body: {e}"));
         return respond_json(request, e.status, &e.body());
     }
+    let images = crate::images::named(&text).and_then(|named| {
+        named
+            .iter()
+            .enumerate()
+            .map(|(k, n)| crate::images::from_data_url(n).map_err(|e| format!("image {}: {e} (images are data URLs: data:image/png;base64,...)", k + 1)))
+            .collect::<Result<Vec<_>, _>>()
+    });
+    let images = match images {
+        Ok(i) => i,
+        Err(e) => {
+            let e = ApiError::bad(e);
+            return respond_json(request, e.status, &e.body());
+        }
+    };
     let (tx, rx) = mpsc::channel();
-    let job = Job { prompt: Prompt::Decide(text), opts: app.defaults.clone(), rendered: String::new(), reuse: false, events: tx };
+    let job = Job { prompt: Prompt::Decide(text, images), opts: app.defaults.clone(), rendered: String::new(), reuse: false, events: tx };
     if app.slots.submit(job).is_none() {
         let e = ApiError { status: 503, kind: "unavailable_error", message: "all slots are busy and the queue is full".into() };
         return respond_json(request, 503, &e.body());

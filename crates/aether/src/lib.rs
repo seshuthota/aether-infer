@@ -54,6 +54,12 @@ pub mod format;
 pub(crate) mod format;
 #[cfg(feature = "internals")]
 #[doc(hidden)]
+pub mod image;
+#[cfg(not(feature = "internals"))]
+#[allow(dead_code, unused_imports)]
+pub(crate) mod image;
+#[cfg(feature = "internals")]
+#[doc(hidden)]
 pub mod kernels;
 #[cfg(not(feature = "internals"))]
 #[allow(dead_code, unused_imports)]
@@ -121,7 +127,7 @@ pub(crate) mod weight;
 
 // The public entry points: `use aether::Model`.
 pub use api::{
-    Answer, Backend, Decision, Error, ErrorKind, Finish, GenerateOptions, LoadOptions, Message, Model, Penalties, QuestionKind, Role, Sampler, Session,
+    Answer, Backend, Decision, Error, ErrorKind, Finish, GenerateOptions, Image, LoadOptions, Message, Model, Penalties, QuestionKind, Role, Sampler, Session,
     Speculative, Stats,
 };
 pub use sys::affinity::parse_cpu_list;
