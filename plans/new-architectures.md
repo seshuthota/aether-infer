@@ -183,6 +183,9 @@ the interleaved sections [11, 11, 10] stop being 1D.
 
 ## 4. Part D — Llama 3.2 1B / 3B (text)
 
+Moved to `plans/architectures-and-audio.md` (Part D there, with the
+architecture table, Qwen3, Gemma 3, speech in and out). Kept here as written.
+
 1B: hidden 2048, 16 layers, 32 q / 8 kv heads, head_dim 64, vocab 128256,
 tied, rope_theta 5e5 with `rope_scaling` `llama3` (factor 32, low/high freq
 factors 1 / 4, original 8192). GGUF `llama` already loads (SmolLM2). What is
