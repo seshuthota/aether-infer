@@ -531,6 +531,12 @@ impl GpuModel {
             return Err("per-layer shapes, shared KV and per-layer embeddings (Gemma 4) are CPU-only; the GPU path is a later plan".into());
         }
         assert!(hs <= 64, "the attention shaders need head_size <= 64");
+        // One rotation table per token serves every layer here: they must
+        // agree on θ and on the frequency scaling (Gemma 3's differ).
+        assert!(
+            c.layers.iter().all(|l| matches!(l, crate::model::config::LayerKind::Attention { rope, .. } if *rope == *c.rope(0))),
+            "the uniform path needs every layer's RoPE to be the same"
+        );
         // Flash attention has no parts and no merge, so its batch does not
         // shrink with the context; the two older prompt shaders' still does.
         let old_attn = opt.attn_chunked || opt.attn_per_token;
@@ -1059,8 +1065,9 @@ impl GpuModel {
         let dim = c.dim;
         self.weights.token_embedding.row_f32(token, &mut self.x.as_mut_slice::<f32>()[row * dim..(row + 1) * dim]);
         let hs = c.head_size();
+        let rope = c.rope(0);
         let p = self.params.as_mut_slice::<u32>();
-        for (i, (sin, cos)) in crate::kernels::scalar::rotations_div(pos, hs, c.rope_theta, &c.rope_freqs).into_iter().enumerate() {
+        for (i, (sin, cos)) in crate::kernels::scalar::rotations_div(pos, hs, rope.theta, &rope.freqs).into_iter().enumerate() {
             p[4 + row * hs + 2 * i] = sin.to_bits();
             p[5 + row * hs + 2 * i] = cos.to_bits();
         }

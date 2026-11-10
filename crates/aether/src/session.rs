@@ -27,21 +27,39 @@ pub enum Text {
     /// the template the model's own `chat_template` names. `decision` is set
     /// for a decision model (Intern-Decision), which answers typed requests.
     Hf { tok: Box<bytelevel::Tokenizer>, start: usize, stops: Vec<usize>, chat: ChatTemplate, decision: Option<Box<crate::decision::Profile>> },
-    /// Gemma 4's SentencePiece-style BPE: BOS always first (llama.cpp
-    /// forces it); stops at EOS or the end-of-turn `<turn|>`.
-    Gemma4 { tok: Box<spm_bpe::Tokenizer>, bos: usize, stops: Vec<usize> },
+    /// SentencePiece-style BPE (Gemma 3 and Gemma 4): BOS always first
+    /// (llama.cpp forces it); stops at EOS or the family's end-of-turn
+    /// token.
+    Spm { tok: Box<spm_bpe::Tokenizer>, bos: usize, stops: Vec<usize>, family: SpmFamily },
+}
+
+/// Which SentencePiece-BPE family a model is: its turn markup and template.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpmFamily {
+    /// `<start_of_turn>` … `<end_of_turn>` (Gemma 3).
+    Gemma3,
+    /// `<|turn>` … `<turn|>`, `<|channel>` reasoning (Gemma 4).
+    Gemma4,
 }
 
 impl Text {
     /// The tokenizer and stop tokens a GGUF file's metadata describes.
     pub fn from_gguf(g: &crate::format::gguf::Gguf) -> io::Result<Text> {
         let id = |k: &str| g.get(k).and_then(Value::as_u64).map(|v| v as usize);
-        if g.get("tokenizer.ggml.model").and_then(Value::as_str) == Some("gemma4") {
+        if matches!(g.get("tokenizer.ggml.model").and_then(Value::as_str), Some("gemma4" | "llama" | "spm")) {
+            let arch = g.get("general.architecture").and_then(Value::as_str).unwrap_or("?");
+            // The turn token that ends a message, and the template it goes
+            // with.
+            let (family, turn) = match arch {
+                "gemma3" => (SpmFamily::Gemma3, "<end_of_turn>"),
+                "gemma4" => (SpmFamily::Gemma4, "<turn|>"),
+                other => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("a SentencePiece-style tokenizer of architecture {other:?}"))),
+            };
             let tok = spm_bpe::Tokenizer::from_gguf(g)?;
             let mut stops: Vec<usize> = id("tokenizer.ggml.eos_token_id").into_iter().collect();
-            stops.extend(tok.token_id("<turn|>"));
+            stops.extend(tok.token_id(turn));
             let bos = id("tokenizer.ggml.bos_token_id").ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no BOS token"))?;
-            return Ok(Text::Gemma4 { tok: Box::new(tok), bos, stops });
+            return Ok(Text::Spm { tok: Box::new(tok), bos, stops, family });
         }
         let tok = bytelevel::Tokenizer::from_gguf(g)?;
         let mut stops: Vec<usize> = id("tokenizer.ggml.eos_token_id").into_iter().collect();
@@ -83,7 +101,7 @@ impl Text {
                     ids
                 }
             }
-            Text::Gemma4 { tok, bos, .. } => std::iter::once(*bos).chain(tok.encode(prompt)).collect(),
+            Text::Spm { tok, bos, .. } => std::iter::once(*bos).chain(tok.encode(prompt)).collect(),
         }
     }
 
@@ -97,7 +115,7 @@ impl Text {
                 if p.len() == 1 && !(p[0].is_ascii_graphic() || p[0].is_ascii_whitespace()) { Vec::new() } else { p }
             }
             Text::Hf { tok, .. } => tok.token_bytes(next),
-            Text::Gemma4 { tok, .. } => tok.token_bytes(next),
+            Text::Spm { tok, .. } => tok.token_bytes(next),
         }
     }
 
@@ -107,7 +125,7 @@ impl Text {
         match self {
             Text::Llama2c(_) => Vec::new(),
             Text::Hf { tok, .. } => tok.token_bytes(id),
-            Text::Gemma4 { tok, bos, .. } => {
+            Text::Spm { tok, bos, .. } => {
                 if id == *bos {
                     Vec::new()
                 } else {
@@ -126,7 +144,7 @@ impl Text {
             // The families whose tokenizers prepend one (Llama 3):
             // llama-perplexity puts a BOS at the start of every chunk.
             Text::Hf { tok, .. } => tok.bos(),
-            Text::Gemma4 { bos, .. } => Some(*bos),
+            Text::Spm { bos, .. } => Some(*bos),
         }
     }
 
@@ -135,14 +153,14 @@ impl Text {
         match self {
             Text::Llama2c(t) => t.vocab_size(),
             Text::Hf { tok, .. } => tok.vocab_size(),
-            Text::Gemma4 { tok, .. } => tok.vocab_size(),
+            Text::Spm { tok, .. } => tok.vocab_size(),
         }
     }
 
     pub fn is_stop(&self, id: usize) -> bool {
         match self {
             Text::Llama2c(_) => id == l2c_tok::BOS,
-            Text::Hf { stops, .. } | Text::Gemma4 { stops, .. } => stops.contains(&id),
+            Text::Hf { stops, .. } | Text::Spm { stops, .. } => stops.contains(&id),
         }
     }
 
@@ -170,7 +188,7 @@ impl Text {
     /// The tags around a reasoning span in a reply.
     pub fn think_tags(&self) -> (&'static [u8], &'static [u8]) {
         match self {
-            Text::Gemma4 { .. } => (b"<|channel>", b"<channel|>"),
+            Text::Spm { family: SpmFamily::Gemma4, .. } => (b"<|channel>", b"<channel|>"),
             _ => (b"<think>", b"</think>"),
         }
     }
@@ -182,7 +200,8 @@ impl Text {
         match self {
             Text::Llama2c(_) => None,
             Text::Hf { chat, .. } => chat.render(messages, thinking),
-            Text::Gemma4 { .. } => Some(crate::chat::gemma4_messages(messages, thinking)),
+            Text::Spm { family: SpmFamily::Gemma3, .. } => Some(crate::chat::gemma3_messages(messages, thinking)),
+            Text::Spm { family: SpmFamily::Gemma4, .. } => Some(crate::chat::gemma4_messages(messages, thinking)),
         }
     }
 
@@ -190,7 +209,7 @@ impl Text {
     pub fn stop_tokens(&self) -> Vec<usize> {
         match self {
             Text::Llama2c(_) => vec![l2c_tok::BOS],
-            Text::Hf { stops, .. } | Text::Gemma4 { stops, .. } => stops.clone(),
+            Text::Hf { stops, .. } | Text::Spm { stops, .. } => stops.clone(),
         }
     }
 

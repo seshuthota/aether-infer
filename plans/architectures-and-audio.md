@@ -6,8 +6,11 @@ more architecture families and for TTS / STT models. It follows
 (Llama 3.2) moves here as Part D.
 
 Updated 2026-11-10: Part D's D0–D4 are done (branch `arch-table-llama`, from
-`fdb7b38`), measured on the PC and the phone; section 1 records it in
-detail, and D5–D6 are next.
+`fdb7b38`), measured on the PC and the phone; D5 (Qwen3 dense 0.6B / 1.7B),
+D6 (Qwen3.5-2B) and Part E's E0–E2 with half of E3 (Gemma 3 270M / 1B's
+perplexity and KL against llama.cpp, on the CPU) are done on branch
+`qwen3-gemma3`; the phone rows stay owed. Sections 1 and 2 record them in
+detail.
 
 Model facts below come from web searches on 2026-11-09 (model cards, vendor
 blogs, roundups); the ones marked *unverified* rest on one secondary source.
@@ -24,8 +27,10 @@ relative (S / M / L), not days.
 | D2 | done, except a >8192-position run on the GPU and the DSP, and the 3B on the GPU |
 | D3 | done |
 | D4 | done, except the 3B on the GPU and the phone test suite |
-| D5, D6 | planned |
-| E, F, G, H, I | planned |
+| D5, D6 | done on the CPU; phone rows owed |
+| E0, E1, E2 | done on the CPU |
+| E3 | PPL / KL done; GPU, DSP and `llama-bench` owed |
+| F, G, H, I | planned |
 
 Part D's numbers, the files it touched and its findings are in section 1;
 the raw runs, tables and conditions are in the journal repository's
@@ -57,7 +62,7 @@ kinds, gates, activation, embedding scale. QKV biases and tied embeddings
 stay properties of the file (which tensors it has), and RoPE scaling is
 read from the file into `Config.rope_freqs`. The forward code
 stays hand-written per family; only the plumbing is a table. D0–D4 are
-done — the record is below the table; D5–D6 remain.
+done, D5 done (D6 next) — the records are below the table.
 
 | Step | Work | Check | State |
 | --- | --- | --- | --- |
@@ -66,8 +71,8 @@ done — the record is below the table; D5–D6 remain.
 | D2 | `llama3` RoPE frequency scaling (GGUF `rope_freqs`, HF `rope_scaling`): CPU, Vulkan, Hexagon | logits against HF below and above 8192 positions | CPU done; GPU / DSP carry it, PPL matches, no >8192 run on either yet |
 | D3 | Llama 3 pre-tokenizer (`llama-bpe`) and chat template | tokenizer corpus against HF `tokenizers` | done |
 | D4 | 1B then 3B on the three backends | PPL / KL against llama.cpp; `llama-bench` on the phone | 1B on all three; 3B on CPU and DSP; the 3B on the GPU waits for a wider-head shader |
-| D5 | Qwen3 dense (0.6B, 1.7B, 4B): Qwen2 without QKV bias, plus an RMSNorm per head on Q and K; thinking-mode chat template | every layer against transformers, PPL / KL against llama.cpp | planned |
-| D6 | Check whether the Qwen3.5 chat models (2B, 4B) load as they are on our `qwen35` path | logits against transformers | planned |
+| D5 | Qwen3 dense (0.6B, 1.7B, 4B): Qwen2 without QKV bias, plus an RMSNorm per head on Q and K; thinking-mode chat template | every layer against transformers, PPL / KL against llama.cpp | 0.6B and 1.7B done (CPU); 4B not fetched |
+| D6 | Check whether the Qwen3.5 chat models (2B, 4B) load as they are on our `qwen35` path | logits against transformers | 2B loads unchanged (seen below); 4B not attempted (memory, and 32 v heads over 16) |
 | **CHECKPOINT D** | | | |
 
 ### D as done (2026-11-10, branch `arch-table-llama`, from `fdb7b38`)
@@ -210,6 +215,108 @@ repetitions, the conditions and the JSON are in the results directory.
 Meta has no small Llama with image input (3.2 Vision is 11B / 90B with
 cross-attention), so Part D is text only.
 
+### D5 as done (2026-11-10, branch `qwen3-gemma3`)
+
+**What changed, by file.**
+
+- `model/config.rs`: the `qwen3` entry — `qwen2`'s facts with `norms.qk`
+  set (an RMSNorm per head on q and on k, before RoPE); the QKV biases that
+  Qwen2.5 has are absent from Qwen3's files, which the loader reads from the
+  tensors, so no flag for them.
+- `model/hf.rs`: q/k norm tensors (`self_attn.q_norm`, `k_norm`), every
+  projection sized by its layer's head width (Qwen3's q projection is
+  `n_heads · head_dim` = 2048 wide over a 1024-wide residual), and sharded
+  checkpoints: `model.safetensors` when there is one, else the files
+  `model.safetensors.index.json`'s `weight_map` names (Qwen3-1.7B is two
+  shards).
+- `chat.rs`: `ChatTemplate::Qwen3` and `qwen3_messages` — no default system
+  message, contents not trimmed, an assistant message's reasoning kept as a
+  `<think>…</think>` block only after the last user message and only when it
+  ends the conversation or carries reasoning, a bare assistant turn with
+  thinking on (the model writes the opening tag itself) and an empty
+  `<think>\n\n</think>\n\n` block with it off. `detect` picks it by the
+  template's `enable_thinking is false` marker (Qwen3.5's default is the
+  `is true` form), and `thinks_by_default` is true for it.
+- `tools/hf_dump_qwen3.py` (new): transformers' `qwen3` in f32 on the CPU —
+  every layer's residual, the short prompt's full logits, 16 greedy tokens,
+  8 positions of a 1100-token wikitext prompt (both sides of the 256-token
+  prefill chunks), and the tokenizer corpus. `tools/fetch_models.sh` grows
+  the `qwen3` target (revisions pinned 2026-11-10; Apache 2.0).
+
+**Checks.**
+
+Logits against transformers (5.22.1, torch 2.15.0, CPU; release build):
+
+| Check | Worst relative error | Bound |
+| --- | --- | --- |
+| 0.6B HF checkpoint, f32: 28 layers' residuals at 29 positions, full logits (batched and one token at a time), 1100-token prompt at 8 positions | layers 2.2e-5, logits 1.3e-5, long 5.5e-6 | 1e-3 |
+| 1.7B HF checkpoint, f32, two shards: same, without the long prompt | layers 3.5e-5, logits 7.4e-6 | 1e-3 |
+| 0.6B f32 GGUF (our `convert_hf_to_gguf.py`) vs the same dump | 1.3e-5 | 1e-3 |
+| 0.6B Q8_0 GGUF (official) vs the f32 reference | 2.1e-2 – 9.7e-2 per position, 4.4e-1 at position 0 | 5e-1 |
+| 16 greedy tokens, all four files | identical to `transformers.generate` | |
+| Tokenizer corpus, 435 strings, `tokenizer.json` and the Q8_0 GGUF's | encode and decode identical to HF `tokenizers` | |
+| Chat: 16 conversations, thinking off and on, text and ids | identical to `apply_chat_template` | |
+
+Position 0's 4.4e-1 is the 8-bit weights, not the engine: after one token the
+residual stream is only its embedding row (~0.02 against ~20 at later
+positions), so the same weight error is amplified there. Quantizing our own
+f32 conversion gave 4.1e-1 at that position (1.9e-2 – 5.9e-2 elsewhere), and
+the two Q8_0 files agree with each other to 9.7e-2 (3.4e-1 at position 0).
+
+Perplexity and KL against llama.cpp `d02b4c0d6`, official Q8_0 files,
+`wiki.test.raw`, 512-token chunks, 20 chunks, 8 threads both engines, CPU:
+
+| Model | Aether PPL | llama.cpp PPL | Mean KLD | Same top p |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3-0.6B Q8_0 | **23.6809** ± 1.1261 | 23.6808 ± 1.1258 | **1.61e-3** | 97.88 % |
+| Qwen3-1.7B Q8_0 | **18.1385** ± 0.9274 | 18.1337 ± 0.9273 | **1.84e-3** | 97.73 % |
+
+The KL is between the two engines on the same Q8 bytes: it measures
+arithmetic, not quantization. PPL agrees to 0.0004 % (0.6B) and 0.026 %
+(1.7B).
+
+**Findings.**
+
+- Qwen3 dense is Qwen2 without the q/k/v biases, plus a norm per head on Q
+  and K; llama.cpp's converter does not permute the Q/K rows for it, so its
+  GGUF files rotate halves, as the HF checkpoint does.
+- Qwen3's checkpoints ship `lm_head.weight` although `tie_word_embeddings`
+  is true (its values are the embedding table's), while the GGUFs leave
+  `output.weight` out; both load.
+- The first position's logits are ~10–20× more sensitive to 8-bit weights
+  than the rest in this family (the residual starts at the embedding's
+  scale); the Q8_0 logits check says so rather than hiding it.
+- `ChatTemplate::detect` needed a second Qwen marker: both Qwen3 and Qwen3.5
+  write `<think>` blocks, and only their `enable_thinking` defaults differ.
+
+**Owed.**
+
+- The phone: the model test suite (`AETHER_REQUIRED_GOLDENS` including the
+  `qwen3` goldens) and speed rows for 0.6B / 1.7B against `llama-bench`.
+- The Adreno and the Hexagon: neither has run. Both per-layer device paths
+  accept these shapes (head width 128 with q/k norms and no biases; the
+  GPU's `head_size <= 64` assertion is on its uniform path, the DSP's is
+  64–512 in steps of 64), but nothing was measured.
+### D6 as done (2026-11-10, branch `qwen3-gemma3`)
+
+The Qwen3.5 chat models load on the existing `qwen35` path with no engine
+change: Qwen3.5-2B is 24 layers (every fourth a full attention layer, the
+rest Gated DeltaNet), 8 query heads of 256 over 2 K/V heads, 16 linear heads
+of 128, a 2048-wide residual, a 248320-token vocabulary and an MTP layer at
+the end of `block_count` (left out, as for Intern-Decision). Checked against
+transformers' f32 run (`tools/hf_dump_qwen35.py`, CPU): every layer's output
+7.9e-6 relative, the logits of the 29-token prompt 3.2e-6 (batched and one
+token at a time), 16 greedy tokens identical.
+
+`tools/fetch_models.sh` grows the `qwen35chat` target (HF checkpoint
+revision pinned 2026-11-10, Apache 2.0; f32 / Q8_0 GGUFs are our own
+conversion). The 4B was not attempted: 32 v heads over 16 q/k heads need the
+reorder the Gated DeltaNet loader refuses, and its f32 reference would need
+~30 GB (checkpoint plus model) against the PC's 23.
+
+Owed: the Q8_0 perplexity / KL row (D6's check is the logits), the phone
+suite and speed rows.
+
 ## 2. Part E — Gemma 3 (270M, 1B, 4B text) — S
 
 Close to Gemma 4 (sliding window with a 5 : 1 local / global pattern,
@@ -220,16 +327,116 @@ smallest serious chat model to measure the phone's floor with.
 per model (`Config.rope_freqs`) and every attention layer applies them.
 That is right for Llama 3, wrong for Gemma 3: its 4B scales only the global
 layers (`rope_scaling` linear, factor 8), the sliding ones run at their own
-θ unscaled. Before E1 the divisors move into each layer's
+θ unscaled. That is E0: the divisors move into each layer's
 `config::Rope` (the CPU, GPU and DSP rotation tables read them from there),
 with the whole suite unchanged as the check, as for D0.
 
 | Step | Work | Check |
 | --- | --- | --- |
-| E0 | Fetch 270M and 1B (`google/gemma-3-*-it`, or an ungated copy) | goldens |
-| E1 | The `gemma3` entry of the table; the differences from `gemma4` (no per-layer embeddings, no KV sharing) | every layer against transformers |
-| E2 | Three backends | PPL / KL against llama.cpp; `llama-bench` |
+| E0 | The RoPE divisors move into each layer's `config::Rope` | done: the whole suite passes unchanged |
+| E1 | Fetch 270M and 1B (`google/gemma-3-*-it`, or an ungated copy) | done: goldens |
+| E2 | The `gemma3` entry of the table; the differences from `gemma4` (no per-layer embeddings, no KV sharing) | done on the CPU: every layer against transformers, the tokenizer and the template against HF |
+| E3 | Three backends | PPL / KL against llama.cpp done on the CPU; the GPU, the DSP and `llama-bench` owed (no phone) |
 | **CHECKPOINT E** | | |
+
+### E0 as done (2026-11-10, branch `qwen3-gemma3`)
+
+**What changed.** `config::Rope` holds `freqs` — the per-pair divisors of
+the rotary frequency — and `Config::rope_freqs` is gone. `Config::rope(layer)`
+returns the layer's `&Rope` (a layer that does not attend, a short
+convolution or Gated DeltaNet, has none: every caller is on an attention
+path) and `Config::all_attention` takes the divisors and gives them to every
+layer. The GGUF loader clones the file's `rope_freqs.weight` into every
+attention layer, so its behaviour is unchanged; the HF loader passes the
+checkpoint's `rope_scaling` divisors. The forward pass reads `rope.freqs`
+(and `rope.div(j)`) instead of the model-wide vector. The GPU's uniform path
+asserts that every layer's RoPE agrees — it keeps one rotation table per
+token, built from layer 0 — and the GPU's and DSP's Gemma 4 planners now key
+their rotation tables by (head size, θ, divisors), refusing a model whose
+layers with the same head size and θ scale differently.
+
+**Check.** The whole suite in release passes unchanged; the RoPE arithmetic
+runs the same kernel on the same values, so no number moved. This is what
+the 4B needs, whose global layers scale (linear, factor 8) and whose sliding
+layers do not: 270M and 1B have no scaling at all (`rope_scaling: null`,
+GGUF `rope_pairs: Full`), so their two bases alone would not have required
+it.
+
+### E1 and E2 as done (2026-11-10, branch `qwen3-gemma3`)
+
+**E1, fetch.** `tools/fetch_models.sh gemma3`: unsloth's ungated copies of
+`gemma-3-270m-it` and `gemma-3-1b-it` (Google's are gated; revisions pinned
+2026-11-10, license Gemma Terms of Use) with tokenizer, template and config
+in `testdata/models/` and the checkpoint in `hostdata/`; unsloth's official
+Q8_0 GGUFs in `testdata/gguf/`; our own f32 conversions in `hostdata/gguf/`
+(llama.cpp `d02b4c0d6`). 0.5 GB and 2 GB of checkpoint, 0.3 GB and 1.1 GB of
+Q8_0.
+
+**E2, the entry.** `gemma3` is `gemma4` minus the V norm, the KV sharing,
+the per-layer table and the logit softcap, with `rope_pairs: Full`,
+`attn_scale: None` (HF's `query_pre_attn_scalar`^-0.5 is 1/√256, the head
+size) and two new `Arch` facts:
+
+- `swa_pattern: 6` — the files carry no `attention.sliding_window_pattern`
+  array, so every sixth layer (5, 11, 17, 23) sees the whole prefix, which
+  is llama.cpp's `load_swa_pattern(6)` for this architecture;
+- `local_rope_theta: Some(10^4)` — the sliding layers' base when a file has
+  no `rope.freq_base_swa`. Unsloth's Q8_0 files leave that key out; the f32
+  conversions write it. Without the fallback our local layers rotated at
+  10^6 and the 270M's perplexity was 109.8 instead of 63.3 (see below).
+
+The tokenizer is SentencePiece BPE and its GGUF carries no merge list, so
+`tokenizer/spm_bpe.rs` now also accepts `tokenizer.ggml.model = llama` and
+takes the merges from the scores: a pair merges when its concatenation is a
+vocabulary entry, ranked by that entry's score, which is SentencePiece's
+order. Two consequences worth recording:
+
+- Gemma 3's vocabulary holds `\n` as a **user-defined** added token (107),
+  so a text splits at every newline. Re-scanning the rest of the text for
+  each special token made the full wikitext file take minutes; the scan now
+  resumes where the text was consumed. HF `tokenizers` and llama.cpp
+  (`parse_special=false` still matches user-defined tokens) agree with the
+  result, string for string.
+- `session::Text`'s Gemma 4 variant became `Spm { family }`, and
+  `chat::gemma3_messages` renders Gemma 3's template: a system message folds
+  into the first user turn (its text, an empty line, then the user text),
+  `user` / `model` turns with `<start_of_turn>` / `<end_of_turn>`, contents
+  trimmed, no thinking mode.
+
+**Checks** (f32 files, CPU, release; `tools/hf_dump_gemma3.py`,
+transformers 5.22.1 / torch 2.15.0):
+
+| Check | 270M | 1B | Bound |
+| --- | --- | --- | --- |
+| Every layer's output, 30 positions | 4.80e-6 | 2.44e-6 | 1e-3 |
+| Logits: 30 positions batched and one token at a time, and a 600-token prompt at 9 positions around the 512 window (worst of all three) | 6.12e-6 | 6.03e-6 | 1e-3 |
+| 16 greedy tokens | identical to HF | identical | |
+| Tokenizer corpus, 438 strings | encode and decode identical to HF `tokenizers` | same | |
+| Chat, 7 conversations, thinking off/on | text and ids identical to `apply_chat_template` | same | |
+
+**E3, perplexity and KL** against llama.cpp `d02b4c0d6`, unsloth's Q8_0
+files, `wiki.test.raw`, 512-token chunks, 20 chunks, 8 threads both engines:
+
+| Model | Aether PPL | llama.cpp PPL | Mean KLD | Same top p |
+| --- | ---: | ---: | ---: | ---: |
+| Gemma 3 270M Q8_0 | **63.3043** ± 3.7088 | 63.5209 ± 3.7220 | **4.46e-3** | 96.61 % |
+| Gemma 3 1B Q8_0 | **31.5369** ± 1.6578 | 31.5784 ± 1.6612 | **2.59e-3** | 97.78 % |
+
+The PPLs differ by 0.34 % and 0.13 %. On the f32 file the same 1-chunk run
+agrees to 0.01 % (24.8767 against 24.8792): the f32 arithmetic is the same,
+and what is left on Q8_0 is the integer-dot versus widened-f32 difference,
+larger here than for Qwen3-0.6B (0.0004 %) because a 270M model at PPL 63
+spreads its mass across many more plausible tokens. This check is what found
+the missing `freq_base_swa` fallback: with the local layers at 10^6 the
+270M measured 109.84 against llama.cpp's 25.25 on the first chunk.
+
+**Owed:** the GPU and DSP paths for `gemma3` (builds and clippy pass, nothing
+was run — no phone), the phone test suite and `llama-bench` rows, and the
+4B (whose scaled global layers are what E0 was for).
+
+**Owed:** the GPU and DSP paths for `gemma3` (builds and clippy pass, nothing
+was run — no phone), the phone test suite and `llama-bench` rows, and the
+4B (whose scaled global layers are what E0 was for).
 
 ## 3. Part F — speech to text (STT) — M
 

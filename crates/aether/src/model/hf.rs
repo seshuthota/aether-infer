@@ -1,15 +1,20 @@
 //! Loader for Hugging Face Llama-architecture checkpoints (`"model_type"`
-//! `"llama"`: SmolLM2; `"qwen2"`: the same plus q/k/v biases):
-//! `config.json` for the hyperparameters, `model.safetensors` for the weights.
+//! `"llama"`: SmolLM2; `"qwen2"`: the same plus q/k/v biases; `"qwen3"`: no
+//! biases and a norm per head on q and k, which may be split across shards):
+//! `config.json` for the hyperparameters, the safetensors files for the
+//! weights (`model.safetensors`, or the ones `model.safetensors.index.json`
+//! names).
 //! The family's facts come from the [`Arch`] table (which entries carry
 //! `hf: true`); `config.json` supplies the numbers.
 //!
-//! Tensor names follow transformers' `LlamaForCausalLM`:
+//! Tensor names follow transformers' `LlamaForCausalLM` (`Qwen3ForCausalLM`
+//! for `qwen3`):
 //!
 //! ```text
 //! model.embed_tokens.weight                       [vocab, dim]
 //! model.layers.{l}.input_layernorm.weight         [dim]
-//! model.layers.{l}.self_attn.{q,k,v,o}_proj.weight
+//! model.layers.{l}.self_attn.{q,k,v,o}_proj.weight [heads·head_dim or kv_dim, dim]
+//! model.layers.{l}.self_attn.{q,k}_norm.weight    [head_dim] (qwen3)
 //! model.layers.{l}.post_attention_layernorm.weight
 //! model.layers.{l}.mlp.{gate,up,down}_proj.weight
 //! model.norm.weight                               [dim]
@@ -98,7 +103,6 @@ pub fn load_config(dir: &Path, max_seq: usize) -> io::Result<Config> {
         // the GGUF converter's row permutation is what `Arch::gguf_rope_layout`
         // describes, and does not apply here.
         rope_layout: RopeLayout::Halves,
-        rope_freqs: rope_freqs(&j, theta, head_dim)?,
         norm_eps: float("rms_norm_eps", 1e-5),
         layers: Vec::new(),
         qk_norm: a.norms.qk,
@@ -117,21 +121,42 @@ pub fn load_config(dir: &Path, max_seq: usize) -> io::Result<Config> {
         activation: a.activation,
         ple_dim: 0,
     };
-    config.all_attention(theta, RopeLayout::Halves);
+    config.all_attention(theta, RopeLayout::Halves, rope_freqs(&j, theta, head_dim)?);
     Ok(config)
+}
+
+/// The checkpoint's safetensors files: `model.safetensors` when it exists,
+/// else the shards `model.safetensors.index.json`'s `weight_map` names
+/// (Qwen3's 1.7B and 4B are split in two).
+fn shards(dir: &Path) -> io::Result<Vec<SafeTensors>> {
+    let single = dir.join("model.safetensors");
+    if single.exists() {
+        return Ok(vec![SafeTensors::open(single)?]);
+    }
+    let index = dir.join("model.safetensors.index.json");
+    let text = std::fs::read_to_string(&index)?;
+    let j = Json::parse(&text).map_err(|e| bad(format!("model.safetensors.index.json: {e}")))?;
+    let map = j.get("weight_map").and_then(Json::as_object).ok_or_else(|| bad("model.safetensors.index.json: no weight_map".into()))?;
+    let mut files: Vec<&str> = map.iter().filter_map(|(_, file)| file.as_str()).collect();
+    files.sort_unstable();
+    files.dedup();
+    if files.is_empty() {
+        return Err(bad("model.safetensors.index.json: empty weight_map".into()));
+    }
+    files.iter().map(|f| SafeTensors::open(dir.join(f)).map_err(|e| bad(format!("{f}: {e}")))).collect()
 }
 
 /// Loads config and weights from a checkpoint directory.
 pub fn load(dir: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weights)> {
     let dir = dir.as_ref();
     let config = load_config(dir, max_seq)?;
-    let st = SafeTensors::open(dir.join("model.safetensors"))?;
+    let st = shards(dir)?;
     let c = &config;
-    let (dim, kv_dim, hidden) = (c.dim, c.kv_dim(), c.hidden_dim);
+    let dim = c.dim;
 
     // One tensor, checked against the shape the config implies, widened to f32.
     let tensor = |name: &str, shape: &[usize]| -> io::Result<AlignedBuf> {
-        let v = st.get(name).ok_or_else(|| bad(format!("missing tensor {name}")))?;
+        let v = st.iter().find_map(|s| s.get(name)).ok_or_else(|| bad(format!("missing tensor {name}")))?;
         if v.shape != shape {
             return Err(bad(format!("{name}: shape {:?}, expected {shape:?}", v.shape)));
         }
@@ -142,22 +167,25 @@ pub fn load(dir: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weight
 
     let mat = |name: &str, shape: &[usize]| tensor(name, shape).map(Weight::from);
     // A bias vector if the checkpoint has one (Qwen2's q/k/v), else None.
-    let bias = |name: &str, n: usize| -> io::Result<Option<AlignedBuf>> { if st.info(name).is_some() { tensor(name, &[n]).map(Some) } else { Ok(None) } };
+    let has = |name: &str| st.iter().any(|s| s.info(name).is_some());
+    let bias = |name: &str, n: usize| -> io::Result<Option<AlignedBuf>> { if has(name) { tensor(name, &[n]).map(Some) } else { Ok(None) } };
     let layers = (0..c.n_layers)
         .map(|l| {
             let p = format!("model.layers.{l}");
+            let (hs, qd, kv_dim, hidden) = (c.head_dim_of(l), c.q_dim(l), c.kv_dim_of(l), c.hidden_of(l));
             Ok(LayerWeights {
                 attn_norm: tensor(&format!("{p}.input_layernorm.weight"), &[dim])?,
                 mixer: Mixer::Attention(AttentionWeights {
-                    wq: mat(&format!("{p}.self_attn.q_proj.weight"), &[dim, dim])?,
+                    wq: mat(&format!("{p}.self_attn.q_proj.weight"), &[qd, dim])?,
                     wk: Some(mat(&format!("{p}.self_attn.k_proj.weight"), &[kv_dim, dim])?),
                     wv: Some(mat(&format!("{p}.self_attn.v_proj.weight"), &[kv_dim, dim])?),
-                    wo: mat(&format!("{p}.self_attn.o_proj.weight"), &[dim, dim])?,
-                    bq: bias(&format!("{p}.self_attn.q_proj.bias"), dim)?,
+                    wo: mat(&format!("{p}.self_attn.o_proj.weight"), &[dim, qd])?,
+                    bq: bias(&format!("{p}.self_attn.q_proj.bias"), qd)?,
                     bk: bias(&format!("{p}.self_attn.k_proj.bias"), kv_dim)?,
                     bv: bias(&format!("{p}.self_attn.v_proj.bias"), kv_dim)?,
-                    q_norm: None,
-                    k_norm: None,
+                    // Qwen3: an RMSNorm per head on q and on k, before RoPE.
+                    q_norm: if c.qk_norm { Some(tensor(&format!("{p}.self_attn.q_norm.weight"), &[hs])?) } else { None },
+                    k_norm: if c.qk_norm { Some(tensor(&format!("{p}.self_attn.k_norm.weight"), &[hs])?) } else { None },
                     gate: None,
                 }),
                 post_attn_norm: None,
@@ -171,10 +199,7 @@ pub fn load(dir: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weight
             })
         })
         .collect::<io::Result<Vec<_>>>()?;
-    let classifier = match st.info("lm_head.weight") {
-        Some(_) => Some(mat("lm_head.weight", &[c.vocab_size, dim])?),
-        None => None, // tied: the classifier reuses the embedding table
-    };
+    let classifier = if has("lm_head.weight") { Some(mat("lm_head.weight", &[c.vocab_size, dim])?) } else { None };
     let weights = Weights {
         token_embedding: mat("model.embed_tokens.weight", &[c.vocab_size, dim])?,
         layers,
@@ -264,8 +289,8 @@ mod tests {
         let c = t.config.clone();
         assert_eq!((c.n_layers, c.dim, c.head_dim, c.n_heads, c.n_kv_heads, c.vocab_size), (16, 2048, 64, 32, 8, 128256));
         assert_eq!((c.rope_theta, c.rope_layout), (500000.0, RopeLayout::Halves));
-        assert_eq!(c.rope_freqs.len(), 32);
-        assert_eq!((c.rope_freqs[0], c.rope_freqs[31]), (1.0, 32.0));
+        assert_eq!(c.rope(0).freqs.len(), 32);
+        assert_eq!((c.rope(0).freqs[0], c.rope(0).freqs[31]), (1.0, 32.0));
         let vocab = c.vocab_size;
         let as_ids = |v: Vec<f32>| -> Vec<usize> { v.into_iter().map(|x| x as usize).collect() };
 
@@ -332,5 +357,116 @@ mod tests {
             assert!(rel < 1e-3, "long logits pos {pos}: relative error {rel:.2e}");
             println!("long logits pos {pos}: relative error {rel:.2e}");
         }
+    }
+
+    /// A Qwen3 checkpoint (single file or sharded) and its
+    /// `hf_dump_qwen3.py` reference.
+    fn qwen3(hf: &str, reference: &str, seq: usize) -> Option<(Transformer, crate::format::safetensors::SafeTensors)> {
+        let dir = crate::testutil::host_golden(hf)?;
+        let refp = golden(reference)?;
+        let (config, weights) = load(dir, seq).unwrap();
+        Some((Transformer::new(config, weights), crate::format::safetensors::SafeTensors::open(refp).unwrap()))
+    }
+
+    /// Qwen3 dense (plans/architectures-and-audio.md, D5) against
+    /// transformers' f32 run: every layer's residual and the full logits of
+    /// a short prompt by the batched and the one-token paths, then 16 greedy
+    /// tokens; with `long`, an 1100-token prompt's logits on both sides of
+    /// the 256-token prefill chunks, asked for its tail rows only.
+    fn check_qwen3(t: &mut Transformer, st: &crate::format::safetensors::SafeTensors, label: &str, long: bool) {
+        let c = t.config.clone();
+        let vocab = c.vocab_size;
+        let as_ids = |v: Vec<f32>| -> Vec<usize> { v.into_iter().map(|x| x as usize).collect() };
+
+        let ids = as_ids(ref_tensor(st, "short_ids").1);
+        let mut obs = Collect::default();
+        t.forward_batch_traced(&ids, 0, &mut obs);
+        let mut worst_layer = 0f32;
+        for l in 0..c.n_layers {
+            for pos in 0..ids.len() {
+                let got = &obs.0[&("resid_ffn".to_string(), l as i32, pos)];
+                let want = ref_row(st, &format!("L{l}.resid"), pos, c.dim);
+                let (_, rel) = max_errors(got, &want);
+                assert!(rel < 1e-3, "{label} L{l}.resid pos {pos}: relative error {rel:.2e}");
+                worst_layer = worst_layer.max(rel);
+            }
+        }
+        let (_, want) = ref_tensor(st, "short_logits");
+        let ours = t.forward_batch_logits(&ids, 0, 0).to_vec();
+        let mut worst_logit = 0f32;
+        for pos in 0..ids.len() {
+            let (_, rel) = max_errors(&ours[pos * vocab..(pos + 1) * vocab], &want[pos * vocab..(pos + 1) * vocab]);
+            assert!(rel < 1e-3, "{label} short logits pos {pos}: relative error {rel:.2e}");
+            worst_logit = worst_logit.max(rel);
+        }
+        for (pos, &tok) in ids.iter().enumerate() {
+            let one = t.forward(tok, pos).to_vec();
+            let (_, rel) = max_errors(&one, &want[pos * vocab..(pos + 1) * vocab]);
+            assert!(rel < 1e-3, "{label} one-token logits pos {pos}: relative error {rel:.2e}");
+            worst_logit = worst_logit.max(rel);
+        }
+
+        let greedy = as_ids(ref_tensor(st, "greedy_ids").1);
+        let mut logits = t.forward_batch(&ids, 0).to_vec();
+        for k in 0..16 {
+            let next = crate::kernels::argmax(&logits);
+            assert_eq!(next, greedy[ids.len() + k], "{label}: greedy token {k}");
+            logits.copy_from_slice(t.forward(next, ids.len() + k));
+        }
+
+        if long {
+            let long_ids = as_ids(ref_tensor(st, "long_ids").1);
+            let (_, posv) = ref_tensor(st, "long_positions");
+            let (_, want_long) = ref_tensor(st, "long_logits");
+            // The first 256 tokens' logits come from a pass of their own, the
+            // rest from the full prefill asked for its tail rows only (every
+            // row would be 1100 · 151936 · 4 bytes).
+            let cut = 256;
+            let head = t.forward_batch_logits(&long_ids[..cut], 0, 0).to_vec();
+            let tail = t.forward_batch_logits(&long_ids, 0, cut).to_vec();
+            let mut worst_long = 0f32;
+            for (r, pv) in posv.iter().enumerate() {
+                let pos = *pv as usize;
+                let ours = if pos < cut { &head[pos * vocab..(pos + 1) * vocab] } else { &tail[(pos - cut) * vocab..(pos - cut + 1) * vocab] };
+                let (_, rel) = max_errors(ours, &want_long[r * vocab..(r + 1) * vocab]);
+                assert!(rel < 1e-3, "{label} long logits pos {pos}: relative error {rel:.2e}");
+                worst_long = worst_long.max(rel);
+            }
+            println!("{label}: {} positions of a {} -token prompt, worst relative error {worst_long:.2e}", posv.len(), long_ids.len());
+        }
+        println!(
+            "{label}: worst relative error {worst_layer:.2e} in the layers, {worst_logit:.2e} in the logits of {} positions; 16 greedy tokens match HF",
+            ids.len()
+        );
+    }
+
+    /// Qwen3-0.6B: 28 layers, 16 query heads of 128 sharing 8 K/V heads
+    /// (the q projection is 2048 wide over a 1024-wide residual), an
+    /// RMSNorm per head on q and k, no q/k/v biases, tied embeddings and a
+    /// 151936-token vocabulary.
+    #[test]
+    fn qwen3_06b_matches_transformers() {
+        let Some((mut t, st)) = qwen3("Qwen3-0.6B", "qwen3-0.6b/ref.safetensors", 1200) else { return };
+        let c = t.config.clone();
+        assert_eq!((c.n_layers, c.dim, c.head_dim, c.n_heads, c.n_kv_heads, c.vocab_size), (28, 1024, 128, 16, 8, 151936));
+        assert_eq!((c.rope_theta, c.rope_layout, c.norm_eps), (1e6, RopeLayout::Halves, 1e-6));
+        assert!(c.qk_norm && !c.output_gate && !c.sandwich_norm && c.rope(0).freqs.is_empty());
+        let a = t.weights.layers[0].attention().unwrap();
+        assert!(a.q_norm.as_ref().is_some_and(|n| n.len() == 128) && a.k_norm.as_ref().is_some_and(|n| n.len() == 128));
+        // The checkpoint ships `lm_head.weight` even though the config ties
+        // the embeddings; its values are the embedding table's.
+        assert!(a.bq.is_none() && a.bk.is_none() && a.bv.is_none() && t.weights.classifier.is_some());
+        check_qwen3(&mut t, &st, "Qwen3-0.6B", true);
+    }
+
+    /// Qwen3-1.7B: the sharded checkpoint (two safetensors files behind
+    /// `model.safetensors.index.json`), 28 layers, 16 query heads of 128
+    /// sharing 8, a 2048-wide residual.
+    #[test]
+    fn qwen3_17b_matches_transformers() {
+        let Some((mut t, st)) = qwen3("Qwen3-1.7B", "qwen3-1.7b/ref.safetensors", 256) else { return };
+        let c = t.config.clone();
+        assert_eq!((c.n_layers, c.dim, c.head_dim, c.n_heads, c.n_kv_heads, c.vocab_size), (28, 2048, 128, 16, 8, 151936));
+        check_qwen3(&mut t, &st, "Qwen3-1.7B", false);
     }
 }

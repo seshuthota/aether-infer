@@ -82,7 +82,6 @@ pub fn load(path: impl AsRef<Path>) -> io::Result<(Config, Weights)> {
         seq_len: h[6] as usize,
         rope_theta: 10000.0,
         rope_layout: RopeLayout::AdjacentPairs,
-        rope_freqs: Vec::new(),
         norm_eps: 1e-5,
         layers: Vec::new(),
         qk_norm: false,
@@ -101,7 +100,7 @@ pub fn load(path: impl AsRef<Path>) -> io::Result<(Config, Weights)> {
         activation: Activation::SwiGlu,
         ple_dim: 0,
     };
-    config.all_attention(10000.0, RopeLayout::AdjacentPairs);
+    config.all_attention(10000.0, RopeLayout::AdjacentPairs, Vec::new());
     let c = &config;
     let (dim, hidden, layers, kv_dim) = (c.dim, c.hidden_dim, c.n_layers, c.kv_dim());
 

@@ -356,7 +356,8 @@ impl Model {
     }
 
     /// The token ids for `text`, with whatever start token the family adds
-    /// (BOS for llama2.c and Gemma 4, none for the byte-level BPE models).
+    /// (BOS for llama2.c, Gemma 3 and Gemma 4, none for the byte-level BPE
+    /// models).
     pub fn tokenize(&self, text: &str) -> Vec<u32> {
         tokenize(&self.shared.text, text)
     }
@@ -388,7 +389,7 @@ impl Model {
     /// The conversation `messages` in the model family's chat template,
     /// ready for the assistant's next message: what [`Session::chat`] runs.
     /// Supported: ChatML (Qwen2.5, with Qwen's default system message, and
-    /// SmolLM2), LFM3 and Gemma 4, text only, each checked against HF
+    /// SmolLM2), LFM3, Gemma 3 and Gemma 4, text only, each checked against HF
     /// `apply_chat_template`. `thinking` is the template's reasoning switch
     /// (`None`: the family's default). A llama2.c model has no template
     /// ([`ErrorKind::Unsupported`]); no messages is
@@ -1385,7 +1386,7 @@ fn render_chat(text: &Text, messages: &[Message], thinking: Option<bool>) -> Res
         return Err(Error::invalid("a chat needs at least one message"));
     }
     text.render_chat(messages, thinking.unwrap_or(text.thinks_by_default())).ok_or_else(|| match text.chat_template() {
-        Some(_) => Error::unsupported("this model's chat template is not one the engine renders (ChatML, Qwen3.5, LFM3, Gemma 4)"),
+        Some(_) => Error::unsupported("this model's chat template is not one the engine renders (ChatML, Qwen3.5, LFM3, Gemma 3, Gemma 4)"),
         None => Error::unsupported("this model has no chat template"),
     })
 }

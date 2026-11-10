@@ -694,6 +694,15 @@ mod tests {
         check_corpus("gguf/Llama-3.2-1B-Instruct-Q8_0.gguf", "llama3.2-1b");
     }
 
+    /// Qwen3's tokenizer is Qwen2's: the same byte-level BPE over 151 936
+    /// tokens with Qwen2's pre-tokenizer regex and NFC, in the checkpoint's
+    /// tokenizer.json and in the GGUF (`tokenizer.ggml.pre` `qwen2`).
+    #[test]
+    fn qwen3_matches_hf_tokenizers_on_corpus() {
+        check_corpus("models/Qwen3-0.6B/tokenizer.json", "qwen3-0.6b");
+        check_corpus("gguf/Qwen3-0.6B-Q8_0.gguf", "qwen3-0.6b");
+    }
+
     /// The tokenizer embedded in the official Q4_K_M GGUF must behave the
     /// same as the tokenizer.json it was converted from.
     #[test]

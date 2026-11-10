@@ -1,5 +1,12 @@
-//! SentencePiece-style BPE: Gemma 4's tokenizer (`tokenizer.ggml.model =
-//! gemma4` in GGUF, a `BPE` model with `byte_fallback` in tokenizer.json).
+//! SentencePiece-style BPE: Gemma 4's and Gemma 3's tokenizers
+//! (`tokenizer.ggml.model = gemma4` / `llama` in GGUF, a `BPE` model with
+//! `byte_fallback` in tokenizer.json).
+//!
+//! Gemma 4's files list the merges (`tokenizer.ggml.merges`); Gemma 3's
+//! are SentencePiece's, so there is no list and the merges are read off the
+//! scores instead: a pair merges when its concatenation is a vocabulary
+//! entry, and the merge's rank is that entry's score (largest first), which
+//! is SentencePiece's score-ordered BPE.
 //!
 //! Unlike GPT-2's byte-level BPE ([`super::bytelevel`]) the vocabulary holds
 //! real UTF-8 text, with `▁` (U+2581) standing for a space:
@@ -42,8 +49,9 @@ impl Tokenizer {
     pub fn from_gguf(g: &crate::format::gguf::Gguf) -> io::Result<Tokenizer> {
         use crate::format::gguf::Value;
         let arr = |k: &str| g.get(k).and_then(Value::as_array).ok_or_else(|| bad(format!("GGUF has no {k}")));
-        if g.get("tokenizer.ggml.model").and_then(Value::as_str) != Some("gemma4") {
-            return Err(bad("not a gemma4 tokenizer".into()));
+        let model = g.get("tokenizer.ggml.model").and_then(Value::as_str);
+        if !matches!(model, Some("gemma4" | "llama" | "spm")) {
+            return Err(bad(format!("{model:?} is not a SentencePiece-style tokenizer")));
         }
         let id_to_token: Vec<String> = arr("tokenizer.ggml.tokens")?.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect();
         let types: Vec<u64> = arr("tokenizer.ggml.token_type")?.iter().map(|v| v.as_u64().unwrap_or(1)).collect();
@@ -68,12 +76,27 @@ impl Tokenizer {
             byte_token[b as usize] = Some(id);
             token_byte.insert(id, b);
         }
-        let id = |s: &str| vocab.get(s).map(|&i| i as u32).ok_or_else(|| bad(format!("merge uses unknown token {s:?}")));
-        let mut merges = HashMap::new();
-        for (rank, v) in arr("tokenizer.ggml.merges")?.iter().enumerate() {
-            let (a, b) = v.as_str().and_then(|s| s.split_once(' ')).ok_or_else(|| bad("bad merge".into()))?;
-            merges.insert((id(a)?, id(b)?), (rank as u32, id(&format!("{a}{b}"))?));
-        }
+        let merges = match g.get("tokenizer.ggml.merges") {
+            Some(_) => {
+                let id = |s: &str| vocab.get(s).map(|&i| i as u32).ok_or_else(|| bad(format!("merge uses unknown token {s:?}")));
+                let mut merges = HashMap::new();
+                for (rank, v) in arr("tokenizer.ggml.merges")?.iter().enumerate() {
+                    let (a, b) = v.as_str().and_then(|s| s.split_once(' ')).ok_or_else(|| bad("bad merge".into()))?;
+                    merges.insert((id(a)?, id(b)?), (rank as u32, id(&format!("{a}{b}"))?));
+                }
+                merges
+            }
+            // SentencePiece's files have no merge list: the scores are the
+            // order (the entries are pieces, so a pair's concatenation is a
+            // piece too when it merges).
+            None => {
+                let scores: Vec<f32> = arr("tokenizer.ggml.scores")?.iter().map(|v| v.as_f64().unwrap_or(f64::NEG_INFINITY) as f32).collect();
+                if scores.len() != id_to_token.len() {
+                    return Err(bad("token scores and tokens differ in length".into()));
+                }
+                merges_from_scores(&id_to_token, &vocab, &scores)
+            }
+        };
         Ok(Tokenizer { id_to_token, vocab, merges, added, is_added, byte_token, token_byte })
     }
 
@@ -89,18 +112,34 @@ impl Tokenizer {
     /// Token ids for `text` (no BOS: the caller adds it).
     pub fn encode(&self, text: &str) -> Vec<usize> {
         let mut out = Vec::new();
-        let mut rest = text;
+        // Each special token's next occurrence, re-searched only from where
+        // the text was consumed: Gemma 3's vocabulary holds a control token
+        // for `\n`, and re-scanning the rest of a long text for every newline
+        // would take quadratic time.
+        let mut hits: Vec<Option<usize>> = self.added.iter().map(|(s, _)| text.find(s.as_str())).collect();
+        let mut pos = 0;
         loop {
-            // Earliest special token in `rest` (the longest one at that position).
-            let hit = self.added.iter().filter_map(|(s, id)| rest.find(s.as_str()).map(|p| (p, s.len(), *id))).min_by_key(|&(p, len, _)| (p, Reverse(len)));
-            match hit {
-                Some((p, len, id)) => {
-                    self.bpe(&rest[..p], &mut out);
-                    out.push(id);
-                    rest = &rest[p + len..];
+            // The earliest hit, the longest special where two tie.
+            let mut best: Option<(usize, usize)> = None;
+            for (i, &hit) in hits.iter().enumerate() {
+                let Some(p) = hit else { continue };
+                if best.is_none_or(|(q, j)| p < q || (p == q && self.added[i].0.len() > self.added[j].0.len())) {
+                    best = Some((p, i));
+                }
+            }
+            match best {
+                Some((p, i)) => {
+                    self.bpe(&text[pos..p], &mut out);
+                    out.push(self.added[i].1);
+                    pos = p + self.added[i].0.len();
+                    for (j, hit) in hits.iter_mut().enumerate() {
+                        if hit.is_some_and(|h| h < pos) {
+                            *hit = text[pos..].find(self.added[j].0.as_str()).map(|q| q + pos);
+                        }
+                    }
                 }
                 None => {
-                    self.bpe(rest, &mut out);
+                    self.bpe(&text[pos..], &mut out);
                     return out;
                 }
             }
@@ -174,6 +213,33 @@ impl Tokenizer {
     }
 }
 
+/// Merge ranks from SentencePiece's token scores: every vocabulary entry
+/// that is two other entries joined contributes the pair, ranked by its
+/// score (largest first; ties keep the lower id, which is the leftmost
+/// merge by position anyway).
+fn merges_from_scores(id_to_token: &[String], vocab: &HashMap<String, usize>, scores: &[f32]) -> HashMap<(u32, u32), (u32, u32)> {
+    // (score, merged id, left, right); the id breaks score ties, and a
+    // pair's concatenation is unique so a pair appears once.
+    let mut pairs: Vec<(f32, usize, u32, u32)> = Vec::new();
+    for (m, piece) in id_to_token.iter().enumerate() {
+        if piece.len() < 2 {
+            continue;
+        }
+        for (at, _) in piece.char_indices().skip(1) {
+            let (a, b) = (&piece[..at], &piece[at..]);
+            if let (Some(&x), Some(&y)) = (vocab.get(a), vocab.get(b)) {
+                pairs.push((scores[m], m, x as u32, y as u32));
+            }
+        }
+    }
+    pairs.sort_by(|p, q| q.0.total_cmp(&p.0).then(p.1.cmp(&q.1)));
+    let mut merges = HashMap::with_capacity(pairs.len());
+    for (rank, &(_, m, a, b)) in pairs.iter().enumerate() {
+        merges.insert((a, b), (rank as u32, m as u32));
+    }
+    merges
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,8 +250,20 @@ mod tests {
     /// for `google/gemma-4-E2B-it`, and decode to exactly its text.
     #[test]
     fn gemma4_matches_hf_tokenizers_on_corpus() {
+        corpus_check("gemma4", "gguf/gemma-4-E2B-it-Q4_0.gguf");
+    }
+
+    /// Gemma 3's tokenizer has no merge list in its GGUF: the merges come
+    /// from the SentencePiece scores. The same 438 strings must encode and
+    /// decode exactly as HF `tokenizers` does for `unsloth/gemma-3-270m-it`.
+    #[test]
+    fn gemma3_matches_hf_tokenizers_on_corpus() {
+        corpus_check("gemma3", "gguf/Gemma-3-270M-it-Q8_0.gguf");
+    }
+
+    fn corpus_check(dir: &str, gguf: &str) {
         let (Some(m), Some(c), Some(e), Some(d)) =
-            (golden("gguf/gemma-4-E2B-it-Q4_0.gguf"), golden("gemma4/corpus.txt"), golden("gemma4/encoded.txt"), golden("gemma4/decoded.txt"))
+            (golden(gguf), golden(&format!("{dir}/corpus.txt")), golden(&format!("{dir}/encoded.txt")), golden(&format!("{dir}/decoded.txt")))
         else {
             return;
         };
@@ -204,6 +282,6 @@ mod tests {
             assert_eq!(t.decode(&want), *want_text, "decoding {want:?}");
         }
         assert_eq!(bad, 0, "{bad} of {} strings encode differently from HF", strings.len());
-        println!("gemma4: {} strings, encode and decode identical to HF tokenizers", strings.len());
+        println!("{dir}: {} strings, encode and decode identical to HF tokenizers", strings.len());
     }
 }

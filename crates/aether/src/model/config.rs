@@ -15,17 +15,30 @@ pub enum RopeLayout {
 }
 
 /// Rotary embedding of one attention layer: the angle of pair `i` is
-/// `pos * theta^(-2i / head_dim)`, for `i < pairs`; the remaining pairs are
-/// left unrotated (LFM3's zero-tail partial RoPE).
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// `pos * theta^(-2i / head_dim) / freqs[i]`, for `i < pairs`; the remaining
+/// pairs are left unrotated (LFM3's zero-tail partial RoPE). `freqs` is the
+/// layer's own scaling (Llama 3's `rope_scaling`, Gemma 3's on its global
+/// layers only), kept here rather than once per model because a sliding
+/// stack may scale some layers and not others.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Rope {
     pub theta: f32,
     pub pairs: usize,
     pub layout: RopeLayout,
+    /// Per-pair divisors of the rotary frequency; empty (or shorter than
+    /// `pairs`, missing entries counting as 1) is no scaling.
+    pub freqs: Vec<f32>,
+}
+
+impl Rope {
+    /// Pair `i`'s divisor: 1 beyond the stored entries.
+    pub fn div(&self, i: usize) -> f32 {
+        self.freqs.get(i).copied().unwrap_or(1.0)
+    }
 }
 
 /// What a layer does between the residual stream and the MLP.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum LayerKind {
     /// Attention over the KV cache. `window = Some(w)` masks positions more
     /// than `w` back; `None` sees the whole prefix.
@@ -154,9 +167,18 @@ pub struct Arch {
     pub gguf_rope_layout: RopeLayout,
     pub rope_pairs: RopePairs,
     pub layers: LayerPlan,
-    /// A per-layer `attention.sliding_window_pattern` marks the sliding
-    /// (local-attention) layers.
+    /// A per-layer `attention.sliding_window_pattern` (or `swa_pattern`)
+    /// marks the sliding (local-attention) layers.
     pub sliding_window: bool,
+    /// When a file carries no pattern array: every `swa_pattern`-th layer
+    /// sees the whole prefix (Gemma 3's 6, llama.cpp's `load_swa_pattern`).
+    /// 0 reads the file's array.
+    pub swa_pattern: usize,
+    /// The sliding layers' RoPE base for a file that has no
+    /// `rope.freq_base_swa` — Gemma 3's 10^4, which llama.cpp falls back to
+    /// as well (unsloth's Q8_0 files leave the key out). `None` uses the
+    /// full layers' base (LFM3, Gemma 4).
+    pub local_rope_theta: Option<f32>,
     /// The last `attention.shared_kv_layers` layers read another layer's
     /// K/V instead of computing their own (Gemma 4).
     pub shared_kv: bool,
@@ -181,13 +203,15 @@ pub struct Arch {
 }
 
 /// The table, in the order error messages list the families.
-static ARCHES: [Arch; 5] = [
+static ARCHES: [Arch; 7] = [
     Arch {
         name: "llama",
         gguf_rope_layout: RopeLayout::AdjacentPairs,
         rope_pairs: RopePairs::Full,
         layers: LayerPlan::Attention,
         sliding_window: false,
+        swa_pattern: 0,
+        local_rope_theta: None,
         shared_kv: false,
         norms: Norms { qk: false, v: false, sandwich: false, ffn: "ffn_norm", post_attn: None },
         output_gate: false,
@@ -206,8 +230,30 @@ static ARCHES: [Arch; 5] = [
         rope_pairs: RopePairs::Full,
         layers: LayerPlan::Attention,
         sliding_window: false,
+        swa_pattern: 0,
+        local_rope_theta: None,
         shared_kv: false,
         norms: Norms { qk: false, v: false, sandwich: false, ffn: "ffn_norm", post_attn: None },
+        output_gate: false,
+        q_gate: false,
+        mrope: false,
+        logit_softcap: false,
+        per_layer_embedding: false,
+        activation: Activation::SwiGlu,
+        embed_scale: EmbedScale::One,
+        attn_scale: None,
+        hf: true,
+    },
+    Arch {
+        name: "qwen3",
+        gguf_rope_layout: RopeLayout::Halves,
+        rope_pairs: RopePairs::Full,
+        layers: LayerPlan::Attention,
+        sliding_window: false,
+        swa_pattern: 0,
+        local_rope_theta: None,
+        shared_kv: false,
+        norms: Norms { qk: true, v: false, sandwich: false, ffn: "ffn_norm", post_attn: None },
         output_gate: false,
         q_gate: false,
         mrope: false,
@@ -224,6 +270,8 @@ static ARCHES: [Arch; 5] = [
         rope_pairs: RopePairs::FreqFactors,
         layers: LayerPlan::ShortConv,
         sliding_window: true,
+        swa_pattern: 0,
+        local_rope_theta: None,
         shared_kv: false,
         norms: Norms { qk: true, v: false, sandwich: true, ffn: "ffn_norm", post_attn: Some("post_attention_norm") },
         output_gate: true,
@@ -242,6 +290,8 @@ static ARCHES: [Arch; 5] = [
         rope_pairs: RopePairs::FreqFactors,
         layers: LayerPlan::Attention,
         sliding_window: true,
+        swa_pattern: 0,
+        local_rope_theta: None,
         shared_kv: true,
         norms: Norms { qk: true, v: true, sandwich: true, ffn: "ffn_norm", post_attn: Some("post_attention_norm") },
         output_gate: false,
@@ -255,11 +305,33 @@ static ARCHES: [Arch; 5] = [
         hf: false,
     },
     Arch {
+        name: "gemma3",
+        gguf_rope_layout: RopeLayout::Halves,
+        rope_pairs: RopePairs::Full,
+        layers: LayerPlan::Attention,
+        sliding_window: true,
+        swa_pattern: 6,
+        local_rope_theta: Some(1e4),
+        shared_kv: false,
+        norms: Norms { qk: true, v: false, sandwich: true, ffn: "ffn_norm", post_attn: Some("post_attention_norm") },
+        output_gate: false,
+        q_gate: false,
+        mrope: false,
+        logit_softcap: false,
+        per_layer_embedding: false,
+        activation: Activation::GeluTanh,
+        embed_scale: EmbedScale::SqrtDim,
+        attn_scale: None,
+        hf: false,
+    },
+    Arch {
         name: "qwen35",
         gguf_rope_layout: RopeLayout::HalvesPrefix,
         rope_pairs: RopePairs::DimensionCount,
         layers: LayerPlan::Recurrent,
         sliding_window: false,
+        swa_pattern: 0,
+        local_rope_theta: None,
         shared_kv: false,
         norms: Norms { qk: true, v: false, sandwich: false, ffn: "post_attention_norm", post_attn: None },
         output_gate: false,
@@ -309,11 +381,6 @@ pub struct Config {
     /// paths, which do not handle mixed stacks yet).
     pub rope_theta: f32,
     pub rope_layout: RopeLayout,
-    /// Per-pair divisors of the RoPE frequency (Llama 3's `rope_scaling`,
-    /// stored in GGUF files as `rope_freqs.weight`): pair `i` turns by
-    /// `pos · θ^(−2i/d) / rope_freqs[i]`. Empty (or shorter than
-    /// `head_dim / 2`, missing entries counting as 1) is no scaling.
-    pub rope_freqs: Vec<f32>,
     pub norm_eps: f32,
     /// One entry per layer; `len() == n_layers`.
     pub layers: Vec<LayerKind>,
@@ -442,8 +509,8 @@ impl Config {
         (0..self.n_layers).any(|l| self.window(l).is_some())
     }
 
-    pub fn kind(&self, layer: usize) -> LayerKind {
-        self.layers[layer]
+    pub fn kind(&self, layer: usize) -> &LayerKind {
+        &self.layers[layer]
     }
 
     pub fn is_attention(&self, layer: usize) -> bool {
@@ -473,17 +540,22 @@ impl Config {
         }
     }
 
-    pub fn rope(&self, layer: usize) -> Rope {
-        match self.layers[layer] {
+    /// `layer`'s attention RoPE, with that layer's own frequency scaling.
+    /// A layer that does not attend (a short convolution or Gated DeltaNet)
+    /// has none: every caller is on an attention path.
+    pub fn rope(&self, layer: usize) -> &Rope {
+        match &self.layers[layer] {
             LayerKind::Attention { rope, .. } => rope,
-            LayerKind::Conv { .. } | LayerKind::DeltaNet { .. } => Rope { theta: self.rope_theta, pairs: self.head_dim / 2, layout: self.rope_layout },
+            LayerKind::Conv { .. } | LayerKind::DeltaNet { .. } => panic!("layer {layer} does not attend, so it has no RoPE"),
         }
     }
 
-    /// All-attention config for the existing model families.
-    pub fn all_attention(&mut self, theta: f32, layout: RopeLayout) {
+    /// All-attention config for the existing model families, every layer
+    /// rotating with the same `freqs`.
+    pub fn all_attention(&mut self, theta: f32, layout: RopeLayout, freqs: Vec<f32>) {
         self.rope_theta = theta;
         self.rope_layout = layout;
-        self.layers = (0..self.n_layers).map(|_| LayerKind::Attention { window: None, rope: Rope { theta, pairs: self.head_dim / 2, layout } }).collect();
+        let rope = Rope { theta, pairs: self.head_dim / 2, layout, freqs };
+        self.layers = (0..self.n_layers).map(|_| LayerKind::Attention { window: None, rope: rope.clone() }).collect();
     }
 }

@@ -1,5 +1,5 @@
 //! Loader for GGUF model files (llama.cpp's format): `llama`, `qwen2`,
-//! `lfm3`, `gemma4` and `qwen35` architectures, tensors in f32 / f16 / bf16 / Q8_0 /
+//! `qwen3`, `lfm3`, `gemma4` and `qwen35` architectures, tensors in f32 / f16 / bf16 / Q8_0 /
 //! Q4_0 / Q5_0 / Q4_K / Q6_K (and Q5_K for Gemma 4's per-layer embedding
 //! table, which is only looked up).
 //!
@@ -62,10 +62,19 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
         .or_else(|| key("attention.head_count_kv").and_then(Value::as_u64).map(|v| v as usize))
         .unwrap_or(n_heads);
     let window = key("attention.sliding_window").and_then(Value::as_u64).unwrap_or(256) as usize;
-    let sliding: Option<Vec<bool>> =
-        if a.sliding_window { arr("attention.sliding_window_pattern").map(|a| a.iter().map(|v| matches!(v, Value::Bool(true))).collect()) } else { None };
+    // Gemma 3's file has no pattern array: every 6th layer (the last of
+    // each group) is full attention, as llama.cpp's `load_swa_pattern(6)`.
+    let sliding: Option<Vec<bool>> = if a.sliding_window {
+        match arr("attention.sliding_window_pattern") {
+            Some(a) => Some(a.iter().take(n_layers).map(|v| matches!(v, Value::Bool(true))).collect()),
+            None if a.swa_pattern > 0 => Some((0..n_layers).map(|l| l % a.swa_pattern < a.swa_pattern - 1).collect()),
+            None => return Err(bad(format!("missing {arch}.attention.sliding_window_pattern"))),
+        }
+    } else {
+        None
+    };
     let theta_full = key("rope.freq_base").and_then(Value::as_f64).unwrap_or(10000.0) as f32;
-    let theta_swa = key("rope.freq_base_swa").and_then(Value::as_f64).unwrap_or(theta_full as f64) as f32;
+    let theta_swa = key("rope.freq_base_swa").and_then(Value::as_f64).map(|v| v as f32).or(a.local_rope_theta).unwrap_or(theta_full);
     if let Some(kind) = key("rope.scaling.type").and_then(Value::as_str)
         && !matches!(kind, "none" | "llama3")
     {
@@ -86,6 +95,8 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
     };
     // The 1e30 sentinel (do not rotate) becomes 1: it is never read, because
     // `pairs` stops before it, but a stray read must not divide by 1e30.
+    // These are the divisors of every attention layer; a family whose layers
+    // scale differently (Gemma 3) builds its own per layer.
     let rope_freqs: Vec<f32> = raw_freqs.map(|f| f.iter().map(|&v| if v.is_finite() && v < 1e29 { v } else { 1.0 }).collect()).unwrap_or_default();
     // Qwen3.5: which layers are Gated DeltaNet, and their shapes. llama.cpp
     // calls the q/k heads `ssm.group_count`, the v heads
@@ -148,7 +159,7 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
                 let (theta, pairs) = if sl { (theta_swa, head_dim_swa / 2) } else { (theta_full, pairs_full) };
                 LayerKind::Attention {
                     window: if sl { Some(window) } else { None },
-                    rope: crate::model::config::Rope { theta, pairs, layout: a.gguf_rope_layout },
+                    rope: crate::model::config::Rope { theta, pairs, layout: a.gguf_rope_layout, freqs: rope_freqs.clone() },
                 }
             }
         })
@@ -164,7 +175,6 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
         seq_len: num("context_length")?.min(max_seq),
         rope_theta: theta_full,
         rope_layout: a.gguf_rope_layout,
-        rope_freqs,
         norm_eps: key("attention.layer_norm_rms_epsilon").and_then(Value::as_f64).ok_or_else(|| bad("missing rms epsilon".into()))? as f32,
         layers,
         qk_norm: a.norms.qk,
@@ -259,7 +269,7 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
                         z: matrix(&format!("{p}.attn_gate.weight"), d.value_dim(), dim)?,
                         a: matrix(&format!("{p}.ssm_alpha.weight"), d.heads, dim)?,
                         b: matrix(&format!("{p}.ssm_beta.weight"), d.heads, dim)?,
-                        conv: match matrix(&format!("{p}.ssm_conv1d.weight"), d.conv_dim(), width)? {
+                        conv: match matrix(&format!("{p}.ssm_conv1d.weight"), d.conv_dim(), *width)? {
                             w @ Weight::F32(_) => w,
                             _ => return Err(bad(format!("{p}.ssm_conv1d.weight: the conv kernel must be F32, F16 or BF16"))),
                         },
@@ -272,7 +282,7 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
                 }
                 LayerKind::Conv { width } => Mixer::Conv(ConvWeights {
                     in_proj: matrix(&format!("{p}.shortconv.in_proj.weight"), 3 * dim, dim)?,
-                    conv: match matrix(&format!("{p}.shortconv.conv.weight"), dim, width)? {
+                    conv: match matrix(&format!("{p}.shortconv.conv.weight"), dim, *width)? {
                         w @ Weight::F32(_) => w,
                         _ => return Err(bad(format!("{p}.shortconv.conv.weight: the short-conv kernel must be F32, F16 or BF16"))),
                     },
@@ -410,7 +420,7 @@ mod tests {
         let Some(p) = crate::testutil::golden("gguf/LFM3-1.7B-Q4_K_M.gguf") else { return };
         let (c, w, _) = load(p, 2048).unwrap();
         assert_eq!((c.n_layers, c.dim, c.head_dim, c.n_heads, c.n_kv_heads), (24, 2048, 128, 16, 4));
-        assert_eq!(c.kind(0), crate::model::config::LayerKind::Conv { width: 7 });
+        assert_eq!(c.kind(0), &crate::model::config::LayerKind::Conv { width: 7 });
         assert!(c.is_attention(2) && c.is_attention(4));
         assert_eq!(c.window(2), None);
         assert_eq!(c.window(4), Some(256));
@@ -620,6 +630,117 @@ mod tests {
         println!("Gemma 4: {} short + {} long logits, every layer (worst {worst:.2e}) and 16 greedy tokens match HF", ids.len(), posv.len());
     }
 
+    /// Gemma 3 270M and 1B's shapes (our f32 conversions and unsloth's
+    /// Q8_0 files): 5 sliding layers to 1 full with a 512 window (the files
+    /// carry no pattern array), 4 heads of 256 over one K/V head (q is wider
+    /// than the residual), per-head q/k norms, sandwich norms, no V norm, no
+    /// KV sharing and no per-layer table, √dim embeddings, and two RoPE
+    /// bases (the local layers' 10^4, the full ones' 10^6). The Q8_0 files
+    /// leave out `gemma3.rope.freq_base_swa`, so the local base must come
+    /// from the Arch entry, as llama.cpp's default does.
+    #[test]
+    fn gemma3_loads() {
+        let check = |p: &std::path::Path, n_layers: usize, dim: usize| {
+            let file = p.display();
+            let (c, w, _) = load(p, 1024).unwrap();
+            assert_eq!((c.n_layers, c.dim, c.n_heads, c.n_kv_heads, c.head_dim, c.vocab_size), (n_layers, dim, 4, 1, 256, 262144), "{file}");
+            assert_eq!((c.q_dim(0), c.kv_dim_of(0)), (1024, 256), "{file}");
+            for l in 0..n_layers {
+                let full = l % 6 == 5;
+                assert_eq!(c.window(l), if full { None } else { Some(512) }, "{file} layer {l}");
+                let (theta, pairs, layout) = if full { (1e6, 128, RopeLayout::Halves) } else { (1e4, 128, RopeLayout::Halves) };
+                assert_eq!((c.rope(l).theta, c.rope(l).pairs, c.rope(l).layout), (theta, pairs, layout), "{file} layer {l}");
+                assert!(c.rope(l).freqs.is_empty(), "{file}: no scaling in this family");
+            }
+            assert!(c.qk_norm && c.sandwich_norm && !c.v_norm && !c.output_gate && !c.q_gate && !c.has_delta(), "{file}");
+            assert_eq!((c.attn_scale, c.logit_softcap, c.ple_dim), (None, None, 0), "{file}");
+            assert_eq!(c.embed_scale, (dim as f32).sqrt(), "{file}");
+            assert!(w.classifier.is_none() && w.ple.is_none(), "{file}");
+            assert!(w.layers.iter().all(|l| l.ple.is_none() && l.post_attn_norm.is_some() && l.post_ffn_norm.is_some()), "{file}");
+            assert!(w.layers[0].attention().unwrap().k_norm.is_some(), "{file}");
+        };
+        for (file, n_layers, dim) in [("gguf/Gemma-3-270M-it-f32.gguf", 18, 640), ("gguf/Gemma-3-1B-it-f32.gguf", 26, 1152)] {
+            if let Some(p) = host_golden(file) {
+                check(&p, n_layers, dim);
+            }
+        }
+        for (file, n_layers, dim) in [("gguf/Gemma-3-270M-it-Q8_0.gguf", 18, 640), ("gguf/Gemma-3-1B-it-Q8_0.gguf", 26, 1152)] {
+            if let Some(p) = crate::testutil::golden(file) {
+                check(&p, n_layers, dim);
+            }
+        }
+    }
+
+    /// Gemma 3 270M and 1B (f32 files) against transformers' f32 runs
+    /// (`tools/hf_dump_gemma3.py`): every layer's output of a 30-token
+    /// prompt, its logits by the batched and the one-token path, logits of a
+    /// 600-token prompt around the 512 window, and a 16-token greedy
+    /// continuation.
+    #[test]
+    fn gemma3_matches_transformers() {
+        gemma3_check("gguf/Gemma-3-270M-it-f32.gguf", "gemma3-270m/ref.safetensors", "Gemma 3 270M");
+        gemma3_check("gguf/Gemma-3-1B-it-f32.gguf", "gemma3-1b/ref.safetensors", "Gemma 3 1B");
+    }
+
+    fn gemma3_check(file: &str, reference: &str, what: &str) {
+        let (Some(p), Some(refp)) = (host_golden(file), host_golden(reference)) else { return };
+        let (c, w, _) = load(p, 640).unwrap();
+        let mut t = Transformer::new(c.clone(), w);
+        let st = SafeTensors::open(refp).unwrap();
+        let vocab = c.vocab_size;
+        let as_ids = |v: Vec<f32>| -> Vec<usize> { v.into_iter().map(|x| x as usize).collect() };
+        let mut worst_logits = 0f32;
+        let mut check = |label: &str, ours: &[f32], want: &[f32]| {
+            let (_, rel) = max_errors(ours, want);
+            worst_logits = worst_logits.max(rel);
+            assert!(rel < 1e-3, "{label}: logits relative error {rel:.2e}");
+        };
+
+        let ids = as_ids(ref_tensor(&st, "short_ids").1);
+        let (_, want) = ref_tensor(&st, "short_logits");
+        let mut obs = Collect::default();
+        t.forward_batch_traced(&ids, 0, &mut obs);
+        let mut worst = 0f32;
+        for pos in 0..ids.len() {
+            for l in 0..c.n_layers {
+                let got = &obs.0[&("layer_out".to_string(), l as i32, pos)];
+                let (_, rel) = max_errors(got, &ref_row(&st, &format!("L{l}.layer_out"), pos, c.dim));
+                worst = worst.max(rel);
+                assert!(rel < 1e-3, "L{l}.layer_out pos {pos}: relative error {rel:.2e}");
+            }
+        }
+        let ours = t.forward_batch_logits(&ids, 0, 0).to_vec();
+        for pos in 0..ids.len() {
+            check(&format!("{what} short logits pos {pos}"), &ours[pos * vocab..(pos + 1) * vocab], &want[pos * vocab..(pos + 1) * vocab]);
+        }
+        for (pos, &tok) in ids.iter().enumerate() {
+            let one = t.forward(tok, pos).to_vec();
+            check(&format!("{what} one-token logits pos {pos}"), &one, &want[pos * vocab..(pos + 1) * vocab]);
+        }
+
+        let long = as_ids(ref_tensor(&st, "long_ids").1);
+        let (_, posv) = ref_tensor(&st, "long_positions");
+        let (_, want_long) = ref_tensor(&st, "long_logits");
+        let long_logits = t.forward_batch_logits(&long, 0, 0).to_vec();
+        for (r, pv) in posv.iter().enumerate() {
+            let pos = *pv as usize;
+            check(&format!("{what} long logits pos {pos}"), &long_logits[pos * vocab..(pos + 1) * vocab], &want_long[r * vocab..(r + 1) * vocab]);
+        }
+
+        let greedy = as_ids(ref_tensor(&st, "greedy_ids").1);
+        let mut logits = t.forward_batch(&ids, 0).to_vec();
+        for k in 0..16 {
+            let next = crate::kernels::argmax(&logits);
+            assert_eq!(next, greedy[ids.len() + k], "greedy token {k}");
+            logits.copy_from_slice(t.forward(next, ids.len() + k));
+        }
+        println!(
+            "{what}: {} short + {} long logits (worst {worst_logits:.2e}), every layer (worst {worst:.2e}) and 16 greedy tokens match HF",
+            ids.len(),
+            posv.len()
+        );
+    }
+
     /// Qwen3.5-0.8B's shapes (Intern-Decision-0.8B, our llama.cpp Q8_0
     /// conversion): 18 Gated DeltaNet and 6 gated full-attention layers,
     /// the MTP layer left out, partial RoPE on 64 of 256.
@@ -633,7 +754,7 @@ mod tests {
             let full = l % 4 == 3;
             assert_eq!(c.is_attention(l), full, "layer {l}");
             if !full {
-                assert_eq!(c.kind(l), LayerKind::DeltaNet { width: 4 });
+                assert_eq!(c.kind(l), &LayerKind::DeltaNet { width: 4 });
             }
         }
         assert_eq!((c.rope(3).pairs, c.rope(3).theta, c.rope(3).layout), (32, 1e7, RopeLayout::HalvesPrefix));
@@ -718,6 +839,72 @@ mod tests {
         );
     }
 
+    /// Qwen3.5-2B (plans/architectures-and-audio.md, D6): the family of
+    /// Intern-Decision-0.8B one size up — 24 layers (every fourth a full
+    /// attention layer, the rest Gated DeltaNet), 8 query heads of 256 over
+    /// 2 K/V heads, 16 linear heads, a 2048-wide residual and a 248320-token
+    /// vocabulary — loaded as it is, then checked against transformers' f32
+    /// run (`tools/hf_dump_qwen35.py`): every layer's output and the logits
+    /// of the short prompt by the batched and the one-token path, and 16
+    /// greedy tokens.
+    #[test]
+    fn qwen35_2b_loads_and_matches_transformers() {
+        let (Some(p), Some(refp)) = (host_golden("gguf/Qwen3.5-2B-f32.gguf"), host_golden("qwen35-2b/ref.safetensors")) else { return };
+        let (c, w, _) = load(p, 512).unwrap();
+        assert_eq!((c.n_layers, c.dim, c.n_heads, c.n_kv_heads, c.head_dim, c.vocab_size), (24, 2048, 8, 2, 256, 248320));
+        assert_eq!(c.delta, DeltaShape { heads: 16, k_dim: 128, v_dim: 128 });
+        for l in 0..24 {
+            assert_eq!(c.is_attention(l), l % 4 == 3, "layer {l}");
+        }
+        assert_eq!((c.rope(3).pairs, c.rope(3).theta, c.rope(3).layout), (32, 1e7, RopeLayout::HalvesPrefix));
+        assert!(c.qk_norm && c.q_gate && c.has_delta() && c.has_recurrent());
+        assert!(w.classifier.is_none(), "tied embeddings reuse the table");
+
+        let mut t = Transformer::new(c.clone(), w);
+        let st = SafeTensors::open(refp).unwrap();
+        let vocab = c.vocab_size;
+        let as_ids = |v: Vec<f32>| -> Vec<usize> { v.into_iter().map(|x| x as usize).collect() };
+        let check = |label: &str, got: &[f32], want: &[f32]| {
+            let (_, rel) = max_errors(got, want);
+            assert!(rel < 1e-3, "{label}: relative error {rel:.2e}");
+            rel
+        };
+
+        let ids = as_ids(ref_tensor(&st, "short_ids").1);
+        let mut obs = Collect::default();
+        t.forward_batch_traced(&ids, 0, &mut obs);
+        let tap = |name: &str, l: i32, pos: usize| obs.0.get(&(name.to_string(), l, pos)).unwrap_or_else(|| panic!("no tap {name} L{l} pos {pos}")).clone();
+        let mut worst = 0f32;
+        for pos in 0..ids.len() {
+            for l in 0..c.n_layers {
+                worst = worst.max(check(&format!("L{l}.resid pos {pos}"), &tap("resid_ffn", l as i32, pos), &ref_row(&st, &format!("L{l}.resid"), pos, c.dim)));
+            }
+        }
+        let (_, want) = ref_tensor(&st, "short_logits");
+        let ours = t.forward_batch_logits(&ids, 0, 0).to_vec();
+        let mut worst_logit = 0f32;
+        for pos in 0..ids.len() {
+            worst_logit =
+                worst_logit.max(check(&format!("short logits pos {pos}"), &ours[pos * vocab..(pos + 1) * vocab], &want[pos * vocab..(pos + 1) * vocab]));
+        }
+        for (pos, &tok) in ids.iter().enumerate() {
+            let one = t.forward(tok, pos).to_vec();
+            worst_logit = worst_logit.max(check(&format!("one-token logits pos {pos}"), &one, &want[pos * vocab..(pos + 1) * vocab]));
+        }
+
+        let greedy = as_ids(ref_tensor(&st, "greedy_ids").1);
+        let mut logits = t.forward_batch(&ids, 0).to_vec();
+        for k in 0..16 {
+            let next = crate::kernels::argmax(&logits);
+            assert_eq!(next, greedy[ids.len() + k], "greedy token {k}");
+            logits.copy_from_slice(t.forward(next, ids.len() + k));
+        }
+        println!(
+            "Qwen3.5-2B: every layer (worst {worst:.2e}) and the logits of {} positions (worst {worst_logit:.2e}) match HF; 16 greedy tokens equal",
+            ids.len()
+        );
+    }
+
     /// Speculative decoding must roll the conv state back with the KV cache:
     /// after a batched check whose two drafts are rejected, the next batch
     /// gives the logits of a run that never saw them. Both runs put every
@@ -764,8 +951,8 @@ mod tests {
         let (c, w, _) = load(p, 2048).unwrap();
         assert_eq!((c.n_layers, c.dim, c.head_dim, c.n_heads, c.n_kv_heads, c.vocab_size), (16, 2048, 64, 32, 8, 128256));
         assert_eq!((c.rope_theta, c.rope_layout, c.qk_norm), (500000.0, RopeLayout::AdjacentPairs, false));
-        assert_eq!(c.rope_freqs.len(), 32);
-        assert_eq!((c.rope_freqs[0], c.rope_freqs[31]), (1.0, 32.0));
+        assert_eq!(c.rope(0).freqs.len(), 32);
+        assert_eq!((c.rope(0).freqs[0], c.rope(0).freqs[31]), (1.0, 32.0));
         assert!(w.classifier.is_none(), "tied embeddings reuse the table");
         let mut t = Transformer::new(c.clone(), w);
         let st = SafeTensors::open(refp).unwrap();
@@ -818,9 +1005,104 @@ mod tests {
         let (c, w, _) = load(p, 2048).unwrap();
         assert_eq!((c.n_layers, c.dim, c.head_dim, c.n_heads, c.n_kv_heads, c.vocab_size), (28, 3072, 128, 24, 8, 128256));
         assert_eq!((c.rope_theta, c.rope_layout, c.qk_norm), (500000.0, RopeLayout::AdjacentPairs, false));
-        assert_eq!((c.rope_freqs.len(), c.rope_freqs[0], c.rope_freqs[63]), (64, 1.0, 32.0));
+        assert_eq!((c.rope(0).freqs.len(), c.rope(0).freqs[0], c.rope(0).freqs[63]), (64, 1.0, 32.0));
         assert!(c.layers.iter().all(|l| matches!(l, crate::model::config::LayerKind::Attention { window: None, .. })));
         assert!(w.classifier.is_none(), "tied embeddings reuse the table");
+    }
+
+    /// Qwen3-0.6B's official Q8_0 GGUF: `qwen3`, whose Q/K rows are not
+    /// permuted (rotate-half as in the HF checkpoint), with a norm per head
+    /// on q and k before RoPE, no q/k/v biases and tied embeddings.
+    #[test]
+    fn qwen3_loads() {
+        for (file, dim, heads) in [("gguf/Qwen3-0.6B-Q8_0.gguf", 1024, 16), ("gguf/Qwen3-1.7B-Q8_0.gguf", 2048, 16)] {
+            let Some(p) = crate::testutil::golden(file) else { continue };
+            let (c, w, _) = load(p, 1024).unwrap();
+            assert_eq!((c.n_layers, c.dim, c.head_dim, c.n_heads, c.n_kv_heads, c.vocab_size), (28, dim, 128, heads, 8, 151936));
+            assert_eq!((c.rope_theta, c.rope_layout, c.qk_norm, c.norm_eps), (1e6, RopeLayout::Halves, true, 1e-6));
+            assert!(c.layers.iter().all(|l| matches!(l, LayerKind::Attention { window: None, .. })));
+            assert!(c.rope(0).freqs.is_empty(), "no scaling in this family");
+            let a = w.layers[0].attention().unwrap();
+            assert_eq!((a.q_norm.as_ref().unwrap().len(), a.k_norm.as_ref().unwrap().len()), (128, 128));
+            assert!(a.bq.is_none() && a.bk.is_none() && a.bv.is_none() && w.classifier.is_none());
+        }
+    }
+
+    /// Qwen3's Q8_0 GGUF against the HF dump of the same checkpoint's f32
+    /// weights: the short prompt's logits and the same 16 greedy tokens.
+    /// 8-bit weights move the logits by 2.1e-2–9.7e-2 per position, except
+    /// the first (4.4e-1): after one token the residual stream is only its
+    /// embedding row (~0.02 against ~20 later), so the same weight error is
+    /// amplified there. Quantizing the f32 conversion here ourselves gives
+    /// 4.1e-1 at that position and 1.9e-2–5.9e-2 elsewhere, and the two
+    /// Q8_0 files agree with each other to 9.7e-2 (3.4e-1 at position 0):
+    /// the gap is the 8-bit weights, not the engine.
+    fn check_qwen3_q8(gguf: &str, reference: &str) {
+        let (Some(p), Some(refp)) = (crate::testutil::golden(gguf), crate::testutil::golden(reference)) else { return };
+        let (c, w, _) = load(p, 2048).unwrap();
+        let mut t = Transformer::new(c.clone(), w);
+        let st = SafeTensors::open(refp).unwrap();
+        let vocab = c.vocab_size;
+        let as_ids = |v: Vec<f32>| -> Vec<usize> { v.into_iter().map(|x| x as usize).collect() };
+
+        let ids = as_ids(ref_tensor(&st, "short_ids").1);
+        let (_, want) = ref_tensor(&st, "short_logits");
+        let ours = t.forward_batch_logits(&ids, 0, 0).to_vec();
+        let (mut worst, mut worst_at) = (0f32, 0);
+        for pos in 0..ids.len() {
+            let (_, rel) = max_errors(&ours[pos * vocab..(pos + 1) * vocab], &want[pos * vocab..(pos + 1) * vocab]);
+            if rel > worst {
+                (worst, worst_at) = (rel, pos);
+            }
+        }
+        assert!(worst < 5e-1, "{gguf}: short logits worst relative error {worst:.2e} at position {worst_at}");
+
+        let greedy = as_ids(ref_tensor(&st, "greedy_ids").1);
+        let mut logits = t.forward_batch(&ids, 0).to_vec();
+        for k in 0..16 {
+            let next = crate::kernels::argmax(&logits);
+            assert_eq!(next, greedy[ids.len() + k], "{gguf}: greedy token {k}");
+            logits.copy_from_slice(t.forward(next, ids.len() + k));
+        }
+        println!("{gguf}: {} logits (worst {worst:.2e}, at position {worst_at}, against the f32 reference) and 16 greedy tokens match", ids.len());
+    }
+
+    #[test]
+    fn qwen3_q8_gguf_matches_transformers() {
+        check_qwen3_q8("gguf/Qwen3-0.6B-Q8_0.gguf", "qwen3-0.6b/ref.safetensors");
+        check_qwen3_q8("gguf/Qwen3-1.7B-Q8_0.gguf", "qwen3-1.7b/ref.safetensors");
+    }
+
+    /// llama.cpp's own f32 conversion of Qwen3-0.6B (host-only) against the
+    /// HF dump: the converter's round trip (the same weights, and no Q/K
+    /// row permutation) at the f32 bound of 1e-3, logits and greedy tokens.
+    #[test]
+    fn qwen3_f32_gguf_matches_transformers() {
+        let (Some(p), Some(refp)) = (crate::testutil::host_golden("gguf/Qwen3-0.6B-f32.gguf"), crate::testutil::golden("qwen3-0.6b/ref.safetensors")) else {
+            return;
+        };
+        let (c, w, _) = load(p, 512).unwrap();
+        let mut t = Transformer::new(c.clone(), w);
+        let st = SafeTensors::open(refp).unwrap();
+        let vocab = c.vocab_size;
+        let as_ids = |v: Vec<f32>| -> Vec<usize> { v.into_iter().map(|x| x as usize).collect() };
+        let ids = as_ids(ref_tensor(&st, "short_ids").1);
+        let (_, want) = ref_tensor(&st, "short_logits");
+        let ours = t.forward_batch_logits(&ids, 0, 0).to_vec();
+        let mut worst = 0f32;
+        for pos in 0..ids.len() {
+            let (_, rel) = max_errors(&ours[pos * vocab..(pos + 1) * vocab], &want[pos * vocab..(pos + 1) * vocab]);
+            assert!(rel < 1e-3, "Qwen3-0.6B f32 GGUF logits pos {pos}: relative error {rel:.2e}");
+            worst = worst.max(rel);
+        }
+        let greedy = as_ids(ref_tensor(&st, "greedy_ids").1);
+        let mut logits = t.forward_batch(&ids, 0).to_vec();
+        for k in 0..16 {
+            let next = crate::kernels::argmax(&logits);
+            assert_eq!(next, greedy[ids.len() + k], "Qwen3-0.6B f32 GGUF: greedy token {k}");
+            logits.copy_from_slice(t.forward(next, ids.len() + k));
+        }
+        println!("Qwen3-0.6B f32 GGUF: {} logits (worst {worst:.2e}) and 16 greedy tokens match HF", ids.len());
     }
 
     /// llama.cpp's own f32 conversion of SmolLM2 (`llama`: Q/K rows

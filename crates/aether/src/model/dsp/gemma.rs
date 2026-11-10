@@ -196,8 +196,9 @@ pub(super) struct Rows {
     pub prof_at: usize,
     /// Floats per row of the RoPE tables.
     pub rot_stride: usize,
-    /// Every distinct (head size, θ) once: its first pair in a row.
-    pub rot_kinds: Vec<(usize, f32, usize)>,
+    /// Every distinct (head size, θ, frequency scaling) once: its first pair
+    /// in a row, and the divisors its table is built from.
+    pub rot_kinds: Vec<(usize, f32, usize, Vec<f32>)>,
 }
 
 /// The two buffers' layout for a Gemma 4 model: `desc` (fds left 0), where
@@ -291,14 +292,25 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
     let (qkv_stride, att_stride, hb_stride) = (round32(max_qkv), round32(max_q), round32(2 * max_hid));
     let xq_stride = (40 * max_nb).div_ceil(128) * 128;
 
-    // RoPE tables: one per distinct (head size, θ), hs / 2 pairs each.
-    let mut rot_kinds: Vec<(usize, f32, usize)> = Vec::new();
+    // RoPE tables: one per distinct (head size, θ, scaling), hs / 2 pairs
+    // each.
+    let mut rot_kinds: Vec<(usize, f32, usize, Vec<f32>)> = Vec::new();
     let mut pairs = 0;
     for l in 0..nl {
+        if !c.is_attention(l) {
+            continue;
+        }
         let (hs, theta) = (c.head_dim_of(l), c.rope(l).theta);
-        if !rot_kinds.iter().any(|&(h, t, _)| h == hs && t == theta) {
-            rot_kinds.push((hs, theta, pairs));
-            pairs += hs / 2;
+        let freqs = &c.rope(l).freqs;
+        match rot_kinds.iter().find(|&&(h, t, _, _)| h == hs && t == theta) {
+            Some((_, _, _, f)) if f != freqs => {
+                return Err(format!("layers with head size {hs} and θ {theta} differ in RoPE scaling; the DSP has one table per (head size, θ)"));
+            }
+            Some(_) => {}
+            None => {
+                rot_kinds.push((hs, theta, pairs, freqs.clone()));
+                pairs += hs / 2;
+            }
         }
     }
     let rot_stride = round32(2 * pairs);
@@ -367,7 +379,7 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
                     Some(n) if own => put_vec(&mut wl, &mut vecs, n),
                     _ => q_norm,
                 };
-                let rot_off = rot_kinds.iter().find(|&&(h, t, _)| h == hs && t == rope.theta).unwrap().2;
+                let rot_off = rot_kinds.iter().find(|&&(h, t, _, ref f)| h == hs && t == rope.theta && f == &rope.freqs).unwrap().2;
                 o[g::L_HS] = hs as u32;
                 o[g::L_Q_DIM] = q as u32;
                 o[g::L_KV_DIM] = kv as u32;
@@ -392,10 +404,10 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
                 // The HVX kernel reads tap k for 32 channels at a time.
                 let taps = match &cw.conv {
                     Weight::F32(f) => {
-                        let mut t = vec![0.0; width * dim];
+                        let mut t = vec![0.0; *width * dim];
                         for ch in 0..dim {
-                            for k in 0..width {
-                                t[k * dim + ch] = f[ch * width + k];
+                            for k in 0..*width {
+                                t[k * dim + ch] = f[ch * *width + k];
                             }
                         }
                         put_owned(&mut wl, &mut owned, t)
@@ -410,7 +422,7 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
                 o[g::L_ROT_OFF] = 0;
                 o[g::L_PAIRS] = 0;
                 o[g::L_QSCALE] = 1.0f32.to_bits();
-                (1, width, taps, attn_norm, attn_norm)
+                (1, *width, taps, attn_norm, attn_norm)
             }
         };
         hmx &= put_runs(&mut o[g::L_GU..], 2, place(&mut wl, &mut mats, &[(&lw.w_gate, hid), (&lw.w_up, hid)], dim, &what)?);
@@ -655,8 +667,8 @@ mod tests {
                 );
                 assert_eq!(o[g::L_WINDOW] as usize, c.window(l).unwrap_or(0));
                 assert_eq!(f32::from_bits(o[g::L_QSCALE]), (hs as f32).sqrt(), "Gemma's score scale 1, folded into q");
-                let (h, theta, first) = p.rows.rot_kinds.iter().copied().find(|k| k.2 == o[g::L_ROT_OFF] as usize).unwrap();
-                assert_eq!((h, theta), (hs, c.rope(l).theta));
+                let (h, theta, first, _) = p.rows.rot_kinds.iter().find(|k| k.2 == o[g::L_ROT_OFF] as usize).unwrap();
+                assert_eq!((*h, *theta), (hs, c.rope(l).theta));
                 assert!(2 * (first + hs / 2) <= p.rows.rot_stride);
                 let src = c.kv_source_of(l);
                 let so = &d[g::LAYER0 + src * g::L_N..][..g::L_N];
