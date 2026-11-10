@@ -52,7 +52,7 @@ for the workspace's own tools and benchmarks, with no stability promise.
   matrix, quantizing a file (`aether-quantize`), and a small JSON reader for
   `config.json` / `tokenizer.json`.
 - **`tokenizer/`:** llama2.c's SentencePiece-style tokenizer, byte-level BPE
-  (SmolLM2, Qwen2.5, LFM3) and Gemma 4's BPE, with NFC normalization from
+  (SmolLM2, Qwen2.5, Qwen3, LFM3) and Gemma's SentencePiece BPE, with NFC normalization from
   generated Unicode tables. `chat.rs` holds the chat templates and the
   filter that hides a reasoning span.
 - **`pool.rs`, `sys/`:** a thread pool pinned to chosen cores, CPU feature

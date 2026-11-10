@@ -6,8 +6,9 @@ more architecture families and for TTS / STT models. It follows
 (Llama 3.2) moves here as Part D.
 
 Updated 2026-11-10: Part D's D0–D4 are done (branch `arch-table-llama`, from
-`fdb7b38`), measured on the PC and the phone; section 1 records it in
-detail, and D5–D6 are next.
+`fdb7b38`), measured on the PC and the phone, and D5 (Qwen3 dense 0.6B /
+1.7B) is done on the CPU on branch `qwen3-gemma3`; section 1 records both in
+detail. D6 and Part E follow.
 
 Model facts below come from web searches on 2026-11-09 (model cards, vendor
 blogs, roundups); the ones marked *unverified* rest on one secondary source.
@@ -24,7 +25,7 @@ relative (S / M / L), not days.
 | D2 | done, except a >8192-position run on the GPU and the DSP, and the 3B on the GPU |
 | D3 | done |
 | D4 | done, except the 3B on the GPU and the phone test suite |
-| D5, D6 | planned |
+| D5 | done; D6 in progress |
 | E, F, G, H, I | planned |
 
 Part D's numbers, the files it touched and its findings are in section 1;
@@ -57,7 +58,7 @@ kinds, gates, activation, embedding scale. QKV biases and tied embeddings
 stay properties of the file (which tensors it has), and RoPE scaling is
 read from the file into `Config.rope_freqs`. The forward code
 stays hand-written per family; only the plumbing is a table. D0–D4 are
-done — the record is below the table; D5–D6 remain.
+done, D5 done (D6 next) — the records are below the table.
 
 | Step | Work | Check | State |
 | --- | --- | --- | --- |
@@ -66,7 +67,7 @@ done — the record is below the table; D5–D6 remain.
 | D2 | `llama3` RoPE frequency scaling (GGUF `rope_freqs`, HF `rope_scaling`): CPU, Vulkan, Hexagon | logits against HF below and above 8192 positions | CPU done; GPU / DSP carry it, PPL matches, no >8192 run on either yet |
 | D3 | Llama 3 pre-tokenizer (`llama-bpe`) and chat template | tokenizer corpus against HF `tokenizers` | done |
 | D4 | 1B then 3B on the three backends | PPL / KL against llama.cpp; `llama-bench` on the phone | 1B on all three; 3B on CPU and DSP; the 3B on the GPU waits for a wider-head shader |
-| D5 | Qwen3 dense (0.6B, 1.7B, 4B): Qwen2 without QKV bias, plus an RMSNorm per head on Q and K; thinking-mode chat template | every layer against transformers, PPL / KL against llama.cpp | planned |
+| D5 | Qwen3 dense (0.6B, 1.7B, 4B): Qwen2 without QKV bias, plus an RMSNorm per head on Q and K; thinking-mode chat template | every layer against transformers, PPL / KL against llama.cpp | 0.6B and 1.7B done (CPU); 4B not fetched |
 | D6 | Check whether the Qwen3.5 chat models (2B, 4B) load as they are on our `qwen35` path | logits against transformers | planned |
 | **CHECKPOINT D** | | | |
 
@@ -209,6 +210,89 @@ repetitions, the conditions and the JSON are in the results directory.
 
 Meta has no small Llama with image input (3.2 Vision is 11B / 90B with
 cross-attention), so Part D is text only.
+
+### D5 as done (2026-11-10, branch `qwen3-gemma3`)
+
+**What changed, by file.**
+
+- `model/config.rs`: the `qwen3` entry — `qwen2`'s facts with `norms.qk`
+  set (an RMSNorm per head on q and on k, before RoPE); the QKV biases that
+  Qwen2.5 has are absent from Qwen3's files, which the loader reads from the
+  tensors, so no flag for them.
+- `model/hf.rs`: q/k norm tensors (`self_attn.q_norm`, `k_norm`), every
+  projection sized by its layer's head width (Qwen3's q projection is
+  `n_heads · head_dim` = 2048 wide over a 1024-wide residual), and sharded
+  checkpoints: `model.safetensors` when there is one, else the files
+  `model.safetensors.index.json`'s `weight_map` names (Qwen3-1.7B is two
+  shards).
+- `chat.rs`: `ChatTemplate::Qwen3` and `qwen3_messages` — no default system
+  message, contents not trimmed, an assistant message's reasoning kept as a
+  `<think>…</think>` block only after the last user message and only when it
+  ends the conversation or carries reasoning, a bare assistant turn with
+  thinking on (the model writes the opening tag itself) and an empty
+  `<think>\n\n</think>\n\n` block with it off. `detect` picks it by the
+  template's `enable_thinking is false` marker (Qwen3.5's default is the
+  `is true` form), and `thinks_by_default` is true for it.
+- `tools/hf_dump_qwen3.py` (new): transformers' `qwen3` in f32 on the CPU —
+  every layer's residual, the short prompt's full logits, 16 greedy tokens,
+  8 positions of a 1100-token wikitext prompt (both sides of the 256-token
+  prefill chunks), and the tokenizer corpus. `tools/fetch_models.sh` grows
+  the `qwen3` target (revisions pinned 2026-11-10; Apache 2.0).
+
+**Checks.**
+
+Logits against transformers (5.22.1, torch 2.15.0, CPU; release build):
+
+| Check | Worst relative error | Bound |
+| --- | --- | --- |
+| 0.6B HF checkpoint, f32: 28 layers' residuals at 29 positions, full logits (batched and one token at a time), 1100-token prompt at 8 positions | layers 2.2e-5, logits 1.3e-5, long 5.5e-6 | 1e-3 |
+| 1.7B HF checkpoint, f32, two shards: same, without the long prompt | layers 3.5e-5, logits 7.4e-6 | 1e-3 |
+| 0.6B f32 GGUF (our `convert_hf_to_gguf.py`) vs the same dump | 1.3e-5 | 1e-3 |
+| 0.6B Q8_0 GGUF (official) vs the f32 reference | 2.1e-2 – 9.7e-2 per position, 4.4e-1 at position 0 | 5e-1 |
+| 16 greedy tokens, all four files | identical to `transformers.generate` | |
+| Tokenizer corpus, 435 strings, `tokenizer.json` and the Q8_0 GGUF's | encode and decode identical to HF `tokenizers` | |
+| Chat: 16 conversations, thinking off and on, text and ids | identical to `apply_chat_template` | |
+
+Position 0's 4.4e-1 is the 8-bit weights, not the engine: after one token the
+residual stream is only its embedding row (~0.02 against ~20 at later
+positions), so the same weight error is amplified there. Quantizing our own
+f32 conversion gave 4.1e-1 at that position (1.9e-2 – 5.9e-2 elsewhere), and
+the two Q8_0 files agree with each other to 9.7e-2 (3.4e-1 at position 0).
+
+Perplexity and KL against llama.cpp `d02b4c0d6`, official Q8_0 files,
+`wiki.test.raw`, 512-token chunks, 20 chunks, 8 threads both engines, CPU:
+
+| Model | Aether PPL | llama.cpp PPL | Mean KLD | Same top p |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3-0.6B Q8_0 | **23.6809** ± 1.1261 | 23.6808 ± 1.1258 | **1.61e-3** | 97.88 % |
+| Qwen3-1.7B Q8_0 | **18.1385** ± 0.9274 | 18.1337 ± 0.9273 | **1.84e-3** | 97.73 % |
+
+The KL is between the two engines on the same Q8 bytes: it measures
+arithmetic, not quantization. PPL agrees to 0.0004 % (0.6B) and 0.026 %
+(1.7B).
+
+**Findings.**
+
+- Qwen3 dense is Qwen2 without the q/k/v biases, plus a norm per head on Q
+  and K; llama.cpp's converter does not permute the Q/K rows for it, so its
+  GGUF files rotate halves, as the HF checkpoint does.
+- Qwen3's checkpoints ship `lm_head.weight` although `tie_word_embeddings`
+  is true (its values are the embedding table's), while the GGUFs leave
+  `output.weight` out; both load.
+- The first position's logits are ~10–20× more sensitive to 8-bit weights
+  than the rest in this family (the residual starts at the embedding's
+  scale); the Q8_0 logits check says so rather than hiding it.
+- `ChatTemplate::detect` needed a second Qwen marker: both Qwen3 and Qwen3.5
+  write `<think>` blocks, and only their `enable_thinking` defaults differ.
+
+**Owed.**
+
+- The phone: the model test suite (`AETHER_REQUIRED_GOLDENS` including the
+  `qwen3` goldens) and speed rows for 0.6B / 1.7B against `llama-bench`.
+- The Adreno and the Hexagon: neither has run. Both per-layer device paths
+  accept these shapes (head width 128 with q/k norms and no biases; the
+  GPU's `head_size <= 64` assertion is on its uniform path, the DSP's is
+  64–512 in steps of 64), but nothing was measured.
 
 ## 2. Part E — Gemma 3 (270M, 1B, 4B text) — S
 

@@ -3,7 +3,7 @@
 # GGUF files with llama.cpp's own tools (so both engines read the same bytes).
 # Files that already exist are skipped, so it is safe to re-run.
 #
-#   tools/fetch_models.sh [stories15m|smollm2-135m|smollm2-360m|smollm2-instruct|qwen2.5|lfm3|decision|llama32|gguf|wikitext|all]
+#   tools/fetch_models.sh [stories15m|smollm2-135m|smollm2-360m|smollm2-instruct|qwen2.5|lfm3|decision|llama32|qwen3|gguf|wikitext|all]
 #
 # Fetch only what the phase being worked on needs: the full set is ~14 GB.
 #
@@ -34,6 +34,11 @@
 #                  config also in testdata/models/) and its Q8_0 GGUF
 #                  (~1.3 GB), plus the 3B's Q8_0 GGUF (~3.4 GB; the 3B uses
 #                  the same tokenizer). License: Llama 3.2 Community License.
+#   qwen3          Qwen3 dense 0.6B and 1.7B (plans/architectures-and-audio.md,
+#                  D5): the HF checkpoints (host-only weights, ~1.5 GB and
+#                  ~3.4 GB) with tokenizer and config also in
+#                  testdata/models/, and the official Q8_0 GGUFs in
+#                  testdata/gguf/ (~0.7 GB and ~1.9 GB). License: Apache 2.0.
 #   imatrix        hostdata/imatrix/ (host-only, ~1.3 GB; needs gguf and
 #                  wikitext): llama-imatrix importance matrices on the second
 #                  half of wiki.test.raw (perplexity scores the first chunks),
@@ -130,6 +135,76 @@ llama32() {
     done
     tools/.venv/bin/python "$LLAMA_CPP/convert_hf_to_gguf.py" "$h" --outtype f16 --outfile "$f16"
   fi
+}
+
+# Qwen3 dense (plans/architectures-and-audio.md, D5): Apache 2.0. Revisions
+# pinned 2026-11-10. The 1.7B checkpoint is sharded (the loader follows
+# model.safetensors.index.json). The HF weights are host-only (the reference
+# dump); the tokenizer and config go to testdata/models/ for the phone tests.
+QWEN3_06_REV=c1899de289a04d12100db370d81485cdf75e47ca
+QWEN3_06_GGUF_REV=23749fefcc72300e3a2ad315e1317431b06b590a
+QWEN3_17_REV=70d244cc86ccca08cf5af4e1e306ecf908b1ad5e
+QWEN3_17_GGUF_REV=90862c4b9d2787eaed51d12237eafdfe7c5f6077
+qwen3() {
+  # The host directory is a complete checkpoint directory: transformers
+  # loads it for the reference dump.
+  local small=(config.json generation_config.json tokenizer.json tokenizer_config.json vocab.json merges.txt)
+  for f in "${small[@]}"; do
+    fetch "$HF/Qwen/Qwen3-0.6B/resolve/$QWEN3_06_REV/$f" "testdata/models/Qwen3-0.6B/$f"
+    [ -f hostdata/Qwen3-0.6B/$f ] || cp "testdata/models/Qwen3-0.6B/$f" "hostdata/Qwen3-0.6B/$f"
+  done
+  fetch "$HF/Qwen/Qwen3-0.6B/resolve/$QWEN3_06_REV/model.safetensors" hostdata/Qwen3-0.6B/model.safetensors
+  fetch "$HF/Qwen/Qwen3-0.6B-GGUF/resolve/$QWEN3_06_GGUF_REV/Qwen3-0.6B-Q8_0.gguf" testdata/gguf/Qwen3-0.6B-Q8_0.gguf
+  # Our own f32 conversion (host-only): the GGUF path checked against the HF
+  # reference with no quantization in between.
+  local f32=hostdata/gguf/Qwen3-0.6B-f32.gguf
+  if [ ! -f "$f32" ]; then
+    echo "convert $f32"
+    tools/.venv/bin/python "$LLAMA_CPP/convert_hf_to_gguf.py" hostdata/Qwen3-0.6B --outtype f32 --outfile "$f32"
+  fi
+  for f in "${small[@]}"; do
+    fetch "$HF/Qwen/Qwen3-1.7B/resolve/$QWEN3_17_REV/$f" "testdata/models/Qwen3-1.7B/$f"
+    [ -f hostdata/Qwen3-1.7B/$f ] || cp "testdata/models/Qwen3-1.7B/$f" "hostdata/Qwen3-1.7B/$f"
+  done
+  for f in model-00001-of-00002.safetensors model-00002-of-00002.safetensors model.safetensors.index.json; do
+    fetch "$HF/Qwen/Qwen3-1.7B/resolve/$QWEN3_17_REV/$f" "hostdata/Qwen3-1.7B/$f"
+  done
+  fetch "$HF/Qwen/Qwen3-1.7B-GGUF/resolve/$QWEN3_17_GGUF_REV/Qwen3-1.7B-Q8_0.gguf" testdata/gguf/Qwen3-1.7B-Q8_0.gguf
+}
+
+# Qwen3 dense (plans/architectures-and-audio.md, D5): Apache 2.0. Revisions
+# pinned 2026-11-10. The 1.7B checkpoint is sharded (the loader follows
+# model.safetensors.index.json). The HF weights are host-only (the reference
+# dump); the tokenizer and config go to testdata/models/ for the phone tests.
+QWEN3_06_REV=c1899de289a04d12100db370d81485cdf75e47ca
+QWEN3_06_GGUF_REV=23749fefcc72300e3a2ad315e1317431b06b590a
+QWEN3_17_REV=70d244cc86ccca08cf5af4e1e306ecf908b1ad5e
+QWEN3_17_GGUF_REV=90862c4b9d2787eaed51d12237eafdfe7c5f6077
+qwen3() {
+  # The host directory is a complete checkpoint directory: transformers
+  # loads it for the reference dump.
+  local small=(config.json generation_config.json tokenizer.json tokenizer_config.json vocab.json merges.txt)
+  for f in "${small[@]}"; do
+    fetch "$HF/Qwen/Qwen3-0.6B/resolve/$QWEN3_06_REV/$f" "testdata/models/Qwen3-0.6B/$f"
+    [ -f hostdata/Qwen3-0.6B/$f ] || cp "testdata/models/Qwen3-0.6B/$f" "hostdata/Qwen3-0.6B/$f"
+  done
+  fetch "$HF/Qwen/Qwen3-0.6B/resolve/$QWEN3_06_REV/model.safetensors" hostdata/Qwen3-0.6B/model.safetensors
+  fetch "$HF/Qwen/Qwen3-0.6B-GGUF/resolve/$QWEN3_06_GGUF_REV/Qwen3-0.6B-Q8_0.gguf" testdata/gguf/Qwen3-0.6B-Q8_0.gguf
+  # Our own f32 conversion (host-only): the GGUF path checked against the HF
+  # reference with no quantization in between.
+  local f32=hostdata/gguf/Qwen3-0.6B-f32.gguf
+  if [ ! -f "$f32" ]; then
+    echo "convert $f32"
+    tools/.venv/bin/python "$LLAMA_CPP/convert_hf_to_gguf.py" hostdata/Qwen3-0.6B --outtype f32 --outfile "$f32"
+  fi
+  for f in "${small[@]}"; do
+    fetch "$HF/Qwen/Qwen3-1.7B/resolve/$QWEN3_17_REV/$f" "testdata/models/Qwen3-1.7B/$f"
+    [ -f hostdata/Qwen3-1.7B/$f ] || cp "testdata/models/Qwen3-1.7B/$f" "hostdata/Qwen3-1.7B/$f"
+  done
+  for f in model-00001-of-00002.safetensors model-00002-of-00002.safetensors model.safetensors.index.json; do
+    fetch "$HF/Qwen/Qwen3-1.7B/resolve/$QWEN3_17_REV/$f" "hostdata/Qwen3-1.7B/$f"
+  done
+  fetch "$HF/Qwen/Qwen3-1.7B-GGUF/resolve/$QWEN3_17_GGUF_REV/Qwen3-1.7B-Q8_0.gguf" testdata/gguf/Qwen3-1.7B-Q8_0.gguf
 }
 
 # Intern-Decision-0.8B (plans/new-architectures.md, A0): a Qwen3.5-0.8B
@@ -248,6 +323,7 @@ case "${1:-all}" in
   gguf) gguf ;;
   wikitext) wikitext ;;
   llama32) llama32 ;;
+  qwen3) qwen3 ;;
   imatrix) imatrix ;;
   all) stories15m; smollm2_135m; smollm2_360m; smollm2_instruct; qwen25; lfm3; gguf; wikitext ;;
   *) sed -n 2,34p "$0"; exit 1 ;;

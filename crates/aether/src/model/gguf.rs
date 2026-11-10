@@ -1,5 +1,5 @@
 //! Loader for GGUF model files (llama.cpp's format): `llama`, `qwen2`,
-//! `lfm3`, `gemma4` and `qwen35` architectures, tensors in f32 / f16 / bf16 / Q8_0 /
+//! `qwen3`, `lfm3`, `gemma4` and `qwen35` architectures, tensors in f32 / f16 / bf16 / Q8_0 /
 //! Q4_0 / Q5_0 / Q4_K / Q6_K (and Q5_K for Gemma 4's per-layer embedding
 //! table, which is only looked up).
 //!
@@ -821,6 +821,101 @@ mod tests {
         assert_eq!((c.rope_freqs.len(), c.rope_freqs[0], c.rope_freqs[63]), (64, 1.0, 32.0));
         assert!(c.layers.iter().all(|l| matches!(l, crate::model::config::LayerKind::Attention { window: None, .. })));
         assert!(w.classifier.is_none(), "tied embeddings reuse the table");
+    }
+
+    /// Qwen3-0.6B's official Q8_0 GGUF: `qwen3`, whose Q/K rows are not
+    /// permuted (rotate-half as in the HF checkpoint), with a norm per head
+    /// on q and k before RoPE, no q/k/v biases and tied embeddings.
+    #[test]
+    fn qwen3_loads() {
+        for (file, dim, heads) in [("gguf/Qwen3-0.6B-Q8_0.gguf", 1024, 16), ("gguf/Qwen3-1.7B-Q8_0.gguf", 2048, 16)] {
+            let Some(p) = crate::testutil::golden(file) else { continue };
+            let (c, w, _) = load(p, 1024).unwrap();
+            assert_eq!((c.n_layers, c.dim, c.head_dim, c.n_heads, c.n_kv_heads, c.vocab_size), (28, dim, 128, heads, 8, 151936));
+            assert_eq!((c.rope_theta, c.rope_layout, c.qk_norm, c.norm_eps), (1e6, RopeLayout::Halves, true, 1e-6));
+            assert!(c.layers.iter().all(|l| matches!(l, LayerKind::Attention { window: None, .. })));
+            assert!(c.rope_freqs.is_empty(), "no scaling in this family");
+            let a = w.layers[0].attention().unwrap();
+            assert_eq!((a.q_norm.as_ref().unwrap().len(), a.k_norm.as_ref().unwrap().len()), (128, 128));
+            assert!(a.bq.is_none() && a.bk.is_none() && a.bv.is_none() && w.classifier.is_none());
+        }
+    }
+
+    /// Qwen3's Q8_0 GGUF against the HF dump of the same checkpoint's f32
+    /// weights: the short prompt's logits and the same 16 greedy tokens.
+    /// 8-bit weights move the logits by 2.1e-2–9.7e-2 per position, except
+    /// the first (4.4e-1): after one token the residual stream is only its
+    /// embedding row (~0.02 against ~20 later), so the same weight error is
+    /// amplified there. Quantizing the f32 conversion here ourselves gives
+    /// 4.1e-1 at that position and 1.9e-2–5.9e-2 elsewhere, and the two
+    /// Q8_0 files agree with each other to 9.7e-2 (3.4e-1 at position 0):
+    /// the gap is the 8-bit weights, not the engine.
+    fn check_qwen3_q8(gguf: &str, reference: &str) {
+        let (Some(p), Some(refp)) = (crate::testutil::golden(gguf), crate::testutil::golden(reference)) else { return };
+        let (c, w, _) = load(p, 2048).unwrap();
+        let mut t = Transformer::new(c.clone(), w);
+        let st = SafeTensors::open(refp).unwrap();
+        let vocab = c.vocab_size;
+        let as_ids = |v: Vec<f32>| -> Vec<usize> { v.into_iter().map(|x| x as usize).collect() };
+
+        let ids = as_ids(ref_tensor(&st, "short_ids").1);
+        let (_, want) = ref_tensor(&st, "short_logits");
+        let ours = t.forward_batch_logits(&ids, 0, 0).to_vec();
+        let (mut worst, mut worst_at) = (0f32, 0);
+        for pos in 0..ids.len() {
+            let (_, rel) = max_errors(&ours[pos * vocab..(pos + 1) * vocab], &want[pos * vocab..(pos + 1) * vocab]);
+            if rel > worst {
+                (worst, worst_at) = (rel, pos);
+            }
+        }
+        assert!(worst < 5e-1, "{gguf}: short logits worst relative error {worst:.2e} at position {worst_at}");
+
+        let greedy = as_ids(ref_tensor(&st, "greedy_ids").1);
+        let mut logits = t.forward_batch(&ids, 0).to_vec();
+        for k in 0..16 {
+            let next = crate::kernels::argmax(&logits);
+            assert_eq!(next, greedy[ids.len() + k], "{gguf}: greedy token {k}");
+            logits.copy_from_slice(t.forward(next, ids.len() + k));
+        }
+        println!("{gguf}: {} logits (worst {worst:.2e}, at position {worst_at}, against the f32 reference) and 16 greedy tokens match", ids.len());
+    }
+
+    #[test]
+    fn qwen3_q8_gguf_matches_transformers() {
+        check_qwen3_q8("gguf/Qwen3-0.6B-Q8_0.gguf", "qwen3-0.6b/ref.safetensors");
+        check_qwen3_q8("gguf/Qwen3-1.7B-Q8_0.gguf", "qwen3-1.7b/ref.safetensors");
+    }
+
+    /// llama.cpp's own f32 conversion of Qwen3-0.6B (host-only) against the
+    /// HF dump: the converter's round trip (the same weights, and no Q/K
+    /// row permutation) at the f32 bound of 1e-3, logits and greedy tokens.
+    #[test]
+    fn qwen3_f32_gguf_matches_transformers() {
+        let (Some(p), Some(refp)) = (crate::testutil::host_golden("gguf/Qwen3-0.6B-f32.gguf"), crate::testutil::golden("qwen3-0.6b/ref.safetensors")) else {
+            return;
+        };
+        let (c, w, _) = load(p, 512).unwrap();
+        let mut t = Transformer::new(c.clone(), w);
+        let st = SafeTensors::open(refp).unwrap();
+        let vocab = c.vocab_size;
+        let as_ids = |v: Vec<f32>| -> Vec<usize> { v.into_iter().map(|x| x as usize).collect() };
+        let ids = as_ids(ref_tensor(&st, "short_ids").1);
+        let (_, want) = ref_tensor(&st, "short_logits");
+        let ours = t.forward_batch_logits(&ids, 0, 0).to_vec();
+        let mut worst = 0f32;
+        for pos in 0..ids.len() {
+            let (_, rel) = max_errors(&ours[pos * vocab..(pos + 1) * vocab], &want[pos * vocab..(pos + 1) * vocab]);
+            assert!(rel < 1e-3, "Qwen3-0.6B f32 GGUF logits pos {pos}: relative error {rel:.2e}");
+            worst = worst.max(rel);
+        }
+        let greedy = as_ids(ref_tensor(&st, "greedy_ids").1);
+        let mut logits = t.forward_batch(&ids, 0).to_vec();
+        for k in 0..16 {
+            let next = crate::kernels::argmax(&logits);
+            assert_eq!(next, greedy[ids.len() + k], "Qwen3-0.6B f32 GGUF: greedy token {k}");
+            logits.copy_from_slice(t.forward(next, ids.len() + k));
+        }
+        println!("Qwen3-0.6B f32 GGUF: {} logits (worst {worst:.2e}) and 16 greedy tokens match HF", ids.len());
     }
 
     /// llama.cpp's own f32 conversion of SmolLM2 (`llama`: Q/K rows

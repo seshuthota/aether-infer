@@ -181,7 +181,7 @@ pub struct Arch {
 }
 
 /// The table, in the order error messages list the families.
-static ARCHES: [Arch; 5] = [
+static ARCHES: [Arch; 6] = [
     Arch {
         name: "llama",
         gguf_rope_layout: RopeLayout::AdjacentPairs,
@@ -208,6 +208,24 @@ static ARCHES: [Arch; 5] = [
         sliding_window: false,
         shared_kv: false,
         norms: Norms { qk: false, v: false, sandwich: false, ffn: "ffn_norm", post_attn: None },
+        output_gate: false,
+        q_gate: false,
+        mrope: false,
+        logit_softcap: false,
+        per_layer_embedding: false,
+        activation: Activation::SwiGlu,
+        embed_scale: EmbedScale::One,
+        attn_scale: None,
+        hf: true,
+    },
+    Arch {
+        name: "qwen3",
+        gguf_rope_layout: RopeLayout::Halves,
+        rope_pairs: RopePairs::Full,
+        layers: LayerPlan::Attention,
+        sliding_window: false,
+        shared_kv: false,
+        norms: Norms { qk: true, v: false, sandwich: false, ffn: "ffn_norm", post_attn: None },
         output_gate: false,
         q_gate: false,
         mrope: false,

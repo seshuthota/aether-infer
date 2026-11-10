@@ -108,6 +108,7 @@ Hugging Face checkpoint above as it is.
 | Llama 3.2 | 1B, 3B Instruct | `llama` files with `llama3` RoPE frequency scaling; byte-level BPE with a BOS |
 | SmolLM2 | 135M, 360M | byte-level BPE, ChatML |
 | Qwen2.5 | 0.5B | byte-level BPE, ChatML; also the base (non-chat) models |
+| Qwen3 | 0.6B, 1.7B | `qwen3`: Qwen2 without q/k/v biases, an RMSNorm per head on Q and K; thinking-mode template |
 | LFM3 | 1.7B | hybrid conv / attention layers; ChatML with a reasoning turn |
 | Gemma 4 | E2B (text) | SentencePiece-style BPE, per-layer head sizes and a sliding window |
 

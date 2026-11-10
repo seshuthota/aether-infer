@@ -18,6 +18,15 @@ change between minor versions.
   LFM3's, Gemma 4's and Llama 3's. A template it does not render is an
   error from `render_chat`/`chat` instead of a silent ChatML. Every family's
   multi-turn rendering matches `apply_chat_template` in text and ids.
+- Model family: Qwen3 dense (0.6B and 1.7B), from GGUF files and Hugging Face
+  checkpoints (sharded ones followed through `model.safetensors.index.json`):
+  the `qwen3` entry of the `Arch` table — `qwen2` without q/k/v biases, with an
+  RMSNorm per head on Q and K before RoPE — its thinking-mode chat template,
+  and the Qwen2 tokenizer. Every layer's residual, the logits (batched and one
+  token at a time, a 1100-token prompt included) and 16 greedy tokens match
+  `transformers`; an f32 GGUF matches at 1.3e-5; Q8_0 perplexity against
+  llama.cpp on wikitext-2 agrees to 0.0004 % and the KL between the two
+  engines is 1.6e-3.
 - Model family: Llama 3.2 (1B and 3B Instruct), from GGUF files and Hugging
   Face checkpoints: the `llama` layout with `llama3` RoPE frequency scaling
   (GGUF `rope_freqs`, HF `rope_scaling`), tied embeddings, the `llama-bpe`

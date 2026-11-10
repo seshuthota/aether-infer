@@ -21,6 +21,8 @@ pub enum ChatTemplate {
     /// Plain ChatML ([`chatml_messages`]), with the system message the
     /// template puts first when the conversation has none.
     ChatMl { default_system: Option<String> },
+    /// Qwen3's ChatML with a reasoning block ([`qwen3_messages`]).
+    Qwen3,
     /// Qwen3.5's ChatML with a reasoning block ([`qwen35_messages`]).
     Qwen35,
     /// LFM3's ([`lfm3_messages`]).
@@ -50,18 +52,24 @@ impl ChatTemplate {
         if !t.contains("<|im_start|>") {
             return ChatTemplate::Unsupported;
         }
+        // Qwen3 and Qwen3.5 differ in the reasoning block's default: Qwen3
+        // writes it unless `enable_thinking` is false, Qwen3.5 only when it
+        // is true.
+        if t.contains("enable_thinking is false") {
+            return ChatTemplate::Qwen3;
+        }
         // Qwen3.5's generation prompt: an empty reasoning block unless
         // `enable_thinking` is set.
-        if t.contains("<think>\\n\\n</think>\\n\\n") || t.contains("<think>\n\n</think>\n\n") {
+        if t.contains("enable_thinking is defined and enable_thinking is true") {
             return ChatTemplate::Qwen35;
         }
         ChatTemplate::ChatMl { default_system: default_system(t) }
     }
 
-    /// Whether the template reasons unless told not to (LFM3 does; Qwen3.5's
-    /// `enable_thinking` is off unless set).
+    /// Whether the template reasons unless told not to (LFM3 and Qwen3 do;
+    /// Qwen3.5's `enable_thinking` is off unless set).
     pub fn thinks_by_default(&self) -> bool {
-        matches!(self, ChatTemplate::Lfm3)
+        matches!(self, ChatTemplate::Lfm3 | ChatTemplate::Qwen3)
     }
 
     /// The conversation in this template, ready for the assistant's next
@@ -69,6 +77,7 @@ impl ChatTemplate {
     pub fn render(&self, messages: &[Message], thinking: bool) -> Option<String> {
         Some(match self {
             ChatTemplate::ChatMl { default_system } => chatml_messages(messages, default_system.as_deref()),
+            ChatTemplate::Qwen3 => qwen3_messages(messages, thinking),
             ChatTemplate::Qwen35 => qwen35_messages(messages, thinking),
             ChatTemplate::Lfm3 => lfm3_messages(messages, thinking),
             ChatTemplate::Llama3 => llama3_messages(messages),
@@ -159,6 +168,51 @@ pub fn chatml_messages(messages: &[Message], default_system: Option<&str>) -> St
 /// A one-question ChatML prompt, ready for the assistant's answer.
 pub fn chatml(system: &str, user: &str) -> String {
     chatml_messages(&[Message::system(system), Message::user(user)], None)
+}
+
+/// Qwen3's template (text only; checked against HF `apply_chat_template`
+/// with `enable_thinking` false and true): no default system message and no
+/// trimming; the first message's system turn comes first, a later one as
+/// its own turn. An assistant message keeps its reasoning as
+/// `<think>\n{reasoning}\n</think>\n\n{answer}` when it comes after
+/// the last user message and either ends the conversation or carries
+/// reasoning; everywhere else only its answer is kept. The open assistant
+/// turn is bare with thinking on (the model's default, and the block is its
+/// first output), with an empty `<think>\n\n</think>\n\n` block with it
+/// off. HF refuses a conversation without a user message; this renders it
+/// as ChatML turns as they are.
+pub fn qwen3_messages(messages: &[Message], thinking: bool) -> String {
+    let mut s = String::new();
+    let last_user = messages.iter().rposition(|m| m.role == Role::User);
+    for (i, m) in messages.iter().enumerate() {
+        let content = m.content.as_str();
+        if m.role != Role::Assistant {
+            s.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", m.role.name(), content));
+            continue;
+        }
+        // The reasoning spans the text before the first closing tag; the
+        // answer is what follows the last one.
+        let (reasoning, answer) = match content.split_once("</think>") {
+            Some((before, _)) => {
+                let reasoning = before.trim_end_matches('\n').rsplit_once("<think>").map_or("", |(_, r)| r).trim_start_matches('\n');
+                let answer = content.rsplit_once("</think>").map_or("", |(_, a)| a).trim_start_matches('\n');
+                (reasoning.trim_matches('\n'), answer)
+            }
+            None => ("", content),
+        };
+        s.push_str("<|im_start|>assistant\n");
+        if last_user.is_some_and(|u| i > u) && (i + 1 == messages.len() || !reasoning.is_empty()) {
+            s.push_str(&format!("<think>\n{reasoning}\n</think>\n\n"));
+        }
+        s.push_str(answer);
+        s.push_str("<|im_end|>\n");
+    }
+    s.push_str("<|im_start|>assistant\n");
+    // Thinking on writes nothing more: the model opens the block itself.
+    if !thinking {
+        s.push_str("<think>\n\n</think>\n\n");
+    }
+    s
 }
 
 /// Qwen3.5's template (text only; checked against HF
@@ -450,17 +504,18 @@ mod tests {
 
     /// Whole conversations render as HF `apply_chat_template(...,
     /// add_generation_prompt=True)` renders them (transformers 5.20.2, 5.22.1
-    /// for SmolLM2-Instruct and Qwen3.5; `tools/chat_multiturn_golden.py`),
+    /// for SmolLM2-Instruct, Qwen3 and Qwen3.5; `tools/chat_multiturn_golden.py`),
     /// text and token ids: Qwen2.5's and SmolLM2's ChatML (each with its own
-    /// default system message, read from the GGUF), Qwen3.5, LFM3, Gemma 4
-    /// and Llama 3, with thinking off and on for the three that think. The
-    /// tokenizers and templates are the GGUFs' own.
+    /// default system message, read from the GGUF), Qwen3, Qwen3.5, LFM3,
+    /// Gemma 4 and Llama 3, with thinking off and on for the four that
+    /// think. The tokenizers and templates are the GGUFs' own.
     #[test]
     fn multi_turn_matches_hf_apply_chat_template() {
         use crate::format::json::Json;
         for (gguf, cases) in [
             ("gguf/qwen2.5-0.5b-q4_0.gguf", "qwen2.5-0.5b/chat_multiturn.jsonl"),
             ("gguf/smollm2-360m-instruct-q8_0.gguf", "smollm2-360m-instruct/chat_multiturn.jsonl"),
+            ("gguf/Qwen3-0.6B-Q8_0.gguf", "qwen3-0.6b/chat_multiturn.jsonl"),
             ("gguf/Intern-Decision-0.8B-q8_0.gguf", "qwen35/chat_multiturn.jsonl"),
             ("gguf/LFM3-1.7B-Q4_K_M.gguf", "lfm3/chat_multiturn.jsonl"),
             ("gguf/gemma-4-E2B-it-Q4_K_M.gguf", "gemma4/chat_multiturn.jsonl"),
@@ -497,8 +552,9 @@ mod tests {
     }
 
     /// The template each family's own `chat_template` names: the default
-    /// system message out of the Jinja, Qwen3.5 by its empty reasoning
-    /// block, Llama 3 by its message headers, and anything else refused.
+    /// system message out of the Jinja, Qwen3 and Qwen3.5 by which way their
+    /// `enable_thinking` defaults, Llama 3 by its message headers, and
+    /// anything else refused.
     #[test]
     fn detects_templates_from_jinja() {
         let qwen = "{%- else %}{{- '<|im_start|>system\\n' + messages[0]['content'] + '<|im_end|>\\n' }}{%- else %}\
@@ -511,13 +567,15 @@ mod tests {
         let plain = "{{'<|im_start|>' + message['role'] + '\\n' + message['content'] + '<|im_end|>\\n'}}";
         assert_eq!(ChatTemplate::detect(Some(plain), false), ChatTemplate::ChatMl { default_system: None });
         assert_eq!(ChatTemplate::detect(None, false), ChatTemplate::ChatMl { default_system: None });
-        let qwen35 = "{{- '<|im_start|>assistant\\n' }}{%- if enable_thinking %}{{- '<think>\\n' }}{%- else %}{{- '<think>\\n\\n</think>\\n\\n' }}";
+        let qwen3 = "{{- '<|im_start|>assistant\\n' }}{%- if enable_thinking is defined and enable_thinking is false %}{{- '<think>\\n\\n</think>\\n\\n' }}";
+        assert_eq!(ChatTemplate::detect(Some(qwen3), false), ChatTemplate::Qwen3);
+        let qwen35 = "{{- '<|im_start|>assistant\\n' }}{%- if enable_thinking is defined and enable_thinking is true %}{{- '<think>\\n' }}";
         assert_eq!(ChatTemplate::detect(Some(qwen35), false), ChatTemplate::Qwen35);
         let llama3 = "{{- '<|start_header_id|>' + message['role'] + '<|end_header_id|>\\n\\n' + message['content'] | trim + '<|eot_id|>' }}";
         assert_eq!(ChatTemplate::detect(Some(llama3), false), ChatTemplate::Llama3);
         assert_eq!(ChatTemplate::detect(Some(llama3), true), ChatTemplate::Lfm3);
         assert_eq!(ChatTemplate::Unsupported.render(&[Message::user("hi")], false), None);
-        assert!(!ChatTemplate::Qwen35.thinks_by_default() && ChatTemplate::Lfm3.thinks_by_default());
+        assert!(!ChatTemplate::Qwen35.thinks_by_default() && ChatTemplate::Qwen3.thinks_by_default() && ChatTemplate::Lfm3.thinks_by_default());
     }
 
     /// Llama 3.2's template as HF `apply_chat_template(..., add_generation_
