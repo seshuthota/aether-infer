@@ -711,11 +711,11 @@ mod tests {
         }
         let ours = t.forward_batch_logits(&ids, 0, 0).to_vec();
         for pos in 0..ids.len() {
-            check_logits(&format!("short logits pos {pos}"), &ours[pos * vocab..(pos + 1) * vocab], &want[pos * vocab..(pos + 1) * vocab]);
+            check(&format!("{what} short logits pos {pos}"), &ours[pos * vocab..(pos + 1) * vocab], &want[pos * vocab..(pos + 1) * vocab]);
         }
         for (pos, &tok) in ids.iter().enumerate() {
             let one = t.forward(tok, pos).to_vec();
-            check_logits(&format!("one-token logits pos {pos}"), &one, &want[pos * vocab..(pos + 1) * vocab]);
+            check(&format!("{what} one-token logits pos {pos}"), &one, &want[pos * vocab..(pos + 1) * vocab]);
         }
 
         let long = as_ids(ref_tensor(&st, "long_ids").1);

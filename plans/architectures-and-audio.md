@@ -409,8 +409,7 @@ transformers 5.22.1 / torch 2.15.0):
 | Check | 270M | 1B | Bound |
 | --- | --- | --- | --- |
 | Every layer's output, 30 positions | 4.80e-6 | 2.44e-6 | 1e-3 |
-| Logits, batched and one token at a time | 4.75e-6 | 6.03e-6 | 1e-3 |
-| 600-token prompt at 9 positions around the 512 window | same bounds | | 1e-3 |
+| Logits: 30 positions batched and one token at a time, and a 600-token prompt at 9 positions around the 512 window (worst of all three) | 6.12e-6 | 6.03e-6 | 1e-3 |
 | 16 greedy tokens | identical to HF | identical | |
 | Tokenizer corpus, 438 strings | encode and decode identical to HF `tokenizers` | same | |
 | Chat, 7 conversations, thinking off/on | text and ids identical to `apply_chat_template` | same | |

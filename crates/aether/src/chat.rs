@@ -344,13 +344,13 @@ pub fn llama3_messages(messages: &[Message]) -> String {
 /// `apply_chat_template`), text only: `<start_of_turn>{role}\n{content}<end_of_turn>\n`
 /// per message with the assistant called `model`, and an open model turn.
 /// A system message is not a turn of its own: its text (and an empty line
-/// after it) starts the first user turn. Contents are trimmed. The BOS is
-/// not part of the text: the tokenizer adds it. Gemma 3 does not think, so
-/// `thinking` changes nothing.
+/// after it) starts the first user turn, untrimmed; every turn's content is
+/// trimmed. The BOS is not part of the text: the tokenizer adds it. Gemma 3
+/// does not think, so `thinking` changes nothing.
 pub fn gemma3_messages(messages: &[Message], _thinking: bool) -> String {
     let mut s = String::new();
     let (prefix, rest) = match messages.first().filter(|m| m.role == Role::System) {
-        Some(m) => (format!("{}\n\n", m.content.trim()), &messages[1..]),
+        Some(m) => (format!("{}\n\n", m.content), &messages[1..]),
         None => (String::new(), messages),
     };
     for (i, m) in rest.iter().enumerate() {
@@ -546,6 +546,12 @@ mod tests {
             gemma3_messages(&convo, false),
             "<start_of_turn>user\nAnswer in one word.\n\nColour of the sky?<end_of_turn>\n<start_of_turn>model\nBlue.<end_of_turn>\n\
              <start_of_turn>user\nOf grass?<end_of_turn>\n<start_of_turn>model\n"
+        );
+        // HF's template trims each turn's content but not the system text
+        // it puts before the first one (transformers 5.22.1).
+        assert_eq!(
+            gemma3_messages(&[Message::system("  Be terse.  \n"), Message::user(" Hi ")], false),
+            "<start_of_turn>user\n  Be terse.  \n\n\nHi<end_of_turn>\n<start_of_turn>model\n"
         );
     }
 
