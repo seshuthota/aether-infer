@@ -272,12 +272,14 @@ mod tests {
         let ids = as_ids(ref_tensor(&st, "short_ids").1);
         let mut obs = Collect::default();
         t.forward_batch_traced(&ids, 0, &mut obs);
+        let (mut worst_layer, mut worst_logit) = (0f32, 0f32);
         for l in 0..c.n_layers {
             for pos in 0..ids.len() {
                 let got = &obs.0[&("resid_ffn".to_string(), l as i32, pos)];
                 let want = ref_row(&st, &format!("L{l}.resid"), pos, c.dim);
                 let (_, rel) = max_errors(got, &want);
                 assert!(rel < 1e-3, "L{l}.resid pos {pos}: relative error {rel:.2e}");
+                worst_layer = worst_layer.max(rel);
             }
         }
         let (_, want) = ref_tensor(&st, "short_logits");
@@ -285,6 +287,7 @@ mod tests {
         for pos in 0..ids.len() {
             let (_, rel) = max_errors(&ours[pos * vocab..(pos + 1) * vocab], &want[pos * vocab..(pos + 1) * vocab]);
             assert!(rel < 1e-3, "short logits pos {pos}: relative error {rel:.2e}");
+            worst_logit = worst_logit.max(rel);
         }
 
         let greedy = as_ids(ref_tensor(&st, "greedy_ids").1);
@@ -294,7 +297,10 @@ mod tests {
             assert_eq!(next, greedy[ids.len() + k], "greedy token {k}");
             logits.copy_from_slice(t.forward(next, ids.len() + k));
         }
-        println!("Llama 3.2 1B: {} short logits, every layer and 16 greedy tokens match HF", ids.len());
+        println!(
+            "Llama 3.2 1B: worst relative error {worst_layer:.2e} in the layers, {worst_logit:.2e} in the logits of {} positions; 16 greedy tokens match HF",
+            ids.len()
+        );
     }
 
     /// The same model on an 8448-token prompt: logits at positions on both

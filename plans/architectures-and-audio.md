@@ -52,8 +52,10 @@ and the NPU come per family once the CPU numbers say the family is used.
 `gguf.rs` chose behaviour with per-family booleans (`lfm3`, `gemma4`,
 `qwen35`), and five more families would have made that unreadable. D0
 replaced them with one `Arch` description per family, read once at load:
-norm placement, Q/K norms, QKV bias, RoPE variant and scaling,
-sliding-window pattern, tied embeddings, layer kinds. The forward code
+norm placement, Q/K and V norms, RoPE layout, sliding-window pattern, layer
+kinds, gates, activation, embedding scale. QKV biases and tied embeddings
+stay properties of the file (which tensors it has), and RoPE scaling is
+read from the file into `Config.rope_freqs`. The forward code
 stays hand-written per family; only the plumbing is a table. D0–D4 are
 done — the record is below the table; D5–D6 remain.
 
@@ -123,14 +125,14 @@ done — the record is below the table; D5–D6 remain.
 
 **Checks.**
 
-Logits against transformers (`transformers` 5.22.1, torch 2.15.0, CPU):
+Logits against transformers (`transformers` 5.22.1, torch 2.15.0, CPU; measured 2026-11-10, release build):
 
 | Check | Worst relative error | Bound |
 | --- | --- | --- |
-| f32 HF checkpoint: 22 positions, every layer's residual, 128k logits, 16 greedy tokens | < 1e-3 | 1e-3 |
-| f16 GGUF (our `convert_hf_to_gguf.py --outtype f16`) vs torch f16 | < 1e-3 | 1e-3 |
+| f32 HF checkpoint: 22 positions, every layer's residual, 128k logits, 16 greedy tokens | layers 9.0e-5, logits 6.7e-6 | 1e-3 |
+| f16 GGUF (our `convert_hf_to_gguf.py --outtype f16`) vs torch f16 | 5.9e-6 | 1e-3 |
 | Q8_0 GGUF (unsloth) vs the f32 reference, same 16 greedy tokens | 3.5e-2 | 5e-2 (8-bit weights) |
-| 8448-token prompt, positions on both sides of 8192 (release, 16 threads) | < 1e-3 | 1e-3 |
+| 8448-token prompt, positions 0, 1, 8000, 8191, 8192, 8193, 8400, 8447 (release, 16 threads) | 2.9e-6 – 6.7e-6 | 1e-3 |
 
 Perplexity and KL against llama.cpp `d02b4c0d6`, Q8_0 files,
 `wiki.test.raw` (289 077 tokens), 512-token chunks, 8 threads both engines,
@@ -213,6 +215,14 @@ cross-attention), so Part D is text only.
 Close to Gemma 4 (sliding window with a 5 : 1 local / global pattern,
 Q/K norms, scaled embeddings, soft-capping gone). The 270M model is the
 smallest serious chat model to measure the phone's floor with.
+
+**First, RoPE scaling per layer.** Part D keeps the scaling divisors once
+per model (`Config.rope_freqs`) and every attention layer applies them.
+That is right for Llama 3, wrong for Gemma 3: its 4B scales only the global
+layers (`rope_scaling` linear, factor 8), the sliding ones run at their own
+θ unscaled. Before E1 the divisors move into each layer's
+`config::Rope` (the CPU, GPU and DSP rotation tables read them from there),
+with the whole suite unchanged as the check, as for D0.
 
 | Step | Work | Check |
 | --- | --- | --- |
