@@ -196,7 +196,9 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
         Ok(match t.ty {
             GgmlType::Q4_0 => Rows::Q4_0(Mapped::new(m, t.offset, n / 32)?),
             GgmlType::Q8_0 => Rows::Q8_0(Mapped::new(m, t.offset, n / 32)?),
+            GgmlType::Q4_K => Rows::Q4_K(Mapped::new(m, t.offset, n / 256)?),
             GgmlType::Q5_K => Rows::Q5_K(Mapped::new(m, t.offset, n / 256)?),
+            GgmlType::Q6_K => Rows::Q6_K(Mapped::new(m, t.offset, n / 256)?),
             GgmlType::BF16 => Rows::BF16(Mapped::new(m, t.offset, n)?),
             GgmlType::F32 => Rows::F32(Mapped::new(m, t.offset, n)?),
             other => return Err(bad(format!("{name}: {other:?} is not supported for a lookup table"))),
