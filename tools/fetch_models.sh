@@ -42,6 +42,12 @@
 #   qwen35chat     Qwen3.5-2B (plans/architectures-and-audio.md, D6): the HF
 #                  checkpoint (~4 GB, host-only) and our f32 / Q8_0 GGUFs
 #                  (~8 GB host-only, ~2.4 GB in testdata/gguf/). Apache 2.0.
+#   gemma3         Gemma 3 270M and 1B Instruct (plans/architectures-and-audio.md,
+#                  E1): unsloth's ungated copies of the HF checkpoints
+#                  (host-only weights, ~0.5 GB and ~2 GB) with tokenizer and
+#                  config also in testdata/models/, and the official Q8_0
+#                  GGUFs in testdata/gguf/ (~0.3 GB and ~1 GB). License: Gemma
+#                  Terms of Use.
 #   imatrix        hostdata/imatrix/ (host-only, ~1.3 GB; needs gguf and
 #                  wikitext): llama-imatrix importance matrices on the second
 #                  half of wiki.test.raw (perplexity scores the first chunks),
@@ -183,32 +189,6 @@ QWEN3_06_REV=c1899de289a04d12100db370d81485cdf75e47ca
 QWEN3_06_GGUF_REV=23749fefcc72300e3a2ad315e1317431b06b590a
 QWEN3_17_REV=70d244cc86ccca08cf5af4e1e306ecf908b1ad5e
 QWEN3_17_GGUF_REV=90862c4b9d2787eaed51d12237eafdfe7c5f6077
-qwen3() {
-  # The host directory is a complete checkpoint directory: transformers
-  # loads it for the reference dump.
-  local small=(config.json generation_config.json tokenizer.json tokenizer_config.json vocab.json merges.txt)
-  for f in "${small[@]}"; do
-    fetch "$HF/Qwen/Qwen3-0.6B/resolve/$QWEN3_06_REV/$f" "testdata/models/Qwen3-0.6B/$f"
-    [ -f hostdata/Qwen3-0.6B/$f ] || cp "testdata/models/Qwen3-0.6B/$f" "hostdata/Qwen3-0.6B/$f"
-  done
-  fetch "$HF/Qwen/Qwen3-0.6B/resolve/$QWEN3_06_REV/model.safetensors" hostdata/Qwen3-0.6B/model.safetensors
-  fetch "$HF/Qwen/Qwen3-0.6B-GGUF/resolve/$QWEN3_06_GGUF_REV/Qwen3-0.6B-Q8_0.gguf" testdata/gguf/Qwen3-0.6B-Q8_0.gguf
-  # Our own f32 conversion (host-only): the GGUF path checked against the HF
-  # reference with no quantization in between.
-  local f32=hostdata/gguf/Qwen3-0.6B-f32.gguf
-  if [ ! -f "$f32" ]; then
-    echo "convert $f32"
-    tools/.venv/bin/python "$LLAMA_CPP/convert_hf_to_gguf.py" hostdata/Qwen3-0.6B --outtype f32 --outfile "$f32"
-  fi
-  for f in "${small[@]}"; do
-    fetch "$HF/Qwen/Qwen3-1.7B/resolve/$QWEN3_17_REV/$f" "testdata/models/Qwen3-1.7B/$f"
-    [ -f hostdata/Qwen3-1.7B/$f ] || cp "testdata/models/Qwen3-1.7B/$f" "hostdata/Qwen3-1.7B/$f"
-  done
-  for f in model-00001-of-00002.safetensors model-00002-of-00002.safetensors model.safetensors.index.json; do
-    fetch "$HF/Qwen/Qwen3-1.7B/resolve/$QWEN3_17_REV/$f" "hostdata/Qwen3-1.7B/$f"
-  done
-  fetch "$HF/Qwen/Qwen3-1.7B-GGUF/resolve/$QWEN3_17_GGUF_REV/Qwen3-1.7B-Q8_0.gguf" testdata/gguf/Qwen3-1.7B-Q8_0.gguf
-}
 
 # Qwen3.5 chat models (plans/architectures-and-audio.md, D6): Qwen3.5-2B, the
 # text side of the vision-language checkpoint. Apache 2.0; revision pinned
@@ -241,6 +221,41 @@ qwen35chat() {
 # fine-tune. Revision pinned 2026-11-08. The GGUFs are our own conversion
 # (the community ones are checked against them, not trusted).
 IDEC_REV=42457fafd13d10d0b0d9be46cb30a23caa409994
+# Gemma 3 270M and 1B Instruct (plans/architectures-and-audio.md, E1).
+# Google's checkpoints are gated; unsloth's copies are ungated and hold the
+# same weights. Revisions pinned 2026-11-10.
+GEMMA3_270_REV=23cf460f6bb16954176b3ddcc8d4f250501458a9
+GEMMA3_270_GGUF_REV=c90975dbd40c0c7b275fefaae758c3415c906238
+GEMMA3_1B_REV=5b11413a10db4e486ef16a20101fd028f8f2499c
+GEMMA3_1B_GGUF_REV=f0b45be0aac41bd6a100a4b5734cad5f67255bfb
+gemma3() {
+  # The host directory is a complete checkpoint directory: transformers
+  # loads it for the reference dump.
+  local small=(added_tokens.json chat_template.jinja config.json generation_config.json special_tokens_map.json tokenizer.json tokenizer.model tokenizer_config.json)
+  for f in "${small[@]}"; do
+    fetch "$HF/unsloth/gemma-3-270m-it/resolve/$GEMMA3_270_REV/$f" "testdata/models/Gemma-3-270M-it/$f"
+    [ -f hostdata/Gemma-3-270M-it/$f ] || { mkdir -p hostdata/Gemma-3-270M-it; cp "testdata/models/Gemma-3-270M-it/$f" "hostdata/Gemma-3-270M-it/$f"; }
+  done
+  fetch "$HF/unsloth/gemma-3-270m-it/resolve/$GEMMA3_270_REV/model.safetensors" hostdata/Gemma-3-270M-it/model.safetensors
+  fetch "$HF/unsloth/gemma-3-270m-it-GGUF/resolve/$GEMMA3_270_GGUF_REV/gemma-3-270m-it-Q8_0.gguf" testdata/gguf/Gemma-3-270M-it-Q8_0.gguf
+  local f32=hostdata/gguf/Gemma-3-270M-it-f32.gguf
+  if [ ! -f "$f32" ]; then
+    echo "convert $f32"
+    tools/.venv/bin/python "$LLAMA_CPP/convert_hf_to_gguf.py" hostdata/Gemma-3-270M-it --outtype f32 --outfile "$f32"
+  fi
+  for f in "${small[@]}"; do
+    fetch "$HF/unsloth/gemma-3-1b-it/resolve/$GEMMA3_1B_REV/$f" "testdata/models/Gemma-3-1B-it/$f"
+    [ -f hostdata/Gemma-3-1B-it/$f ] || { mkdir -p hostdata/Gemma-3-1B-it; cp "testdata/models/Gemma-3-1B-it/$f" "hostdata/Gemma-3-1B-it/$f"; }
+  done
+  fetch "$HF/unsloth/gemma-3-1b-it/resolve/$GEMMA3_1B_REV/model.safetensors" hostdata/Gemma-3-1B-it/model.safetensors
+  fetch "$HF/unsloth/gemma-3-1b-it-GGUF/resolve/$GEMMA3_1B_GGUF_REV/gemma-3-1b-it-Q8_0.gguf" testdata/gguf/Gemma-3-1B-it-Q8_0.gguf
+  local f32b=hostdata/gguf/Gemma-3-1B-it-f32.gguf
+  if [ ! -f "$f32b" ]; then
+    echo "convert $f32b"
+    tools/.venv/bin/python "$LLAMA_CPP/convert_hf_to_gguf.py" hostdata/Gemma-3-1B-it --outtype f32 --outfile "$f32b"
+  fi
+}
+
 decision() {
   local h=hostdata/Intern-Decision-0.8B t=testdata/models/Intern-Decision-0.8B r=internlm/Intern-Decision-0.8B
   local small=(config.json added_tokens.json chat_template.jinja special_tokens_map.json tokenizer.json tokenizer_config.json
@@ -355,6 +370,7 @@ case "${1:-all}" in
   llama32) llama32 ;;
   qwen3) qwen3 ;;
   qwen35chat) qwen35chat ;;
+  gemma3) gemma3 ;;
   imatrix) imatrix ;;
   all) stories15m; smollm2_135m; smollm2_360m; smollm2_instruct; qwen25; lfm3; gguf; wikitext ;;
   *) sed -n 2,34p "$0"; exit 1 ;;
