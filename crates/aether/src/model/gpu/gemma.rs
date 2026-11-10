@@ -141,10 +141,11 @@ pub struct GemmaGpu {
     cap: Bound,
     cap_all: Option<Bound>,
     amax: Bound,
-    /// Pairs of RoPE tables per token: every distinct (head size, θ) once.
+    /// Pairs of RoPE tables per token: every distinct (head size, θ, scaling)
+    /// once.
     rot_stride: usize,
     /// The distinct tables: (head size, θ, first pair).
-    rot_kinds: Vec<(usize, f32, usize)>,
+    rot_kinds: Vec<(usize, f32, usize, Vec<f32>)>,
     _keep: Vec<Buffer>,
     _kernels: Vec<Kernel>,
 }
@@ -240,14 +241,24 @@ impl GemmaGpu {
         let conv_state = zeros(conv_total)?;
         let parts_buf = zeros(batch * parts_per_token)?;
 
-        // RoPE tables per token: one per distinct (head size, θ).
-        let mut rot_kinds: Vec<(usize, f32, usize)> = Vec::new();
+        // RoPE tables per token: one per distinct (head size, θ, scaling).
+        let mut rot_kinds: Vec<(usize, f32, usize, Vec<f32>)> = Vec::new();
         let mut rot_stride = 0;
         for l in 0..nl {
+            if !c.is_attention(l) {
+                continue;
+            }
             let (hs, theta) = (c.head_dim_of(l), c.rope(l).theta);
-            if !rot_kinds.iter().any(|&(h, t, _)| h == hs && t == theta) {
-                rot_kinds.push((hs, theta, rot_stride));
-                rot_stride += hs / 2;
+            let freqs = &c.rope(l).freqs;
+            match rot_kinds.iter().find(|&&(h, t, _, _)| h == hs && t == theta) {
+                Some((_, _, _, f)) if f != freqs => {
+                    return Err(format!("layers with head size {hs} and θ {theta} differ in RoPE scaling; the GPU has one table per (head size, θ)"));
+                }
+                Some(_) => {}
+                None => {
+                    rot_kinds.push((hs, theta, rot_stride, freqs.clone()));
+                    rot_stride += hs / 2;
+                }
             }
         }
         let params = zeros(4 + batch * 2 * rot_stride)?;
@@ -336,7 +347,7 @@ impl GemmaGpu {
                     }
                     let qkv_parts = parts(gpu, &ws, &what("wq/wk/wv"), |ws| mat(gpu, ws, "wq/wk/wv"))?;
                     let rope = c.rope(l);
-                    let rot_off = rot_kinds.iter().find(|&&(h, t, _)| h == hs && t == rope.theta).unwrap().2;
+                    let rot_off = rot_kinds.iter().find(|&&(h, t, _, ref f)| h == hs && t == rope.theta && f == &rope.freqs).unwrap().2;
                     let q_norm = need(&a.q_norm, "has no q norm")?;
                     // A layer sharing K/V has no k norm (and qkv_norm does not read it).
                     let k_norm = match &a.k_norm {
@@ -385,7 +396,7 @@ impl GemmaGpu {
                     let conv_b = conv.bind(gpu, &[&qkv, &taps, &conv_state, &att, &params])?;
                     let out_v = gemv(&out, &att, (&tmp, 0))?;
                     let out_m = gemm(&out, &att, (&tmp, 0))?;
-                    Mixer::Conv(Conv { inp, out, _taps: taps, state_off: conv_off[l], width, in_v, in_m, out_v, out_m, conv: conv_b })
+                    Mixer::Conv(Conv { inp, out, _taps: taps, state_off: conv_off[l], width: *width, in_v, in_m, out_v, out_m, conv: conv_b })
                 }
             };
             let ly = Layer {
@@ -697,9 +708,9 @@ impl GemmaGpu {
             crate::model::transformer::ple_inputs(None, c, p, token, &e, &mut self.ple_in.as_mut_slice::<f32>()[row * n..(row + 1) * n]);
         }
         let params = self.params.as_mut_slice::<u32>();
-        for &(hs, theta, off) in &self.rot_kinds {
+        for (hs, theta, off, freqs) in &self.rot_kinds {
             let base = 4 + 2 * (row * self.rot_stride + off);
-            for (i, (sin, cos)) in crate::kernels::scalar::rotations_div(pos, hs, theta, &c.rope_freqs).into_iter().enumerate() {
+            for (i, (sin, cos)) in crate::kernels::scalar::rotations_div(pos, *hs, *theta, freqs).into_iter().enumerate() {
                 params[base + 2 * i] = sin.to_bits();
                 params[base + 2 * i + 1] = cos.to_bits();
             }

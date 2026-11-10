@@ -26,6 +26,7 @@ relative (S / M / L), not days.
 | D3 | done |
 | D4 | done, except the 3B on the GPU and the phone test suite |
 | D5, D6 | done on the CPU; phone rows owed |
+| E0 | done |
 | E, F, G, H, I | planned |
 
 Part D's numbers, the files it touched and its findings are in section 1;
@@ -323,16 +324,40 @@ smallest serious chat model to measure the phone's floor with.
 per model (`Config.rope_freqs`) and every attention layer applies them.
 That is right for Llama 3, wrong for Gemma 3: its 4B scales only the global
 layers (`rope_scaling` linear, factor 8), the sliding ones run at their own
-θ unscaled. Before E1 the divisors move into each layer's
+θ unscaled. That is E0: the divisors move into each layer's
 `config::Rope` (the CPU, GPU and DSP rotation tables read them from there),
 with the whole suite unchanged as the check, as for D0.
 
 | Step | Work | Check |
 | --- | --- | --- |
-| E0 | Fetch 270M and 1B (`google/gemma-3-*-it`, or an ungated copy) | goldens |
-| E1 | The `gemma3` entry of the table; the differences from `gemma4` (no per-layer embeddings, no KV sharing) | every layer against transformers |
-| E2 | Three backends | PPL / KL against llama.cpp; `llama-bench` |
+| E0 | The RoPE divisors move into each layer's `config::Rope` | the whole suite passes unchanged |
+| E1 | Fetch 270M and 1B (`google/gemma-3-*-it`, or an ungated copy) | goldens |
+| E2 | The `gemma3` entry of the table; the differences from `gemma4` (no per-layer embeddings, no KV sharing) | every layer against transformers |
+| E3 | Three backends | PPL / KL against llama.cpp; `llama-bench` |
 | **CHECKPOINT E** | | |
+
+### E0 as done (2026-11-10, branch `qwen3-gemma3`)
+
+**What changed.** `config::Rope` holds `freqs` — the per-pair divisors of
+the rotary frequency — and `Config::rope_freqs` is gone. `Config::rope(layer)`
+returns the layer's `&Rope` (a layer that does not attend, a short
+convolution or Gated DeltaNet, has none: every caller is on an attention
+path) and `Config::all_attention` takes the divisors and gives them to every
+layer. The GGUF loader clones the file's `rope_freqs.weight` into every
+attention layer, so its behaviour is unchanged; the HF loader passes the
+checkpoint's `rope_scaling` divisors. The forward pass reads `rope.freqs`
+(and `rope.div(j)`) instead of the model-wide vector. The GPU's uniform path
+asserts that every layer's RoPE agrees — it keeps one rotation table per
+token, built from layer 0 — and the GPU's and DSP's Gemma 4 planners now key
+their rotation tables by (head size, θ, divisors), refusing a model whose
+layers with the same head size and θ scale differently.
+
+**Check.** The whole suite in release passes unchanged; the RoPE arithmetic
+runs the same kernel on the same values, so no number moved. This is what
+the 4B needs, whose global layers scale (linear, factor 8) and whose sliding
+layers do not: 270M and 1B have no scaling at all (`rope_scaling: null`,
+GGUF `rope_pairs: Full`), so their two bases alone would not have required
+it.
 
 ## 3. Part F — speech to text (STT) — M
 

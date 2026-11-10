@@ -713,8 +713,8 @@ fn bias_rope(c: &Config, layer: usize, v: &mut [f32], bias: Option<&AlignedBuf>,
     add_bias(v, bias);
     let (rope, hs) = (c.rope(layer), c.head_dim_of(layer));
     match rope.layout {
-        RopeLayout::AdjacentPairs => k::rope_adjacent_div(v, pos, hs, rope.theta, &c.rope_freqs),
-        RopeLayout::Halves => k::rope_halves_pairs_div(v, pos, hs, rope.theta, rope.pairs, &c.rope_freqs),
+        RopeLayout::AdjacentPairs => k::rope_adjacent_div(v, pos, hs, rope.theta, &rope.freqs),
+        RopeLayout::Halves => k::rope_halves_pairs_div(v, pos, hs, rope.theta, rope.pairs, &rope.freqs),
         RopeLayout::HalvesPrefix => {
             let rd = 2 * rope.pairs;
             for head in v.chunks_exact_mut(hs) {
@@ -769,7 +769,7 @@ fn rope_mm(c: &Config, layer: usize, v: &mut [f32], p: [usize; 3]) {
             } else {
                 0
             };
-            let freq = 1.0 / rope.theta.powf((2 * j) as f32 / rd as f32) / c.rope_freqs.get(j).copied().unwrap_or(1.0);
+            let freq = 1.0 / rope.theta.powf((2 * j) as f32 / rd as f32) / rope.div(j);
             let a = p[axis] as f32 * freq;
             (a.sin(), a.cos())
         })
@@ -1244,11 +1244,11 @@ impl Transformer {
                         LayerKind::Conv { width } => width,
                         _ => unreachable!(),
                     };
-                    conv_token(pool, c, s, l, cw, width, pos);
+                    conv_token(pool, c, s, l, cw, *width, pos);
                 }
                 Mixer::DeltaNet(dw) => {
                     let LayerKind::DeltaNet { width } = c.kind(l) else { unreachable!() };
-                    delta_token(pool, c, s, l, dw, width, pos, obs);
+                    delta_token(pool, c, s, l, dw, *width, pos, obs);
                 }
             }
             if let Some(n) = &lw.post_attn_norm {
@@ -1540,11 +1540,11 @@ impl Transformer {
                         LayerKind::Conv { width } => width,
                         _ => unreachable!(),
                     };
-                    conv_batch(pool, c, s, b, l, cw, width, start, t);
+                    conv_batch(pool, c, s, b, l, cw, *width, start, t);
                 }
                 Mixer::DeltaNet(dw) => {
                     let LayerKind::DeltaNet { width } = c.kind(l) else { unreachable!() };
-                    delta_batch(pool, c, s, b, l, dw, width, start, t, obs);
+                    delta_batch(pool, c, s, b, l, dw, *width, start, t, obs);
                 }
             }
             if let Some(n) = &lw.post_attn_norm {

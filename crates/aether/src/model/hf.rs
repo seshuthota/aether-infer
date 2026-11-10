@@ -103,7 +103,6 @@ pub fn load_config(dir: &Path, max_seq: usize) -> io::Result<Config> {
         // the GGUF converter's row permutation is what `Arch::gguf_rope_layout`
         // describes, and does not apply here.
         rope_layout: RopeLayout::Halves,
-        rope_freqs: rope_freqs(&j, theta, head_dim)?,
         norm_eps: float("rms_norm_eps", 1e-5),
         layers: Vec::new(),
         qk_norm: a.norms.qk,
@@ -122,7 +121,7 @@ pub fn load_config(dir: &Path, max_seq: usize) -> io::Result<Config> {
         activation: a.activation,
         ple_dim: 0,
     };
-    config.all_attention(theta, RopeLayout::Halves);
+    config.all_attention(theta, RopeLayout::Halves, rope_freqs(&j, theta, head_dim)?);
     Ok(config)
 }
 
@@ -290,8 +289,8 @@ mod tests {
         let c = t.config.clone();
         assert_eq!((c.n_layers, c.dim, c.head_dim, c.n_heads, c.n_kv_heads, c.vocab_size), (16, 2048, 64, 32, 8, 128256));
         assert_eq!((c.rope_theta, c.rope_layout), (500000.0, RopeLayout::Halves));
-        assert_eq!(c.rope_freqs.len(), 32);
-        assert_eq!((c.rope_freqs[0], c.rope_freqs[31]), (1.0, 32.0));
+        assert_eq!(c.rope(0).freqs.len(), 32);
+        assert_eq!((c.rope(0).freqs[0], c.rope(0).freqs[31]), (1.0, 32.0));
         let vocab = c.vocab_size;
         let as_ids = |v: Vec<f32>| -> Vec<usize> { v.into_iter().map(|x| x as usize).collect() };
 
@@ -451,7 +450,7 @@ mod tests {
         let c = t.config.clone();
         assert_eq!((c.n_layers, c.dim, c.head_dim, c.n_heads, c.n_kv_heads, c.vocab_size), (28, 1024, 128, 16, 8, 151936));
         assert_eq!((c.rope_theta, c.rope_layout, c.norm_eps), (1e6, RopeLayout::Halves, 1e-6));
-        assert!(c.qk_norm && !c.output_gate && !c.sandwich_norm && c.rope_freqs.is_empty());
+        assert!(c.qk_norm && !c.output_gate && !c.sandwich_norm && c.rope(0).freqs.is_empty());
         let a = t.weights.layers[0].attention().unwrap();
         assert!(a.q_norm.as_ref().is_some_and(|n| n.len() == 128) && a.k_norm.as_ref().is_some_and(|n| n.len() == 128));
         // The checkpoint ships `lm_head.weight` even though the config ties

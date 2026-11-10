@@ -86,6 +86,8 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
     };
     // The 1e30 sentinel (do not rotate) becomes 1: it is never read, because
     // `pairs` stops before it, but a stray read must not divide by 1e30.
+    // These are the divisors of every attention layer; a family whose layers
+    // scale differently (Gemma 3) builds its own per layer.
     let rope_freqs: Vec<f32> = raw_freqs.map(|f| f.iter().map(|&v| if v.is_finite() && v < 1e29 { v } else { 1.0 }).collect()).unwrap_or_default();
     // Qwen3.5: which layers are Gated DeltaNet, and their shapes. llama.cpp
     // calls the q/k heads `ssm.group_count`, the v heads
@@ -148,7 +150,7 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
                 let (theta, pairs) = if sl { (theta_swa, head_dim_swa / 2) } else { (theta_full, pairs_full) };
                 LayerKind::Attention {
                     window: if sl { Some(window) } else { None },
-                    rope: crate::model::config::Rope { theta, pairs, layout: a.gguf_rope_layout },
+                    rope: crate::model::config::Rope { theta, pairs, layout: a.gguf_rope_layout, freqs: rope_freqs.clone() },
                 }
             }
         })
@@ -164,7 +166,6 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
         seq_len: num("context_length")?.min(max_seq),
         rope_theta: theta_full,
         rope_layout: a.gguf_rope_layout,
-        rope_freqs,
         norm_eps: key("attention.layer_norm_rms_epsilon").and_then(Value::as_f64).ok_or_else(|| bad("missing rms epsilon".into()))? as f32,
         layers,
         qk_norm: a.norms.qk,
@@ -259,7 +260,7 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
                         z: matrix(&format!("{p}.attn_gate.weight"), d.value_dim(), dim)?,
                         a: matrix(&format!("{p}.ssm_alpha.weight"), d.heads, dim)?,
                         b: matrix(&format!("{p}.ssm_beta.weight"), d.heads, dim)?,
-                        conv: match matrix(&format!("{p}.ssm_conv1d.weight"), d.conv_dim(), width)? {
+                        conv: match matrix(&format!("{p}.ssm_conv1d.weight"), d.conv_dim(), *width)? {
                             w @ Weight::F32(_) => w,
                             _ => return Err(bad(format!("{p}.ssm_conv1d.weight: the conv kernel must be F32, F16 or BF16"))),
                         },
@@ -272,7 +273,7 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
                 }
                 LayerKind::Conv { width } => Mixer::Conv(ConvWeights {
                     in_proj: matrix(&format!("{p}.shortconv.in_proj.weight"), 3 * dim, dim)?,
-                    conv: match matrix(&format!("{p}.shortconv.conv.weight"), dim, width)? {
+                    conv: match matrix(&format!("{p}.shortconv.conv.weight"), dim, *width)? {
                         w @ Weight::F32(_) => w,
                         _ => return Err(bad(format!("{p}.shortconv.conv.weight: the short-conv kernel must be F32, F16 or BF16"))),
                     },
@@ -410,7 +411,7 @@ mod tests {
         let Some(p) = crate::testutil::golden("gguf/LFM3-1.7B-Q4_K_M.gguf") else { return };
         let (c, w, _) = load(p, 2048).unwrap();
         assert_eq!((c.n_layers, c.dim, c.head_dim, c.n_heads, c.n_kv_heads), (24, 2048, 128, 16, 4));
-        assert_eq!(c.kind(0), crate::model::config::LayerKind::Conv { width: 7 });
+        assert_eq!(c.kind(0), &crate::model::config::LayerKind::Conv { width: 7 });
         assert!(c.is_attention(2) && c.is_attention(4));
         assert_eq!(c.window(2), None);
         assert_eq!(c.window(4), Some(256));
@@ -633,7 +634,7 @@ mod tests {
             let full = l % 4 == 3;
             assert_eq!(c.is_attention(l), full, "layer {l}");
             if !full {
-                assert_eq!(c.kind(l), LayerKind::DeltaNet { width: 4 });
+                assert_eq!(c.kind(l), &LayerKind::DeltaNet { width: 4 });
             }
         }
         assert_eq!((c.rope(3).pairs, c.rope(3).theta, c.rope(3).layout), (32, 1e7, RopeLayout::HalvesPrefix));
@@ -830,8 +831,8 @@ mod tests {
         let (c, w, _) = load(p, 2048).unwrap();
         assert_eq!((c.n_layers, c.dim, c.head_dim, c.n_heads, c.n_kv_heads, c.vocab_size), (16, 2048, 64, 32, 8, 128256));
         assert_eq!((c.rope_theta, c.rope_layout, c.qk_norm), (500000.0, RopeLayout::AdjacentPairs, false));
-        assert_eq!(c.rope_freqs.len(), 32);
-        assert_eq!((c.rope_freqs[0], c.rope_freqs[31]), (1.0, 32.0));
+        assert_eq!(c.rope(0).freqs.len(), 32);
+        assert_eq!((c.rope(0).freqs[0], c.rope(0).freqs[31]), (1.0, 32.0));
         assert!(w.classifier.is_none(), "tied embeddings reuse the table");
         let mut t = Transformer::new(c.clone(), w);
         let st = SafeTensors::open(refp).unwrap();
@@ -884,7 +885,7 @@ mod tests {
         let (c, w, _) = load(p, 2048).unwrap();
         assert_eq!((c.n_layers, c.dim, c.head_dim, c.n_heads, c.n_kv_heads, c.vocab_size), (28, 3072, 128, 24, 8, 128256));
         assert_eq!((c.rope_theta, c.rope_layout, c.qk_norm), (500000.0, RopeLayout::AdjacentPairs, false));
-        assert_eq!((c.rope_freqs.len(), c.rope_freqs[0], c.rope_freqs[63]), (64, 1.0, 32.0));
+        assert_eq!((c.rope(0).freqs.len(), c.rope(0).freqs[0], c.rope(0).freqs[63]), (64, 1.0, 32.0));
         assert!(c.layers.iter().all(|l| matches!(l, crate::model::config::LayerKind::Attention { window: None, .. })));
         assert!(w.classifier.is_none(), "tied embeddings reuse the table");
     }
@@ -900,7 +901,7 @@ mod tests {
             assert_eq!((c.n_layers, c.dim, c.head_dim, c.n_heads, c.n_kv_heads, c.vocab_size), (28, dim, 128, heads, 8, 151936));
             assert_eq!((c.rope_theta, c.rope_layout, c.qk_norm, c.norm_eps), (1e6, RopeLayout::Halves, true, 1e-6));
             assert!(c.layers.iter().all(|l| matches!(l, LayerKind::Attention { window: None, .. })));
-            assert!(c.rope_freqs.is_empty(), "no scaling in this family");
+            assert!(c.rope(0).freqs.is_empty(), "no scaling in this family");
             let a = w.layers[0].attention().unwrap();
             assert_eq!((a.q_norm.as_ref().unwrap().len(), a.k_norm.as_ref().unwrap().len()), (128, 128));
             assert!(a.bq.is_none() && a.bk.is_none() && a.bv.is_none() && w.classifier.is_none());
