@@ -718,6 +718,72 @@ mod tests {
         );
     }
 
+    /// Qwen3.5-2B (plans/architectures-and-audio.md, D6): the family of
+    /// Intern-Decision-0.8B one size up — 24 layers (every fourth a full
+    /// attention layer, the rest Gated DeltaNet), 8 query heads of 256 over
+    /// 2 K/V heads, 16 linear heads, a 2048-wide residual and a 248320-token
+    /// vocabulary — loaded as it is, then checked against transformers' f32
+    /// run (`tools/hf_dump_qwen35.py`): every layer's output and the logits
+    /// of the short prompt by the batched and the one-token path, and 16
+    /// greedy tokens.
+    #[test]
+    fn qwen35_2b_loads_and_matches_transformers() {
+        let (Some(p), Some(refp)) = (host_golden("gguf/Qwen3.5-2B-f32.gguf"), host_golden("qwen35-2b/ref.safetensors")) else { return };
+        let (c, w, _) = load(p, 512).unwrap();
+        assert_eq!((c.n_layers, c.dim, c.n_heads, c.n_kv_heads, c.head_dim, c.vocab_size), (24, 2048, 8, 2, 256, 248320));
+        assert_eq!(c.delta, DeltaShape { heads: 16, k_dim: 128, v_dim: 128 });
+        for l in 0..24 {
+            assert_eq!(c.is_attention(l), l % 4 == 3, "layer {l}");
+        }
+        assert_eq!((c.rope(3).pairs, c.rope(3).theta, c.rope(3).layout), (32, 1e7, RopeLayout::HalvesPrefix));
+        assert!(c.qk_norm && c.q_gate && c.has_delta() && c.has_recurrent());
+        assert!(w.classifier.is_none(), "tied embeddings reuse the table");
+
+        let mut t = Transformer::new(c.clone(), w);
+        let st = SafeTensors::open(refp).unwrap();
+        let vocab = c.vocab_size;
+        let as_ids = |v: Vec<f32>| -> Vec<usize> { v.into_iter().map(|x| x as usize).collect() };
+        let check = |label: &str, got: &[f32], want: &[f32]| {
+            let (_, rel) = max_errors(got, want);
+            assert!(rel < 1e-3, "{label}: relative error {rel:.2e}");
+            rel
+        };
+
+        let ids = as_ids(ref_tensor(&st, "short_ids").1);
+        let mut obs = Collect::default();
+        t.forward_batch_traced(&ids, 0, &mut obs);
+        let tap = |name: &str, l: i32, pos: usize| obs.0.get(&(name.to_string(), l, pos)).unwrap_or_else(|| panic!("no tap {name} L{l} pos {pos}")).clone();
+        let mut worst = 0f32;
+        for pos in 0..ids.len() {
+            for l in 0..c.n_layers {
+                worst = worst.max(check(&format!("L{l}.resid pos {pos}"), &tap("resid_ffn", l as i32, pos), &ref_row(&st, &format!("L{l}.resid"), pos, c.dim)));
+            }
+        }
+        let (_, want) = ref_tensor(&st, "short_logits");
+        let ours = t.forward_batch_logits(&ids, 0, 0).to_vec();
+        let mut worst_logit = 0f32;
+        for pos in 0..ids.len() {
+            worst_logit =
+                worst_logit.max(check(&format!("short logits pos {pos}"), &ours[pos * vocab..(pos + 1) * vocab], &want[pos * vocab..(pos + 1) * vocab]));
+        }
+        for (pos, &tok) in ids.iter().enumerate() {
+            let one = t.forward(tok, pos).to_vec();
+            worst_logit = worst_logit.max(check(&format!("one-token logits pos {pos}"), &one, &want[pos * vocab..(pos + 1) * vocab]));
+        }
+
+        let greedy = as_ids(ref_tensor(&st, "greedy_ids").1);
+        let mut logits = t.forward_batch(&ids, 0).to_vec();
+        for k in 0..16 {
+            let next = crate::kernels::argmax(&logits);
+            assert_eq!(next, greedy[ids.len() + k], "greedy token {k}");
+            logits.copy_from_slice(t.forward(next, ids.len() + k));
+        }
+        println!(
+            "Qwen3.5-2B: every layer (worst {worst:.2e}) and the logits of {} positions (worst {worst_logit:.2e}) match HF; 16 greedy tokens equal",
+            ids.len()
+        );
+    }
+
     /// Speculative decoding must roll the conv state back with the KV cache:
     /// after a batched check whose two drafts are rejected, the next batch
     /// gives the logits of a run that never saw them. Both runs put every

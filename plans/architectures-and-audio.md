@@ -25,7 +25,7 @@ relative (S / M / L), not days.
 | D2 | done, except a >8192-position run on the GPU and the DSP, and the 3B on the GPU |
 | D3 | done |
 | D4 | done, except the 3B on the GPU and the phone test suite |
-| D5 | done; D6 in progress |
+| D5, D6 | done on the CPU; phone rows owed |
 | E, F, G, H, I | planned |
 
 Part D's numbers, the files it touched and its findings are in section 1;
@@ -68,7 +68,7 @@ done, D5 done (D6 next) — the records are below the table.
 | D3 | Llama 3 pre-tokenizer (`llama-bpe`) and chat template | tokenizer corpus against HF `tokenizers` | done |
 | D4 | 1B then 3B on the three backends | PPL / KL against llama.cpp; `llama-bench` on the phone | 1B on all three; 3B on CPU and DSP; the 3B on the GPU waits for a wider-head shader |
 | D5 | Qwen3 dense (0.6B, 1.7B, 4B): Qwen2 without QKV bias, plus an RMSNorm per head on Q and K; thinking-mode chat template | every layer against transformers, PPL / KL against llama.cpp | 0.6B and 1.7B done (CPU); 4B not fetched |
-| D6 | Check whether the Qwen3.5 chat models (2B, 4B) load as they are on our `qwen35` path | logits against transformers | planned |
+| D6 | Check whether the Qwen3.5 chat models (2B, 4B) load as they are on our `qwen35` path | logits against transformers | 2B loads unchanged (seen below); 4B not attempted (memory, and 32 v heads over 16) |
 | **CHECKPOINT D** | | | |
 
 ### D as done (2026-11-10, branch `arch-table-llama`, from `fdb7b38`)
@@ -293,6 +293,25 @@ arithmetic, not quantization. PPL agrees to 0.0004 % (0.6B) and 0.026 %
   accept these shapes (head width 128 with q/k norms and no biases; the
   GPU's `head_size <= 64` assertion is on its uniform path, the DSP's is
   64–512 in steps of 64), but nothing was measured.
+### D6 as done (2026-11-10, branch `qwen3-gemma3`)
+
+The Qwen3.5 chat models load on the existing `qwen35` path with no engine
+change: Qwen3.5-2B is 24 layers (every fourth a full attention layer, the
+rest Gated DeltaNet), 8 query heads of 256 over 2 K/V heads, 16 linear heads
+of 128, a 2048-wide residual, a 248320-token vocabulary and an MTP layer at
+the end of `block_count` (left out, as for Intern-Decision). Checked against
+transformers' f32 run (`tools/hf_dump_qwen35.py`, CPU): every layer's output
+7.9e-6 relative, the logits of the 29-token prompt 3.2e-6 (batched and one
+token at a time), 16 greedy tokens identical.
+
+`tools/fetch_models.sh` grows the `qwen35chat` target (HF checkpoint
+revision pinned 2026-11-10, Apache 2.0; f32 / Q8_0 GGUFs are our own
+conversion). The 4B was not attempted: 32 v heads over 16 q/k heads need the
+reorder the Gated DeltaNet loader refuses, and its f32 reference would need
+~30 GB (checkpoint plus model) against the PC's 23.
+
+Owed: the Q8_0 perplexity / KL row (D6's check is the logits), the phone
+suite and speed rows.
 
 ## 2. Part E — Gemma 3 (270M, 1B, 4B text) — S
 

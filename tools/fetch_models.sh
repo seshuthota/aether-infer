@@ -39,6 +39,9 @@
 #                  ~3.4 GB) with tokenizer and config also in
 #                  testdata/models/, and the official Q8_0 GGUFs in
 #                  testdata/gguf/ (~0.7 GB and ~1.9 GB). License: Apache 2.0.
+#   qwen35chat     Qwen3.5-2B (plans/architectures-and-audio.md, D6): the HF
+#                  checkpoint (~4 GB, host-only) and our f32 / Q8_0 GGUFs
+#                  (~8 GB host-only, ~2.4 GB in testdata/gguf/). Apache 2.0.
 #   imatrix        hostdata/imatrix/ (host-only, ~1.3 GB; needs gguf and
 #                  wikitext): llama-imatrix importance matrices on the second
 #                  half of wiki.test.raw (perplexity scores the first chunks),
@@ -207,6 +210,33 @@ qwen3() {
   fetch "$HF/Qwen/Qwen3-1.7B-GGUF/resolve/$QWEN3_17_GGUF_REV/Qwen3-1.7B-Q8_0.gguf" testdata/gguf/Qwen3-1.7B-Q8_0.gguf
 }
 
+# Qwen3.5 chat models (plans/architectures-and-audio.md, D6): Qwen3.5-2B, the
+# text side of the vision-language checkpoint. Apache 2.0; revision pinned
+# 2026-11-10. Its f32 GGUF is our own conversion (host-only), the reference
+# dump's source; the Q8_0 file is llama-quantize's for the llama.cpp
+# comparison.
+QWEN35_2B_REV=15852e8c16360a2fea060d615a32b45270f8a8fc
+qwen35chat() {
+  local h=hostdata/Qwen3.5-2B t=testdata/models/Qwen3.5-2B
+  local small=(config.json chat_template.jinja preprocessor_config.json video_preprocessor_config.json
+    tokenizer.json tokenizer_config.json vocab.json merges.txt)
+  mkdir -p "$h" "$t"
+  for f in "${small[@]}"; do
+    fetch "$HF/Qwen/Qwen3.5-2B/resolve/$QWEN35_2B_REV/$f" "$h/$f"
+    [ -f "$t/$f" ] || cp "$h/$f" "$t/$f"
+  done
+  for f in model.safetensors-00001-of-00001.safetensors model.safetensors.index.json; do
+    fetch "$HF/Qwen/Qwen3.5-2B/resolve/$QWEN35_2B_REV/$f" "$h/$f"
+  done
+  local f32=hostdata/gguf/Qwen3.5-2B-f32.gguf
+  if [ ! -f "$f32" ]; then
+    echo "convert $f32"
+    tools/.venv/bin/python "$LLAMA_CPP/convert_hf_to_gguf.py" "$h" --outtype f32 --outfile "$f32"
+  fi
+  local q8=testdata/gguf/Qwen3.5-2B-q8_0.gguf
+  [ -f "$q8" ] || { echo "quantize $q8"; "$LLAMA_BIN/llama-quantize" "$f32" "$q8" Q8_0; }
+}
+
 # Intern-Decision-0.8B (plans/new-architectures.md, A0): a Qwen3.5-0.8B
 # fine-tune. Revision pinned 2026-11-08. The GGUFs are our own conversion
 # (the community ones are checked against them, not trusted).
@@ -324,6 +354,7 @@ case "${1:-all}" in
   wikitext) wikitext ;;
   llama32) llama32 ;;
   qwen3) qwen3 ;;
+  qwen35chat) qwen35chat ;;
   imatrix) imatrix ;;
   all) stories15m; smollm2_135m; smollm2_360m; smollm2_instruct; qwen25; lfm3; gguf; wikitext ;;
   *) sed -n 2,34p "$0"; exit 1 ;;
