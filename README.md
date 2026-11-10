@@ -105,6 +105,7 @@ Hugging Face checkpoint above as it is.
 | Family | Tested with | Notes |
 | --- | --- | --- |
 | llama2.c | stories15M | llama2.c `.bin` weights + `tokenizer.bin`; BOS ends the story |
+| Llama 3.2 | 1B, 3B Instruct | `llama` files with `llama3` RoPE frequency scaling; byte-level BPE with a BOS |
 | SmolLM2 | 135M, 360M | byte-level BPE, ChatML |
 | Qwen2.5 | 0.5B | byte-level BPE, ChatML; also the base (non-chat) models |
 | LFM3 | 1.7B | hybrid conv / attention layers; ChatML with a reasoning turn |

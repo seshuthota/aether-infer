@@ -15,9 +15,18 @@ change between minor versions.
   directory's) `chat_template` and renders ChatML with that template's own
   default system message (SmolLM2-Instruct no longer gets Qwen's and so no
   longer calls itself Qwen), Qwen3.5's template (thinking off by default),
-  LFM3's and Gemma 4's. A template it does not render (Llama 3's) is an
+  LFM3's, Gemma 4's and Llama 3's. A template it does not render is an
   error from `render_chat`/`chat` instead of a silent ChatML. Every family's
   multi-turn rendering matches `apply_chat_template` in text and ids.
+- Model family: Llama 3.2 (1B and 3B Instruct), from GGUF files and Hugging
+  Face checkpoints: the `llama` layout with `llama3` RoPE frequency scaling
+  (GGUF `rope_freqs`, HF `rope_scaling`), tied embeddings, the `llama-bpe`
+  pre-tokenizer and its chat template. Every layer's residual, the logits
+  and 16 greedy tokens match `transformers`, at positions up to 8447; Q8_0
+  perplexity against llama.cpp on wikitext-2 agrees to 0.11 % (1B: 15.5982
+  against 15.6106; 3B: 12.2059 against 12.1926), and the 1B runs on the
+  phone's CPU, Adreno and Hexagon. The loader's per-family switches are now
+  one `Arch` table per family, with no change in any family's output.
 - Fixed: with the reasoning span hidden (`aether_set_hide_think`, which the
   app always sets), the last bytes of the prompt (`stant\n` of
   `<|im_start|>assistant\n`) were emitted at the start of every ChatML reply.

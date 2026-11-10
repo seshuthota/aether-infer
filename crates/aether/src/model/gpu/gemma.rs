@@ -699,7 +699,7 @@ impl GemmaGpu {
         let params = self.params.as_mut_slice::<u32>();
         for &(hs, theta, off) in &self.rot_kinds {
             let base = 4 + 2 * (row * self.rot_stride + off);
-            for (i, (sin, cos)) in crate::kernels::scalar::rotations(pos, hs, theta).into_iter().enumerate() {
+            for (i, (sin, cos)) in crate::kernels::scalar::rotations_div(pos, hs, theta, &c.rope_freqs).into_iter().enumerate() {
                 params[base + 2 * i] = sin.to_bits();
                 params[base + 2 * i + 1] = cos.to_bits();
             }

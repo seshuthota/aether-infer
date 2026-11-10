@@ -2,7 +2,7 @@
 renders (text and token ids, add_generation_prompt=True) for whole
 conversations, for crates/aether/src/chat.rs to match.
 
-    tools/.venv/bin/python -I tools/chat_multiturn_golden.py MODEL_DIR OUT.jsonl [--thinking] [--tokenizer-json]
+    tools/.venv/bin/python -I tools/chat_multiturn_golden.py MODEL_DIR OUT.jsonl [--thinking] [--tokenizer-json] [--date-string VALUE]
 
 One JSON object per line: {"messages": [...], "thinking": bool|null,
 "text": "...", "ids": [...]}. With --thinking each conversation is rendered
@@ -13,6 +13,9 @@ tokenizer.json (the `tokenizers` library, no special tokens added) instead of
 transformers' tokenizer. transformers 5 loads SmolLM2's as a GPT2Tokenizer
 rebuilt from vocab and merges, which drops tokenizer.json's Digits
 pre-tokenizer (`"\n\n9"` becomes two newline tokens, not one).
+
+With --date-string the template's `date_string` variable is fixed (Llama 3.2
+writes today's date otherwise, which no golden can hold).
 """
 
 import json
@@ -67,11 +70,16 @@ def main():
 
         raw = Tokenizer.from_file(f"{sys.argv[1]}/tokenizer.json")
     flags = [False, True] if "--thinking" in sys.argv else [None]
+    date = None
+    if "--date-string" in sys.argv:
+        date = sys.argv[sys.argv.index("--date-string") + 1]
     with open(sys.argv[2], "w") as f:
         n = 0
         for conv in CONVERSATIONS:
             for think in flags:
                 kw = {} if think is None else {"enable_thinking": think}
+                if date is not None:
+                    kw["date_string"] = date
                 text = tok.apply_chat_template(conv, add_generation_prompt=True, tokenize=False, **kw)
                 ids = tok.apply_chat_template(conv, add_generation_prompt=True, tokenize=True, **kw)
                 if isinstance(ids, dict) or hasattr(ids, "input_ids"):

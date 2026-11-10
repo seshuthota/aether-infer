@@ -5,6 +5,10 @@ more architecture families and for TTS / STT models. It follows
 `plans/new-architectures.md` (decision models, image input), whose Part D
 (Llama 3.2) moves here as Part D.
 
+Updated 2026-11-10: Part D's D0–D4 are done (branch `arch-table-llama`, from
+`fdb7b38`), measured on the PC and the phone; section 1 records it in
+detail, and D5–D6 are next.
+
 Model facts below come from web searches on 2026-11-09 (model cards, vendor
 blogs, roundups); the ones marked *unverified* rest on one secondary source.
 Every fetch step (`x0`) starts by reading the checkpoint's own `config.json`,
@@ -15,14 +19,26 @@ relative (S / M / L), not days.
 
 | Step | State |
 | --- | --- |
-| everything | planned |
+| D0 | done |
+| D1 | done |
+| D2 | done, except a >8192-position run on the GPU and the DSP, and the 3B on the GPU |
+| D3 | done |
+| D4 | done, except the 3B on the GPU and the phone test suite |
+| D5, D6 | planned |
+| E, F, G, H, I | planned |
+
+Part D's numbers, the files it touched and its findings are in section 1;
+the raw runs, tables and conditions are in the journal repository's
+`results/phase-llama32.md` (with `phase-llama32-phone/` and
+`phase-llama32-phone-3b/`).
 
 ## 0. What the engine runs today, and the rule for adding a family
 
-Families: `llama` (llama2.c, SmolLM2), `qwen2` (Qwen2.5), `qwen35`
-(Intern-Decision, text + image), `gemma4` (E2B), `lfm3` (LFM3-1.7B). CPU,
-Vulkan and Hexagon for all but `lfm3` (CPU; `plans/lfm3-devices.md`) and
-`qwen35` (CPU).
+Families: `llama` (llama2.c, SmolLM2, Llama 3.2 1B / 3B), `qwen2`
+(Qwen2.5), `qwen35` (Intern-Decision, text + image), `gemma4` (E2B),
+`lfm3` (LFM3-1.7B). CPU, Vulkan and Hexagon for all but `lfm3` (CPU;
+`plans/lfm3-devices.md`), `qwen35` (CPU) and Llama 3.2's 3B (CPU and DSP
+only: the GPU's attention shaders take heads up to 64 elements, Part D).
 
 A family is worth adding when it unlocks many fine-tunes or a new capability,
 and costs little beyond what we have. Each one is checked the same way as
@@ -33,23 +49,161 @@ and the NPU come per family once the CPU numbers say the family is used.
 
 ## 1. Part D — the architecture table, then Llama 3.2 and Qwen3 (text) — S each
 
-`gguf.rs` chooses behaviour with per-family booleans (`lfm3`, `gemma4`,
-`qwen35`). Five more families would make that unreadable. D0 turns the
-switches into one `Arch` description per family, read once at load: norm
-placement, Q/K norms, QKV bias, RoPE variant and scaling, sliding-window
-pattern, tied embeddings, layer kinds. The forward code stays hand-written per
-family; only the plumbing becomes a table.
+`gguf.rs` chose behaviour with per-family booleans (`lfm3`, `gemma4`,
+`qwen35`), and five more families would have made that unreadable. D0
+replaced them with one `Arch` description per family, read once at load:
+norm placement, Q/K norms, QKV bias, RoPE variant and scaling,
+sliding-window pattern, tied embeddings, layer kinds. The forward code
+stays hand-written per family; only the plumbing is a table. D0–D4 are
+done — the record is below the table; D5–D6 remain.
 
-| Step | Work | Check |
+| Step | Work | Check | State |
+| --- | --- | --- | --- |
+| D0 | `Arch` table in `model/config.rs`, `gguf.rs` / `hf.rs` fill it; no behaviour change | the whole suite unchanged, bit for bit (logit goldens of every family) | done |
+| D1 | Fetch `unsloth/Llama-3.2-1B-Instruct` (ungated copy), HF + GGUF | goldens | done |
+| D2 | `llama3` RoPE frequency scaling (GGUF `rope_freqs`, HF `rope_scaling`): CPU, Vulkan, Hexagon | logits against HF below and above 8192 positions | CPU done; GPU / DSP carry it, PPL matches, no >8192 run on either yet |
+| D3 | Llama 3 pre-tokenizer (`llama-bpe`) and chat template | tokenizer corpus against HF `tokenizers` | done |
+| D4 | 1B then 3B on the three backends | PPL / KL against llama.cpp; `llama-bench` on the phone | 1B on all three; 3B on CPU and DSP; the 3B on the GPU waits for a wider-head shader |
+| D5 | Qwen3 dense (0.6B, 1.7B, 4B): Qwen2 without QKV bias, plus an RMSNorm per head on Q and K; thinking-mode chat template | every layer against transformers, PPL / KL against llama.cpp | planned |
+| D6 | Check whether the Qwen3.5 chat models (2B, 4B) load as they are on our `qwen35` path | logits against transformers | planned |
+| **CHECKPOINT D** | | | |
+
+### D as done (2026-11-10, branch `arch-table-llama`, from `fdb7b38`)
+
+**What changed, by file.**
+
+- `model/config.rs`: `Arch` (a family's fixed facts: its GGUF RoPE layout,
+  where `pairs` comes from — `Full`, `rope_freqs`' finite entries, or
+  `rope.dimension_count` — layer plan, sliding-window flag, shared KV,
+  norm placement and the GGUF names of the norms, output gate, interleaved
+  Q gate, M-RoPE, logit soft-capping, per-layer embeddings, activation,
+  embedding scale, attention scale, and whether an HF checkpoint loads) and
+  `Family`; five entries, `llama` / `qwen2` / `qwen35` / `gemma4` / `lfm3`.
+  `Config` gained one field, `rope_freqs` (empty when a file has none).
+- `model/gguf.rs`: one lookup by `general.architecture`, then every number
+  and tensor from the entry; `rope_freqs.weight` widened into
+  `Config.rope_freqs` when its length is `head_dim / 2` (the `1e30`
+  "do not rotate" sentinel read as 1); `rope.scaling.type` other than
+  `none` / `llama3` is an error; the tokenizer's `tokenizer.ggml.pre`
+  selects `llama-bpe`.
+- `model/hf.rs`: the same table by `model_type`; `rope_scaling` of type
+  `llama3` (factor, original context, low / high frequency factors) becomes
+  the per-pair divisors llama.cpp's converter would bake into a GGUF.
+- `kernels/scalar.rs`, `kernels/mod.rs`: `rotations_div` and the
+  `*_div` RoPE variants — pair `i` turns by
+  `pos · θ^(-2i/d) / div[i]`; the plain functions stay for the kernel
+  tests and for `HalvesPrefix` (Qwen3.5's partial RoPE, whose pairs carry
+  no divisors).
+- `model/transformer.rs`, `model/gpu.rs`, `model/gpu/gemma.rs`,
+  `model/dsp.rs`: every rotation table (CPU per token and batched, the
+  GPU's push constants, the DSP's, Gemma's per-layer kinds) divides by
+  `c.rope_freqs`; an unscaled model's divisors are 1, so its arithmetic is
+  bit-identical to before.
+- `tokenizer/bytelevel.rs`: `llama-bpe` — the GPT2-family pre-tokenizer
+  regex with contractions and `\p{N}{1,3}`, byte-level, merges over
+  single-byte pieces; `add_special` puts the tokenizer's BOS first; decode
+  drops a leading BOS.
+- `session.rs`: `chunk_bos` returns the tokenizer's BOS, so
+  `aether perplexity` writes a BOS at the first token of every chunk, as
+  `llama-perplexity` does for a model whose vocabulary adds one. Without
+  it the 1B's chunks differ from llama.cpp's by one token each and the
+  perplexities do not line up.
+- `chat.rs`: Llama 3's template (the "Cutting Knowledge Date" header with
+  the model's fallback date, `<|eot_id|>` turns, an open assistant turn),
+  reached from the GGUF's `chat_template`.
+- `tools/hf_dump_llama3.py` (new): transformers on the CPU saves every
+  layer's residual at 22 positions, all 128 256 logits there, 16 greedy
+  tokens, the tokenizer corpus, and an 8448-token prompt's logits at
+  positions 0, 1, 8000, 8191, 8192, 8193, 8400, 8447; `f16` rounds the
+  matrices first, for the f16 GGUF's reference. `tools/fetch_models.sh`
+  grows the `llama32` target.
+- `README.md`, `CHANGELOG.md`, `docs/architecture.md` (the table),
+  `docs/benchmarks.md` (the phone's PMIC thermal zone and how to name the
+  CPU zones in `TEMP_CMD`).
+
+**Checks.**
+
+Logits against transformers (`transformers` 5.22.1, torch 2.15.0, CPU):
+
+| Check | Worst relative error | Bound |
 | --- | --- | --- |
-| D0 | `Arch` table in `model/config.rs`, `gguf.rs` / `hf.rs` fill it; no behaviour change | the whole suite unchanged, bit for bit (logit goldens of every family) |
-| D1 | Fetch `unsloth/Llama-3.2-1B-Instruct` (ungated copy), HF + GGUF | goldens |
-| D2 | `llama3` RoPE frequency scaling (GGUF `rope_freqs`, HF `rope_scaling`): CPU, Vulkan, Hexagon | logits against HF below and above 8192 positions |
-| D3 | Llama 3 pre-tokenizer (`llama-bpe`) and chat template | tokenizer corpus against HF `tokenizers` |
-| D4 | 1B then 3B on the three backends | PPL / KL against llama.cpp; `llama-bench` on the phone |
-| D5 | Qwen3 dense (0.6B, 1.7B, 4B): Qwen2 without QKV bias, plus an RMSNorm per head on Q and K; thinking-mode chat template | every layer against transformers, PPL / KL against llama.cpp |
-| D6 | Check whether the Qwen3.5 chat models (2B, 4B) load as they are on our `qwen35` path | logits against transformers |
-| **CHECKPOINT D** | | |
+| f32 HF checkpoint: 22 positions, every layer's residual, 128k logits, 16 greedy tokens | < 1e-3 | 1e-3 |
+| f16 GGUF (our `convert_hf_to_gguf.py --outtype f16`) vs torch f16 | < 1e-3 | 1e-3 |
+| Q8_0 GGUF (unsloth) vs the f32 reference, same 16 greedy tokens | 3.5e-2 | 5e-2 (8-bit weights) |
+| 8448-token prompt, positions on both sides of 8192 (release, 16 threads) | < 1e-3 | 1e-3 |
+
+Perplexity and KL against llama.cpp `d02b4c0d6`, Q8_0 files,
+`wiki.test.raw` (289 077 tokens), 512-token chunks, 8 threads both engines,
+CPU:
+
+| Model | Chunks | Aether PPL | llama.cpp PPL | Mean KLD | Same top p |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1B Instruct Q8_0 | 20 | **15.5982** ± 0.6362 | 15.6106 ± 0.6371 | **6.83e-4** | 98.63 % |
+| 3B Instruct Q8_0 | 10 | **12.2059** ± 0.6740 | 12.1926 ± 0.6730 | **3.85e-4** | 99.02 % |
+
+The KL is between the two engines on the same Q8 weights: it measures
+arithmetic, not quantization. PPL agrees to 0.11 %.
+
+The phone (iQOO 13), same files, 5 chunks of 512:
+
+| Where | 1B PPL | 3B PPL |
+| --- | ---: | ---: |
+| Aether, CPU (6 threads) | 12.4319 | 9.3339 |
+| Aether, Adreno (Vulkan) | 12.4305 | not supported (see below) |
+| Aether, Hexagon (HMX) | 12.4016 | 9.3462 |
+| llama.cpp, CPU (reference) | 12.4048 | 9.3437 |
+
+Speed, `bench/compare.sh` (two rounds in opposite order, cooled to the
+phone's 42 °C idle floor, screen held, 5 repetitions, `-t 6 -C 0xfc`),
+medians in tok/s:
+
+| Test | 1B llama.cpp | 1B Aether | 3B llama.cpp | 3B Aether |
+| --- | ---: | ---: | ---: | ---: |
+| pp64 | 353.3 | 343.7 | 131.5 | 130.7 |
+| pp256 | 285.8 | 328.2 | 112.3 | 108.3 |
+| pp512 | 309.3 | 285.1 | 101.2 | 88.2 |
+| tg128 | 45.6 | 44.6 | 17.7 | 17.8 |
+| pp64 @ d512 | 212.6 | 233.2 | 68.1 | 65.1 |
+| pp256 @ d512 | 215.6 | 222.6 | 70.5 | 59.8 |
+| pp512 @ d512 | 202.7 | 209.5 | 69.8 | 57.2 |
+| tg128 @ d512 | 37.7 | 42.4 | 14.5 | 15.8 |
+
+Decode is level or ahead at depth 512 (1.09–1.12×); prefill at 512 tokens
+is where llama.cpp leads on these two files (0.82–0.92×). The min–max over
+repetitions, the conditions and the JSON are in the results directory.
+
+**Findings.**
+
+- The GPU path asserts `head_size <= 64` (`GpuModel::new`): the 1B
+  (head 64) runs on the Adreno, the 3B (head 128) cannot. The attention
+  shaders need a layout for wider heads before the 3B is a GPU contender;
+  the DSP has no such limit (the 3B ran there).
+- RoPE scaling lives in `Config`, so the three backends share one source of
+  truth: the GPU and DSP read the divisors into their rotation tables.
+  Their PPL matches llama.cpp's on the phone; the >8192-position regime has
+  only the CPU check so far.
+- llama.cpp's converter writes `rope_freqs.weight` as per-pair **divisors**
+  (`1.0` unscaled, `factor` at the low frequencies), with `1e30` marking
+  the pairs the file does not rotate; the HF side must compute the same
+  numbers from `rope_scaling` or the two paths disagree above 8192.
+- Perplexity parity with `llama-perplexity` needs the BOS on the first
+  token of every chunk (see `chunk_bos`), and the token stream itself
+  starts with BOS for this family: both now hold.
+- Wireless adb drops when the phone sleeps (the run scripts reconnect), and
+  the iQOO's hottest zone at idle is the charger's
+  (`pmih010x_lite_tz`, ~50 °C, against the cores' ~42): a "hottest zone
+  below 40 °C" cooldown never ends. `docs/benchmarks.md` now says how to
+  name the CPU zones in `TEMP_CMD`.
+
+**Owed.**
+
+- A wider-head attention shader (the 3B on the Adreno), then `vk_ppl` and
+  the GPU decode on the 3B.
+- A >8192-position run on the GPU and the DSP (same `rotations_div`; no
+  run yet).
+- The phone test suite (`cargo test --release --target aarch64-linux-android`)
+  with `AETHER_REQUIRED_GOLDENS` naming the `llama3.2` goldens; the model
+  checks above ran through the CLI on the device.
 
 Meta has no small Llama with image input (3.2 Vision is 11B / 90B with
 cross-attention), so Part D is text only.
@@ -193,17 +347,23 @@ cheapest first MoE then is **LFM2.5-8B-A1B**, whose dense parts are close to
 
 ## 7. Order
 
-1. D0 (the table), D1–D4 Llama 3.2, D5–D6 Qwen3 / Qwen3.5 chat.
+1. D0 (the table), D1–D4 Llama 3.2 — **done 2026-11-10** — then D5–D6
+   Qwen3 / Qwen3.5 chat.
 2. E Gemma 3.
 3. F Whisper, then Moonshine streaming.
 4. G Qwen3-TTS 0.6B.
 5. H LFM3-Audio-2B (and LFM3-VL-2B).
 6. I MoE when its trigger holds.
 
-All of D–H is checked on the PC; each part's speed rows wait for the phone.
+All of D–H is checked on the PC; the speed rows are measured on the phone,
+as Part D's now are.
 
 ## 8. Risks
 
+- **Heads wider than 64 on the GPU.** The attention shaders take
+  `head_size <= 64` (`GpuModel::new`), so Llama 3.2 3B (128) and Gemma 3's
+  256-wide heads are CPU (and DSP) until a wider layout exists; found in
+  Part D, and it decides how much of Part E reaches the Adreno.
 - **References outside transformers** (Qwen3-TTS's `qwen_tts`, Kokoro):
   their code is read in full and run isolated (`python -I`, its own venv)
   before it becomes a golden source.

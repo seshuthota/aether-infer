@@ -534,7 +534,10 @@ mod tests {
     /// A differing decision must be a near tie in the reference: its top
     /// two probabilities within `tie`.
     /// `a` has `b`'s shape: the same keys in the same order, a number where
-    /// it has a number, the same strings (but `backend`, the engine's name).
+    /// it has a number, the same strings (but `backend`, the engine's name,
+    /// and `.choice` / `.decision`: an 8-bit run flips a choice whose
+    /// reference margin is under `tie`, and the decision checks below allow
+    /// exactly that).
     fn same_shape(a: &Json, b: &Json, at: &str) {
         match (a, b) {
             (Json::Obj(x), Json::Obj(y)) => {
@@ -549,7 +552,7 @@ mod tests {
                 x.iter().zip(y).for_each(|(v, w)| same_shape(v, w, at));
             }
             (Json::Num(_) | Json::Int(_), Json::Num(_) | Json::Int(_)) => {}
-            (Json::Str(_), Json::Str(_)) if at == ".backend" => {}
+            (Json::Str(_), Json::Str(_)) if at == ".backend" || at.ends_with(".choice") || at.ends_with(".decision") => {}
             _ => assert_eq!(a, b, "value at {at}"),
         }
     }

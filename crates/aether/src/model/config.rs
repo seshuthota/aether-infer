@@ -76,6 +76,216 @@ pub enum Activation {
     GeluTanh,
 }
 
+/// Where the number of rotated pairs per head comes from in a GGUF file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RopePairs {
+    /// `head_dim / 2`: every pair rotates.
+    Full,
+    /// The finite entries of `rope_freqs.weight` (LFM3's zero-tail partial
+    /// RoPE, Gemma 4's partial RoPE on its full layers); `head_dim / 2` when
+    /// the file carries no such tensor.
+    FreqFactors,
+    /// `rope.dimension_count / 2` (Qwen3.5's partial RoPE).
+    DimensionCount,
+}
+
+/// What the layers that do not attend are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerPlan {
+    /// Every layer attends.
+    Attention,
+    /// A layer whose `head_count_kv` is 0 is a short convolution with
+    /// `shortconv.l_cache` taps (LFM3).
+    ShortConv,
+    /// `attention.recurrent_layers` marks Gated DeltaNet layers; the rest
+    /// attend (Qwen3.5).
+    Recurrent,
+}
+
+/// How the embedding row is scaled before layer 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbedScale {
+    /// As it is.
+    One,
+    /// `√dim` (Gemma's scaled embeddings).
+    SqrtDim,
+}
+
+impl EmbedScale {
+    pub fn of(self, dim: usize) -> f32 {
+        match self {
+            EmbedScale::One => 1.0,
+            EmbedScale::SqrtDim => (dim as f32).sqrt(),
+        }
+    }
+}
+
+/// A family's norms, and the GGUF tensor names they are stored under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Norms {
+    /// RMSNorm on q/k per head before RoPE.
+    pub qk: bool,
+    /// RMSNorm without a gain on v per head (Gemma 4).
+    pub v: bool,
+    /// Norm on the mixer and FFN outputs before the residual.
+    pub sandwich: bool,
+    /// The pre-MLP norm's tensor name: `ffn_norm`, or
+    /// `post_attention_norm` in Qwen3.5's files, where that tensor is HF's
+    /// `post_attention_layernorm` rather than a sandwich norm.
+    pub ffn: &'static str,
+    /// The post-attention norm's tensor name, for families that have one.
+    pub post_attn: Option<&'static str>,
+}
+
+/// One model family, as the loaders see it: the facts that used to be
+/// `arch == "lfm3"`-style switches. `gguf.rs` looks the entry up by
+/// `general.architecture` once and reads everything from it; `hf.rs` does
+/// the same by `model_type` for the families it can load. The forward pass
+/// stays hand-written per family — this table only says how a checkpoint's
+/// metadata and tensors map onto a [`Config`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Arch {
+    /// `general.architecture` in a GGUF file, `model_type` in an HF config.
+    pub name: &'static str,
+    /// RoPE layout **in GGUF files**: llama.cpp's converter permutes
+    /// `llama`'s Q/K rows so that the cheaper adjacent-pair rotation equals
+    /// rotate-half. HF checkpoints keep the original rows and always use
+    /// rotate-half, so `hf.rs` does not take this from here.
+    pub gguf_rope_layout: RopeLayout,
+    pub rope_pairs: RopePairs,
+    pub layers: LayerPlan,
+    /// A per-layer `attention.sliding_window_pattern` marks the sliding
+    /// (local-attention) layers.
+    pub sliding_window: bool,
+    /// The last `attention.shared_kv_layers` layers read another layer's
+    /// K/V instead of computing their own (Gemma 4).
+    pub shared_kv: bool,
+    pub norms: Norms,
+    /// A sigmoid gate per head on the attention output (`attn_gate`).
+    pub output_gate: bool,
+    /// The q projection emits an interleaved gate per head (`[q_h, gate_h]`
+    /// for each head h).
+    pub q_gate: bool,
+    /// Multimodal RoPE sections (`rope.dimension_sections`).
+    pub mrope: bool,
+    /// `final_logit_softcapping` caps the logits.
+    pub logit_softcap: bool,
+    /// `embedding_length_per_layer_input` (Gemma 4's per-layer embeddings).
+    pub per_layer_embedding: bool,
+    pub activation: Activation,
+    pub embed_scale: EmbedScale,
+    /// Scale of the attention scores; `None` is 1/√(head size).
+    pub attn_scale: Option<f32>,
+    /// A Hugging Face checkpoint of this family loads through `hf.rs`.
+    pub hf: bool,
+}
+
+/// The table, in the order error messages list the families.
+static ARCHES: [Arch; 5] = [
+    Arch {
+        name: "llama",
+        gguf_rope_layout: RopeLayout::AdjacentPairs,
+        rope_pairs: RopePairs::Full,
+        layers: LayerPlan::Attention,
+        sliding_window: false,
+        shared_kv: false,
+        norms: Norms { qk: false, v: false, sandwich: false, ffn: "ffn_norm", post_attn: None },
+        output_gate: false,
+        q_gate: false,
+        mrope: false,
+        logit_softcap: false,
+        per_layer_embedding: false,
+        activation: Activation::SwiGlu,
+        embed_scale: EmbedScale::One,
+        attn_scale: None,
+        hf: true,
+    },
+    Arch {
+        name: "qwen2",
+        gguf_rope_layout: RopeLayout::Halves,
+        rope_pairs: RopePairs::Full,
+        layers: LayerPlan::Attention,
+        sliding_window: false,
+        shared_kv: false,
+        norms: Norms { qk: false, v: false, sandwich: false, ffn: "ffn_norm", post_attn: None },
+        output_gate: false,
+        q_gate: false,
+        mrope: false,
+        logit_softcap: false,
+        per_layer_embedding: false,
+        activation: Activation::SwiGlu,
+        embed_scale: EmbedScale::One,
+        attn_scale: None,
+        hf: true,
+    },
+    Arch {
+        name: "lfm3",
+        gguf_rope_layout: RopeLayout::Halves,
+        rope_pairs: RopePairs::FreqFactors,
+        layers: LayerPlan::ShortConv,
+        sliding_window: true,
+        shared_kv: false,
+        norms: Norms { qk: true, v: false, sandwich: true, ffn: "ffn_norm", post_attn: Some("post_attention_norm") },
+        output_gate: true,
+        q_gate: false,
+        mrope: false,
+        logit_softcap: false,
+        per_layer_embedding: false,
+        activation: Activation::SwiGlu,
+        embed_scale: EmbedScale::One,
+        attn_scale: None,
+        hf: false,
+    },
+    Arch {
+        name: "gemma4",
+        gguf_rope_layout: RopeLayout::Halves,
+        rope_pairs: RopePairs::FreqFactors,
+        layers: LayerPlan::Attention,
+        sliding_window: true,
+        shared_kv: true,
+        norms: Norms { qk: true, v: true, sandwich: true, ffn: "ffn_norm", post_attn: Some("post_attention_norm") },
+        output_gate: false,
+        q_gate: false,
+        mrope: false,
+        logit_softcap: true,
+        per_layer_embedding: true,
+        activation: Activation::GeluTanh,
+        embed_scale: EmbedScale::SqrtDim,
+        attn_scale: Some(1.0),
+        hf: false,
+    },
+    Arch {
+        name: "qwen35",
+        gguf_rope_layout: RopeLayout::HalvesPrefix,
+        rope_pairs: RopePairs::DimensionCount,
+        layers: LayerPlan::Recurrent,
+        sliding_window: false,
+        shared_kv: false,
+        norms: Norms { qk: true, v: false, sandwich: false, ffn: "post_attention_norm", post_attn: None },
+        output_gate: false,
+        q_gate: true,
+        mrope: true,
+        logit_softcap: false,
+        per_layer_embedding: false,
+        activation: Activation::SwiGlu,
+        embed_scale: EmbedScale::One,
+        attn_scale: None,
+        hf: false,
+    },
+];
+
+impl Arch {
+    /// The entry for a GGUF `general.architecture` / HF `model_type`.
+    pub fn get(name: &str) -> Option<&'static Arch> {
+        ARCHES.iter().find(|a| a.name == name)
+    }
+
+    /// Every entry of the table, in the order error messages list them.
+    pub fn all() -> impl Iterator<Item = &'static Arch> {
+        ARCHES.iter()
+    }
+}
+
 /// Shape and constants of a decoder-only transformer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -99,6 +309,11 @@ pub struct Config {
     /// paths, which do not handle mixed stacks yet).
     pub rope_theta: f32,
     pub rope_layout: RopeLayout,
+    /// Per-pair divisors of the RoPE frequency (Llama 3's `rope_scaling`,
+    /// stored in GGUF files as `rope_freqs.weight`): pair `i` turns by
+    /// `pos · θ^(−2i/d) / rope_freqs[i]`. Empty (or shorter than
+    /// `head_dim / 2`, missing entries counting as 1) is no scaling.
+    pub rope_freqs: Vec<f32>,
     pub norm_eps: f32,
     /// One entry per layer; `len() == n_layers`.
     pub layers: Vec<LayerKind>,

@@ -94,6 +94,15 @@ ARGS="-p 64,256,512,2048 -n 128 -d 0,512,2048 -r 5 -t 6" LLAMA_ARGS="-C 0xfc" AE
   bench/compare.sh results/compare-iqoo13 /data/local/tmp/qwen2.5-0.5b-q4_0.gguf
 ```
 
+On the iQOO 13 the plain `thermal_zone*/temp` glob has a trap: the
+`pmih010x_lite_tz` zone (the charger's sensor) sits near 50 °C while the
+cores are at 30, so a cooldown waiting for the hottest zone never ends.
+Name the CPU zones only, and mind `eval` re-parsing a `$(…)` in `TEMP_CMD`:
+
+```bash
+TEMP_CMD="adb shell 'for z in /sys/class/thermal/thermal_zone*; do read t < \$z/type; case \$t in *cpu*|cpuss*) read v < \$z/temp; echo \$v;; esac; done'"
+```
+
 For the GPU, add `-ngl 99` to both (llama.cpp's OpenCL build on the
 Adreno, Aether's Vulkan); for the DSP, `-dev HTP0` to llama-bench and
 `-dev dsp` to aether. `bench/compare.py` alone turns any set of JSON files

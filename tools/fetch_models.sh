@@ -3,7 +3,7 @@
 # GGUF files with llama.cpp's own tools (so both engines read the same bytes).
 # Files that already exist are skipped, so it is safe to re-run.
 #
-#   tools/fetch_models.sh [stories15m|smollm2-135m|smollm2-360m|smollm2-instruct|qwen2.5|lfm3|decision|gguf|wikitext|all]
+#   tools/fetch_models.sh [stories15m|smollm2-135m|smollm2-360m|smollm2-instruct|qwen2.5|lfm3|decision|llama32|gguf|wikitext|all]
 #
 # Fetch only what the phase being worked on needs: the full set is ~14 GB.
 #
@@ -28,6 +28,12 @@
 #                  with llama.cpp's converter: F32 in hostdata/gguf/,
 #                  Q8_0 / Q4_K_M in testdata/gguf/
 #   wikitext       testdata/wikitext/wikitext-2-raw/wiki.test.raw (perplexity)
+#   llama32        Llama 3.2 1B Instruct (plans/architectures-and-audio.md,
+#                  part D): unsloth's ungated copy of the HF checkpoint
+#                  (host-only model.safetensors, ~2.5 GB; tokenizer and
+#                  config also in testdata/models/) and its Q8_0 GGUF
+#                  (~1.3 GB), plus the 3B's Q8_0 GGUF (~3.4 GB; the 3B uses
+#                  the same tokenizer). License: Llama 3.2 Community License.
 #   imatrix        hostdata/imatrix/ (host-only, ~1.3 GB; needs gguf and
 #                  wikitext): llama-imatrix importance matrices on the second
 #                  half of wiki.test.raw (perplexity scores the first chunks),
@@ -95,6 +101,35 @@ lfm3() {
     fetch "$HF/$g/resolve/$LFM3_GGUF_REV/LFM3-1.7B-$f.gguf" "testdata/gguf/LFM3-1.7B-$f.gguf"
   done
   fetch "$HF/$g/resolve/$LFM3_GGUF_REV/LFM3-1.7B-BF16.gguf" hostdata/gguf/LFM3-1.7B-BF16.gguf
+}
+
+# Llama 3.2 1B Instruct (plans/architectures-and-audio.md, D1). Meta's
+# checkpoints are gated; these are unsloth's ungated copies of the same
+# weights. Revisions pinned 2026-11-09. The HF checkpoint is host-only (the
+# reference dump and the f32 runs); the tokenizer and config go to
+# testdata/models/ for the tokenizer and chat tests on the phone.
+LLAMA32_REV=5a8abab4a5d6f164389b1079fb721cfab8d7126c
+LLAMA32_GGUF_REV=b69aef112e9f895e6f98d7ae0949f72ff09aa401
+LLAMA32_3B_GGUF_REV=e7d0997e49c9cb00d88b4c1a6a16aa894b0bbc31
+llama32() {
+  local d=testdata/models/Llama-3.2-1B-Instruct h=hostdata/Llama-3.2-1B-Instruct
+  for f in config.json generation_config.json special_tokens_map.json tokenizer.json tokenizer_config.json chat_template.jinja; do
+    fetch "$HF/unsloth/Llama-3.2-1B-Instruct/resolve/$LLAMA32_REV/$f" "$d/$f"
+  done
+  fetch "$HF/unsloth/Llama-3.2-1B-Instruct/resolve/$LLAMA32_REV/model.safetensors" "$h/model.safetensors"
+  fetch "$HF/unsloth/Llama-3.2-1B-Instruct-GGUF/resolve/$LLAMA32_GGUF_REV/Llama-3.2-1B-Instruct-Q8_0.gguf" testdata/gguf/Llama-3.2-1B-Instruct-Q8_0.gguf
+  fetch "$HF/unsloth/Llama-3.2-3B-Instruct-GGUF/resolve/$LLAMA32_3B_GGUF_REV/Llama-3.2-3B-Instruct-Q8_0.gguf" testdata/gguf/Llama-3.2-3B-Instruct-Q8_0.gguf
+  # The f16 file is our own conversion (checked against the torch reference
+  # in f16), so it needs the checkpoint's config and tokenizer beside the
+  # weights the converter reads.
+  local f16=testdata/gguf/Llama-3.2-1B-Instruct-f16.gguf
+  if [ ! -f "$f16" ]; then
+    echo "convert $f16"
+    for f in config.json tokenizer.json tokenizer_config.json special_tokens_map.json generation_config.json; do
+      [ -f "$h/$f" ] || cp "$d/$f" "$h/$f"
+    done
+    tools/.venv/bin/python "$LLAMA_CPP/convert_hf_to_gguf.py" "$h" --outtype f16 --outfile "$f16"
+  fi
 }
 
 # Intern-Decision-0.8B (plans/new-architectures.md, A0): a Qwen3.5-0.8B
@@ -212,6 +247,7 @@ case "${1:-all}" in
   decision) decision ;;
   gguf) gguf ;;
   wikitext) wikitext ;;
+  llama32) llama32 ;;
   imatrix) imatrix ;;
   all) stories15m; smollm2_135m; smollm2_360m; smollm2_instruct; qwen25; lfm3; gguf; wikitext ;;
   *) sed -n 2,34p "$0"; exit 1 ;;

@@ -27,7 +27,10 @@ for the workspace's own tools and benchmarks, with no stability promise.
   generation. `Stats` records prefill and decode separately.
 - **`model/`: the models.** `config.rs` describes a model (layer kinds:
   attention with an optional sliding window, or LFM3's short convolution;
-  head sizes per layer; RoPE layout). `transformer.rs` is the CPU forward
+  head sizes per layer; RoPE layout, including its scaling divisors) and
+  holds one `Arch` per family — the properties a family fixes (norm
+  placement, Q/K norms, QKV bias, RoPE variant, tied embeddings) that the
+  loaders read once and fill into the `Config`. `transformer.rs` is the CPU forward
   pass, written once for every family from that description, token by
   token (`forward`) or a prompt at a time (`forward_batch`).
   `gpu.rs` / `gpu/gemma.rs` and `dsp.rs` are the same pass on the other
