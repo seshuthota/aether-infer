@@ -152,9 +152,10 @@ pub fn qwen35_split(s: &str) -> Vec<(usize, usize)> {
     qwen_like_split(s, 1, true)
 }
 
-/// LFM3's pre-tokenizer: Qwen2's regex with `\p{N}{1,3}` instead of
-/// `\p{N}` (digits in groups of up to three).
-pub fn lfm2_split(s: &str) -> Vec<(usize, usize)> {
+/// The `llama-bpe` pre-tokenizer: Llama 3's, and the same regex LFM3
+/// declares (llama.cpp's `lfm2`). Qwen2's regex with `\p{N}{1,3}` instead
+/// of `\p{N}` (digits in groups of up to three).
+pub fn llama_bpe_split(s: &str) -> Vec<(usize, usize)> {
     qwen_like_split(s, 3, false)
 }
 
@@ -251,8 +252,9 @@ const QWEN2_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}
 /// The exact regex Qwen3.5's tokenizer.json declares (recognised verbatim).
 const QWEN35_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
-/// The exact regex LFM3's tokenizer.json declares (recognised verbatim).
-const LFM2_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// The exact regex Llama 3's and LFM3's tokenizer.json declare (recognised
+/// verbatim; llama.cpp calls the pre-tokenizer `llama-bpe` and `lfm2`).
+const LLAMA_BPE_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 /// How text is split into words before BPE.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -263,8 +265,9 @@ enum PreTokenizer {
     Qwen2,
     /// Qwen3.5: Qwen2's regex with combining marks joined to letters.
     Qwen35,
-    /// LFM3: Qwen2's regex with digit runs of up to three.
-    Lfm2,
+    /// Llama 3 and LFM3 (`llama-bpe`): Qwen2's regex with digit runs of up
+    /// to three.
+    LlamaBpe,
 }
 
 /// GPT-2's byte → stand-in character table: printable Latin-1 bytes map to
@@ -297,6 +300,9 @@ pub struct Tokenizer {
     /// A pre-token already in the vocabulary is one token, without merges
     /// (LFM3).
     ignore_merges: bool,
+    /// The BOS the post-processor prepends to text (Llama 3's
+    /// `<|begin_of_text|>`), if the tokenizer declares one.
+    bos: Option<usize>,
     byte_char: [char; 256],
     char_byte: HashMap<char, u8>,
 }
@@ -368,7 +374,7 @@ impl Tokenizer {
             Some("Sequence") => pre_json.get("pretokenizers").and_then(Json::as_array).unwrap_or(&[]).iter().collect(),
             _ => vec![pre_json],
         };
-        let (mut split_digits, mut gpt2, mut qwen2, mut qwen35, mut lfm2) = (false, false, false, false, false);
+        let (mut split_digits, mut gpt2, mut qwen2, mut qwen35, mut llama_bpe) = (false, false, false, false, false);
         for step in steps {
             let flag = |k: &str| step.get(k).and_then(Json::as_bool);
             match step.get("type").and_then(Json::as_str) {
@@ -378,29 +384,44 @@ impl Tokenizer {
                     match step.get("pattern").and_then(|p| p.get("Regex")).and_then(Json::as_str) {
                         Some(QWEN2_REGEX) => qwen2 = true,
                         Some(QWEN35_REGEX) => qwen35 = true,
-                        Some(LFM2_REGEX) => lfm2 = true,
+                        Some(LLAMA_BPE_REGEX) => llama_bpe = true,
                         other => return Err(bad(format!("unsupported split regex {other:?}"))),
                     }
                 }
                 other => return Err(bad(format!("unsupported pre-tokenizer step {other:?}"))),
             }
         }
-        let pre = match (gpt2, qwen2, qwen35, lfm2) {
+        let pre = match (gpt2, qwen2, qwen35, llama_bpe) {
             (true, false, false, false) => PreTokenizer::Gpt2 { split_digits },
             (false, true, false, false) if !split_digits => PreTokenizer::Qwen2,
             (false, false, true, false) if !split_digits => PreTokenizer::Qwen35,
-            (false, false, false, true) if !split_digits => PreTokenizer::Lfm2,
+            (false, false, false, true) if !split_digits => PreTokenizer::LlamaBpe,
             _ => return Err(bad("unsupported combination of pre-tokenizers".into())),
         };
         let ignore_merges = model.get("ignore_merges").and_then(Json::as_bool).unwrap_or(false);
 
-        Ok(Tokenizer::assemble(id_to_token, vocab, merges, added, pre, nfc, ignore_merges))
+        // A post-processor that prepends a special token to the text (Llama
+        // 3's `<|begin_of_text|>`): recorded, not applied — `encode` stays
+        // the bare BPE, and the session adds the BOS.
+        let processor: Vec<&Json> = match j.get("post_processor") {
+            Some(p) if p.get("type").and_then(Json::as_str) == Some("Sequence") => p.get("processors").and_then(Json::as_array).unwrap_or(&[]).iter().collect(),
+            Some(p) => vec![p],
+            None => Vec::new(),
+        };
+        let bos_name = processor.iter().filter(|p| p.get("type").and_then(Json::as_str) == Some("TemplateProcessing")).find_map(|p| {
+            let single = p.get("single").and_then(Json::as_array)?;
+            let name = single.first()?.get("SpecialToken")?.get("id").and_then(Json::as_str)?;
+            single.get(1)?.get("Sequence").is_some().then_some(name)
+        });
+        let bos = bos_name.and_then(|name| id_to_token.iter().position(|t| t == name));
+        Ok(Tokenizer::assemble(id_to_token, vocab, merges, added, pre, nfc, ignore_merges, bos))
     }
 
     /// The tokenizer embedded in a GGUF file (`tokenizer.ggml.*` keys), so a
     /// `.gguf` is self-contained as it is for llama.cpp. The pre-tokenizer
     /// comes from `tokenizer.ggml.pre`: `smollm` (digits split, GPT-2 regex),
     /// `qwen2` (Qwen2 regex, plus the NFC normalisation Hugging Face applies),
+    /// `llama-bpe` / `llama3` / `lfm2` (digit runs of three, ignore merges),
     /// `gpt-2`.
     pub fn from_gguf(g: &crate::format::gguf::Gguf) -> io::Result<Tokenizer> {
         use crate::format::gguf::Value;
@@ -419,15 +440,20 @@ impl Tokenizer {
             .map(|v| v.as_str().and_then(|s| s.split_once(' ')).map(|(a, b)| (a.to_string(), b.to_string())).ok_or_else(|| bad("bad merge".into())))
             .collect::<io::Result<_>>()?;
         let merges = merge_ranks(&vocab, &merge_list)?;
-        let (pre, nfc, ignore_merges) = match g.get("tokenizer.ggml.pre").and_then(Value::as_str).unwrap_or("default") {
+        let pre_name = g.get("tokenizer.ggml.pre").and_then(Value::as_str).unwrap_or("default");
+        let (pre, nfc, ignore_merges) = match pre_name {
             "smollm" => (PreTokenizer::Gpt2 { split_digits: true }, false, false),
             "qwen2" => (PreTokenizer::Qwen2, true, false),
             "qwen35" => (PreTokenizer::Qwen35, true, false),
-            "lfm2" => (PreTokenizer::Lfm2, false, true),
+            "llama-bpe" | "llama3" | "lfm2" => (PreTokenizer::LlamaBpe, false, true),
             "gpt-2" | "default" => (PreTokenizer::Gpt2 { split_digits: false }, false, false),
             other => return Err(bad(format!("GGUF pre-tokenizer {other:?} is not supported"))),
         };
-        Ok(Tokenizer::assemble(id_to_token, vocab, merges, added, pre, nfc, ignore_merges))
+        // llama.cpp adds a BOS for `llama-bpe` unless the file says
+        // otherwise; LFM3's own template writes its BOS, so it is not one.
+        let add_bos = g.get("tokenizer.ggml.add_bos_token").and_then(Value::as_bool).unwrap_or(matches!(pre_name, "llama-bpe" | "llama3"));
+        let bos = if add_bos { g.get("tokenizer.ggml.bos_token_id").and_then(Value::as_u64).map(|v| v as usize) } else { None };
+        Ok(Tokenizer::assemble(id_to_token, vocab, merges, added, pre, nfc, ignore_merges, bos))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -439,10 +465,17 @@ impl Tokenizer {
         pre: PreTokenizer,
         nfc: bool,
         ignore_merges: bool,
+        bos: Option<usize>,
     ) -> Tokenizer {
         let byte_char = bytes_to_unicode();
         let char_byte = byte_char.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
-        Tokenizer { id_to_token, vocab, merges, added, pre, nfc, ignore_merges, byte_char, char_byte }
+        Tokenizer { id_to_token, vocab, merges, added, pre, nfc, ignore_merges, bos, byte_char, char_byte }
+    }
+
+    /// The BOS the tokenizer's post-processor prepends to every text
+    /// (Llama 3's `<|begin_of_text|>`), if it declares one.
+    pub fn bos(&self) -> Option<usize> {
+        self.bos
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -488,11 +521,11 @@ impl Tokenizer {
     fn encode_plain(&self, text: &str, out: &mut Vec<usize>) {
         let normalized = if self.nfc { super::nfc::nfc(text) } else { std::borrow::Cow::Borrowed(text) };
         let text: &str = &normalized;
-        if matches!(self.pre, PreTokenizer::Qwen2 | PreTokenizer::Qwen35 | PreTokenizer::Lfm2) {
+        if matches!(self.pre, PreTokenizer::Qwen2 | PreTokenizer::Qwen35 | PreTokenizer::LlamaBpe) {
             let spans = match self.pre {
                 PreTokenizer::Qwen2 => qwen2_split(text),
                 PreTokenizer::Qwen35 => qwen35_split(text),
-                _ => lfm2_split(text),
+                _ => llama_bpe_split(text),
             };
             for (a, b) in spans {
                 self.bpe(&text[a..b], out);
@@ -595,11 +628,11 @@ mod tests {
         assert_eq!(w("!!\n\nz"), ["!!\n\n", "z"]);
     }
 
-    /// Hand-checked splits of LFM3's regex: digit runs of up to three, and
-    /// otherwise Qwen2's rules.
+    /// Hand-checked splits of the `llama-bpe` regex (Llama 3, LFM3): digit
+    /// runs of up to three, and otherwise Qwen2's rules.
     #[test]
-    fn lfm2_regex_cases() {
-        let w = |s: &'static str| lfm2_split(s).into_iter().map(|(a, b)| &s[a..b]).collect::<Vec<_>>();
+    fn llama_bpe_regex_cases() {
+        let w = |s: &'static str| llama_bpe_split(s).into_iter().map(|(a, b)| &s[a..b]).collect::<Vec<_>>();
         assert_eq!(w("Hello world"), ["Hello", " world"]);
         assert_eq!(w("1234567"), ["123", "456", "7"]);
         assert_eq!(w("a1234b"), ["a", "123", "4", "b"]);
@@ -647,6 +680,18 @@ mod tests {
     #[test]
     fn lfm2_matches_hf_tokenizers_on_corpus() {
         check_corpus("models/LFM3-1.7B/tokenizer.json", "lfm3");
+    }
+
+    /// Llama 3.2's tokenizer (`llama-bpe`: digit runs of three,
+    /// `ignore_merges`, 256 added tokens) against HF tokenizers on the
+    /// corpus, and the one embedded in the Q8_0 GGUF (`tokenizer.ggml.pre`
+    /// `llama-bpe`) must behave the same. The corpus is encoded without the
+    /// BOS the post-processor prepends, as for llama2.c: the session's
+    /// business.
+    #[test]
+    fn llama3_matches_hf_tokenizers_on_corpus() {
+        check_corpus("models/Llama-3.2-1B-Instruct/tokenizer.json", "llama3.2-1b");
+        check_corpus("gguf/Llama-3.2-1B-Instruct-Q8_0.gguf", "llama3.2-1b");
     }
 
     /// The tokenizer embedded in the official Q4_K_M GGUF must behave the

@@ -1060,7 +1060,7 @@ impl GpuModel {
         self.weights.token_embedding.row_f32(token, &mut self.x.as_mut_slice::<f32>()[row * dim..(row + 1) * dim]);
         let hs = c.head_size();
         let p = self.params.as_mut_slice::<u32>();
-        for (i, (sin, cos)) in crate::kernels::scalar::rotations(pos, hs, c.rope_theta).into_iter().enumerate() {
+        for (i, (sin, cos)) in crate::kernels::scalar::rotations_div(pos, hs, c.rope_theta, &c.rope_freqs).into_iter().enumerate() {
             p[4 + row * hs + 2 * i] = sin.to_bits();
             p[5 + row * hs + 2 * i] = cos.to_bits();
         }

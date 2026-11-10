@@ -57,6 +57,10 @@ impl Value {
         if let Value::Str(s) = self { Some(s) } else { None }
     }
 
+    pub fn as_bool(&self) -> Option<bool> {
+        if let Value::Bool(v) = self { Some(*v) } else { None }
+    }
+
     pub fn as_array(&self) -> Option<&[Value]> {
         if let Value::Arr(a) = self { Some(a) } else { None }
     }

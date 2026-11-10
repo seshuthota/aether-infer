@@ -18,7 +18,9 @@ pub mod vulkan;
 use crate::pool::{SharedOut, ThreadPool};
 use crate::quant::{BlockQ8_0, BlockQ8_K, QK, QK_K};
 use crate::weight::Weight;
-pub use scalar::{add_inplace, argmax, rmsnorm, rmsnorm_inplace, rope_adjacent, rope_halves, rope_halves_pairs, softmax};
+pub use scalar::{
+    add_inplace, argmax, rmsnorm, rmsnorm_inplace, rope_adjacent, rope_adjacent_div, rope_halves, rope_halves_pairs, rope_halves_pairs_div, softmax,
+};
 
 /// RMSNorm each head of `x` with the same gain (LFM3's QK-norm).
 pub fn rmsnorm_heads(x: &mut [f32], weight: &[f32], head_size: usize, eps: f32) {

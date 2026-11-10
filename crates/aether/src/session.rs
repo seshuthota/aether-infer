@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 pub enum Text {
     /// llama2.c: BOS first; BOS again means "story over".
     Llama2c(l2c_tok::Tokenizer),
-    /// Hugging Face byte-level BPE (SmolLM2, Qwen2, Qwen3.5, LFM3): no BOS
+    /// Hugging Face byte-level BPE (SmolLM2, Qwen2, Qwen3.5, LFM3, Llama 3): no BOS
     /// added; stops at end-of-text or the chat end-of-turn token; `chat` is
     /// the template the model's own `chat_template` names. `decision` is set
     /// for a decision model (Intern-Decision), which answers typed requests.
@@ -46,7 +46,9 @@ impl Text {
         let tok = bytelevel::Tokenizer::from_gguf(g)?;
         let mut stops: Vec<usize> = id("tokenizer.ggml.eos_token_id").into_iter().collect();
         stops.extend(tok.token_id("<|im_end|>"));
+        stops.extend(tok.token_id("<|eot_id|>"));
         stops.extend(tok.token_id("<|endoftext|>"));
+        stops.extend(tok.token_id("<|end_of_text|>"));
         let start = id("tokenizer.ggml.bos_token_id").or(stops.first().copied()).unwrap_or(0);
         let lfm3 = g.get("general.architecture").and_then(Value::as_str) == Some("lfm3");
         let chat = ChatTemplate::detect(g.get("tokenizer.chat_template").and_then(Value::as_str), lfm3);
@@ -66,8 +68,20 @@ impl Text {
         match self {
             Text::Llama2c(t) => t.encode(prompt, true, false),
             Text::Hf { tok, start, .. } => {
-                let ids = tok.encode(prompt);
-                if ids.is_empty() { vec![*start] } else { ids }
+                let mut ids = tok.encode(prompt);
+                if ids.is_empty() {
+                    vec![*start]
+                } else {
+                    // A tokenizer whose post-processor prepends a BOS
+                    // (Llama 3's) does so once: a rendered template that
+                    // already starts with it keeps its own.
+                    if let Some(bos) = tok.bos()
+                        && ids[0] != bos
+                    {
+                        ids.insert(0, bos);
+                    }
+                    ids
+                }
             }
             Text::Gemma4 { tok, bos, .. } => std::iter::once(*bos).chain(tok.encode(prompt)).collect(),
         }
@@ -109,7 +123,9 @@ impl Text {
     pub fn chunk_bos(&self) -> Option<usize> {
         match self {
             Text::Llama2c(_) => Some(l2c_tok::BOS),
-            Text::Hf { .. } => None,
+            // The families whose tokenizers prepend one (Llama 3):
+            // llama-perplexity puts a BOS at the start of every chunk.
+            Text::Hf { tok, .. } => tok.bos(),
             Text::Gemma4 { bos, .. } => Some(*bos),
         }
     }
@@ -994,6 +1010,19 @@ impl DspSession {
 mod tests {
     use super::*;
     use crate::testutil::golden;
+
+    /// Llama 3's BOS comes from the tokenizer's post-processor, once: a raw
+    /// prompt gets it, a rendered chat template that starts with it does not
+    /// get a second one.
+    #[test]
+    fn llama3_prompts_start_with_one_bos() {
+        let Some(p) = crate::testutil::optional_golden("gguf/Llama-3.2-1B-Instruct-Q8_0.gguf") else { return };
+        let text = Text::from_gguf(&crate::format::gguf::Gguf::open(p).unwrap()).unwrap();
+        assert_eq!(text.encode("Hello")[0], 128000);
+        let chat = text.render_chat(&[crate::chat::Message::user("Hello")], false).unwrap();
+        let ids = text.encode(&chat);
+        assert_eq!((ids[0], ids.iter().filter(|&&id| id == 128000).count()), (128000, 1));
+    }
 
     /// [`DraftLen`]'s rules: back to full length on any acceptance, shrink
     /// by one when nothing is accepted,

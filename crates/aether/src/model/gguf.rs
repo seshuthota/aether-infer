@@ -15,12 +15,17 @@
 //! rotate-half ("NeoX") directly. Using the wrong one for a file still runs —
 //! and produces garbage.
 //!
+//! Family facts (norm placement, Q/K norms, RoPE variant and scaling,
+//! sliding-window pattern, layer kinds, …) come from the [`Arch`] table in
+//! `config.rs`, looked up by `general.architecture` once; this module has no
+//! per-family branches.
+//!
 //! f32 and quantized matrices are used **in place** from the memory map (no
 //! copy: the kernel can evict and re-read those pages under memory
 //! pressure); f16/bf16 matrices are widened to owned f32. Norm gains and
 //! biases (small, always f32) are copied.
 
-use super::config::{Activation, Config, DeltaShape, LayerKind, RopeLayout};
+use super::config::{Arch, Config, DeltaShape, LayerKind, LayerPlan, RopePairs};
 use super::transformer::{AttentionWeights, ConvWeights, DeltaNetWeights, LayerWeights, Mixer, PleTable, PleWeights, Weights};
 use crate::aligned::AlignedBuf;
 use crate::format::gguf::{GgmlType, Gguf, Value};
@@ -36,20 +41,12 @@ fn bad(msg: String) -> io::Error {
 /// Opens a GGUF file and builds the config and weights from it.
 pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weights, Gguf)> {
     let g = Gguf::open(path.as_ref())?;
-    let arch = g.get("general.architecture").and_then(Value::as_str).ok_or_else(|| bad("no general.architecture".into()))?.to_string();
-    let rope_layout = match arch.as_str() {
-        "llama" => RopeLayout::AdjacentPairs,
-        "qwen2" | "lfm3" | "gemma4" => RopeLayout::Halves,
-        // Rotate-half on the first `rope.dimension_count` elements.
-        "qwen35" => RopeLayout::HalvesPrefix,
-        other => return Err(bad(format!("architecture {other:?} is not supported (llama, qwen2, lfm3, gemma4, qwen35)"))),
-    };
+    let arch = g.get("general.architecture").and_then(Value::as_str).ok_or_else(|| bad("no general.architecture".into()))?;
+    let a = Arch::get(arch)
+        .ok_or_else(|| bad(format!("architecture {arch:?} is not supported ({})", Arch::all().map(|a| a.name).collect::<Vec<_>>().join(", "))))?;
     let key = |k: &str| g.get(&format!("{arch}.{k}"));
     let num = |k: &str| key(k).and_then(Value::as_u64).map(|v| v as usize).ok_or_else(|| bad(format!("missing {arch}.{k}")));
     let arr = |k: &str| key(k).and_then(Value::as_array);
-    let lfm3 = arch == "lfm3";
-    let gemma4 = arch == "gemma4";
-    let qwen35 = arch == "qwen35";
     let n_heads = num("attention.head_count")?;
     let dim = num("embedding_length")?;
     // `block_count` includes the multi-token-prediction layers at the end
@@ -65,28 +62,43 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
         .or_else(|| key("attention.head_count_kv").and_then(Value::as_u64).map(|v| v as usize))
         .unwrap_or(n_heads);
     let window = key("attention.sliding_window").and_then(Value::as_u64).unwrap_or(256) as usize;
-    let sliding: Option<Vec<bool>> = arr("attention.sliding_window_pattern").map(|a| a.iter().map(|v| matches!(v, Value::Bool(true))).collect());
+    let sliding: Option<Vec<bool>> =
+        if a.sliding_window { arr("attention.sliding_window_pattern").map(|a| a.iter().map(|v| matches!(v, Value::Bool(true))).collect()) } else { None };
     let theta_full = key("rope.freq_base").and_then(Value::as_f64).unwrap_or(10000.0) as f32;
     let theta_swa = key("rope.freq_base_swa").and_then(Value::as_f64).unwrap_or(theta_full as f64) as f32;
-    let pairs_full = match g.tensor("rope_freqs.weight") {
-        Some(t) if t.dims == [head_dim / 2] => {
-            let factors = widen(g.data(t)?, t.ty, head_dim / 2);
-            factors.iter().filter(|&&f| f < 1e29).count()
-        }
-        _ if qwen35 => num("rope.dimension_count")? / 2,
-        _ => head_dim / 2,
+    if let Some(kind) = key("rope.scaling.type").and_then(Value::as_str)
+        && !matches!(kind, "none" | "llama3")
+    {
+        return Err(bad(format!("rope scaling {kind:?} is not supported (llama3)")));
+    }
+    // llama.cpp's converter bakes scaling into `rope_freqs.weight`: per-pair
+    // divisors of the rotary frequency (1 is no scaling), which Llama 3's
+    // scaled RoPE reads and LFM3 / Gemma 4 only use to mark the finite
+    // prefix of their partial RoPE (their values are all 1).
+    let raw_freqs = match g.tensor("rope_freqs.weight") {
+        Some(t) if t.dims == [head_dim / 2] => Some(widen(g.data(t)?, t.ty, head_dim / 2)),
+        _ => None,
     };
+    let pairs_full = match a.rope_pairs {
+        RopePairs::Full => head_dim / 2,
+        RopePairs::FreqFactors => raw_freqs.as_ref().map_or(head_dim / 2, |f| f.iter().filter(|&&v| v < 1e29).count()),
+        RopePairs::DimensionCount => num("rope.dimension_count")? / 2,
+    };
+    // The 1e30 sentinel (do not rotate) becomes 1: it is never read, because
+    // `pairs` stops before it, but a stray read must not divide by 1e30.
+    let rope_freqs: Vec<f32> = raw_freqs.map(|f| f.iter().map(|&v| if v.is_finite() && v < 1e29 { v } else { 1.0 }).collect()).unwrap_or_default();
     // Qwen3.5: which layers are Gated DeltaNet, and their shapes. llama.cpp
     // calls the q/k heads `ssm.group_count`, the v heads
     // `ssm.time_step_rank`, the q/k head width `ssm.state_size` and the v
     // width of all heads `ssm.inner_size`.
-    let recurrent: Vec<bool> = if qwen35 {
-        let a = arr("attention.recurrent_layers").ok_or_else(|| bad(format!("missing {arch}.attention.recurrent_layers")))?;
-        a.iter().take(n_layers).map(|v| matches!(v, Value::Bool(true))).collect()
+    let recurrent = a.layers == LayerPlan::Recurrent;
+    let recurrent_layers: Vec<bool> = if recurrent {
+        let list = arr("attention.recurrent_layers").ok_or_else(|| bad(format!("missing {arch}.attention.recurrent_layers")))?;
+        list.iter().take(n_layers).map(|v| matches!(v, Value::Bool(true))).collect()
     } else {
         Vec::new()
     };
-    let delta = if qwen35 {
+    let delta = if recurrent {
         let (k_heads, v_heads) = (num("ssm.group_count")?, num("ssm.time_step_rank")?);
         if k_heads != v_heads {
             // llama.cpp reorders the v heads of such files; not done here yet.
@@ -96,13 +108,13 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
     } else {
         DeltaShape::default()
     };
-    let delta_width = if qwen35 { num("ssm.conv_kernel")? } else { 0 };
+    let delta_width = if recurrent { num("ssm.conv_kernel")? } else { 0 };
     // Gemma 4: sliding layers have their own head size; the last
     // `shared_kv_layers` layers read the cache of the last layer of the same
     // kind before them that has one (llama.cpp's `kv_source`).
     let head_dim_swa = key("attention.key_length_swa").and_then(Value::as_u64).map_or(head_dim, |v| v as usize);
-    let is_sliding = |l: usize| (lfm3 || gemma4) && sliding.as_ref().and_then(|a| a.get(l)).copied().unwrap_or(false);
-    let shared = key("attention.shared_kv_layers").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let is_sliding = |l: usize| a.sliding_window && sliding.as_ref().and_then(|a| a.get(l)).copied().unwrap_or(false);
+    let shared = if a.shared_kv { key("attention.shared_kv_layers").and_then(Value::as_u64).unwrap_or(0) as usize } else { 0 };
     if shared > 0 && n_layers < shared + 2 {
         return Err(bad(format!("{shared} shared KV layers of {n_layers}")));
     }
@@ -114,22 +126,30 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
     if ffn.len() != n_layers || ffn.contains(&0) {
         return Err(bad(format!("feed_forward_length {ffn:?} for {n_layers} layers")));
     }
-    let conv_width = key("shortconv.l_cache").and_then(Value::as_u64).map(|v| v as usize).unwrap_or(7);
     // The conv state keeps the last 6 inputs, so the kernel is 1..=7 wide.
-    if lfm3 && !(1..=7).contains(&conv_width) {
-        return Err(bad(format!("shortconv.l_cache {conv_width}: the short convolution supports widths 1 to 7")));
-    }
+    let conv_width = if a.layers == LayerPlan::ShortConv {
+        let width = key("shortconv.l_cache").and_then(Value::as_u64).map(|v| v as usize).unwrap_or(7);
+        if !(1..=7).contains(&width) {
+            return Err(bad(format!("shortconv.l_cache {width}: the short convolution supports widths 1 to 7")));
+        }
+        width
+    } else {
+        0
+    };
     let layers = (0..n_layers)
         .map(|l| {
-            let is_conv = lfm3 && kv_arr.as_ref().is_some_and(|a| a.get(l).copied().unwrap_or(0) == 0);
-            if recurrent.get(l).copied().unwrap_or(false) {
+            let is_conv = a.layers == LayerPlan::ShortConv && kv_arr.as_ref().is_some_and(|a| a.get(l).copied().unwrap_or(0) == 0);
+            if recurrent_layers.get(l).copied().unwrap_or(false) {
                 LayerKind::DeltaNet { width: delta_width }
             } else if is_conv {
                 LayerKind::Conv { width: conv_width }
             } else {
                 let sl = is_sliding(l);
                 let (theta, pairs) = if sl { (theta_swa, head_dim_swa / 2) } else { (theta_full, pairs_full) };
-                LayerKind::Attention { window: if sl { Some(window) } else { None }, rope: crate::model::config::Rope { theta, pairs, layout: rope_layout } }
+                LayerKind::Attention {
+                    window: if sl { Some(window) } else { None },
+                    rope: crate::model::config::Rope { theta, pairs, layout: a.gguf_rope_layout },
+                }
             }
         })
         .collect::<Vec<_>>();
@@ -143,19 +163,20 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
         vocab_size: embd.dims[1],
         seq_len: num("context_length")?.min(max_seq),
         rope_theta: theta_full,
-        rope_layout,
+        rope_layout: a.gguf_rope_layout,
+        rope_freqs,
         norm_eps: key("attention.layer_norm_rms_epsilon").and_then(Value::as_f64).ok_or_else(|| bad("missing rms epsilon".into()))? as f32,
         layers,
-        qk_norm: lfm3 || gemma4 || qwen35,
-        output_gate: lfm3,
-        q_gate: qwen35,
+        qk_norm: a.norms.qk,
+        output_gate: a.output_gate,
+        q_gate: a.q_gate,
         mrope: match arr("rope.dimension_sections") {
-            Some(a) if qwen35 => [0, 1, 2].map(|i| a.get(i).and_then(Value::as_u64).unwrap_or(0) as usize),
+            Some(sections) if a.mrope => [0, 1, 2].map(|i| sections.get(i).and_then(Value::as_u64).unwrap_or(0) as usize),
             _ => [0; 3],
         },
         delta,
-        sandwich_norm: lfm3 || gemma4,
-        head_dims: if gemma4 { (0..n_layers).map(|l| if is_sliding(l) { head_dim_swa } else { head_dim }).collect() } else { Vec::new() },
+        sandwich_norm: a.norms.sandwich,
+        head_dims: if head_dim_swa != head_dim { (0..n_layers).map(|l| if is_sliding(l) { head_dim_swa } else { head_dim }).collect() } else { Vec::new() },
         hidden_dims: if ffn.iter().any(|&f| f != ffn[0]) { ffn.clone() } else { Vec::new() },
         kv_source: if shared > 0 {
             (0..n_layers)
@@ -172,15 +193,15 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
         } else {
             Vec::new()
         },
-        attn_scale: if gemma4 { Some(1.0) } else { None },
-        embed_scale: if gemma4 { (dim as f32).sqrt() } else { 1.0 },
-        logit_softcap: key("final_logit_softcapping").and_then(Value::as_f64).map(|v| v as f32).filter(|&v| v > 0.0),
-        v_norm: gemma4,
-        activation: if gemma4 { Activation::GeluTanh } else { Activation::SwiGlu },
-        ple_dim: key("embedding_length_per_layer_input").and_then(Value::as_u64).unwrap_or(0) as usize,
+        attn_scale: a.attn_scale,
+        embed_scale: a.embed_scale.of(dim),
+        logit_softcap: if a.logit_softcap { key("final_logit_softcapping").and_then(Value::as_f64).map(|v| v as f32).filter(|&v| v > 0.0) } else { None },
+        v_norm: a.norms.v,
+        activation: a.activation,
+        ple_dim: if a.per_layer_embedding { key("embedding_length_per_layer_input").and_then(Value::as_u64).unwrap_or(0) as usize } else { 0 },
     };
     let c = &config;
-    if gemma4 && (0..c.n_layers).any(|l| c.kv_source_of(l) != l && c.window(l) != c.window(c.kv_source_of(l))) {
+    if shared > 0 && (0..c.n_layers).any(|l| c.kv_source_of(l) != l && c.window(l) != c.window(c.kv_source_of(l))) {
         return Err(bad("a shared-KV layer reads a layer of the other kind".into()));
     }
     let dim = c.dim;
@@ -262,9 +283,13 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
                 attn_norm: required(&format!("{p}.attn_norm.weight"), dim)?,
                 mixer,
                 // Qwen3.5's `post_attention_norm` is its pre-MLP norm (HF's
-                // `post_attention_layernorm`), not a sandwich norm.
-                post_attn_norm: if qwen35 { None } else { vector(&format!("{p}.post_attention_norm.weight"), dim)? },
-                ffn_norm: required(&format!("{p}.{}.weight", if qwen35 { "post_attention_norm" } else { "ffn_norm" }), dim)?,
+                // `post_attention_layernorm`), not a sandwich norm: the table
+                // names the right tensor for each family.
+                post_attn_norm: match a.norms.post_attn {
+                    Some(n) => vector(&format!("{p}.{n}.weight"), dim)?,
+                    None => None,
+                },
+                ffn_norm: required(&format!("{p}.{}.weight", a.norms.ffn), dim)?,
                 post_ffn_norm: vector(&format!("{p}.post_ffw_norm.weight"), dim)?,
                 w_gate: matrix(&format!("{p}.ffn_gate.weight"), hidden, dim)?,
                 w_up: matrix(&format!("{p}.ffn_up.weight"), hidden, dim)?,
@@ -367,6 +392,7 @@ mod tests {
     use crate::format::safetensors::SafeTensors;
     use crate::model::Observer;
     use crate::model::Transformer;
+    use crate::model::config::RopeLayout;
     use crate::model::reference::check_against_transformers;
     use crate::testutil::{host_golden, max_errors};
     use std::collections::HashMap;
@@ -727,6 +753,74 @@ mod tests {
         let bad = run(false);
         assert!(bad > 1e-2, "without the restore: logits rel {bad:.2e}");
         println!("conv rollback: logits rel {rel:.2e}; without the restore {bad:.2e}");
+    }
+
+    /// Llama 3.2 1B's GGUF against the HF dump of the same checkpoint, the
+    /// weights rounded as the file's converter rounded them: the 22-token
+    /// prompt's logits at `bound` and the 16 greedy tokens after it.
+    /// Quantization moves the logits, so each file passes its own bound.
+    fn check_llama32_gguf(gguf: &str, reference: &str, bound: f32) {
+        let (Some(p), Some(refp)) = (crate::testutil::golden(gguf), crate::testutil::golden(reference)) else { return };
+        let (c, w, _) = load(p, 2048).unwrap();
+        assert_eq!((c.n_layers, c.dim, c.head_dim, c.n_heads, c.n_kv_heads, c.vocab_size), (16, 2048, 64, 32, 8, 128256));
+        assert_eq!((c.rope_theta, c.rope_layout, c.qk_norm), (500000.0, RopeLayout::AdjacentPairs, false));
+        assert_eq!(c.rope_freqs.len(), 32);
+        assert_eq!((c.rope_freqs[0], c.rope_freqs[31]), (1.0, 32.0));
+        assert!(w.classifier.is_none(), "tied embeddings reuse the table");
+        let mut t = Transformer::new(c.clone(), w);
+        let st = SafeTensors::open(refp).unwrap();
+        let vocab = c.vocab_size;
+        let as_ids = |v: Vec<f32>| -> Vec<usize> { v.into_iter().map(|x| x as usize).collect() };
+
+        let ids = as_ids(ref_tensor(&st, "short_ids").1);
+        let (_, want) = ref_tensor(&st, "short_logits");
+        let ours = t.forward_batch_logits(&ids, 0, 0).to_vec();
+        let mut worst = 0f32;
+        for pos in 0..ids.len() {
+            let (_, rel) = max_errors(&ours[pos * vocab..(pos + 1) * vocab], &want[pos * vocab..(pos + 1) * vocab]);
+            worst = worst.max(rel);
+        }
+        assert!(worst < bound, "short logits: worst relative error {worst:.2e}");
+
+        let greedy = as_ids(ref_tensor(&st, "greedy_ids").1);
+        let mut logits = t.forward_batch(&ids, 0).to_vec();
+        for k in 0..16 {
+            let next = crate::kernels::argmax(&logits);
+            assert_eq!(next, greedy[ids.len() + k], "greedy token {k}");
+            logits.copy_from_slice(t.forward(next, ids.len() + k));
+        }
+        println!("{gguf}: {} logits (worst {worst:.2e} against the HF reference) and 16 greedy tokens match", ids.len());
+    }
+
+    /// Llama 3's Q8_0 GGUF (unsloth): `llama` with the converter's permuted
+    /// Q/K rows, `rope_freqs` holding the `llama3` scaling divisors, tied
+    /// embeddings and a 128k vocabulary. Q8_0 is where the 8-bit weights
+    /// show: 3.5e-2 worst relative error in the logits here.
+    #[test]
+    fn llama32_q8_gguf_matches_transformers() {
+        check_llama32_gguf("gguf/Llama-3.2-1B-Instruct-Q8_0.gguf", "llama3.2-1b/ref.safetensors", 5e-2);
+    }
+
+    /// llama.cpp's own `--outtype f16` conversion of the checkpoint
+    /// (`convert_hf_to_gguf.py` here) against the reference rounded by torch:
+    /// no quantization to excuse an error, so the 1e-3 of the other f16 files.
+    #[test]
+    fn llama32_f16_gguf_matches_transformers() {
+        check_llama32_gguf("gguf/Llama-3.2-1B-Instruct-f16.gguf", "llama3.2-1b/ref-f16.safetensors", 1e-3);
+    }
+
+    /// Llama 3.2 3B Instruct's Q8_0 GGUF: the same family one size up, so
+    /// the same code paths at another width — 28 layers, 24 query heads over
+    /// 8 K/V, head width 128 (the scaling table has 64 pairs).
+    #[test]
+    fn llama32_3b_q8_gguf_loads() {
+        let Some(p) = crate::testutil::golden("gguf/Llama-3.2-3B-Instruct-Q8_0.gguf") else { return };
+        let (c, w, _) = load(p, 2048).unwrap();
+        assert_eq!((c.n_layers, c.dim, c.head_dim, c.n_heads, c.n_kv_heads, c.vocab_size), (28, 3072, 128, 24, 8, 128256));
+        assert_eq!((c.rope_theta, c.rope_layout, c.qk_norm), (500000.0, RopeLayout::AdjacentPairs, false));
+        assert_eq!((c.rope_freqs.len(), c.rope_freqs[0], c.rope_freqs[63]), (64, 1.0, 32.0));
+        assert!(c.layers.iter().all(|l| matches!(l, crate::model::config::LayerKind::Attention { window: None, .. })));
+        assert!(w.classifier.is_none(), "tied embeddings reuse the table");
     }
 
     /// llama.cpp's own f32 conversion of SmolLM2 (`llama`: Q/K rows

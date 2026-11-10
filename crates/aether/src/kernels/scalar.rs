@@ -99,8 +99,15 @@ pub fn softmax(x: &mut [f32]) {
 /// encode fine position), the last ones slowly (coarse position). The dot
 /// product of a rotated q and k then depends only on their distance.
 pub fn rope_adjacent(v: &mut [f32], pos: usize, head_size: usize, theta: f32) {
+    rope_adjacent_div(v, pos, head_size, theta, &[]);
+}
+
+/// [`rope_adjacent`] with the per-pair frequency divisors of Llama 3's
+/// `rope_scaling`: pair `i` turns by `pos · θ^(−2i/head_size) / div[i]`
+/// (missing entries count as 1).
+pub fn rope_adjacent_div(v: &mut [f32], pos: usize, head_size: usize, theta: f32, div: &[f32]) {
     assert_eq!(v.len() % head_size, 0);
-    let rot = rotations(pos, head_size, theta);
+    let rot = rotations_div(pos, head_size, theta, div);
     for head in v.chunks_exact_mut(head_size) {
         for (i, &(sin, cos)) in rot.iter().enumerate() {
             let (v0, v1) = (head[2 * i], head[2 * i + 1]);
@@ -110,13 +117,14 @@ pub fn rope_adjacent(v: &mut [f32], pos: usize, head_size: usize, theta: f32) {
     }
 }
 
-/// (sin, cos) of pair i's angle `pos · θ^(−2i/head_size)`, for every pair:
-/// the same for every head, so computed once per call.
-pub(crate) fn rotations(pos: usize, head_size: usize, theta: f32) -> Vec<(f32, f32)> {
+/// (sin, cos) of pair i's angle `pos · θ^(−2i/head_size) / div[i]`, for every
+/// pair: the same for every head, so computed once per call. `div` is
+/// empty (or short) when there is no scaling, missing entries counting as 1.
+pub(crate) fn rotations_div(pos: usize, head_size: usize, theta: f32, div: &[f32]) -> Vec<(f32, f32)> {
     (0..head_size / 2)
         .map(|i| {
             let freq = 1.0 / theta.powf((2 * i) as f32 / head_size as f32);
-            let angle = pos as f32 * freq;
+            let angle = pos as f32 * freq / div.get(i).copied().unwrap_or(1.0);
             (angle.sin(), angle.cos())
         })
         .collect()
@@ -135,10 +143,16 @@ pub fn rope_halves(v: &mut [f32], pos: usize, head_size: usize, theta: f32) {
 /// [`rope_halves`] with only the first `pairs` pairs rotated; the rest of
 /// the head is left as it is (LFM3's zero-tail partial RoPE).
 pub fn rope_halves_pairs(v: &mut [f32], pos: usize, head_size: usize, theta: f32, pairs: usize) {
+    rope_halves_pairs_div(v, pos, head_size, theta, pairs, &[]);
+}
+
+/// [`rope_halves_pairs`] with per-pair frequency divisors (Llama 3's
+/// `rope_scaling`; missing entries count as 1).
+pub fn rope_halves_pairs_div(v: &mut [f32], pos: usize, head_size: usize, theta: f32, pairs: usize, div: &[f32]) {
     assert_eq!(v.len() % head_size, 0);
     assert!(pairs <= head_size / 2);
     let half = head_size / 2;
-    let rot = rotations(pos, head_size, theta);
+    let rot = rotations_div(pos, head_size, theta, div);
     for head in v.chunks_exact_mut(head_size) {
         for (i, &(sin, cos)) in rot.iter().take(pairs).enumerate() {
             let (v0, v1) = (head[i], head[i + half]);

@@ -414,7 +414,7 @@ impl DspModel {
             }
             let rot = g.rot_at / 4 + i * g.rot_stride;
             for &(hs, theta, first) in &g.rot_kinds {
-                for (k, (sin, cos)) in crate::kernels::scalar::rotations(pos, hs, theta).into_iter().enumerate() {
+                for (k, (sin, cos)) in crate::kernels::scalar::rotations_div(pos, hs, theta, &c.rope_freqs).into_iter().enumerate() {
                     s[rot + 2 * (first + k)] = sin;
                     s[rot + 2 * (first + k) + 1] = cos;
                 }
@@ -426,7 +426,7 @@ impl DspModel {
         let s = self.state.as_mut_slice::<f32>();
         self.weights.token_embedding.row_f32(token, &mut s[self.x_at / 4 + i * dim..][..dim]);
         let rot = self.rot_at / 4 + i * hs;
-        for (k, (sin, cos)) in crate::kernels::scalar::rotations(pos, hs, c.rope_theta).into_iter().enumerate() {
+        for (k, (sin, cos)) in crate::kernels::scalar::rotations_div(pos, hs, c.rope_theta, &c.rope_freqs).into_iter().enumerate() {
             s[rot + 2 * k] = sin;
             s[rot + 2 * k + 1] = cos;
         }

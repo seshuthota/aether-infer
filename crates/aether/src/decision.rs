@@ -479,6 +479,12 @@ mod tests {
     /// The goldens: one request per line, with the prompt, ids, read
     /// positions and per-field answers from transformers
     /// (`tools/gen_decision_goldens.py`).
+    /// Every core of the host: without a core list the CPU backend runs on
+    /// one thread, and the reference checks below take an hour that way.
+    fn host_cpu() -> Backend {
+        Backend::Cpu { cores: Some((0..std::thread::available_parallelism().map_or(1, |n| n.get())).collect()) }
+    }
+
     fn goldens() -> Option<Vec<Json>> {
         let p = golden("decision/intern-decision-0.8b.jsonl")?;
         let text = std::fs::read_to_string(p).unwrap();
@@ -534,7 +540,10 @@ mod tests {
     /// A differing decision must be a near tie in the reference: its top
     /// two probabilities within `tie`.
     /// `a` has `b`'s shape: the same keys in the same order, a number where
-    /// it has a number, the same strings (but `backend`, the engine's name).
+    /// it has a number, the same strings (but `backend`, the engine's name,
+    /// and `.choice` / `.decision`: an 8-bit run flips a choice whose
+    /// reference margin is under `tie`, and the decision checks below allow
+    /// exactly that).
     fn same_shape(a: &Json, b: &Json, at: &str) {
         match (a, b) {
             (Json::Obj(x), Json::Obj(y)) => {
@@ -549,7 +558,7 @@ mod tests {
                 x.iter().zip(y).for_each(|(v, w)| same_shape(v, w, at));
             }
             (Json::Num(_) | Json::Int(_), Json::Num(_) | Json::Int(_)) => {}
-            (Json::Str(_), Json::Str(_)) if at == ".backend" => {}
+            (Json::Str(_), Json::Str(_)) if at == ".backend" || at.ends_with(".choice") || at.ends_with(".decision") => {}
             _ => assert_eq!(a, b, "value at {at}"),
         }
     }
@@ -560,7 +569,7 @@ mod tests {
         // (`tools/check_decision_engine.py`), for the response's shape.
         let predict: Option<Vec<Json>> = golden("decision/intern-decision-0.8b.predict.jsonl")
             .map(|p| std::fs::read_to_string(p).unwrap().lines().filter(|l| !l.is_empty()).map(|l| Json::parse(l).unwrap()).collect());
-        let model = Model::load(&path, &LoadOptions { backend: Backend::Cpu { cores: None }, context: 4096, ..Default::default() }).unwrap();
+        let model = Model::load(&path, &LoadOptions { backend: host_cpu(), context: 4096, ..Default::default() }).unwrap();
         let mut s = model.session().unwrap();
         assert!(s.is_decision_model());
         let (mut worst, mut flips, mut fields) = (0f64, 0, 0);
@@ -644,7 +653,7 @@ mod tests {
     #[test]
     fn image_prompts_match_the_processor() {
         let (Some((g, _)), Some(m)) = (image_goldens(), golden("gguf/Intern-Decision-0.8B-q8_0.gguf")) else { return };
-        let model = Model::load(&m, &LoadOptions { backend: Backend::Cpu { cores: None }, context: 4096, ..Default::default() }).unwrap();
+        let model = Model::load(&m, &LoadOptions { backend: host_cpu(), context: 4096, ..Default::default() }).unwrap();
         let pad = model.tokenize(IMAGE_PAD);
         assert_eq!(pad.len(), 1);
         for (i, line) in g.iter().enumerate() {
@@ -665,7 +674,7 @@ mod tests {
     /// `DecisionEngine.predict` (f32, CPU), with the same pixel cap.
     fn check_images(lm: std::path::PathBuf, mmproj: std::path::PathBuf, tol: f64, tie: f64) {
         let Some((g, st)) = image_goldens() else { return };
-        let opts = LoadOptions { backend: Backend::Cpu { cores: None }, context: 4096, mmproj: Some(mmproj.clone()), ..Default::default() };
+        let opts = LoadOptions { backend: host_cpu(), context: 4096, mmproj: Some(mmproj.clone()), ..Default::default() };
         let model = Model::load(&lm, &opts).unwrap();
         let mut s = model.session().unwrap();
         assert!(s.has_vision());
@@ -729,7 +738,7 @@ mod tests {
             return;
         };
         let want = Json::parse(std::fs::read_to_string(p).unwrap().lines().next().unwrap()).unwrap();
-        let model = Model::load(&m, &LoadOptions { backend: Backend::Cpu { cores: None }, context: 4096, ..Default::default() }).unwrap();
+        let model = Model::load(&m, &LoadOptions { backend: host_cpu(), context: 4096, ..Default::default() }).unwrap();
         let d = model.session().unwrap().decide(&g[0].get("request").unwrap().to_python(0)).unwrap();
         same_shape(&Json::parse(&d.to_json()).unwrap(), &want, "");
     }

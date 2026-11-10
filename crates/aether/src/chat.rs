@@ -25,9 +25,11 @@ pub enum ChatTemplate {
     Qwen35,
     /// LFM3's ([`lfm3_messages`]).
     Lfm3,
-    /// A template the engine does not render (Llama 3's, for example):
-    /// rendering it as ChatML would give the model text it was never
-    /// trained on, so chat is refused instead.
+    /// Llama 3's ([`llama3_messages`]).
+    Llama3,
+    /// A template the engine does not render: rendering it as ChatML would
+    /// give the model text it was never trained on, so chat is refused
+    /// instead.
     Unsupported,
 }
 
@@ -42,6 +44,9 @@ impl ChatTemplate {
             return ChatTemplate::Lfm3;
         }
         let Some(t) = jinja else { return ChatTemplate::ChatMl { default_system: None } };
+        if t.contains("<|start_header_id|>") && t.contains("<|end_header_id|>") {
+            return ChatTemplate::Llama3;
+        }
         if !t.contains("<|im_start|>") {
             return ChatTemplate::Unsupported;
         }
@@ -66,6 +71,7 @@ impl ChatTemplate {
             ChatTemplate::ChatMl { default_system } => chatml_messages(messages, default_system.as_deref()),
             ChatTemplate::Qwen35 => qwen35_messages(messages, thinking),
             ChatTemplate::Lfm3 => lfm3_messages(messages, thinking),
+            ChatTemplate::Llama3 => llama3_messages(messages),
             ChatTemplate::Unsupported => return None,
         })
     }
@@ -249,6 +255,37 @@ pub fn lfm3(system: Option<&str>, user: &str, thinking: bool) -> String {
     lfm3_messages(&one_turn(system, user), thinking)
 }
 
+/// The date Llama 3.2's template writes when no clock is given (its own
+/// fallback, `date_string = "26 Jul 2024"`): the header is what the model
+/// was trained with, and the engine has no clock of its own to read.
+pub const LLAMA3_DATE: &str = "26 Jul 2024";
+
+/// Llama 3's template (text only; checked against HF `apply_chat_template`
+/// with [`LLAMA3_DATE`]): the BOS, an always-present system turn (the
+/// template's "Cutting Knowledge Date" header, then the conversation's
+/// system message if its first message is one), then
+/// `<|start_header_id|>{role}<|end_header_id|>\n\n{content}<|eot_id|>` per
+/// message with the content trimmed, and an open assistant turn.
+pub fn llama3_messages(messages: &[Message]) -> String {
+    let mut s = String::from("<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n");
+    s.push_str("Cutting Knowledge Date: December 2023\nToday Date: ");
+    s.push_str(LLAMA3_DATE);
+    s.push_str("\n\n");
+    let mut rest = messages;
+    if let Some((first, after)) = messages.split_first()
+        && first.role == Role::System
+    {
+        s.push_str(first.content.trim());
+        rest = after;
+    }
+    s.push_str("<|eot_id|>");
+    for m in rest {
+        s.push_str(&format!("<|start_header_id|>{}<|end_header_id|>\n\n{}<|eot_id|>", m.role.name(), m.content.trim()));
+    }
+    s.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+    s
+}
+
 /// Gemma 4's template (in the GGUF; checked against HF
 /// `apply_chat_template`), text only: a system turn when thinking is on or
 /// the conversation starts with a system message (`<|think|>` at its top
@@ -415,9 +452,9 @@ mod tests {
     /// add_generation_prompt=True)` renders them (transformers 5.20.2, 5.22.1
     /// for SmolLM2-Instruct and Qwen3.5; `tools/chat_multiturn_golden.py`),
     /// text and token ids: Qwen2.5's and SmolLM2's ChatML (each with its own
-    /// default system message, read from the GGUF), Qwen3.5, LFM3 and
-    /// Gemma 4, with thinking off and on for the last three. The tokenizers
-    /// and templates are the GGUFs' own.
+    /// default system message, read from the GGUF), Qwen3.5, LFM3, Gemma 4
+    /// and Llama 3, with thinking off and on for the three that think. The
+    /// tokenizers and templates are the GGUFs' own.
     #[test]
     fn multi_turn_matches_hf_apply_chat_template() {
         use crate::format::json::Json;
@@ -427,6 +464,7 @@ mod tests {
             ("gguf/Intern-Decision-0.8B-q8_0.gguf", "qwen35/chat_multiturn.jsonl"),
             ("gguf/LFM3-1.7B-Q4_K_M.gguf", "lfm3/chat_multiturn.jsonl"),
             ("gguf/gemma-4-E2B-it-Q4_K_M.gguf", "gemma4/chat_multiturn.jsonl"),
+            ("gguf/Llama-3.2-1B-Instruct-Q8_0.gguf", "llama3.2-1b/chat_multiturn.jsonl"),
         ] {
             let (Some(gguf), Some(cases)) = (crate::testutil::optional_golden(gguf), golden(cases)) else { continue };
             let text = crate::session::Text::from_gguf(&crate::format::gguf::Gguf::open(&gguf).unwrap()).unwrap();
@@ -460,7 +498,7 @@ mod tests {
 
     /// The template each family's own `chat_template` names: the default
     /// system message out of the Jinja, Qwen3.5 by its empty reasoning
-    /// block, and a non-ChatML template (Llama 3's) refused.
+    /// block, Llama 3 by its message headers, and anything else refused.
     #[test]
     fn detects_templates_from_jinja() {
         let qwen = "{%- else %}{{- '<|im_start|>system\\n' + messages[0]['content'] + '<|im_end|>\\n' }}{%- else %}\
@@ -476,10 +514,33 @@ mod tests {
         let qwen35 = "{{- '<|im_start|>assistant\\n' }}{%- if enable_thinking %}{{- '<think>\\n' }}{%- else %}{{- '<think>\\n\\n</think>\\n\\n' }}";
         assert_eq!(ChatTemplate::detect(Some(qwen35), false), ChatTemplate::Qwen35);
         let llama3 = "{{- '<|start_header_id|>' + message['role'] + '<|end_header_id|>\\n\\n' + message['content'] | trim + '<|eot_id|>' }}";
-        assert_eq!(ChatTemplate::detect(Some(llama3), false), ChatTemplate::Unsupported);
+        assert_eq!(ChatTemplate::detect(Some(llama3), false), ChatTemplate::Llama3);
         assert_eq!(ChatTemplate::detect(Some(llama3), true), ChatTemplate::Lfm3);
         assert_eq!(ChatTemplate::Unsupported.render(&[Message::user("hi")], false), None);
         assert!(!ChatTemplate::Qwen35.thinks_by_default() && ChatTemplate::Lfm3.thinks_by_default());
+    }
+
+    /// Llama 3.2's template as HF `apply_chat_template(..., add_generation_
+    /// prompt=True, date_string="26 Jul 2024")` renders it (the engine's date
+    /// fallback); contents are trimmed.
+    #[test]
+    fn llama3_template_matches_hf() {
+        let header =
+            format!("<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: {LLAMA3_DATE}\n\n");
+        let open = "<|start_header_id|>assistant<|end_header_id|>\n\n";
+        assert_eq!(llama3_messages(&[Message::user("Hello")]), format!("{header}<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHello<|eot_id|>{open}"));
+        assert_eq!(
+            llama3_messages(&[Message::system("You are terse."), Message::user("Hello")]),
+            format!("{header}You are terse.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHello<|eot_id|>{open}")
+        );
+        assert_eq!(
+            llama3_messages(&[Message::user("Hello"), Message::assistant(" Hi there "), Message::user("More")]),
+            format!(
+                "{header}<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHello<|eot_id|>\
+                 <|start_header_id|>assistant<|end_header_id|>\n\nHi there<|eot_id|>\
+                 <|start_header_id|>user<|end_header_id|>\n\nMore<|eot_id|>{open}"
+            )
+        );
     }
 
     /// The templates of the GGUFs the engine ships checks for name the
@@ -494,6 +555,7 @@ mod tests {
             ),
             ("gguf/Intern-Decision-0.8B-q8_0.gguf", ChatTemplate::Qwen35),
             ("gguf/LFM3-1.7B-Q4_K_M.gguf", ChatTemplate::Lfm3),
+            ("gguf/Llama-3.2-1B-Instruct-Q8_0.gguf", ChatTemplate::Llama3),
         ];
         for (gguf, want) in cases {
             let Some(gguf) = crate::testutil::optional_golden(gguf) else { continue };

@@ -713,8 +713,8 @@ fn bias_rope(c: &Config, layer: usize, v: &mut [f32], bias: Option<&AlignedBuf>,
     add_bias(v, bias);
     let (rope, hs) = (c.rope(layer), c.head_dim_of(layer));
     match rope.layout {
-        RopeLayout::AdjacentPairs => k::rope_adjacent(v, pos, hs, rope.theta),
-        RopeLayout::Halves => k::rope_halves_pairs(v, pos, hs, rope.theta, rope.pairs),
+        RopeLayout::AdjacentPairs => k::rope_adjacent_div(v, pos, hs, rope.theta, &c.rope_freqs),
+        RopeLayout::Halves => k::rope_halves_pairs_div(v, pos, hs, rope.theta, rope.pairs, &c.rope_freqs),
         RopeLayout::HalvesPrefix => {
             let rd = 2 * rope.pairs;
             for head in v.chunks_exact_mut(hs) {
@@ -769,7 +769,7 @@ fn rope_mm(c: &Config, layer: usize, v: &mut [f32], p: [usize; 3]) {
             } else {
                 0
             };
-            let freq = 1.0 / rope.theta.powf((2 * j) as f32 / rd as f32);
+            let freq = 1.0 / rope.theta.powf((2 * j) as f32 / rd as f32) / c.rope_freqs.get(j).copied().unwrap_or(1.0);
             let a = p[axis] as f32 * freq;
             (a.sin(), a.cos())
         })
