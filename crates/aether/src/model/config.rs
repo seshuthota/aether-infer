@@ -167,9 +167,18 @@ pub struct Arch {
     pub gguf_rope_layout: RopeLayout,
     pub rope_pairs: RopePairs,
     pub layers: LayerPlan,
-    /// A per-layer `attention.sliding_window_pattern` marks the sliding
-    /// (local-attention) layers.
+    /// A per-layer `attention.sliding_window_pattern` (or `swa_pattern`)
+    /// marks the sliding (local-attention) layers.
     pub sliding_window: bool,
+    /// When a file carries no pattern array: every `swa_pattern`-th layer
+    /// sees the whole prefix (Gemma 3's 6, llama.cpp's `load_swa_pattern`).
+    /// 0 reads the file's array.
+    pub swa_pattern: usize,
+    /// The sliding layers' RoPE base for a file that has no
+    /// `rope.freq_base_swa` — Gemma 3's 10^4, which llama.cpp falls back to
+    /// as well (unsloth's Q8_0 files leave the key out). `None` uses the
+    /// full layers' base (LFM3, Gemma 4).
+    pub local_rope_theta: Option<f32>,
     /// The last `attention.shared_kv_layers` layers read another layer's
     /// K/V instead of computing their own (Gemma 4).
     pub shared_kv: bool,
@@ -194,13 +203,15 @@ pub struct Arch {
 }
 
 /// The table, in the order error messages list the families.
-static ARCHES: [Arch; 6] = [
+static ARCHES: [Arch; 7] = [
     Arch {
         name: "llama",
         gguf_rope_layout: RopeLayout::AdjacentPairs,
         rope_pairs: RopePairs::Full,
         layers: LayerPlan::Attention,
         sliding_window: false,
+        swa_pattern: 0,
+        local_rope_theta: None,
         shared_kv: false,
         norms: Norms { qk: false, v: false, sandwich: false, ffn: "ffn_norm", post_attn: None },
         output_gate: false,
@@ -219,6 +230,8 @@ static ARCHES: [Arch; 6] = [
         rope_pairs: RopePairs::Full,
         layers: LayerPlan::Attention,
         sliding_window: false,
+        swa_pattern: 0,
+        local_rope_theta: None,
         shared_kv: false,
         norms: Norms { qk: false, v: false, sandwich: false, ffn: "ffn_norm", post_attn: None },
         output_gate: false,
@@ -237,6 +250,8 @@ static ARCHES: [Arch; 6] = [
         rope_pairs: RopePairs::Full,
         layers: LayerPlan::Attention,
         sliding_window: false,
+        swa_pattern: 0,
+        local_rope_theta: None,
         shared_kv: false,
         norms: Norms { qk: true, v: false, sandwich: false, ffn: "ffn_norm", post_attn: None },
         output_gate: false,
@@ -255,6 +270,8 @@ static ARCHES: [Arch; 6] = [
         rope_pairs: RopePairs::FreqFactors,
         layers: LayerPlan::ShortConv,
         sliding_window: true,
+        swa_pattern: 0,
+        local_rope_theta: None,
         shared_kv: false,
         norms: Norms { qk: true, v: false, sandwich: true, ffn: "ffn_norm", post_attn: Some("post_attention_norm") },
         output_gate: true,
@@ -273,6 +290,8 @@ static ARCHES: [Arch; 6] = [
         rope_pairs: RopePairs::FreqFactors,
         layers: LayerPlan::Attention,
         sliding_window: true,
+        swa_pattern: 0,
+        local_rope_theta: None,
         shared_kv: true,
         norms: Norms { qk: true, v: true, sandwich: true, ffn: "ffn_norm", post_attn: Some("post_attention_norm") },
         output_gate: false,
@@ -286,11 +305,33 @@ static ARCHES: [Arch; 6] = [
         hf: false,
     },
     Arch {
+        name: "gemma3",
+        gguf_rope_layout: RopeLayout::Halves,
+        rope_pairs: RopePairs::Full,
+        layers: LayerPlan::Attention,
+        sliding_window: true,
+        swa_pattern: 6,
+        local_rope_theta: Some(1e4),
+        shared_kv: false,
+        norms: Norms { qk: true, v: false, sandwich: true, ffn: "ffn_norm", post_attn: Some("post_attention_norm") },
+        output_gate: false,
+        q_gate: false,
+        mrope: false,
+        logit_softcap: false,
+        per_layer_embedding: false,
+        activation: Activation::GeluTanh,
+        embed_scale: EmbedScale::SqrtDim,
+        attn_scale: None,
+        hf: false,
+    },
+    Arch {
         name: "qwen35",
         gguf_rope_layout: RopeLayout::HalvesPrefix,
         rope_pairs: RopePairs::DimensionCount,
         layers: LayerPlan::Recurrent,
         sliding_window: false,
+        swa_pattern: 0,
+        local_rope_theta: None,
         shared_kv: false,
         norms: Norms { qk: true, v: false, sandwich: false, ffn: "post_attention_norm", post_attn: None },
         output_gate: false,

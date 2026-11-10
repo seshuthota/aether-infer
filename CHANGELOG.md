@@ -18,6 +18,25 @@ change between minor versions.
   LFM3's, Gemma 4's and Llama 3's. A template it does not render is an
   error from `render_chat`/`chat` instead of a silent ChatML. Every family's
   multi-turn rendering matches `apply_chat_template` in text and ids.
+- Model family: Gemma 3 (270M and 1B Instruct), from GGUF files: the
+  `gemma3` entry of the `Arch` table — `gemma4` without the V norm, the KV
+  sharing, the per-layer table and the logit softcap, full RoPE pairs, a
+  sliding-window pattern the file does not list (every sixth layer global,
+  as llama.cpp reads it) and the local layers' 10^4 RoPE base as a family
+  default for files that leave out `rope.freq_base_swa` (unsloth's Q8_0;
+  without it the 270M measured PPL 109.8 instead of 63.3). The RoPE divisors
+  moved into each layer's `config::Rope` (`Config::rope_freqs` is gone), and
+  the GPU and DSP rotation tables read them per layer.
+  `tokenizer/spm_bpe.rs` reads SentencePiece vocabularies without a merge
+  list too (`tokenizer.ggml.model = llama`), taking the merges from the
+  tokens' scores; a long text no longer costs quadratic time when the
+  vocabulary holds `\n` as an added token. `Text::Spm { family }` and
+  `chat::gemma3_messages` give Gemma 3 its template (a system message folds
+  into the first user turn). Every layer's output and the logits (batched
+  and one token at a time, a 600-token prompt around the 512 window
+  included) match `transformers` at 4.8e-6 (270M) and 2.4e-6 (1B); the
+  tokenizer matches HF `tokenizers` on 438 strings and the template matches
+  `apply_chat_template` on 7 conversations.
 - Model family: Qwen3 dense (0.6B and 1.7B), from GGUF files and Hugging Face
   checkpoints (sharded ones followed through `model.safetensors.index.json`):
   the `qwen3` entry of the `Arch` table — `qwen2` without q/k/v biases, with an

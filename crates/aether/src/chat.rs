@@ -340,6 +340,37 @@ pub fn llama3_messages(messages: &[Message]) -> String {
     s
 }
 
+/// Gemma 3's template (in the GGUF; checked against HF
+/// `apply_chat_template`), text only: `<start_of_turn>{role}\n{content}<end_of_turn>\n`
+/// per message with the assistant called `model`, and an open model turn.
+/// A system message is not a turn of its own: its text (and an empty line
+/// after it) starts the first user turn. Contents are trimmed. The BOS is
+/// not part of the text: the tokenizer adds it. Gemma 3 does not think, so
+/// `thinking` changes nothing.
+pub fn gemma3_messages(messages: &[Message], _thinking: bool) -> String {
+    let mut s = String::new();
+    let (prefix, rest) = match messages.first().filter(|m| m.role == Role::System) {
+        Some(m) => (format!("{}\n\n", m.content.trim()), &messages[1..]),
+        None => (String::new(), messages),
+    };
+    for (i, m) in rest.iter().enumerate() {
+        let role = if m.role == Role::Assistant { "model" } else { m.role.name() };
+        s.push_str(&format!("<start_of_turn>{role}\n"));
+        if i == 0 {
+            s.push_str(&prefix);
+        }
+        s.push_str(m.content.trim());
+        s.push_str("<end_of_turn>\n");
+    }
+    s.push_str("<start_of_turn>model\n");
+    s
+}
+
+/// Gemma 3's prompt for one question (see [`gemma3_messages`]).
+pub fn gemma3(system: Option<&str>, user: &str, thinking: bool) -> String {
+    gemma3_messages(&one_turn(system, user), thinking)
+}
+
 /// Gemma 4's template (in the GGUF; checked against HF
 /// `apply_chat_template`), text only: a system turn when thinking is on or
 /// the conversation starts with a system message (`<|think|>` at its top
@@ -502,6 +533,22 @@ mod tests {
         assert_eq!(gemma4(Some(sys), q, true), "<|turn>system\n<|think|>\nYou are terse.<turn|>\n<|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n");
     }
 
+    /// Gemma 3's template: a system message folds into the first user turn,
+    /// roles are user / model, and `thinking` changes nothing.
+    #[test]
+    fn gemma3_renders_full_conversations() {
+        let q = "What is 2+2?";
+        assert_eq!(gemma3(None, q, false), "<start_of_turn>user\nWhat is 2+2?<end_of_turn>\n<start_of_turn>model\n");
+        assert_eq!(gemma3(Some("You are terse."), q, true), "<start_of_turn>user\nYou are terse.\n\nWhat is 2+2?<end_of_turn>\n<start_of_turn>model\n");
+        let convo =
+            [Message::system("Answer in one word."), Message::user("Colour of the sky?"), Message::assistant("Blue."), Message::user("  Of grass?  \n")];
+        assert_eq!(
+            gemma3_messages(&convo, false),
+            "<start_of_turn>user\nAnswer in one word.\n\nColour of the sky?<end_of_turn>\n<start_of_turn>model\nBlue.<end_of_turn>\n\
+             <start_of_turn>user\nOf grass?<end_of_turn>\n<start_of_turn>model\n"
+        );
+    }
+
     /// Whole conversations render as HF `apply_chat_template(...,
     /// add_generation_prompt=True)` renders them (transformers 5.20.2, 5.22.1
     /// for SmolLM2-Instruct, Qwen3 and Qwen3.5; `tools/chat_multiturn_golden.py`),
@@ -512,19 +559,21 @@ mod tests {
     #[test]
     fn multi_turn_matches_hf_apply_chat_template() {
         use crate::format::json::Json;
-        for (gguf, cases) in [
-            ("gguf/qwen2.5-0.5b-q4_0.gguf", "qwen2.5-0.5b/chat_multiturn.jsonl"),
-            ("gguf/smollm2-360m-instruct-q8_0.gguf", "smollm2-360m-instruct/chat_multiturn.jsonl"),
-            ("gguf/Qwen3-0.6B-Q8_0.gguf", "qwen3-0.6b/chat_multiturn.jsonl"),
-            ("gguf/Intern-Decision-0.8B-q8_0.gguf", "qwen35/chat_multiturn.jsonl"),
-            ("gguf/LFM3-1.7B-Q4_K_M.gguf", "lfm3/chat_multiturn.jsonl"),
-            ("gguf/gemma-4-E2B-it-Q4_K_M.gguf", "gemma4/chat_multiturn.jsonl"),
-            ("gguf/Llama-3.2-1B-Instruct-Q8_0.gguf", "llama3.2-1b/chat_multiturn.jsonl"),
+        for (gguf, cases, min_cases) in [
+            ("gguf/qwen2.5-0.5b-q4_0.gguf", "qwen2.5-0.5b/chat_multiturn.jsonl", 8),
+            ("gguf/smollm2-360m-instruct-q8_0.gguf", "smollm2-360m-instruct/chat_multiturn.jsonl", 8),
+            ("gguf/Qwen3-0.6B-Q8_0.gguf", "qwen3-0.6b/chat_multiturn.jsonl", 8),
+            ("gguf/Intern-Decision-0.8B-q8_0.gguf", "qwen35/chat_multiturn.jsonl", 8),
+            ("gguf/LFM3-1.7B-Q4_K_M.gguf", "lfm3/chat_multiturn.jsonl", 8),
+            ("gguf/gemma-4-E2B-it-Q4_K_M.gguf", "gemma4/chat_multiturn.jsonl", 8),
+            ("gguf/Llama-3.2-1B-Instruct-Q8_0.gguf", "llama3.2-1b/chat_multiturn.jsonl", 8),
+            // Gemma 3's template refuses two assistant messages in a row.
+            ("gguf/Gemma-3-270M-it-Q8_0.gguf", "gemma3/chat_multiturn.jsonl", 7),
         ] {
             let (Some(gguf), Some(cases)) = (crate::testutil::optional_golden(gguf), golden(cases)) else { continue };
             let text = crate::session::Text::from_gguf(&crate::format::gguf::Gguf::open(&gguf).unwrap()).unwrap();
             let lines = std::fs::read_to_string(&cases).unwrap();
-            assert!(lines.lines().count() >= 8);
+            assert!(lines.lines().count() >= min_cases);
             for line in lines.lines() {
                 let case = Json::parse(line).unwrap();
                 let Some(msgs) = case.get("messages").and_then(Json::as_array) else { panic!("{line}") };

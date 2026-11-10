@@ -137,7 +137,7 @@ let stats = session.chat(&chat, &GenerateOptions { temperature: Some(0.0), ..Def
 ```
 
 `Model::render_chat` gives the rendered prompt (ChatML for Qwen2.5 and
-SmolLM2, LFM3, Gemma 4; checked against Hugging Face's
+SmolLM2, LFM3, Gemma 3, Gemma 4; checked against Hugging Face's
 `apply_chat_template`). LFM3 and Gemma 4 carry a running state besides the
 KV cache, so they reuse a prompt only when it continues the cache exactly
 (LFM3's template drops earlier replies' reasoning, so its next turn

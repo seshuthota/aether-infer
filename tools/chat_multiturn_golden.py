@@ -75,12 +75,16 @@ def main():
         date = sys.argv[sys.argv.index("--date-string") + 1]
     with open(sys.argv[2], "w") as f:
         n = 0
-        for conv in CONVERSATIONS:
+        for n_conv, conv in enumerate(CONVERSATIONS):
             for think in flags:
                 kw = {} if think is None else {"enable_thinking": think}
                 if date is not None:
                     kw["date_string"] = date
-                text = tok.apply_chat_template(conv, add_generation_prompt=True, tokenize=False, **kw)
+                try:
+                    text = tok.apply_chat_template(conv, add_generation_prompt=True, tokenize=False, **kw)
+                except Exception as e:  # a template that refuses the conversation
+                    print(f"skipped conversation {n_conv} (thinking {think}): {e}", file=sys.stderr)
+                    continue
                 ids = tok.apply_chat_template(conv, add_generation_prompt=True, tokenize=True, **kw)
                 if isinstance(ids, dict) or hasattr(ids, "input_ids"):
                     ids = ids["input_ids"]

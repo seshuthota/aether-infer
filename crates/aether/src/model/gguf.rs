@@ -62,10 +62,19 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
         .or_else(|| key("attention.head_count_kv").and_then(Value::as_u64).map(|v| v as usize))
         .unwrap_or(n_heads);
     let window = key("attention.sliding_window").and_then(Value::as_u64).unwrap_or(256) as usize;
-    let sliding: Option<Vec<bool>> =
-        if a.sliding_window { arr("attention.sliding_window_pattern").map(|a| a.iter().map(|v| matches!(v, Value::Bool(true))).collect()) } else { None };
+    // Gemma 3's file has no pattern array: every 6th layer (the last of
+    // each group) is full attention, as llama.cpp's `load_swa_pattern(6)`.
+    let sliding: Option<Vec<bool>> = if a.sliding_window {
+        match arr("attention.sliding_window_pattern") {
+            Some(a) => Some(a.iter().take(n_layers).map(|v| matches!(v, Value::Bool(true))).collect()),
+            None if a.swa_pattern > 0 => Some((0..n_layers).map(|l| l % a.swa_pattern < a.swa_pattern - 1).collect()),
+            None => return Err(bad(format!("missing {arch}.attention.sliding_window_pattern"))),
+        }
+    } else {
+        None
+    };
     let theta_full = key("rope.freq_base").and_then(Value::as_f64).unwrap_or(10000.0) as f32;
-    let theta_swa = key("rope.freq_base_swa").and_then(Value::as_f64).unwrap_or(theta_full as f64) as f32;
+    let theta_swa = key("rope.freq_base_swa").and_then(Value::as_f64).map(|v| v as f32).or(a.local_rope_theta).unwrap_or(theta_full);
     if let Some(kind) = key("rope.scaling.type").and_then(Value::as_str)
         && !matches!(kind, "none" | "llama3")
     {
@@ -619,6 +628,117 @@ mod tests {
             logits.copy_from_slice(t.forward(next, ids.len() + k));
         }
         println!("Gemma 4: {} short + {} long logits, every layer (worst {worst:.2e}) and 16 greedy tokens match HF", ids.len(), posv.len());
+    }
+
+    /// Gemma 3 270M and 1B's shapes (our f32 conversions and unsloth's
+    /// Q8_0 files): 5 sliding layers to 1 full with a 512 window (the files
+    /// carry no pattern array), 4 heads of 256 over one K/V head (q is wider
+    /// than the residual), per-head q/k norms, sandwich norms, no V norm, no
+    /// KV sharing and no per-layer table, √dim embeddings, and two RoPE
+    /// bases (the local layers' 10^4, the full ones' 10^6). The Q8_0 files
+    /// leave out `gemma3.rope.freq_base_swa`, so the local base must come
+    /// from the Arch entry, as llama.cpp's default does.
+    #[test]
+    fn gemma3_loads() {
+        let check = |p: &std::path::Path, n_layers: usize, dim: usize| {
+            let file = p.display();
+            let (c, w, _) = load(p, 1024).unwrap();
+            assert_eq!((c.n_layers, c.dim, c.n_heads, c.n_kv_heads, c.head_dim, c.vocab_size), (n_layers, dim, 4, 1, 256, 262144), "{file}");
+            assert_eq!((c.q_dim(0), c.kv_dim_of(0)), (1024, 256), "{file}");
+            for l in 0..n_layers {
+                let full = l % 6 == 5;
+                assert_eq!(c.window(l), if full { None } else { Some(512) }, "{file} layer {l}");
+                let (theta, pairs, layout) = if full { (1e6, 128, RopeLayout::Halves) } else { (1e4, 128, RopeLayout::Halves) };
+                assert_eq!((c.rope(l).theta, c.rope(l).pairs, c.rope(l).layout), (theta, pairs, layout), "{file} layer {l}");
+                assert!(c.rope(l).freqs.is_empty(), "{file}: no scaling in this family");
+            }
+            assert!(c.qk_norm && c.sandwich_norm && !c.v_norm && !c.output_gate && !c.q_gate && !c.has_delta(), "{file}");
+            assert_eq!((c.attn_scale, c.logit_softcap, c.ple_dim), (None, None, 0), "{file}");
+            assert_eq!(c.embed_scale, (dim as f32).sqrt(), "{file}");
+            assert!(w.classifier.is_none() && w.ple.is_none(), "{file}");
+            assert!(w.layers.iter().all(|l| l.ple.is_none() && l.post_attn_norm.is_some() && l.post_ffn_norm.is_some()), "{file}");
+            assert!(w.layers[0].attention().unwrap().k_norm.is_some(), "{file}");
+        };
+        for (file, n_layers, dim) in [("gguf/Gemma-3-270M-it-f32.gguf", 18, 640), ("gguf/Gemma-3-1B-it-f32.gguf", 26, 1152)] {
+            if let Some(p) = host_golden(file) {
+                check(&p, n_layers, dim);
+            }
+        }
+        for (file, n_layers, dim) in [("gguf/Gemma-3-270M-it-Q8_0.gguf", 18, 640), ("gguf/Gemma-3-1B-it-Q8_0.gguf", 26, 1152)] {
+            if let Some(p) = crate::testutil::golden(file) {
+                check(&p, n_layers, dim);
+            }
+        }
+    }
+
+    /// Gemma 3 270M and 1B (f32 files) against transformers' f32 runs
+    /// (`tools/hf_dump_gemma3.py`): every layer's output of a 30-token
+    /// prompt, its logits by the batched and the one-token path, logits of a
+    /// 600-token prompt around the 512 window, and a 16-token greedy
+    /// continuation.
+    #[test]
+    fn gemma3_matches_transformers() {
+        gemma3_check("gguf/Gemma-3-270M-it-f32.gguf", "gemma3-270m/ref.safetensors", "Gemma 3 270M");
+        gemma3_check("gguf/Gemma-3-1B-it-f32.gguf", "gemma3-1b/ref.safetensors", "Gemma 3 1B");
+    }
+
+    fn gemma3_check(file: &str, reference: &str, what: &str) {
+        let (Some(p), Some(refp)) = (host_golden(file), host_golden(reference)) else { return };
+        let (c, w, _) = load(p, 640).unwrap();
+        let mut t = Transformer::new(c.clone(), w);
+        let st = SafeTensors::open(refp).unwrap();
+        let vocab = c.vocab_size;
+        let as_ids = |v: Vec<f32>| -> Vec<usize> { v.into_iter().map(|x| x as usize).collect() };
+        let mut worst_logits = 0f32;
+        let mut check = |label: &str, ours: &[f32], want: &[f32]| {
+            let (_, rel) = max_errors(ours, want);
+            worst_logits = worst_logits.max(rel);
+            assert!(rel < 1e-3, "{label}: logits relative error {rel:.2e}");
+        };
+
+        let ids = as_ids(ref_tensor(&st, "short_ids").1);
+        let (_, want) = ref_tensor(&st, "short_logits");
+        let mut obs = Collect::default();
+        t.forward_batch_traced(&ids, 0, &mut obs);
+        let mut worst = 0f32;
+        for pos in 0..ids.len() {
+            for l in 0..c.n_layers {
+                let got = &obs.0[&("layer_out".to_string(), l as i32, pos)];
+                let (_, rel) = max_errors(got, &ref_row(&st, &format!("L{l}.layer_out"), pos, c.dim));
+                worst = worst.max(rel);
+                assert!(rel < 1e-3, "L{l}.layer_out pos {pos}: relative error {rel:.2e}");
+            }
+        }
+        let ours = t.forward_batch_logits(&ids, 0, 0).to_vec();
+        for pos in 0..ids.len() {
+            check_logits(&format!("short logits pos {pos}"), &ours[pos * vocab..(pos + 1) * vocab], &want[pos * vocab..(pos + 1) * vocab]);
+        }
+        for (pos, &tok) in ids.iter().enumerate() {
+            let one = t.forward(tok, pos).to_vec();
+            check_logits(&format!("one-token logits pos {pos}"), &one, &want[pos * vocab..(pos + 1) * vocab]);
+        }
+
+        let long = as_ids(ref_tensor(&st, "long_ids").1);
+        let (_, posv) = ref_tensor(&st, "long_positions");
+        let (_, want_long) = ref_tensor(&st, "long_logits");
+        let long_logits = t.forward_batch_logits(&long, 0, 0).to_vec();
+        for (r, pv) in posv.iter().enumerate() {
+            let pos = *pv as usize;
+            check(&format!("{what} long logits pos {pos}"), &long_logits[pos * vocab..(pos + 1) * vocab], &want_long[r * vocab..(r + 1) * vocab]);
+        }
+
+        let greedy = as_ids(ref_tensor(&st, "greedy_ids").1);
+        let mut logits = t.forward_batch(&ids, 0).to_vec();
+        for k in 0..16 {
+            let next = crate::kernels::argmax(&logits);
+            assert_eq!(next, greedy[ids.len() + k], "greedy token {k}");
+            logits.copy_from_slice(t.forward(next, ids.len() + k));
+        }
+        println!(
+            "{what}: {} short + {} long logits (worst {worst_logits:.2e}), every layer (worst {worst:.2e}) and 16 greedy tokens match HF",
+            ids.len(),
+            posv.len()
+        );
     }
 
     /// Qwen3.5-0.8B's shapes (Intern-Decision-0.8B, our llama.cpp Q8_0

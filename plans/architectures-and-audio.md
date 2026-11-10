@@ -26,8 +26,9 @@ relative (S / M / L), not days.
 | D3 | done |
 | D4 | done, except the 3B on the GPU and the phone test suite |
 | D5, D6 | done on the CPU; phone rows owed |
-| E0 | done |
-| E, F, G, H, I | planned |
+| E0, E1, E2 | done on the CPU |
+| E3 | planned |
+| F, G, H, I | planned |
 
 Part D's numbers, the files it touched and its findings are in section 1;
 the raw runs, tables and conditions are in the journal repository's
@@ -330,10 +331,10 @@ with the whole suite unchanged as the check, as for D0.
 
 | Step | Work | Check |
 | --- | --- | --- |
-| E0 | The RoPE divisors move into each layer's `config::Rope` | the whole suite passes unchanged |
-| E1 | Fetch 270M and 1B (`google/gemma-3-*-it`, or an ungated copy) | goldens |
-| E2 | The `gemma3` entry of the table; the differences from `gemma4` (no per-layer embeddings, no KV sharing) | every layer against transformers |
-| E3 | Three backends | PPL / KL against llama.cpp; `llama-bench` |
+| E0 | The RoPE divisors move into each layer's `config::Rope` | done: the whole suite passes unchanged |
+| E1 | Fetch 270M and 1B (`google/gemma-3-*-it`, or an ungated copy) | done: goldens |
+| E2 | The `gemma3` entry of the table; the differences from `gemma4` (no per-layer embeddings, no KV sharing) | done on the CPU: every layer against transformers, the tokenizer and the template against HF |
+| E3 | Three backends | PPL / KL against llama.cpp, the GPU and the DSP; `llama-bench` (owed: no phone) |
 | **CHECKPOINT E** | | |
 
 ### E0 as done (2026-11-10, branch `qwen3-gemma3`)
@@ -358,6 +359,63 @@ the 4B needs, whose global layers scale (linear, factor 8) and whose sliding
 layers do not: 270M and 1B have no scaling at all (`rope_scaling: null`,
 GGUF `rope_pairs: Full`), so their two bases alone would not have required
 it.
+
+### E1 and E2 as done (2026-11-10, branch `qwen3-gemma3`)
+
+**E1, fetch.** `tools/fetch_models.sh gemma3`: unsloth's ungated copies of
+`gemma-3-270m-it` and `gemma-3-1b-it` (Google's are gated; revisions pinned
+2026-11-10, license Gemma Terms of Use) with tokenizer, template and config
+in `testdata/models/` and the checkpoint in `hostdata/`; unsloth's official
+Q8_0 GGUFs in `testdata/gguf/`; our own f32 conversions in `hostdata/gguf/`
+(llama.cpp `d02b4c0d6`). 0.5 GB and 2 GB of checkpoint, 0.3 GB and 1.1 GB of
+Q8_0.
+
+**E2, the entry.** `gemma3` is `gemma4` minus the V norm, the KV sharing,
+the per-layer table and the logit softcap, with `rope_pairs: Full`,
+`attn_scale: None` (HF's `query_pre_attn_scalar`^-0.5 is 1/√256, the head
+size) and two new `Arch` facts:
+
+- `swa_pattern: 6` — the files carry no `attention.sliding_window_pattern`
+  array, so every sixth layer (5, 11, 17, 23) sees the whole prefix, which
+  is llama.cpp's `load_swa_pattern(6)` for this architecture;
+- `local_rope_theta: Some(10^4)` — the sliding layers' base when a file has
+  no `rope.freq_base_swa`. Unsloth's Q8_0 files leave that key out; the f32
+  conversions write it. Without the fallback our local layers rotated at
+  10^6 and the 270M's perplexity was 109.8 instead of 63.3 (see below).
+
+The tokenizer is SentencePiece BPE and its GGUF carries no merge list, so
+`tokenizer/spm_bpe.rs` now also accepts `tokenizer.ggml.model = llama` and
+takes the merges from the scores: a pair merges when its concatenation is a
+vocabulary entry, ranked by that entry's score, which is SentencePiece's
+order. Two consequences worth recording:
+
+- Gemma 3's vocabulary holds `\n` as a **user-defined** added token (107),
+  so a text splits at every newline. Re-scanning the rest of the text for
+  each special token made the full wikitext file take minutes; the scan now
+  resumes where the text was consumed. HF `tokenizers` and llama.cpp
+  (`parse_special=false` still matches user-defined tokens) agree with the
+  result, string for string.
+- `session::Text`'s Gemma 4 variant became `Spm { family }`, and
+  `chat::gemma3_messages` renders Gemma 3's template: a system message folds
+  into the first user turn (its text, an empty line, then the user text),
+  `user` / `model` turns with `<start_of_turn>` / `<end_of_turn>`, contents
+  trimmed, no thinking mode.
+
+**Checks** (f32 files, CPU, release; `tools/hf_dump_gemma3.py`,
+transformers 5.22.1 / torch 2.15.0):
+
+| Check | 270M | 1B | Bound |
+| --- | --- | --- | --- |
+| Every layer's output, 30 positions | 4.80e-6 | 2.44e-6 | 1e-3 |
+| Logits, batched and one token at a time | 4.75e-6 | 6.03e-6 | 1e-3 |
+| 600-token prompt at 9 positions around the 512 window | same bounds | | 1e-3 |
+| 16 greedy tokens | identical to HF | identical | |
+| Tokenizer corpus, 438 strings | encode and decode identical to HF `tokenizers` | same | |
+| Chat, 7 conversations, thinking off/on | text and ids identical to `apply_chat_template` | same | |
+
+**Owed:** the GPU and DSP paths for `gemma3` (builds and clippy pass, nothing
+was run — no phone), the phone test suite and `llama-bench` rows, and the
+4B (whose scaled global layers are what E0 was for).
 
 ## 3. Part F — speech to text (STT) — M
 
