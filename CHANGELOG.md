@@ -36,7 +36,9 @@ change between minor versions.
   and one token at a time, a 600-token prompt around the 512 window
   included) match `transformers` at 4.8e-6 (270M) and 2.4e-6 (1B); the
   tokenizer matches HF `tokenizers` on 438 strings and the template matches
-  `apply_chat_template` on 7 conversations.
+  `apply_chat_template` on 7 conversations; Q8_0 perplexity on wikitext-2
+  agrees with llama.cpp to 0.34 % (63.3043 / 63.5209) and 0.13 % (31.5369 /
+  31.5784), mean KL 4.5e-3 and 2.6e-3, same top token 96.6 % and 97.8 %.
 - Model family: Qwen3 dense (0.6B and 1.7B), from GGUF files and Hugging Face
   checkpoints (sharded ones followed through `model.safetensors.index.json`):
   the `qwen3` entry of the `Arch` table — `qwen2` without q/k/v biases, with an

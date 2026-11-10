@@ -3,7 +3,7 @@
 # GGUF files with llama.cpp's own tools (so both engines read the same bytes).
 # Files that already exist are skipped, so it is safe to re-run.
 #
-#   tools/fetch_models.sh [stories15m|smollm2-135m|smollm2-360m|smollm2-instruct|qwen2.5|lfm3|decision|llama32|qwen3|gguf|wikitext|all]
+#   tools/fetch_models.sh [stories15m|smollm2-135m|smollm2-360m|smollm2-instruct|qwen2.5|lfm3|decision|llama32|qwen3|gemma3|gguf|wikitext|all]
 #
 # Fetch only what the phase being worked on needs: the full set is ~14 GB.
 #

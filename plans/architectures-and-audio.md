@@ -6,9 +6,11 @@ more architecture families and for TTS / STT models. It follows
 (Llama 3.2) moves here as Part D.
 
 Updated 2026-11-10: Part D's D0–D4 are done (branch `arch-table-llama`, from
-`fdb7b38`), measured on the PC and the phone, and D5 (Qwen3 dense 0.6B /
-1.7B) is done on the CPU on branch `qwen3-gemma3`; section 1 records both in
-detail. D6 and Part E follow.
+`fdb7b38`), measured on the PC and the phone; D5 (Qwen3 dense 0.6B / 1.7B),
+D6 (Qwen3.5-2B) and Part E's E0–E2 with half of E3 (Gemma 3 270M / 1B's
+perplexity and KL against llama.cpp, on the CPU) are done on branch
+`qwen3-gemma3`; the phone rows stay owed. Sections 1 and 2 record them in
+detail.
 
 Model facts below come from web searches on 2026-11-09 (model cards, vendor
 blogs, roundups); the ones marked *unverified* rest on one secondary source.
@@ -27,7 +29,7 @@ relative (S / M / L), not days.
 | D4 | done, except the 3B on the GPU and the phone test suite |
 | D5, D6 | done on the CPU; phone rows owed |
 | E0, E1, E2 | done on the CPU |
-| E3 | planned |
+| E3 | PPL / KL done; GPU, DSP and `llama-bench` owed |
 | F, G, H, I | planned |
 
 Part D's numbers, the files it touched and its findings are in section 1;
@@ -334,7 +336,7 @@ with the whole suite unchanged as the check, as for D0.
 | E0 | The RoPE divisors move into each layer's `config::Rope` | done: the whole suite passes unchanged |
 | E1 | Fetch 270M and 1B (`google/gemma-3-*-it`, or an ungated copy) | done: goldens |
 | E2 | The `gemma3` entry of the table; the differences from `gemma4` (no per-layer embeddings, no KV sharing) | done on the CPU: every layer against transformers, the tokenizer and the template against HF |
-| E3 | Three backends | PPL / KL against llama.cpp, the GPU and the DSP; `llama-bench` (owed: no phone) |
+| E3 | Three backends | PPL / KL against llama.cpp done on the CPU; the GPU, the DSP and `llama-bench` owed (no phone) |
 | **CHECKPOINT E** | | |
 
 ### E0 as done (2026-11-10, branch `qwen3-gemma3`)
@@ -412,6 +414,26 @@ transformers 5.22.1 / torch 2.15.0):
 | 16 greedy tokens | identical to HF | identical | |
 | Tokenizer corpus, 438 strings | encode and decode identical to HF `tokenizers` | same | |
 | Chat, 7 conversations, thinking off/on | text and ids identical to `apply_chat_template` | same | |
+
+**E3, perplexity and KL** against llama.cpp `d02b4c0d6`, unsloth's Q8_0
+files, `wiki.test.raw`, 512-token chunks, 20 chunks, 8 threads both engines:
+
+| Model | Aether PPL | llama.cpp PPL | Mean KLD | Same top p |
+| --- | ---: | ---: | ---: | ---: |
+| Gemma 3 270M Q8_0 | **63.3043** ± 3.7088 | 63.5209 ± 3.7220 | **4.46e-3** | 96.61 % |
+| Gemma 3 1B Q8_0 | **31.5369** ± 1.6578 | 31.5784 ± 1.6612 | **2.59e-3** | 97.78 % |
+
+The PPLs differ by 0.34 % and 0.13 %. On the f32 file the same 1-chunk run
+agrees to 0.01 % (24.8767 against 24.8792): the f32 arithmetic is the same,
+and what is left on Q8_0 is the integer-dot versus widened-f32 difference,
+larger here than for Qwen3-0.6B (0.0004 %) because a 270M model at PPL 63
+spreads its mass across many more plausible tokens. This check is what found
+the missing `freq_base_swa` fallback: with the local layers at 10^6 the
+270M measured 109.84 against llama.cpp's 25.25 on the first chunk.
+
+**Owed:** the GPU and DSP paths for `gemma3` (builds and clippy pass, nothing
+was run — no phone), the phone test suite and `llama-bench` rows, and the
+4B (whose scaled global layers are what E0 was for).
 
 **Owed:** the GPU and DSP paths for `gemma3` (builds and clippy pass, nothing
 was run — no phone), the phone test suite and `llama-bench` rows, and the
