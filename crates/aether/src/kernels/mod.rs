@@ -808,7 +808,7 @@ pub fn linear_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w: &Weig
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{golden, max_errors, read_npy};
+    use crate::testutil::{golden, max_errors, read_npy, testdata};
     use std::path::Path;
 
     /// Every `testdata/kernels/<prefix>*` case directory.
@@ -1260,7 +1260,11 @@ mod tests {
             assert!(rel < 1e-5, "{}: rel {rel:.2e}", dir.display());
             n += 1;
         }
-        assert!(n > 0);
+        // Without testdata/kernels the test skips like the others; with it,
+        // goldens older than gen_kernels.py's Gemma cases are a failure.
+        if testdata().join("kernels").exists() {
+            assert!(n > 0, "no gelu_, softcap_ or plainnorm_ cases: regenerate with tools/gen_kernels.py");
+        }
     }
 
     #[test]
