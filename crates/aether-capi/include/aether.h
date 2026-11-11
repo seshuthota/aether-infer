@@ -215,6 +215,27 @@ typedef struct {
  * AETHER_ERR_LOAD; a bad image AETHER_ERR_ARGUMENT. */
 int aether_decide_images(AetherSession *session, const char *request, const AetherImage *images, size_t n, const char **json);
 
+/* Speech to text (Whisper). An opaque handle of its own: a speech model
+ * has no sessions or KV cache. */
+typedef struct AetherTranscriber AetherTranscriber;
+
+/* Loads a Whisper checkpoint directory (config.json, generation_config.json,
+ * model.safetensors, tokenizer.json) on the CPU. cores as for aether_open
+ * (NULL or "" for every core). */
+int aether_transcriber_open(const char *dir, const char *cores, AetherTranscriber **out);
+
+/* Transcribes n samples of mono PCM in [-1, 1] at rate Hz (16000: resample
+ * first). language: "en", "de", ... or NULL / "" to detect it; translate
+ * non-zero translates into English. *json receives {"text", "language",
+ * "segments": [{"start", "end", "text"}], "elapsed_ms"} (times in seconds),
+ * owned by the handle and valid until the next aether_transcribe or
+ * aether_transcriber_close. A wrong rate, an unknown language or no samples
+ * is AETHER_ERR_ARGUMENT. One call at a time per handle. */
+int aether_transcribe(AetherTranscriber *t, const float *samples, size_t n, uint32_t rate, const char *language, int translate, const char **json);
+
+/* Frees a transcriber (NULL allowed). */
+void aether_transcriber_close(AetherTranscriber *t);
+
 /* Message for the last error on this thread; valid until the next call. */
 const char *aether_last_error(void);
 

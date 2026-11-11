@@ -14,6 +14,8 @@ pub mod neon_quant;
 pub mod scalar;
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
+#[cfg(target_arch = "x86_64")]
+pub mod x86;
 
 use crate::pool::{SharedOut, ThreadPool};
 use crate::quant::{BlockQ8_0, BlockQ8_K, QK, QK_K};
@@ -95,6 +97,10 @@ pub fn swiglu(gate: &mut [f32], up: &[f32]) {
 pub fn matmul(out: &mut [f32], x: &[f32], w: &[f32]) {
     #[cfg(target_arch = "aarch64")]
     neon::gemv(out, x, w);
+    #[cfg(target_arch = "x86_64")]
+    if x86::has_avx2() {
+        return x86::gemv(out, x, w);
+    }
     #[cfg(not(target_arch = "aarch64"))]
     scalar::matmul(out, x, w);
 }
@@ -105,6 +111,10 @@ pub fn matmul(out: &mut [f32], x: &[f32], w: &[f32]) {
 pub fn matmul_batch(out: &mut [f32], x: &[f32], w: &[f32], t: usize) {
     #[cfg(target_arch = "aarch64")]
     neon::gemm(out, x, w, t);
+    #[cfg(target_arch = "x86_64")]
+    if x86::has_avx2() {
+        return x86::gemm(out, x, w, t);
+    }
     #[cfg(not(target_arch = "aarch64"))]
     scalar::matmul_batch(out, x, w, t);
 }
@@ -115,6 +125,10 @@ pub fn matmul_batch(out: &mut [f32], x: &[f32], w: &[f32], t: usize) {
 pub fn attention_head<'a>(out: &mut [f32], q: &[f32], keys: impl Fn(usize) -> &'a [f32], values: impl Fn(usize) -> &'a [f32], pos: usize, scores: &mut [f32]) {
     #[cfg(target_arch = "aarch64")]
     neon::attention_head(out, q, keys, values, pos, scores);
+    #[cfg(target_arch = "x86_64")]
+    if x86::has_avx2() {
+        return x86::attention_head(out, q, keys, values, pos, scores);
+    }
     #[cfg(not(target_arch = "aarch64"))]
     scalar::attention_head(out, q, keys, values, pos, scores);
 }
@@ -137,7 +151,7 @@ pub fn attention_group<'a>(
     neon::attention_group(out, q, hs, keys, values, pos, scores);
     #[cfg(not(target_arch = "aarch64"))]
     for (oh, qh) in out.chunks_exact_mut(hs).zip(q.chunks_exact(hs)) {
-        scalar::attention_head(oh, qh, &keys, &values, pos, scores);
+        attention_head(oh, qh, &keys, &values, pos, scores);
     }
 }
 
@@ -311,14 +325,31 @@ pub fn matmul_batch_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w:
         unsafe {
             neon::gemm_rows(o.ptr(), d, r, x, w, t)
         };
-        #[cfg(not(target_arch = "aarch64"))]
-        for tt in 0..t {
-            // SAFETY: token tt's outputs for these rows are contiguous and
-            // belong to this thread only.
-            let mine = unsafe { std::slice::from_raw_parts_mut(o.ptr().add(tt * d + r.start), r.len()) };
-            scalar::matmul(mine, &x[tt * n..(tt + 1) * n], &w[r.start * n..r.end * n]);
+        #[cfg(target_arch = "x86_64")]
+        {
+            if x86::has_avx2() {
+                // SAFETY: shapes checked above; each block of rows goes to one
+                // thread, and row blocks are whole tiles (ROW_BLOCK is 16).
+                unsafe { x86::gemm_rows(o.ptr(), d, r, x, w, t) };
+            } else {
+                matmul_batch_rows_scalar(o, d, r, x, w, t);
+            }
         }
+        #[cfg(all(not(target_arch = "aarch64"), not(target_arch = "x86_64")))]
+        matmul_batch_rows_scalar(o, d, r, x, w, t);
     });
+}
+
+/// One row block of [`matmul_batch_on`] on the scalar kernel: every token,
+/// each row summed exactly as [`scalar::matmul`] sums it.
+#[cfg(not(target_arch = "aarch64"))]
+fn matmul_batch_rows_scalar(o: SharedOut, d: usize, r: std::ops::Range<usize>, x: &[f32], w: &[f32], t: usize) {
+    let n = x.len() / t.max(1);
+    for tt in 0..t {
+        // SAFETY: the caller hands each block of rows to exactly one thread.
+        let mine = unsafe { std::slice::from_raw_parts_mut(o.ptr().add(tt * d + r.start), r.len()) };
+        scalar::matmul(mine, &x[tt * n..(tt + 1) * n], &w[r.start * n..r.end * n]);
+    }
 }
 
 /// Quantizes `t` activation vectors (`x` is `[t, n]`, n a multiple of 32)

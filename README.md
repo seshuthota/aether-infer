@@ -112,6 +112,7 @@ Hugging Face checkpoint above as it is.
 | LFM3 | 1.7B | hybrid conv / attention layers; ChatML with a reasoning turn |
 | Gemma 4 | E2B (text) | SentencePiece-style BPE, per-layer head sizes and a sliding window |
 | Gemma 3 | 270M, 1B Instruct | `gemma3`: 5 local layers to 1 global, two RoPE bases (10^4 local, 10^6 global), no KV sharing or per-layer table, no logit softcap |
+| Whisper | tiny, base (small loads) | speech to text: log-mel front end, encoder-decoder, timestamps and long audio; HF checkpoint directories, CPU ([`docs/speech.md`](docs/speech.md)) |
 
 Formats: f32, f16, bf16, Q8_0, Q4_0 and Q5_0, plus the K-quants Q4_K and
 Q6_K read from GGUF files (Q4_K_M). GGUF (including Hugging Face's
@@ -177,6 +178,8 @@ against an OpenCL build without a fast Q4_K path.
   phone (Gemma 4 Q4_0 and LFM3: perplexity and KL against the GPU and
   llama.cpp's CPU, `plans/gemma4-close.md`, `plans/lfm3-devices.md`); its
   attention and element-wise kernels also on the SDK simulator.
+- Whisper: features, every encoder and decoder block, logits, greedy
+  tokens, timestamps and long-form segments against transformers.
 - A C ABI (`crates/aether-capi/include/aether.h`, `libaether.so`) and an
   Android sample app.
 

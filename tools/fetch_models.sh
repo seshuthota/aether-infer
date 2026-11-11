@@ -3,7 +3,7 @@
 # GGUF files with llama.cpp's own tools (so both engines read the same bytes).
 # Files that already exist are skipped, so it is safe to re-run.
 #
-#   tools/fetch_models.sh [stories15m|smollm2-135m|smollm2-360m|smollm2-instruct|qwen2.5|lfm3|decision|llama32|qwen3|gemma3|gguf|wikitext|all]
+#   tools/fetch_models.sh [stories15m|smollm2-135m|smollm2-360m|smollm2-instruct|qwen2.5|lfm3|decision|llama32|qwen3|qwen35chat|gemma3|whisper|gguf|wikitext|all]
 #
 # Fetch only what the phase being worked on needs: the full set is ~14 GB.
 #
@@ -48,6 +48,11 @@
 #                  config also in testdata/models/, and the official Q8_0
 #                  GGUFs in testdata/gguf/ (~0.3 GB and ~1 GB). License: Gemma
 #                  Terms of Use.
+#   whisper        Whisper tiny, base and small (plans/architectures-and-audio.md,
+#                  F0): the HF checkpoints (tiny ~150 MB and base ~290 MB in
+#                  testdata/models/, small ~970 MB host-only) and five 16 kHz
+#                  clips in testdata/audio/ (needs ffmpeg). License: MIT; the
+#                  clips are public domain (jfk) and CC BY 4.0 (LibriSpeech).
 #   imatrix        hostdata/imatrix/ (host-only, ~1.3 GB; needs gguf and
 #                  wikitext): llama-imatrix importance matrices on the second
 #                  half of wiki.test.raw (perplexity scores the first chunks),
@@ -181,14 +186,42 @@ qwen3() {
   fetch "$HF/Qwen/Qwen3-1.7B-GGUF/resolve/$QWEN3_17_GGUF_REV/Qwen3-1.7B-Q8_0.gguf" testdata/gguf/Qwen3-1.7B-Q8_0.gguf
 }
 
-# Qwen3 dense (plans/architectures-and-audio.md, D5): Apache 2.0. Revisions
-# pinned 2026-11-10. The 1.7B checkpoint is sharded (the loader follows
-# model.safetensors.index.json). The HF weights are host-only (the reference
-# dump); the tokenizer and config go to testdata/models/ for the phone tests.
-QWEN3_06_REV=c1899de289a04d12100db370d81485cdf75e47ca
-QWEN3_06_GGUF_REV=23749fefcc72300e3a2ad315e1317431b06b590a
-QWEN3_17_REV=70d244cc86ccca08cf5af4e1e306ecf908b1ad5e
-QWEN3_17_GGUF_REV=90862c4b9d2787eaed51d12237eafdfe7c5f6077
+# Whisper tiny, base and small (plans/architectures-and-audio.md, F0): the
+# multilingual checkpoints, MIT. Revisions pinned 2026-11-11. tiny and base
+# are small enough for testdata/ (the phone tests load them); small's weights
+# are host-only. The clips: whisper.cpp's jfk.wav (a public-domain speech,
+# 11 s) and four LibriSpeech utterances (CC BY 4.0) from a Hugging Face test
+# repository, decoded to 16 kHz mono 16-bit WAV with ffmpeg so the tools and
+# the engine read the same samples.
+WHISPER_TINY_REV=169d4a4341b33bc18d8881c4b69c2e104e1cc0af
+WHISPER_BASE_REV=e37978b90ca9030d5170a5c07aadb050351a65bb
+WHISPER_SMALL_REV=973afd24965f72e36ca33b3055d56a652f456b4d
+WHISPER_CPP_REV=d2c6f05a46dacf663e357bcf0ed40f542a72825d
+ASR_DUMMY_REV=8d141c84e3f84c54cd7bbaa851d24edd0f559734
+whisper() {
+  local small=(config.json generation_config.json preprocessor_config.json tokenizer.json tokenizer_config.json vocab.json merges.txt added_tokens.json special_tokens_map.json normalizer.json)
+  local name rev
+  for name in tiny base small; do
+    case $name in tiny) rev=$WHISPER_TINY_REV ;; base) rev=$WHISPER_BASE_REV ;; small) rev=$WHISPER_SMALL_REV ;; esac
+    for f in "${small[@]}"; do fetch "$HF/openai/whisper-$name/resolve/$rev/$f" "testdata/models/whisper-$name/$f"; done
+    if [ $name = small ]; then
+      mkdir -p hostdata/whisper-small
+      for f in "${small[@]}"; do [ -f hostdata/whisper-small/$f ] || cp "testdata/models/whisper-small/$f" "hostdata/whisper-small/$f"; done
+      fetch "$HF/openai/whisper-small/resolve/$rev/model.safetensors" hostdata/whisper-small/model.safetensors
+    else
+      fetch "$HF/openai/whisper-$name/resolve/$rev/model.safetensors" "testdata/models/whisper-$name/model.safetensors"
+    fi
+  done
+  local a=testdata/audio
+  fetch "https://raw.githubusercontent.com/ggml-org/whisper.cpp/$WHISPER_CPP_REV/samples/jfk.wav" $a/jfk.wav
+  for n in 1 2 3 4; do
+    if [ ! -f $a/librispeech-$n.wav ]; then
+      fetch "$HF/datasets/Narsil/asr_dummy/resolve/$ASR_DUMMY_REV/$n.flac" $a/src/$n.flac
+      ffmpeg -nostdin -loglevel error -y -i $a/src/$n.flac -ac 1 -ar 16000 -c:a pcm_s16le $a/librispeech-$n.wav
+    fi
+  done
+}
+
 
 # Qwen3.5 chat models (plans/architectures-and-audio.md, D6): Qwen3.5-2B, the
 # text side of the vision-language checkpoint. Apache 2.0; revision pinned
@@ -371,6 +404,7 @@ case "${1:-all}" in
   qwen3) qwen3 ;;
   qwen35chat) qwen35chat ;;
   gemma3) gemma3 ;;
+  whisper) whisper ;;
   imatrix) imatrix ;;
   all) stories15m; smollm2_135m; smollm2_360m; smollm2_instruct; qwen25; lfm3; gguf; wikitext ;;
   *) sed -n 2,34p "$0"; exit 1 ;;

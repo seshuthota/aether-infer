@@ -12,6 +12,16 @@ perplexity and KL against llama.cpp, on the CPU) are done on branch
 `qwen3-gemma3`, merged as `98ed836`. Sections 1 and 2 record them in
 detail.
 
+Updated 2026-11-11 (later): Part F's F0–F5 are done on branch
+`whisper-stt` (Whisper tiny and base against transformers, through the API,
+CLI, C ABI, server and AAR; section 3.3), last commit `73dc024`, not pushed
+or merged. Section 3.4's step 1 (F-speed) and step 4 (small) are now done
+too (`f82857f` and the small commit after it), and step 2 (the phone) is
+done: the suite, the AAR's `Transcriber` and the tiny/base/small timings;
+so is step 3 (F7 against whisper.cpp: encoder ~2× faster, decoder slower
+per token). Step 4 (small) was done earlier. F6 is next; Part G has not
+started.
+
 Updated 2026-11-11: the phone rows for D5 and E3 are measured (the whole
 phone suite passes after three test fixes, `503ec46`; perplexity / KL and
 `llama-bench` in the journal repository's `results/phase-qwen3-gemma3-phone.md`).
@@ -37,7 +47,12 @@ relative (S / M / L), not days.
 | D6 | done on the CPU; the Q8_0 PPL / KL row and phone speed owed |
 | E0, E1, E2 | done |
 | E3 | done for 270M and 1B on the CPU, the Adreno and the Hexagon; the 4B owed |
-| F, G, H, I | planned |
+| F0–F4 | done on the CPU for Whisper tiny, base and small (small's reduced dump is host-only; 3.3) |
+| F5 | done: API (`Transcriber`), CLI (`aether transcribe`), C ABI (`aether_transcribe`), server (`--whisper`, `/v1/audio/*`), AAR (`dev.aether.Transcriber`). Owed: the AAR and the phone suite run on the phone (no phone connected 2026-11-11) |
+| F-speed | done on the PC: base's encoder ~0.6 s and a whole 11 s transcription 0.71–0.79 s at 8 threads (was 6.2–6.6 s); decoder ~9.6 ms/token (3.3) |
+| F7 | done on the phone against whisper.cpp: encoder ~2× faster, decoder 1.8–2.8× slower per token; same text on the five clips (3.3) |
+| F6 | next (3.4 step 6); F-speed and the phone are done |
+| G, H, I | planned |
 
 Part D's numbers, the files it touched and its findings are in section 1;
 the raw runs, tables and conditions are in the journal repository's
@@ -494,8 +509,9 @@ needs most. The Gemma 4 audio encoder is optional, after.
 - **Decoding rules**: Whisper's special tokens (language, task, timestamps,
   no-timestamps), the suppress lists and timestamp rules the reference
   applies; 30-second windows and how long audio is stitched.
-- **API**: `Model::transcribe(audio, options) -> Transcript` (text,
-  segments with times, language) with a streaming variant for Moonshine;
+- **API**: `Transcriber::transcribe(audio, options) -> Transcript` (text,
+  segments with times, language; a handle of its own rather than
+  `Model::transcribe`, see 3.3) with a streaming variant for Moonshine;
   C ABI `aether_transcribe`; `aether transcribe -m … -f clip.wav`;
   `POST /v1/audio/transcriptions` (OpenAI's shape); `Aether.transcribe` in
   the AAR.
@@ -511,6 +527,335 @@ needs most. The Gemma 4 audio encoder is optional, after.
 | F6 | Moonshine streaming tiny / small: its preprocessor, the sliding-window encoder, the adapter, streaming state | against transformers, chunk by chunk |
 | F7 (phone) | Real-time factor and first-word latency against whisper.cpp | phone |
 | **CHECKPOINT F** | | |
+
+### 3.3 F as done (2026-11-11, branch `whisper-stt`)
+
+**What changed, by file.**
+
+- `tools/fetch_models.sh whisper`: `openai/whisper-{tiny,base,small}` at
+  pinned revisions (MIT; tiny and base whole in `testdata/models/`, small's
+  weights in `hostdata/`), and five clips in `testdata/audio/`: whisper.cpp's
+  `jfk.wav` and four utterances from `Narsil/asr_dummy` (LibriSpeech
+  test-clean, CC BY 4.0; the fourth is in fact Spanish), decoded to 16 kHz
+  mono WAV with ffmpeg.
+- `tools/hf_dump_whisper.py`: per clip (the five plus a tone, noise and
+  near-silence) the processor's features, the encoder's input and every
+  block, and for speech the greedy tokens (English, no timestamps), every
+  decoder block and the logits teacher-forced, the detected language, the
+  text and the timestamped tokens; an 86 s clip (the speech clips twice,
+  1 s of silence after each) through the long-form settings, its segments
+  and text with English given and detected. transformers 5.22.1 records the
+  last block of either stack **after** the final LayerNorm, and the
+  encoder's hidden states carry the conv stem's transposed strides (saved
+  with `ascontiguousarray`, or safetensors writes them scrambled).
+- `audio.rs`: `Audio`; a mixed-radix FFT (Cooley–Tukey over 4, 2, 3, 5 and
+  odd primes; 400 = 4·4·5·5); Slaney's mel filter bank; `LogMel::features`
+  (one window, zero-padded to 30 s as the processor's default) and
+  `features_long` / `window` (the whole clip, clamped at its own maximum,
+  then 3000-frame windows zero-padded in feature space).
+- `model/whisper.rs`: the conv stem as a matrix product over each
+  position's 3-tap windows (torch's `[out, in, 3]` weight is already the
+  matrix), the pre-norm encoder, the decoder (self-attention cache,
+  cross-attention K/V once per window), greedy `generate` with the
+  reference's processors in its order (begin-suppress, suppress, the
+  timestamp rules last, its log-prob test included), `segments` (as
+  `_retrieve_segment`, including where the next window starts) and the
+  long-form `transcribe` loop with generate's defaults (no temperature
+  fallback, no conditioning on earlier text, the language detected once).
+- `api.rs`: `Transcriber`, `TranscribeOptions`, `Transcript`,
+  `TranscriptSegment`, and `Audio` re-exported. **A deviation from 3.2**:
+  not `Model::transcribe` but a handle of its own, because `Model` is a text
+  LM's (tokenizer, KV-cache engine, sessions, chat) and none of that
+  applies; `Transcriber` keeps `Model`'s shape (cheap clone, `Send + Sync`).
+- `aether-cli`: `aether transcribe` (whisper.cpp's `-m -f -l -tr -nt`,
+  segment lines as whisper-cli prints them) and `wav.rs` (PCM 8–32-bit and
+  float, extensible headers, channels averaged).
+- `model/vision.rs`: `layer_norm` and `gelu_erf` are `pub(crate)` for the
+  speech model.
+
+**Checks** (transformers 5.22.1, torch 2.15.0, f32, CPU; release build):
+
+| Check | Measured | Bound |
+| --- | --- | --- |
+| Mel filter bank against the stored matrix | 1.3e-9 (its f32 rounding) | 1e-8 |
+| Features, 8 clips | ≤ 1.4e-5 absolute | 1e-4 |
+| Features of the 86 s clip, 8582 frames | 1.9e-5 | 1e-4 |
+| Encoder, every block, 8 clips | tiny ≤ 2.9e-5, base ≤ 2.4e-5 relative; output ≤ 1.3e-4 / 1.6e-4 | 1e-3 |
+| Decoder, every block and the logits at every position, 5 clips | ≤ 2.8e-5 / 1.6e-5 relative | 1e-3 |
+| Greedy tokens (no timestamps), detected language, decoded text | identical | |
+| Timestamped tokens, 5 clips | identical | |
+| 86 s clip: 13 segments' tokens, start, end; the text; English and detected | identical (times to 1e-6) | |
+| jfk.wav through `wav.rs` | the reference's samples exactly | |
+
+**Findings.**
+
+- The reference's "English" transcripts of librispeech-4 were poor because
+  the clip is Spanish; both models detect `es`, and transcribe it well in
+  Spanish.
+- Timestamped decoding gives different text from no-timestamp decoding
+  (a comma on jfk.wav): the API's text is checked against the timestamped
+  tokens, which is what it runs.
+- Speed: on the PC, base takes ~4 s for 11 s of audio (mel 22 ms, encoder
+  ~3.6 s, decoder ~25 ms a token) and small ~30 s (4 threads, beside the
+  test suite). The encoder always runs the full 30 s window (1500
+  positions), whatever the clip's length. F7 against whisper.cpp needs a
+  faster encoder first (3.4).
+- The host suite does not fit beside a Gradle and a Kotlin daemon (~7.5 GB):
+  `gemma4_matches_transformers` and `lfm3_matches_transformers` were
+  OOM-killed in the full run and pass alone. Run the suite with
+  `--skip model::gguf::tests`, then those tests one per process, or stop
+  the daemons first (`cd android && ./gradlew --stop`).
+- Pre-existing, fixed on the branch: `GpuModel::with` asserted
+  `head_size <= 64` and uniform RoPE, so loading Llama 3.2 3B or Qwen3 on
+  the GPU panicked; it returns an error now.
+
+The C ABI followed: `aether_transcriber_open` / `aether_transcribe` /
+`aether_transcriber_close`, the transcript as `Transcript::to_json` (the
+server will use the same); checked to give the Rust API's transcript and
+to refuse a wrong rate, an unknown language and null pointers with
+`AETHER_ERR_ARGUMENT`.
+
+The encoder's attention became per-head matrix products (Q·Kᵀ, then S·V)
+on the engine's batched f32 kernel, the NEON GEMM on the phone; every tap
+is unchanged against transformers. The PC shows no gain (its batched
+kernel is a scalar dot per row); the phone was not connected, so the gain
+there is unmeasured.
+
+The server followed: `aether serve --whisper DIR` with OpenAI's
+`POST /v1/audio/transcriptions` and `/v1/audio/translations` (multipart,
+`crates/aether-cli/src/multipart.rs`; `response_format` json, text,
+verbose_json, srt, vtt; a `prompt` or a non-zero `temperature` is a 400).
+Checked with curl against the CLI on jfk.wav: the same text in every
+format; the Spanish clip translates.
+
+The AAR followed: `dev.aether.Transcriber` (`open(dir, cores)`,
+`transcribe(samples, rate, language, translate)` → the transcript's JSON,
+`close()`) over the C calls, through `aether_jni.c`. The release AAR builds
+with the class and the three JNI symbols; not run on the phone (not
+connected). The host suite passes (the big GGUF tests one per process,
+see above); clippy is clean on the host and `aarch64-linux-android`.
+
+### F-speed as done (2026-11-11, branch `whisper-stt`)
+
+**How it was measured.** `perf` is unavailable on this PC: `kernel.perf_event_paranoid`
+is 4 and lowering it needs root, so `perf stat` / `perf record` refuse every
+process. The attribution below is instead from temporary `Instant` marks
+inside `encode` / `step` (removed before the commit), one encode per run; the
+checks are the same tests as F2–F4. Conditions: i7-13620H (6 P + 4 E
+cores, 16 threads), `-t 8`, while an unrelated ML training held the machine
+(load average 9.8–13.1 during the runs); the numbers therefore move by
+10–20 % between runs and the medians, not single runs, are the record.
+
+**Before / after** (`aether transcribe -m testdata/models/whisper-base -f
+testdata/audio/jfk.wav -t 8 -nt`, 11.0 s of audio, internal timer):
+
+| | before | after |
+| --- | ---: | ---: |
+| Whole transcription | 6.22–6.64 s | **0.71–0.79 s** |
+| Encoder (stage trace) | — | ~0.55–0.60 s |
+| Decoder, per token | ~25 ms | **9.6 ms** (30 tokens) |
+
+The decoder is 30 steps (prompt + 25 text tokens + `<|endoftext|>`) plus one
+`detect_language` step; the cross-attention K/V is now built once, not twice.
+The stage trace of one encode (a loaded run): conv1 9.4, conv2 10.2, QKV
+56.0, attention 344.9 (57.5 a layer), attention-out 19, MLP up 110.5, MLP
+down 65.4, norms + ranches ~10 ms. The encoder's attention is the largest
+single stage; its softmax is still scalar `exp`.
+
+**What changed, by file.**
+
+- `kernels/x86.rs` (new): AVX2 + FMA f32 `gemv`, `gemm`/`gemm_rows` (4 weight
+  rows × 2 tokens, 8 vector accumulators, a 4-row weight panel held in L1
+  while the token pairs sweep it) and `attention_head` (vector dots and
+  value sums). `has_avx2` detects AVX2 + FMA once. Without them the scalar
+  kernels stay, so the x86 host no longer re-reads a weight matrix once per
+  token on batched products.
+- `kernels/mod.rs`: `matmul`, `matmul_batch`, `matmul_batch_on` and
+  `attention_head` dispatch to `x86` on x86-64 (AArch64 still uses `neon`;
+  `attention_group`'s non-AArch64 path now uses the dispatched head).
+  Threads still split output rows, and row blocks stay whole 4-row tiles, so
+  the threaded and single-threaded results are bit-identical.
+- `model/whisper.rs`: `full_attention` copies each head's Q/K once (and V
+  transposed) and runs S = Q·Kᵀ, a per-row softmax and S·V **per block of 128
+  query rows**, with (head, block) tasks handed round-robin to the pool; a
+  thread's score scratch is `128 · n` floats, not a whole 9 MB `n²` head.
+  `prepare` + `generate_from` reuse one `DecoderState` when the language is
+  detected, so the cross-attention K/V and the `<|startoftranscript|>` step
+  are not run twice; the length limit is now counted from `state.pos`.
+
+**Checks.** `cargo test --release -p aether-infer --lib kernels` (the
+dispatched GEMV/GEMM and attention against the numpy goldens, including the
+odd shapes 1×8×8, 2×3×5, 5×17×33, 7×64×100; threads bit-identical), `--lib
+whisper` (7 tests) and `--lib audio` (4) all pass with the existing bounds —
+the attention products are the same values in the same order (block starts
+are multiples of 4), so every tap is unchanged. No weights were quantized;
+there is no new numeric bound to state, and the five clips' transcripts are
+still identical.
+
+**Owed.** F7 against whisper.cpp. A vectorized softmax (`exp`) is the next
+encoder win if it is wanted; it would need its own bound. Quantized Whisper
+weights (Q8_0) are not done, so the batched quantized path is not involved.
+The phone numbers are in the step-2 subsection below.
+
+### Whisper small as done (3.4 step 4, 2026-11-11, branch `whisper-stt`)
+
+`tools/hf_dump_whisper.py` grew a `reduced` mode (an optional fourth
+argument): it leaves out the per-block encoder and decoder taps and keeps
+the processor's features, the encoder's output, the teacher-forced logits,
+the greedy and timestamped tokens, and the long-form segments — 41 tensors,
+**81 MB** instead of the ~1 GB full dump. It ran on the host's six P cores
+(`taskset -c 0-5`, one model job) into `hostdata/whisper-small/` (not
+committed; the checkpoint is there already, tokenizer and config included).
+
+The tests resolve small through `hostdata/` (`model_dir` / `reference`, with
+`host_golden`), so they skip on the phone (`AETHER_TESTDATA` set) and on a
+checkout without the dump. `check_decoder` now skips a block tap the dump
+does not carry instead of unwrapping it.
+
+Against transformers 5.22.1, torch 2.15.0, f32, CPU, release build:
+
+| Check | Measured | Bound |
+| --- | --- | --- |
+| Encoder output, 8 clips (5 speech, tone, noise, near-silence) | 2.69e-5 – **9.68e-5** relative | 1e-3 |
+| Decoder logits, every position, 5 clips (30, 45, 16, 27, 25 tokens) | 2.43e-6 – **5.89e-6** | 1e-3 |
+| Greedy tokens (no timestamps), detected language | identical (clip 4 is `es`, as in the reference) | |
+| Timestamped tokens, 5 clips | identical | |
+| 84.74 s clip: 15 segments' tokens, start and end; the text; `en` and detected | identical | |
+
+No block taps are stored for small by design, so this is the encoder's
+output and the logits, not every layer.
+
+### The phone (3.4 step 2) as done (2026-11-11, branch `whisper-stt`)
+
+**Suite.** `cargo test --release --target aarch64-linux-android --
+--test-threads=1`: the library's **203 tests pass, 0 fail, 1 ignored** in
+270 s (Whisper included; small's host-only dump skips as designed). The C
+ABI separately: **11 pass**, `c_abi_transcribe` among them.
+
+**AAR.** A new instrumented test,
+`android/aether/src/androidTest/java/dev/aether/TranscriberTest.kt`, reads
+jfk.wav's PCM, opens the pushed checkpoint through `Transcriber.open(…,
+"0-5")`, and requires the CLI's text, `language: "en"` and one segment;
+it skips when `/data/local/tmp/aether/testdata` is absent. Gradle gained
+`android.useAndroidX=true`, `AndroidJUnitRunner` and the `androidx.test`
+runner/junit dependencies. The `.so` was rebuilt CPU-only (the transcribe
+path is CPU) with `cargo build -p aether-capi` and the script's strip + JNI
+link. `./gradlew :aether:connectedDebugAndroidTest`: **1 test, 0 failures,
+0 skipped**, 2.47 s. The Gradle daemon was stopped afterwards.
+
+**Timings**, `aether transcribe -f jfk.wav --cores 0-5 -t 6` and
+`--cores 6-7 -t 2`, one run per configuration at the cooled floor (max CPU
+zone 40–44 °C, the phone's ~42 °C idle floor; a run itself heats the cores
+to 49–59 °C, so these are floor numbers and the warm sweep is ~10–20 %
+slower). The phone was on **battery** for these runs, not AC: the screen-on
+cap is `scaling_max_freq` 2.4 GHz on 0–5 and 2.438 GHz on 6–7, against
+3.53 / 4.32 GHz on AC. Both engines in F7 ran under the same caps. 11.0 s
+of audio:
+
+| Model | 0–5 (6 threads) | 6–7 (2 threads) |
+| --- | ---: | ---: |
+| tiny | **0.58 s (19.1×)** | 0.77 s (14.4×) |
+| base | **1.22 s (9.0×)** | 1.51 s (7.3×) |
+| small | **3.73 s (2.9×)** | 4.91 s (2.2×) |
+
+Small's checkpoint was pushed to `/data/local/tmp/aether/models/whisper-small`
+(it is host-only in the repo). The six performance cores beat the two prime
+cores on all three: this is compute-bound and six threads win, unlike text
+decode (D/E), where the prime cores' clock does.
+
+### F7 as done (3.4 step 3, 2026-11-11, branch `whisper-stt`)
+
+whisper.cpp at the pinned revision in `tools/fetch_models.sh`
+(`d2c6f05a…`), built for `arm64-v8a` with NDK 27.3, Release, static,
+OpenMP, CPU only; its own `convert-h5-to-ggml.py` made the f16 files from
+the same checkpoints. It has no CPU-affinity flag, so `taskset 3f` pinned
+the process to cores 0–5; `-t 6 -l en -bs 1 -bo 1 -nf` (greedy, one beam,
+no fallback, timestamps on) matches Aether's greedy decoder. Aether:
+`aether transcribe … -t 6 --cores 0-5 -l en`; its encoder / cross-K/V /
+step split came from a temporary public-API example (removed after), 30
+fixed-token steps.
+
+jfk.wav, 11.0 s, cores 0–5, on battery (screen-on caps 2.4 / 2.438 GHz;
+see the phone subsection), started at the cooled floor:
+
+| Model | Engine | Total | RTF | Encode | Decode |
+| --- | --- | ---: | ---: | ---: | ---: |
+| tiny | Aether | **0.59 s** | **18.6×** | **329.2 ms** | 5.59 ms/token |
+| tiny | whisper.cpp | 0.896 s | 12.3× | 641.4 ms | **2.44 ms/token** |
+| base | Aether | **1.34 s** | **8.2×** | **727.5 ms** | 11.81 ms/token |
+| base | whisper.cpp | 1.825 s | 6.0× | 1431.3 ms | **4.26 ms/token** |
+| small | Aether | **3.87 s** | **2.8×** | **2527.7 ms** | 27.41 ms/token |
+| small | whisper.cpp | 6.594 s | 1.7× | 5631.3 ms | **15.57 ms/token** |
+
+Aether's total is mel + encode + decode, without model load; whisper.cpp's
+includes its load (~180 ms on base), mel, encode and decode over 26
+tokens. **The encoder is 1.95–2.23× faster than whisper.cpp; the decoder is
+1.8–2.8× slower per token**, so the decoder is now the gap (its logits GEMM
+is bandwidth-bound on the 106 MB embedding table and its cross-attention
+still walks a strided K/V). The five clips give identical text in both
+engines (base, language auto, timestamped), including the Spanish
+`librispeech-4`. Raw runs and conditions:
+`../Aether/results/phase-whisper-phone.md`.
+
+### 3.4 Next, in order (written 2026-11-11)
+
+Focus: **speed, then the phone, then breadth.** Whisper is correct; what
+it is not yet is fast enough to be worth comparing with whisper.cpp, and
+nothing of Part F has run on the phone. Do not start F6 or Part G before
+steps 1 and 2.
+
+1. **Encoder speed (F-speed), on the PC first — M — DONE 2026-11-11.** Profile one
+   `encode` of base (`perf record` on the PC; `simpleperf` on the phone)
+   and attribute the time to the conv stem, the linears (QKV, out, MLP),
+   attention and the norms. Then, by what the profile says:
+   - the linears over 1500 positions are GEMMs, not 1500 matvecs: run them
+     on the engine's batched kernels (f32, or the weights quantized to
+     Q8_0 / F16 with the batched quantized path the text models' prompts
+     use), threaded over the pool;
+   - attention: Q·Kᵀ and S·V by blocks of rows on the same GEMM, softmax
+     fused per row, threaded over heads;
+   - the conv stem as one GEMM per layer (it already is a matrix product;
+     check it is batched and threaded);
+   - the decoder: cross-attention K/V once per window (done); check the
+     per-token cost (~25 ms on base is high for a 6-layer 512-wide stack).
+   Every change keeps every tap against transformers within the existing
+   bounds (`model::whisper::tests`); quantized weights get their own
+   bound against the f32 reference and a transcript-identity check on the
+   five clips. An `audio_ctx`-style shortened encoder (whisper.cpp's
+   option) changes the output; leave it out, or add it off by default with
+   its own check. Target: base's encoder well under 1 s on the PC at 8
+   threads; record before / after in section 3.3.
+2. **The phone — S — DONE 2026-11-11** (suite, AAR test and tiny/base/small
+   timings in 3.3). The phone suite
+   (`cargo test --release --target aarch64-linux-android -- --test-threads=1`,
+   the Whisper tests included); the AAR's `Transcriber` in the sample app
+   or an instrumented test on jfk.wav (the same transcript as the CLI);
+   `aether transcribe` timings for tiny / base / small on cores 0–5 and
+   6–7, the SoC temperature noted.
+3. **F7 against whisper.cpp — S — DONE 2026-11-11** (3.3: encoder ~2× faster,
+   decoder 1.8–2.8× slower; identical text on the five clips). whisper.cpp at a pinned commit, built
+   for the phone with its own flags, the same checkpoints converted by its
+   own script (f16, and q8_0 if step 1 quantizes), the same clips and
+   threads: real-time factor, encoder ms and decoder ms per token, and the
+   transcripts side by side. Raw numbers and conditions in the journal
+   repository's `results/` (`phase-whisper-phone.md`).
+4. **Whisper small against transformers — S — DONE 2026-11-11.** Its full dump is ~1 GB;
+   dump only the encoder output, the logits and the tokens / segments
+   (`hostdata/whisper-small/`, not committed) and test those, skipping
+   when absent. One Python job at a time; never beside a Gemma test.
+5. **Merge `whisper-stt` into `main`** (a PR; the user pushes or approves
+   the push) once steps 1–2 pass, so F6 starts from main.
+6. **F6, Moonshine streaming — M/L.** As in 3.2: fetch step reads its
+   `config.json`, license (English model, MIT) and the transformers
+   class; then preprocessor, sliding-window encoder, adapter, decoder,
+   streaming state, each against transformers chunk by chunk. API: a
+   streaming variant on `Transcriber` (feed samples, get partial text).
+7. Then Part G (Qwen3-TTS 0.6B), per section 7.
+
+Not Part F, still owed from D / E: Qwen3 and Llama 3.2 3B on the GPU
+(heads wider than 64) and the DSP, >8192-position GPU / DSP runs, D6's
+Q8_0 PPL / KL and phone speed, Gemma 3 4B (the loader refuses "linear"
+RoPE scaling).
 
 ## 4. Part G — text to speech (TTS) — L
 

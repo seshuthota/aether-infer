@@ -7,7 +7,9 @@
 //!
 //! Endpoints: `POST /v1/chat/completions`, `POST /v1/completions` (both
 //! with `stream`, server-sent events ending in `data: [DONE]`),
-//! `GET /v1/models`, `GET /health`, `POST /tokenize`, `POST /detokenize`;
+//! `GET /v1/models`, `GET /health`, `POST /tokenize`, `POST /detokenize`,
+//! and with `--whisper` OpenAI's `POST /v1/audio/transcriptions` and
+//! `/v1/audio/translations` (multipart uploads of a 16 kHz WAV);
 //! the `/v1` prefix is optional, as in `llama-server`. The JSON is shaped
 //! as `llama-server`'s (`usage`, `timings`, the chunks of a stream).
 //!
@@ -23,7 +25,7 @@
 //! out of the engine (the library has no dependency on either).
 
 use crate::args::{Args, Device, Kind};
-use aether::{Error, ErrorKind, Finish, GenerateOptions, LoadOptions, Message, Model, Role, Stats};
+use aether::{Audio, Backend, Error, ErrorKind, Finish, GenerateOptions, LoadOptions, Message, Model, Role, Stats, TranscribeOptions, Transcriber, Transcript};
 use serde_json::{Map, Value, json};
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -37,6 +39,8 @@ const HELP: &str = "usage: aether serve -m MODEL [flags]
 An OpenAI-compatible server (llama-server's flags and endpoints):
   POST /v1/chat/completions, POST /v1/completions, GET /v1/models,
   GET /health, POST /tokenize, POST /detokenize
+and with --whisper, OpenAI's speech endpoints:
+  POST /v1/audio/transcriptions, POST /v1/audio/translations
 
 llama-server's flags:
   -m, --model PATH          GGUF file, Hugging Face directory or llama2.c .bin
@@ -62,6 +66,9 @@ llama-server's flags:
   --reasoning-budget N      0 = reasoning off by default (LFM3, Gemma 4); -1 = the family's
 
 Aether's own:
+  --whisper DIR             a Whisper checkpoint directory for the audio endpoints (a 16 kHz
+                            WAV in the multipart `file` field; response_format json, text,
+                            verbose_json, srt or vtt). It runs on the same cores as the slots
   --cores LIST              the cores as a list (2-7)
   --cpu-prompt              with the GPU: the prompt on the CPU, decode on the GPU
   --queue N                 requests that may wait for a slot (default 64; more get 503)
@@ -81,6 +88,8 @@ struct App {
     n_predict: i64,
     created: u64,
     slots: Slots,
+    /// `--whisper`: the speech model of the audio endpoints.
+    whisper: Option<Transcriber>,
 }
 
 pub fn main(items: Vec<String>) {
@@ -89,7 +98,7 @@ pub fn main(items: Vec<String>) {
     let mut model = None::<PathBuf>;
     let (mut alias, mut host, mut port) = (None::<String>, "127.0.0.1".to_string(), 8080u16);
     let (mut keys, mut parallel, mut ctx, mut n_predict, mut queue) = (Vec::<String>::new(), 1usize, 4096usize, -1i64, 64usize);
-    let (mut mmproj, mut image_max_tokens) = (None::<PathBuf>, 256usize);
+    let (mut mmproj, mut image_max_tokens, mut whisper) = (None::<PathBuf>, 256usize, None::<PathBuf>);
     let mut defaults = GenerateOptions::default();
     while let Some(flag) = args.next() {
         if dev.take(&flag, &mut args) || args.ignored(&flag) || ignored(&flag, &mut args) {
@@ -114,6 +123,7 @@ pub fn main(items: Vec<String>) {
             "-c" | "--ctx-size" => ctx = args.parse(&flag),
             "--mmproj" => mmproj = Some(args.value(&flag).into()),
             "--image-max-tokens" => image_max_tokens = args.parse(&flag),
+            "--whisper" => whisper = Some(args.value(&flag).into()),
             "-n" | "--n-predict" | "--predict" => n_predict = args.parse(&flag),
             "--queue" => queue = args.parse(&flag),
             "--temp" => defaults.temperature = Some(args.parse(&flag)),
@@ -157,7 +167,12 @@ pub fn main(items: Vec<String>) {
     eprintln!("{}", model.summary());
     let slots = Slots::start(&model, groups, queue).unwrap_or_else(|e| crate::die(e));
     let alias = alias.unwrap_or_else(|| model_path.file_name().map_or_else(|| model_path.display().to_string(), |n| n.to_string_lossy().into_owned()));
-    let app = Arc::new(App { model, alias, keys, defaults, n_predict, created: now(), slots });
+    let whisper = whisper.map(|dir| {
+        let t = Transcriber::load(&dir, &Backend::Cpu { cores: Some(cores.clone()) }).unwrap_or_else(|e| crate::die(e));
+        eprintln!("whisper: {} ({} languages)", dir.display(), t.languages().len());
+        t
+    });
+    let app = Arc::new(App { model, alias, keys, defaults, n_predict, created: now(), slots, whisper });
 
     let server = Server::http((host.as_str(), port)).unwrap_or_else(|e| {
         eprintln!("aether serve: cannot listen on {host}:{port}: {e}");
@@ -499,6 +514,8 @@ fn handle(app: &App, mut request: Request) {
         (Method::Post, "/tokenize") => body(&mut request).and_then(|b| tokenize(app, &b)),
         (Method::Post, "/detokenize") => body(&mut request).and_then(|b| detokenize(app, &b)),
         (Method::Post, "/v1/decide" | "/decide") => return decide(app, request),
+        (Method::Post, "/v1/audio/transcriptions" | "/audio/transcriptions") => return audio(app, request, false),
+        (Method::Post, "/v1/audio/translations" | "/audio/translations") => return audio(app, request, true),
         _ => Err(ApiError { status: 404, kind: "not_found_error", message: "File Not Found".into() }),
     };
     match result {
@@ -566,6 +583,100 @@ fn decide(app: &App, mut request: Request) {
             respond_json(request, e.status, &e.body())
         }
     }
+}
+
+/// `POST /v1/audio/transcriptions` and `/v1/audio/translations`, OpenAI's
+/// shape: a multipart form with the audio in `file` (here a 16 kHz WAV) and
+/// optionally `language`, `response_format` (`json`, `text`,
+/// `verbose_json`, `srt`, `vtt`) and `model` (ignored: the server has one).
+/// Decoding is greedy with no prompt, so a `prompt` or a `temperature`
+/// other than 0 is refused rather than ignored.
+fn audio(app: &App, mut request: Request, translate: bool) {
+    let fail = |request: Request, e: ApiError| respond_json(request, e.status, &e.body());
+    let Some(whisper) = &app.whisper else {
+        return fail(request, ApiError { status: 404, kind: "not_found_error", message: "no speech model: start the server with --whisper DIR".into() });
+    };
+    let content_type = request.headers().iter().find(|h| h.field.equiv("Content-Type")).map(|h| h.value.as_str().to_string()).unwrap_or_default();
+    let Some(boundary) = crate::multipart::boundary(&content_type) else {
+        return fail(request, ApiError::bad("the body must be multipart/form-data (curl -F file=@clip.wav)"));
+    };
+    let mut body = Vec::new();
+    if let Err(e) = request.as_reader().take(256 << 20).read_to_end(&mut body) {
+        return fail(request, ApiError::bad(format!("reading the body: {e}")));
+    }
+    let parts = match crate::multipart::parse(&body, &boundary) {
+        Ok(p) => p,
+        Err(e) => return fail(request, ApiError::bad(e)),
+    };
+    let field = |name: &str| parts.iter().find(|p| p.name == name).map(|p| String::from_utf8_lossy(&p.data).trim().to_string());
+    let Some(file) = parts.iter().find(|p| p.name == "file") else { return fail(request, ApiError::bad("no `file` field")) };
+    if field("prompt").is_some_and(|p| !p.is_empty()) {
+        return fail(request, ApiError::bad("`prompt` is not supported (decoding starts from no previous text)"));
+    }
+    if field("temperature").is_some_and(|t| !t.parse::<f64>().is_ok_and(|t| t == 0.0)) {
+        return fail(request, ApiError::bad("only `temperature` 0 is supported (greedy decoding)"));
+    }
+    let format = field("response_format").unwrap_or_else(|| "json".into());
+    if !matches!(format.as_str(), "json" | "text" | "verbose_json" | "srt" | "vtt") {
+        return fail(request, ApiError::bad(format!("response_format {format:?}: json, text, verbose_json, srt or vtt")));
+    }
+    let wav = match crate::wav::read(&file.data) {
+        Ok(w) if w.rate == 16000 => w,
+        Ok(w) => return fail(request, ApiError::bad(format!("audio at {} Hz: send 16 kHz (ffmpeg -i IN -ar 16000 -ac 1 OUT.wav)", w.rate))),
+        Err(e) => return fail(request, ApiError::bad(format!("`file`: {e} (send a WAV file)"))),
+    };
+    let audio = match Audio::new(wav.rate, wav.samples) {
+        Ok(a) => a,
+        Err(e) => return fail(request, ApiError::bad(e)),
+    };
+    let language = if translate { None } else { field("language").filter(|l| !l.is_empty()) };
+    let t = match whisper.transcribe(&audio, &TranscribeOptions { language, translate }) {
+        Ok(t) => t,
+        Err(e) => return fail(request, ApiError::from(e)),
+    };
+    let (body, kind) = match format.as_str() {
+        "text" => (format!("{}\n", t.text.trim()), "text/plain"),
+        "srt" => (subtitles(&t, false), "application/x-subrip"),
+        "vtt" => (subtitles(&t, true), "text/vtt"),
+        "verbose_json" => (verbose(&t, &audio, translate).to_string(), "application/json"),
+        _ => (json!({"text": t.text.trim()}).to_string(), "application/json"),
+    };
+    let mut response = Response::from_string(body).with_status_code(200);
+    for h in common_headers() {
+        response.add_header(h);
+    }
+    response.add_header(header("Content-Type", &format!("{kind}; charset=utf-8")));
+    let _ = request.respond(response);
+}
+
+/// OpenAI's `verbose_json`: the task, the language (its code here, where
+/// OpenAI writes the name), the duration, the text and the segments.
+fn verbose(t: &Transcript, audio: &Audio, translate: bool) -> Value {
+    let segments: Vec<Value> = t.segments.iter().enumerate().map(|(i, s)| json!({"id": i, "start": s.start, "end": s.end, "text": s.text.trim()})).collect();
+    json!({
+        "task": if translate { "translate" } else { "transcribe" },
+        "language": t.language,
+        "duration": audio.seconds(),
+        "text": t.text.trim(),
+        "segments": segments,
+    })
+}
+
+/// SubRip (`00:00:01,500`) or WebVTT (`WEBVTT` header, `00:00:01.500`).
+fn subtitles(t: &Transcript, vtt: bool) -> String {
+    let stamp = |x: f64| {
+        let ms = (x.max(0.0) * 1000.0).round() as u64;
+        let sep = if vtt { '.' } else { ',' };
+        format!("{:02}:{:02}:{:02}{sep}{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
+    };
+    let mut out = if vtt { String::from("WEBVTT\n\n") } else { String::new() };
+    for (i, s) in t.segments.iter().enumerate() {
+        if !vtt {
+            out.push_str(&format!("{}\n", i + 1));
+        }
+        out.push_str(&format!("{} --> {}\n{}\n\n", stamp(s.start), stamp(s.end), s.text.trim()));
+    }
+    out
 }
 
 fn models(app: &App) -> Value {
@@ -1018,6 +1129,23 @@ mod tests {
         assert!(messages(Some(&json!([{"role": "tool", "content": "x"}]))).is_err());
         assert!(messages(Some(&json!([{"role": "user", "content": [{"type": "image_url"}]}]))).is_err());
         assert!(messages(Some(&json!([]))).is_err());
+    }
+
+    #[test]
+    fn subtitle_formats() {
+        let t = aether::Transcript {
+            text: " Hi. There.".into(),
+            language: "en".into(),
+            segments: vec![
+                aether::TranscriptSegment { start: 0.0, end: 1.5, text: " Hi.".into() },
+                aether::TranscriptSegment { start: 61.25, end: 3723.5, text: " There.".into() },
+            ],
+            elapsed: std::time::Duration::ZERO,
+        };
+        assert_eq!(subtitles(&t, false), "1\n00:00:00,000 --> 00:00:01,500\nHi.\n\n2\n00:01:01,250 --> 01:02:03,500\nThere.\n\n");
+        assert_eq!(subtitles(&t, true), "WEBVTT\n\n00:00:00.000 --> 00:00:01.500\nHi.\n\n00:01:01.250 --> 01:02:03.500\nThere.\n\n");
+        let v = verbose(&t, &Audio::new(16000, vec![0.0; 32000]).unwrap(), false);
+        assert_eq!((v["task"].as_str(), v["duration"].as_f64(), v["segments"][1]["text"].as_str()), (Some("transcribe"), Some(2.0), Some("There.")));
     }
 
     #[test]

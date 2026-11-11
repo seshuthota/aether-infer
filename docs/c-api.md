@@ -47,6 +47,9 @@ cc -O2 -Icrates/aether-capi/include app.c -Ltarget/release -laether
 | `aether_decide(s, request, &json)` | a decision model's typed answers, JSON in and out ([decision.md](decision.md)) |
 | `aether_open_vision(path, mmproj, cores, max_seq, image_max_tokens, &s)` | `aether_open` with a vision encoder (an mmproj GGUF), for images |
 | `aether_decide_images(s, request, images, n, &json)` | `aether_decide` with `n` `AetherImage`s (RGB pixels) |
+| `aether_transcriber_open(dir, cores, &t)` | load a Whisper checkpoint directory for speech to text ([speech.md](speech.md)) |
+| `aether_transcribe(t, samples, n, rate, language, translate, &json)` | 16 kHz mono f32 samples to a transcript: text, language and timed segments as JSON |
+| `aether_transcriber_close(t)` | free the transcriber |
 | `aether_last_error()` | the last error's message on this thread |
 | `aether_close(s)` | free the session |
 
@@ -84,4 +87,4 @@ top-k 50; a negative top-p brings the family's top-k too).
   length check and the reused tokens.
 - `crates/aether-capi/examples/c/logits.c`: a greedy loop of one's own with
   `aether_tokenize`, `aether_eval` and `aether_detokenize`.
-- `android/aether/`: the Android library (AAR): `dev.aether.Aether` in Kotlin and its JNI shim, `src/main/cpp/aether_jni.c`.
+- `android/aether/`: the Android library (AAR): `dev.aether.Aether` and `dev.aether.Transcriber` (Whisper) in Kotlin and their JNI shim, `src/main/cpp/aether_jni.c`.

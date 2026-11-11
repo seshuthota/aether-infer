@@ -530,13 +530,16 @@ impl GpuModel {
         if !c.uniform() {
             return Err("per-layer shapes, shared KV and per-layer embeddings (Gemma 4) are CPU-only; the GPU path is a later plan".into());
         }
-        assert!(hs <= 64, "the attention shaders need head_size <= 64");
+        // Refused, not asserted: a file decides these (Llama 3.2 3B's heads
+        // are 128 wide), and a load must fail with an error, not a panic.
+        if hs > 64 {
+            return Err(format!("heads of {hs} elements: the GPU's attention shaders take up to 64 (this model runs on the CPU and the DSP)"));
+        }
         // One rotation table per token serves every layer here: they must
         // agree on θ and on the frequency scaling (Gemma 3's differ).
-        assert!(
-            c.layers.iter().all(|l| matches!(l, crate::model::config::LayerKind::Attention { rope, .. } if *rope == *c.rope(0))),
-            "the uniform path needs every layer's RoPE to be the same"
-        );
+        if !c.layers.iter().all(|l| matches!(l, crate::model::config::LayerKind::Attention { rope, .. } if *rope == *c.rope(0))) {
+            return Err("the GPU's uniform path needs every layer's RoPE to be the same".into());
+        }
         // Flash attention has no parts and no merge, so its batch does not
         // shrink with the context; the two older prompt shaders' still does.
         let old_attn = opt.attn_chunked || opt.attn_per_token;

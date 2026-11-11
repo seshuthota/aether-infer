@@ -24,6 +24,12 @@ pub mod aligned;
 pub(crate) mod aligned;
 #[cfg(feature = "internals")]
 #[doc(hidden)]
+pub mod audio;
+#[cfg(not(feature = "internals"))]
+#[allow(dead_code, unused_imports)]
+pub(crate) mod audio;
+#[cfg(feature = "internals")]
+#[doc(hidden)]
 pub mod bench;
 #[cfg(not(feature = "internals"))]
 #[allow(dead_code, unused_imports)]
@@ -127,8 +133,8 @@ pub(crate) mod weight;
 
 // The public entry points: `use aether::Model`.
 pub use api::{
-    Answer, Backend, Decision, Error, ErrorKind, Finish, GenerateOptions, Image, LoadOptions, Message, Model, Penalties, QuestionKind, Role, Sampler, Session,
-    Speculative, Stats,
+    Answer, Audio, Backend, Decision, Error, ErrorKind, Finish, GenerateOptions, Image, LoadOptions, Message, Model, Penalties, QuestionKind, Role, Sampler,
+    Session, Speculative, Stats, TranscribeOptions, Transcriber, Transcript, TranscriptSegment,
 };
 pub use sys::affinity::parse_cpu_list;
 pub use weight::Format;

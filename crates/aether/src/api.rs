@@ -39,6 +39,7 @@
 //! `eval` or in `generate`, is [`ErrorKind::Backend`], not an abort. KV
 //! cache save / restore is not here yet.
 
+pub use crate::audio::Audio;
 use crate::chat::ThinkFilter;
 pub use crate::chat::{Message, Role};
 pub use crate::decision::{Answer, Decision, QuestionKind};
@@ -48,12 +49,14 @@ use crate::model::config::Config;
 pub use crate::model::sampler::{Penalties, Sampler};
 use crate::model::transformer::Weights;
 use crate::model::vision::Vision;
+use crate::model::whisper::{Task, Whisper};
 use crate::pool::ThreadPool;
 #[cfg(feature = "hexagon")]
 use crate::session::DspSession;
 #[cfg(feature = "vulkan")]
 use crate::session::GpuSession;
 use crate::session::{Drafter, Lookup, Session as CpuSession, Text};
+use crate::tokenizer::bytelevel::Tokenizer as ByteLevel;
 use crate::weight::Format;
 use std::fmt;
 use std::io;
@@ -465,6 +468,148 @@ impl Model {
             s.model.set_pool(p);
         }
         Ok(Session { shared: Arc::clone(&self.shared), engine: ManuallyDrop::new(engine), draft, history: Vec::new() })
+    }
+}
+
+/// What [`Transcriber::transcribe`] is asked for.
+#[derive(Debug, Clone, Default)]
+pub struct TranscribeOptions {
+    /// The spoken language's code (`"en"`, `"de"`, … — see
+    /// [`Transcriber::languages`]); `None` detects it from the first 30 s.
+    pub language: Option<String>,
+    /// Translate the speech into English instead of transcribing it.
+    pub translate: bool,
+}
+
+/// A stretch of a transcript: its times in seconds from the clip's start
+/// and its text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranscriptSegment {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+}
+
+/// What [`Transcriber::transcribe`] heard.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Transcript {
+    /// The whole text, the segments' in order.
+    pub text: String,
+    /// The language's code, given or detected.
+    pub language: String,
+    pub segments: Vec<TranscriptSegment>,
+    pub elapsed: Duration,
+}
+
+impl Transcript {
+    /// As JSON: `{"text": …, "language": …, "segments": [{"start": s,
+    /// "end": s, "text": …}, …], "elapsed_ms": ms}` (the C ABI's and the
+    /// server's form).
+    pub fn to_json(&self) -> String {
+        use crate::format::json::{python_float, python_string};
+        let mut o = String::from("{\"text\": ");
+        python_string(&mut o, &self.text);
+        o.push_str(", \"language\": ");
+        python_string(&mut o, &self.language);
+        o.push_str(", \"segments\": [");
+        for (i, s) in self.segments.iter().enumerate() {
+            if i > 0 {
+                o.push_str(", ");
+            }
+            o.push_str(&format!("{{\"start\": {}, \"end\": {}, \"text\": ", python_float(s.start), python_float(s.end)));
+            python_string(&mut o, &s.text);
+            o.push('}');
+        }
+        o.push_str(&format!("], \"elapsed_ms\": {}}}", python_float(self.elapsed.as_secs_f64() * 1e3)));
+        o
+    }
+}
+
+/// A speech recognizer: Whisper (tiny to small, multilingual), from a
+/// Hugging Face checkpoint directory (`config.json`,
+/// `generation_config.json`, `model.safetensors`, `tokenizer.json`).
+///
+/// A separate handle from [`Model`]: a speech model has no chat, sessions
+/// or KV cache to share, and takes samples, not text. Like `Model` it is a
+/// cheap clone, `Send` and `Sync`; transcriptions on one `Transcriber` take
+/// turns on its threads.
+///
+/// ```no_run
+/// use aether::{Audio, Backend, Transcriber, TranscribeOptions};
+///
+/// # fn main() -> Result<(), aether::Error> {
+/// let whisper = Transcriber::load("whisper-base", &Backend::Cpu { cores: None })?;
+/// let samples: Vec<f32> = vec![0.0; 16000]; // 16 kHz mono PCM in [-1, 1]
+/// let t = whisper.transcribe(&Audio::new(16000, samples).unwrap(), &TranscribeOptions::default())?;
+/// for s in &t.segments {
+///     println!("[{:.2} --> {:.2}] {}", s.start, s.end, s.text);
+/// }
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone)]
+pub struct Transcriber {
+    inner: Arc<TranscriberInner>,
+}
+
+struct TranscriberInner {
+    whisper: Whisper,
+    tokenizer: ByteLevel,
+    /// One transcription at a time runs on the pool (it has one job slot).
+    pool: Mutex<Option<ThreadPool>>,
+}
+
+impl Transcriber {
+    /// Loads a Whisper checkpoint directory. The CPU runs it (the GPU and
+    /// the DSP are [`ErrorKind::Unsupported`] for now); `cores` as for a
+    /// [`Model`], every core when `None`.
+    pub fn load(path: impl AsRef<Path>, backend: &Backend) -> Result<Transcriber, Error> {
+        let path = path.as_ref();
+        let Backend::Cpu { cores } = backend else { return Err(Error::unsupported("speech recognition runs on the cpu backend for now")) };
+        let whisper = Whisper::load(path).map_err(|e| Error::load(path, e))?;
+        let tokenizer = ByteLevel::load(path.join("tokenizer.json")).map_err(|e| Error::load(path, e))?;
+        let cores = match cores {
+            Some(c) if c.is_empty() => return Err(Error::invalid("an empty core list")),
+            Some(c) => c.clone(),
+            None => (0..std::thread::available_parallelism().map_or(1, |n| n.get())).collect(),
+        };
+        let pool = if cores.len() > 1 { Some(ThreadPool::new(&cores).map_err(|e| Error::load(path, e))?) } else { None };
+        Ok(Transcriber { inner: Arc::new(TranscriberInner { whisper, tokenizer, pool: Mutex::new(pool) }) })
+    }
+
+    /// The language codes [`TranscribeOptions::language`] takes.
+    pub fn languages(&self) -> Vec<String> {
+        self.inner.whisper.tokens.languages.iter().map(|(c, _)| c.clone()).collect()
+    }
+
+    /// The text of `audio` (16 kHz mono; resampling is the caller's), with
+    /// timed segments: Whisper's long-form decoding, greedy, window by
+    /// window as transformers' `generate` does with timestamps.
+    pub fn transcribe(&self, audio: &Audio, opts: &TranscribeOptions) -> Result<Transcript, Error> {
+        let w = &self.inner.whisper;
+        if audio.rate != w.mel.rate {
+            return Err(Error::invalid(format!("audio at {} Hz: Whisper takes {} Hz (resample it first)", audio.rate, w.mel.rate)));
+        }
+        if audio.samples.is_empty() {
+            return Err(Error::invalid("no samples"));
+        }
+        let language = match &opts.language {
+            None => None,
+            Some(code) => Some(w.tokens.language(code).ok_or_else(|| Error::invalid(format!("language {code:?} is not one this model knows")))?),
+        };
+        let task = if opts.translate { Task::Translate } else { Task::Transcribe };
+        let start = Instant::now();
+        let pool = self.inner.pool.lock().unwrap_or_else(|p| p.into_inner());
+        let t = w.transcribe(&audio.samples, language, task, pool.as_ref());
+        drop(pool);
+        let eot = w.tokens.eot;
+        let text = |ids: &[usize]| self.inner.tokenizer.decode(&ids.iter().copied().filter(|&id| id < eot).collect::<Vec<_>>());
+        Ok(Transcript {
+            text: text(&t.text_tokens(eot)),
+            language: w.tokens.language_code(t.language).unwrap_or("?").to_string(),
+            segments: t.segments.iter().map(|s| TranscriptSegment { start: s.start, end: s.end, text: text(&s.tokens) }).collect(),
+            elapsed: start.elapsed(),
+        })
     }
 }
 
@@ -1442,6 +1587,63 @@ mod tests {
     use super::*;
     use crate::testutil::{golden, max_errors, optional_golden};
 
+    /// F5: the API on Whisper tiny: the reference's English transcript of
+    /// each speech clip, and its refusals.
+    #[test]
+    fn transcriber_matches_the_reference() {
+        let (Some(dir), Some(refp), Some(tj)) =
+            (golden("models/whisper-tiny"), golden("whisper-tiny/ref.safetensors"), golden("whisper-tiny/transcripts.json"))
+        else {
+            return;
+        };
+        let w =
+            Transcriber::load(&dir, &Backend::Cpu { cores: Some((0..std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)).collect()) }).unwrap();
+        assert!(w.languages().iter().any(|l| l == "en") && w.languages().len() >= 99);
+        let st = crate::format::safetensors::SafeTensors::open(refp).unwrap();
+        let clips = crate::format::json::Json::parse(&std::fs::read_to_string(tj).unwrap()).unwrap();
+        let en = TranscribeOptions { language: Some("en".into()), ..Default::default() };
+        let mut n = 0;
+        for (i, clip) in clips.as_array().unwrap().iter().enumerate() {
+            // The transcript decodes with timestamps: its text is the
+            // reference's timestamped tokens' (which can differ from the
+            // no-timestamp text by punctuation).
+            let Some(ids) = clip.get("timestamp_ids").and_then(crate::format::json::Json::as_array) else { continue };
+            let ids: Vec<usize> = ids.iter().filter_map(crate::format::json::Json::as_usize).filter(|&id| id < w.inner.whisper.tokens.eot).collect();
+            let want = w.inner.tokenizer.decode(&ids);
+            let v = st.get(&format!("clip{i}.samples")).unwrap();
+            let mut samples = vec![0f32; v.numel()];
+            v.to_f32(&mut samples);
+            let t = w.transcribe(&Audio::new(16000, samples).unwrap(), &en).unwrap();
+            assert_eq!(t.text, want, "clip {i}");
+            assert_eq!(t.language, "en");
+            n += 1;
+            assert!(!t.segments.is_empty() && t.segments.iter().all(|s| s.start <= s.end));
+        }
+        assert!(n >= 5);
+        let audio = Audio::new(8000, vec![0.0; 8000]).unwrap();
+        assert_eq!(w.transcribe(&audio, &TranscribeOptions::default()).unwrap_err().kind(), ErrorKind::InvalidInput);
+        let audio = Audio::new(16000, vec![0.0; 16000]).unwrap();
+        let bad = TranscribeOptions { language: Some("xx".into()), ..Default::default() };
+        assert_eq!(w.transcribe(&audio, &bad).unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert_eq!(w.transcribe(&Audio::new(16000, Vec::new()).unwrap(), &en).unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert_eq!(Transcriber::load(&dir, &Backend::Gpu).err().map(|e| e.kind()), Some(ErrorKind::Unsupported));
+        // The JSON form parses back to the same fields.
+        let t = Transcript {
+            text: " Say \"hi\"\n".into(),
+            language: "en".into(),
+            segments: vec![TranscriptSegment { start: 0.0, end: 1.5, text: " Say \"hi\"\n".into() }],
+            elapsed: Duration::from_millis(250),
+        };
+        let j = crate::format::json::Json::parse(&t.to_json()).unwrap();
+        assert_eq!(j.get("text").and_then(crate::format::json::Json::as_str), Some(" Say \"hi\"\n"));
+        let seg = &j.get("segments").and_then(crate::format::json::Json::as_array).unwrap()[0];
+        assert_eq!(
+            (seg.get("start").and_then(crate::format::json::Json::as_f64), seg.get("end").and_then(crate::format::json::Json::as_f64)),
+            (Some(0.0), Some(1.5))
+        );
+        assert_eq!(j.get("elapsed_ms").and_then(crate::format::json::Json::as_f64), Some(250.0));
+    }
+
     fn stories() -> Option<PathBuf> {
         golden("models/stories15M/stories15M.bin")
     }
@@ -1513,18 +1715,26 @@ mod tests {
         assert_eq!(String::from_utf8(reply).unwrap(), &expected[prompt.len()..]);
 
         // The prompt in one batched pass gives the same first logits as the
-        // per-token walk, and the last row is what the vocabulary holds.
+        // per-token walk up to the kernels' summation order, and the last row
+        // is what the vocabulary holds.
         let mut s = Model::load(&model, &LoadOptions { context: 64, ..Default::default() }).unwrap().session().unwrap();
         let prompt_ids = s.tokenize(prompt);
         let batched = s.eval(&prompt_ids, 0).unwrap();
         assert_eq!(batched.len(), s.engine.vocab_size());
 
         // Stepping back on an attention-only model re-runs a position: the
-        // KV cache is the whole state, so the logits come out as before.
+        // KV cache is the whole state, so the logits come out as before, up
+        // to the batched and single-token kernels' summation order (the host's
+        // AVX2 GEMM and GEMV round differently, as NEON's already do).
         let next = s.eval(&[1], prompt_ids.len()).unwrap();
         let again = s.eval(&prompt_ids[prompt_ids.len() - 1..], prompt_ids.len() - 1).unwrap();
-        assert_eq!(again, batched);
-        assert_eq!(s.eval(&[1], prompt_ids.len()).unwrap(), next);
+        let (_, rel) = max_errors(&again, &batched);
+        assert!(rel < 1e-4, "re-running the last position: relative error {rel:.2e}");
+        // The KV the re-run wrote is the same value, so the next token's
+        // logits again agree up to the kernels' rounding.
+        let after = s.eval(&[1], prompt_ids.len()).unwrap();
+        let (_, rel) = max_errors(&after, &next);
+        assert!(rel < 1e-4, "the next token after stepping back: relative error {rel:.2e}");
         // A gap would read KV entries nobody wrote.
         assert_eq!(s.eval(&[1], prompt_ids.len() + 2).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
 
