@@ -501,6 +501,30 @@ pub struct Transcript {
     pub elapsed: Duration,
 }
 
+impl Transcript {
+    /// As JSON: `{"text": …, "language": …, "segments": [{"start": s,
+    /// "end": s, "text": …}, …], "elapsed_ms": ms}` (the C ABI's and the
+    /// server's form).
+    pub fn to_json(&self) -> String {
+        use crate::format::json::{python_float, python_string};
+        let mut o = String::from("{\"text\": ");
+        python_string(&mut o, &self.text);
+        o.push_str(", \"language\": ");
+        python_string(&mut o, &self.language);
+        o.push_str(", \"segments\": [");
+        for (i, s) in self.segments.iter().enumerate() {
+            if i > 0 {
+                o.push_str(", ");
+            }
+            o.push_str(&format!("{{\"start\": {}, \"end\": {}, \"text\": ", python_float(s.start), python_float(s.end)));
+            python_string(&mut o, &s.text);
+            o.push('}');
+        }
+        o.push_str(&format!("], \"elapsed_ms\": {}}}", python_float(self.elapsed.as_secs_f64() * 1e3)));
+        o
+    }
+}
+
 /// A speech recognizer: Whisper (tiny to small, multilingual), from a
 /// Hugging Face checkpoint directory (`config.json`,
 /// `generation_config.json`, `model.safetensors`, `tokenizer.json`).
@@ -1603,6 +1627,21 @@ mod tests {
         assert_eq!(w.transcribe(&audio, &bad).unwrap_err().kind(), ErrorKind::InvalidInput);
         assert_eq!(w.transcribe(&Audio::new(16000, Vec::new()).unwrap(), &en).unwrap_err().kind(), ErrorKind::InvalidInput);
         assert_eq!(Transcriber::load(&dir, &Backend::Gpu).err().map(|e| e.kind()), Some(ErrorKind::Unsupported));
+        // The JSON form parses back to the same fields.
+        let t = Transcript {
+            text: " Say \"hi\"\n".into(),
+            language: "en".into(),
+            segments: vec![TranscriptSegment { start: 0.0, end: 1.5, text: " Say \"hi\"\n".into() }],
+            elapsed: Duration::from_millis(250),
+        };
+        let j = crate::format::json::Json::parse(&t.to_json()).unwrap();
+        assert_eq!(j.get("text").and_then(crate::format::json::Json::as_str), Some(" Say \"hi\"\n"));
+        let seg = &j.get("segments").and_then(crate::format::json::Json::as_array).unwrap()[0];
+        assert_eq!(
+            (seg.get("start").and_then(crate::format::json::Json::as_f64), seg.get("end").and_then(crate::format::json::Json::as_f64)),
+            (Some(0.0), Some(1.5))
+        );
+        assert_eq!(j.get("elapsed_ms").and_then(crate::format::json::Json::as_f64), Some(250.0));
     }
 
     fn stories() -> Option<PathBuf> {

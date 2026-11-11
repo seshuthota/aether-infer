@@ -13,7 +13,9 @@
 //! - **Borrowed strings**: C strings passed in must be NUL-terminated UTF-8
 //!   and are only read during the call.
 
-use aether::{Backend, Error, ErrorKind, Finish, GenerateOptions, LoadOptions, Message, Model, Penalties, Role, Session, Stats};
+use aether::{
+    Audio, Backend, Error, ErrorKind, Finish, GenerateOptions, LoadOptions, Message, Model, Penalties, Role, Session, Stats, TranscribeOptions, Transcriber,
+};
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -1014,6 +1016,119 @@ pub unsafe extern "C" fn aether_decide_images(
     })
 }
 
+/// A speech recognizer (Whisper) for C: the Rust API's [`Transcriber`] and
+/// the JSON of its last transcript.
+pub struct AetherTranscriber {
+    transcriber: Transcriber,
+    json: CString,
+}
+
+/// Loads a Whisper checkpoint directory (`config.json`,
+/// `generation_config.json`, `model.safetensors`, `tokenizer.json`) on the
+/// CPU. `cores` as for [`aether_open`] (null or "" for every core). On
+/// success stores the handle in `*out`.
+///
+/// # Safety
+/// `dir` and `cores` (if non-null) must be NUL-terminated strings; `out`
+/// must point to writable memory for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_transcriber_open(dir: *const c_char, cores: *const c_char, out: *mut *mut AetherTranscriber) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let (dir, cores) = match unsafe { (str_arg(dir, "dir"), cores_arg(cores)) } {
+            (Ok(d), Ok(c)) => (d, c),
+            (Err(code), _) | (_, Err(code)) => return code,
+        };
+        if out.is_null() {
+            set_error("out is null");
+            return AETHER_ERR_ARGUMENT;
+        }
+        match Transcriber::load(dir, &Backend::Cpu { cores }) {
+            Ok(transcriber) => {
+                // SAFETY: non-null and writable (caller's contract).
+                unsafe { *out = Box::into_raw(Box::new(AetherTranscriber { transcriber, json: CString::default() })) };
+                AETHER_OK
+            }
+            Err(e) => error_code(&e),
+        }
+    })
+}
+
+/// Transcribes `n` samples of mono PCM in [-1, 1] at `rate` Hz (Whisper
+/// takes 16000: resample first). `language`: a code such as "en", or null /
+/// "" to detect it; `translate` non-zero translates into English. `*json`
+/// receives `{"text", "language", "segments": [{"start", "end", "text"}],
+/// "elapsed_ms"}` (times in seconds), owned by the handle and valid until
+/// the next `aether_transcribe` on it or `aether_transcriber_close`. A wrong
+/// rate, an unknown language or no samples is `AETHER_ERR_ARGUMENT`.
+///
+/// # Safety
+/// `t` must come from `aether_transcriber_open`, not be closed, and not be
+/// in use on another thread; `samples` must point to `n` readable floats;
+/// `language` null or NUL-terminated; `json` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_transcribe(
+    t: *mut AetherTranscriber,
+    samples: *const f32,
+    n: usize,
+    rate: u32,
+    language: *const c_char,
+    translate: c_int,
+    json: *mut *const c_char,
+) -> c_int {
+    guard(|| {
+        if t.is_null() || json.is_null() || (samples.is_null() && n > 0) {
+            set_error("transcriber, samples or json is null");
+            return AETHER_ERR_ARGUMENT;
+        }
+        // SAFETY: a live handle, used by this thread only (caller's contract).
+        let t = unsafe { &mut *t };
+        let language = if language.is_null() {
+            None
+        } else {
+            // SAFETY: non-null and NUL-terminated (caller's contract).
+            match unsafe { str_arg(language, "language") } {
+                Ok("") => None,
+                Ok(l) => Some(l.to_string()),
+                Err(code) => return code,
+            }
+        };
+        // SAFETY: `n` readable floats (caller's contract).
+        let pcm = if n == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(samples, n) }.to_vec() };
+        let audio = match Audio::new(rate, pcm) {
+            Ok(a) => a,
+            Err(e) => {
+                set_error(e);
+                return AETHER_ERR_ARGUMENT;
+            }
+        };
+        match t.transcriber.transcribe(&audio, &TranscribeOptions { language, translate: translate != 0 }) {
+            Ok(tr) => {
+                t.json = CString::new(tr.to_json()).unwrap_or_default();
+                // SAFETY: non-null and writable (caller's contract).
+                unsafe { *json = t.json.as_ptr() };
+                AETHER_OK
+            }
+            Err(e) => error_code(&e),
+        }
+    })
+}
+
+/// Frees a transcriber. Null is allowed (does nothing).
+///
+/// # Safety
+/// `t` must come from `aether_transcriber_open` and not have been closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_transcriber_close(t: *mut AetherTranscriber) {
+    let _ = guard(|| {
+        if !t.is_null() {
+            // SAFETY: created by Box::into_raw in `aether_transcriber_open`, freed once.
+            drop(unsafe { Box::from_raw(t) });
+        }
+        AETHER_OK
+    });
+}
+
 /// Frees a session. Null is allowed (does nothing).
 ///
 /// # Safety
@@ -1040,6 +1155,44 @@ mod testutil;
 mod tests {
     use super::*;
     use crate::testutil::golden;
+
+    /// F5 through C: the same transcript as the Rust API, and the
+    /// refusals as error codes.
+    #[test]
+    fn c_abi_transcribe() {
+        let (Some(dir), Some(wav)) = (golden("models/whisper-tiny"), golden("audio/jfk.wav")) else { return };
+        let bytes = std::fs::read(wav).unwrap();
+        // jfk.wav: 16-bit mono PCM at 16 kHz in its `data` chunk (after a
+        // LIST chunk; the CLI's reader parses WAV in general).
+        assert_eq!(u32::from_le_bytes(bytes[24..28].try_into().unwrap()), 16000);
+        let at = bytes.windows(4).position(|w| w == b"data").unwrap();
+        let len = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+        let pcm: Vec<f32> = bytes[at + 8..at + 8 + len].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+        let want = Transcriber::load(&dir, &Backend::Cpu { cores: Some(vec![0, 1]) })
+            .unwrap()
+            .transcribe(&Audio::new(16000, pcm.clone()).unwrap(), &TranscribeOptions { language: Some("en".into()), ..Default::default() })
+            .unwrap();
+        let (cdir, cores, en, xx) = (CString::new(dir.to_str().unwrap()).unwrap(), CString::new("0-1").unwrap(), c"en", c"xx");
+        let mut t = std::ptr::null_mut();
+        let mut json: *const c_char = std::ptr::null();
+        // SAFETY: valid strings and pointers; the handle is closed once.
+        unsafe {
+            assert_eq!(aether_transcriber_open(cdir.as_ptr(), cores.as_ptr(), &mut t), AETHER_OK);
+            assert_eq!(aether_transcribe(t, pcm.as_ptr(), pcm.len(), 16000, en.as_ptr(), 0, &mut json), AETHER_OK);
+            let got = CStr::from_ptr(json).to_str().unwrap();
+            let text_of = |j: &str| j.split("\"language\"").next().unwrap().to_string();
+            assert_eq!(text_of(got), text_of(&want.to_json()), "{got}");
+            assert!(got.contains("\"language\": \"en\"") && got.contains("\"segments\": [{\"start\": 0.0, \"end\": "), "{got}");
+            assert_eq!(aether_transcribe(t, pcm.as_ptr(), pcm.len(), 8000, en.as_ptr(), 0, &mut json), AETHER_ERR_ARGUMENT);
+            assert_eq!(aether_transcribe(t, pcm.as_ptr(), pcm.len(), 16000, xx.as_ptr(), 0, &mut json), AETHER_ERR_ARGUMENT);
+            assert_eq!(aether_transcribe(t, std::ptr::null(), 0, 16000, std::ptr::null(), 0, &mut json), AETHER_ERR_ARGUMENT);
+            assert_eq!(aether_transcribe(std::ptr::null_mut(), pcm.as_ptr(), pcm.len(), 16000, std::ptr::null(), 0, &mut json), AETHER_ERR_ARGUMENT);
+            aether_transcriber_close(t);
+            aether_transcriber_close(std::ptr::null_mut());
+            let missing = c"/nonexistent/whisper";
+            assert_eq!(aether_transcriber_open(missing.as_ptr(), std::ptr::null(), &mut t), AETHER_ERR_LOAD);
+        }
+    }
 
     extern "C" fn collect(bytes: *const u8, len: usize, user: *mut c_void) -> c_int {
         // SAFETY: `user` is the &mut Vec<u8> passed below; bytes/len valid.

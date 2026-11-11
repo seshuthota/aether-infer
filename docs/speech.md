@@ -67,8 +67,12 @@ on tiny and base:
 | Long audio | an 86 s clip: 13 segments' tokens, start and end, and the text, with the language given and detected | identical (times to 1e-6) |
 | Text | the tokenizer's decode of the reference's tokens | identical |
 
-Not done yet (`plans/architectures-and-audio.md`, Part F): the C ABI, the
-server's `POST /v1/audio/transcriptions`, the Android library, speed on the
+From C: `aether_transcriber_open`, `aether_transcribe` (samples in, the
+transcript as JSON out: `{"text", "language", "segments": [{"start", "end",
+"text"}], "elapsed_ms"}`) and `aether_transcriber_close` ([c-api.md](c-api.md)).
+
+Not done yet (`plans/architectures-and-audio.md`, Part F): the server's
+`POST /v1/audio/transcriptions`, the Android library, speed on the
 phone against whisper.cpp, and Moonshine's streaming models. The encoder's
 attention is the plain scalar kernel, so speed is far from what it will be:
 on the PC, base transcribes an 11-second clip in about 4 s.

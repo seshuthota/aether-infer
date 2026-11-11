@@ -41,7 +41,7 @@ relative (S / M / L), not days.
 | E0, E1, E2 | done |
 | E3 | done for 270M and 1B on the CPU, the Adreno and the Hexagon; the 4B owed |
 | F0–F4 | done on the CPU for Whisper tiny and base (branch `whisper-stt`) |
-| F5 | API (`Transcriber`) and CLI (`aether transcribe`) done; C ABI, server, AAR owed |
+| F5 | API (`Transcriber`), CLI (`aether transcribe`) and C ABI (`aether_transcribe`) done; server and AAR owed |
 | F6, F7 | planned (F7 needs a faster encoder first, see F) |
 | G, H, I | planned |
 
@@ -591,7 +591,19 @@ needs most. The Gemma 4 audio encoder is optional, after.
   threads, beside the test suite). F7 against whisper.cpp needs the
   encoder's attention as matrix products (Q·Kᵀ and P·V by blocks) first.
 
-**Owed (F5–F7).** The C ABI (`aether_transcribe`), the server's
+The C ABI followed: `aether_transcriber_open` / `aether_transcribe` /
+`aether_transcriber_close`, the transcript as `Transcript::to_json` (the
+server will use the same); checked to give the Rust API's transcript and
+to refuse a wrong rate, an unknown language and null pointers with
+`AETHER_ERR_ARGUMENT`.
+
+The encoder's attention became per-head matrix products (Q·Kᵀ, then S·V)
+on the engine's batched f32 kernel, the NEON GEMM on the phone; every tap
+is unchanged against transformers. The PC shows no gain (its batched
+kernel is a scalar dot per row); the phone was not connected, so the gain
+there is unmeasured.
+
+**Owed (F5–F7).** The server's
 `POST /v1/audio/transcriptions` (multipart upload, OpenAI's shape),
 `Aether.transcribe` in the AAR; small against transformers (it loads and
 transcribes; its reference dump is ~1 GB of activations, not made yet);
