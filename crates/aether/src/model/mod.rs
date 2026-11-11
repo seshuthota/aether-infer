@@ -8,6 +8,7 @@ pub mod gguf;
 pub mod gpu;
 pub mod hf;
 pub mod llama2c;
+pub mod moonshine;
 #[cfg(test)]
 pub(crate) mod reference;
 pub mod sampler;

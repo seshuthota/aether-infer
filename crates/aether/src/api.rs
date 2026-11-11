@@ -46,6 +46,7 @@ pub use crate::decision::{Answer, Decision, QuestionKind};
 pub use crate::image::Image;
 use crate::model::Transformer;
 use crate::model::config::Config;
+use crate::model::moonshine::Moonshine;
 pub use crate::model::sampler::{Penalties, Sampler};
 use crate::model::transformer::Weights;
 use crate::model::vision::Vision;
@@ -57,6 +58,7 @@ use crate::session::DspSession;
 use crate::session::GpuSession;
 use crate::session::{Drafter, Lookup, Session as CpuSession, Text};
 use crate::tokenizer::bytelevel::Tokenizer as ByteLevel;
+use crate::tokenizer::spm_bpe::Tokenizer as SpmBpe;
 use crate::weight::Format;
 use std::fmt;
 use std::io;
@@ -552,41 +554,78 @@ pub struct Transcriber {
     inner: Arc<TranscriberInner>,
 }
 
+/// The speech models the API runs: Whisper and Moonshine Streaming, each with
+/// its tokenizer.
+enum Speech {
+    Whisper(Whisper, ByteLevel),
+    Moonshine(Moonshine, SpmBpe),
+}
+
 struct TranscriberInner {
-    whisper: Whisper,
-    tokenizer: ByteLevel,
+    speech: Speech,
     /// One transcription at a time runs on the pool (it has one job slot).
     pool: Mutex<Option<ThreadPool>>,
 }
 
 impl Transcriber {
-    /// Loads a Whisper checkpoint directory. The CPU runs it (the GPU and
+    /// Loads a speech checkpoint directory (Whisper or Moonshine Streaming;
+    /// `config.json`'s `model_type` selects it). The CPU runs it (the GPU and
     /// the DSP are [`ErrorKind::Unsupported`] for now); `cores` as for a
     /// [`Model`], every core when `None`.
     pub fn load(path: impl AsRef<Path>, backend: &Backend) -> Result<Transcriber, Error> {
         let path = path.as_ref();
         let Backend::Cpu { cores } = backend else { return Err(Error::unsupported("speech recognition runs on the cpu backend for now")) };
-        let whisper = Whisper::load(path).map_err(|e| Error::load(path, e))?;
-        let tokenizer = ByteLevel::load(path.join("tokenizer.json")).map_err(|e| Error::load(path, e))?;
+        let config = std::fs::read_to_string(path.join("config.json")).map_err(|e| Error::load(path, e))?;
+        let config = crate::format::json::Json::parse(&config)
+            .map_err(|e| Error::load(path, io::Error::new(io::ErrorKind::InvalidData, format!("config.json: {e}"))))?;
+        let speech = match config.get("model_type").and_then(crate::format::json::Json::as_str) {
+            Some("whisper") => {
+                let w = Whisper::load(path).map_err(|e| Error::load(path, e))?;
+                let t = ByteLevel::load(path.join("tokenizer.json")).map_err(|e| Error::load(path, e))?;
+                Speech::Whisper(w, t)
+            }
+            Some("moonshine_streaming") => {
+                let m = Moonshine::load(path).map_err(|e| Error::load(path, e))?;
+                let t = SpmBpe::from_hf_json(&path.join("tokenizer.json")).map_err(|e| Error::load(path, e))?;
+                Speech::Moonshine(m, t)
+            }
+            other => {
+                return Err(Error::load(
+                    path,
+                    io::Error::new(io::ErrorKind::InvalidData, format!("model_type {other:?} is not a speech model (whisper, moonshine_streaming)")),
+                ));
+            }
+        };
         let cores = match cores {
             Some(c) if c.is_empty() => return Err(Error::invalid("an empty core list")),
             Some(c) => c.clone(),
             None => (0..std::thread::available_parallelism().map_or(1, |n| n.get())).collect(),
         };
         let pool = if cores.len() > 1 { Some(ThreadPool::new(&cores).map_err(|e| Error::load(path, e))?) } else { None };
-        Ok(Transcriber { inner: Arc::new(TranscriberInner { whisper, tokenizer, pool: Mutex::new(pool) }) })
+        Ok(Transcriber { inner: Arc::new(TranscriberInner { speech, pool: Mutex::new(pool) }) })
     }
 
     /// The language codes [`TranscribeOptions::language`] takes.
     pub fn languages(&self) -> Vec<String> {
-        self.inner.whisper.tokens.languages.iter().map(|(c, _)| c.clone()).collect()
+        match &self.inner.speech {
+            Speech::Whisper(w, _) => w.tokens.languages.iter().map(|(c, _)| c.clone()).collect(),
+            // Moonshine Streaming is English-only.
+            Speech::Moonshine(..) => vec!["en".to_string()],
+        }
     }
 
     /// The text of `audio` (16 kHz mono; resampling is the caller's), with
     /// timed segments: Whisper's long-form decoding, greedy, window by
-    /// window as transformers' `generate` does with timestamps.
+    /// window as transformers' `generate` does with timestamps. Moonshine
+    /// has no timestamps, so its transcript is one segment over the clip.
     pub fn transcribe(&self, audio: &Audio, opts: &TranscribeOptions) -> Result<Transcript, Error> {
-        let w = &self.inner.whisper;
+        match &self.inner.speech {
+            Speech::Whisper(w, tok) => self.transcribe_whisper(w, tok, audio, opts),
+            Speech::Moonshine(m, tok) => self.transcribe_moonshine(m, tok, audio, opts),
+        }
+    }
+
+    fn transcribe_whisper(&self, w: &Whisper, tok: &ByteLevel, audio: &Audio, opts: &TranscribeOptions) -> Result<Transcript, Error> {
         if audio.rate != w.mel.rate {
             return Err(Error::invalid(format!("audio at {} Hz: Whisper takes {} Hz (resample it first)", audio.rate, w.mel.rate)));
         }
@@ -603,13 +642,76 @@ impl Transcriber {
         let t = w.transcribe(&audio.samples, language, task, pool.as_ref());
         drop(pool);
         let eot = w.tokens.eot;
-        let text = |ids: &[usize]| self.inner.tokenizer.decode(&ids.iter().copied().filter(|&id| id < eot).collect::<Vec<_>>());
+        let text = |ids: &[usize]| tok.decode(&ids.iter().copied().filter(|&id| id < eot).collect::<Vec<_>>());
         Ok(Transcript {
             text: text(&t.text_tokens(eot)),
             language: w.tokens.language_code(t.language).unwrap_or("?").to_string(),
             segments: t.segments.iter().map(|s| TranscriptSegment { start: s.start, end: s.end, text: text(&s.tokens) }).collect(),
             elapsed: start.elapsed(),
         })
+    }
+
+    fn transcribe_moonshine(&self, m: &Moonshine, tok: &SpmBpe, audio: &Audio, opts: &TranscribeOptions) -> Result<Transcript, Error> {
+        if audio.rate as usize != m.sample_rate {
+            return Err(Error::invalid(format!("audio at {} Hz: Moonshine takes {} Hz (resample it first)", audio.rate, m.sample_rate)));
+        }
+        if audio.samples.is_empty() {
+            return Err(Error::invalid("no samples"));
+        }
+        if opts.translate {
+            return Err(Error::unsupported("Moonshine Streaming is English-only and does not translate"));
+        }
+        if let Some(code) = &opts.language
+            && code != "en"
+        {
+            return Err(Error::invalid(format!("Moonshine Streaming only knows en, not {code:?}")));
+        }
+        let start = Instant::now();
+        let pool = self.inner.pool.lock().unwrap_or_else(|p| p.into_inner());
+        let max_new = m.max_new_tokens(audio.samples.len());
+        let ids = m.transcribe(&audio.samples, max_new, pool.as_ref());
+        drop(pool);
+        // `<unk>`, `<s>` and `</s>` are 0, 1 and 2; the reference decodes
+        // with skip_special_tokens, then strips the normalizer's leading ▁.
+        let words: Vec<usize> = ids.iter().copied().filter(|&id| id > 2).collect();
+        let text = tok.decode(&words);
+        let text = text.strip_prefix(' ').unwrap_or(&text).to_string();
+        let end = audio.seconds();
+        Ok(Transcript { text: text.clone(), language: "en".to_string(), segments: vec![TranscriptSegment { start: 0.0, end, text }], elapsed: start.elapsed() })
+    }
+
+    /// A streaming transcription: push PCM chunks, get the transcript of
+    /// everything pushed so far. The first implementation re-runs the model
+    /// on the prefix after each push; a true incremental encoder can replace
+    /// that behind the same handle.
+    pub fn stream(&self, rate: u32, opts: TranscribeOptions) -> TranscribeStream {
+        TranscribeStream { transcriber: self.clone(), samples: Vec::new(), rate, opts }
+    }
+}
+
+/// The handle [`Transcriber::stream`] returns.
+pub struct TranscribeStream {
+    transcriber: Transcriber,
+    samples: Vec<f32>,
+    rate: u32,
+    opts: TranscribeOptions,
+}
+
+impl TranscribeStream {
+    /// Adds samples and transcribes the prefix so far.
+    pub fn push(&mut self, samples: &[f32]) -> Result<Transcript, Error> {
+        self.samples.extend_from_slice(samples);
+        let audio = Audio::new(self.rate, self.samples.clone()).map_err(Error::invalid)?;
+        self.transcriber.transcribe(&audio, &self.opts)
+    }
+
+    /// Everything pushed so far.
+    pub fn samples(&self) -> &[f32] {
+        &self.samples
+    }
+
+    pub fn reset(&mut self) {
+        self.samples.clear();
     }
 }
 
@@ -1599,6 +1701,7 @@ mod tests {
         let w =
             Transcriber::load(&dir, &Backend::Cpu { cores: Some((0..std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)).collect()) }).unwrap();
         assert!(w.languages().iter().any(|l| l == "en") && w.languages().len() >= 99);
+        let Speech::Whisper(whisper, tokenizer) = &w.inner.speech else { panic!("not a Whisper model") };
         let st = crate::format::safetensors::SafeTensors::open(refp).unwrap();
         let clips = crate::format::json::Json::parse(&std::fs::read_to_string(tj).unwrap()).unwrap();
         let en = TranscribeOptions { language: Some("en".into()), ..Default::default() };
@@ -1608,8 +1711,8 @@ mod tests {
             // reference's timestamped tokens' (which can differ from the
             // no-timestamp text by punctuation).
             let Some(ids) = clip.get("timestamp_ids").and_then(crate::format::json::Json::as_array) else { continue };
-            let ids: Vec<usize> = ids.iter().filter_map(crate::format::json::Json::as_usize).filter(|&id| id < w.inner.whisper.tokens.eot).collect();
-            let want = w.inner.tokenizer.decode(&ids);
+            let ids: Vec<usize> = ids.iter().filter_map(crate::format::json::Json::as_usize).filter(|&id| id < whisper.tokens.eot).collect();
+            let want = tokenizer.decode(&ids);
             let v = st.get(&format!("clip{i}.samples")).unwrap();
             let mut samples = vec![0f32; v.numel()];
             v.to_f32(&mut samples);
@@ -1642,6 +1745,59 @@ mod tests {
             (Some(0.0), Some(1.5))
         );
         assert_eq!(j.get("elapsed_ms").and_then(crate::format::json::Json::as_f64), Some(250.0));
+    }
+
+    /// F6: the API on Moonshine Streaming tiny, through the same
+    /// `Transcriber`, and its streaming handle on the 4 s and 8 s prefixes.
+    #[test]
+    fn moonshine_transcriber_matches_the_reference() {
+        let (Some(dir), Some(refp), Some(tj)) = (
+            golden("models/moonshine-streaming-tiny"),
+            golden("moonshine-streaming-tiny/ref.safetensors"),
+            golden("moonshine-streaming-tiny/transcripts.json"),
+        ) else {
+            return;
+        };
+        let t = Transcriber::load(&dir, &Backend::Cpu { cores: Some(vec![0, 1]) }).unwrap();
+        assert_eq!(t.languages(), vec!["en"]);
+        let st = crate::format::safetensors::SafeTensors::open(refp).unwrap();
+        let clips = crate::format::json::Json::parse(&std::fs::read_to_string(tj).unwrap()).unwrap();
+        let mut n = 0;
+        for (i, clip) in clips.as_array().unwrap().iter().enumerate() {
+            let v = st.get(&format!("clip{i}.samples")).unwrap();
+            let mut samples = vec![0f32; v.numel()];
+            v.to_f32(&mut samples);
+            let want = clip.get("text").and_then(crate::format::json::Json::as_str).unwrap();
+            let got = t.transcribe(&Audio::new(16000, samples.clone()).unwrap(), &TranscribeOptions::default()).unwrap();
+            assert_eq!(got.text, want.trim_start(), "clip {i}");
+            assert_eq!(got.language, "en");
+            assert_eq!(got.segments.len(), 1);
+            assert!((got.segments[0].end - samples.len() as f64 / 16000.0).abs() < 1e-9);
+            // The streaming handle's prefix at 4 s or 8 s is the reference's.
+            if let Some(prefixes) = clip.get("prefixes").and_then(crate::format::json::Json::as_array) {
+                for p in prefixes {
+                    let secs = p.get("seconds").and_then(crate::format::json::Json::as_usize).unwrap();
+                    if secs < 4 {
+                        continue;
+                    }
+                    let mut stream = t.stream(16000, TranscribeOptions::default());
+                    for c in 0..secs {
+                        let tr = stream.push(&samples[c * 16000..(c + 1) * 16000]).unwrap();
+                        if c + 1 == secs {
+                            assert_eq!(tr.text, p.get("text").and_then(crate::format::json::Json::as_str).unwrap().trim_start(), "clip {i} stream {secs}s");
+                        }
+                    }
+                }
+            }
+            n += 1;
+        }
+        assert!(n >= 4);
+        let audio = Audio::new(8000, vec![0.0; 8000]).unwrap();
+        assert_eq!(t.transcribe(&audio, &TranscribeOptions::default()).unwrap_err().kind(), ErrorKind::InvalidInput);
+        let audio = Audio::new(16000, vec![0.0; 16000]).unwrap();
+        assert_eq!(t.transcribe(&audio, &TranscribeOptions { translate: true, ..Default::default() }).unwrap_err().kind(), ErrorKind::Unsupported);
+        let de = TranscribeOptions { language: Some("de".into()), ..Default::default() };
+        assert_eq!(t.transcribe(&audio, &de).unwrap_err().kind(), ErrorKind::InvalidInput);
     }
 
     fn stories() -> Option<PathBuf> {
