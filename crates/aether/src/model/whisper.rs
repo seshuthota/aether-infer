@@ -437,6 +437,10 @@ impl Whisper {
     pub fn detect_language(&self, encoded: &[f32], pool: Option<&ThreadPool>) -> usize {
         let mut s = self.decoder(encoded, pool);
         let logits = self.step(&mut s, self.tokens.sot, pool);
+        self.language_of(&logits)
+    }
+
+    fn language_of(&self, logits: &[f32]) -> usize {
         self.tokens.languages.iter().map(|&(_, t)| t).max_by(|&a, &b| logits[a].total_cmp(&logits[b]).then(b.cmp(&a))).expect("languages")
     }
 
@@ -446,14 +450,40 @@ impl Whisper {
     /// [`Tokens::language`], or `None` to detect it.
     pub fn transcribe_window(&self, features: &[f32], language: Option<usize>, task: Task, pool: Option<&ThreadPool>) -> (Vec<usize>, usize) {
         let encoded = self.encode(features, pool);
-        let lang = language.unwrap_or_else(|| self.detect_language(&encoded, pool));
+        let (lang, s, logits, prompt) = self.prepare(&encoded, language, task, false, pool);
+        let mut s = s;
+        let (generated, ended) = self.generate_from(&mut s, logits, &prompt, false, pool);
         let mut ids = self.prompt(lang, task, false);
-        let (generated, ended) = self.generate(&encoded, &ids, false, pool);
         ids.extend(generated);
         if ended {
             ids.push(self.tokens.eot);
         }
         (ids, lang)
+    }
+
+    /// The decoder state and the prompt still to run for a window: the
+    /// language (given or detected) and, when detection consumed
+    /// `<|startoftranscript|>`, its logits, so the second decoder state and
+    /// cross-attention K/V are not built twice.
+    #[allow(clippy::type_complexity)]
+    fn prepare(
+        &self,
+        encoded: &[f32],
+        language: Option<usize>,
+        task: Task,
+        timestamps: bool,
+        pool: Option<&ThreadPool>,
+    ) -> (usize, DecoderState, Option<Vec<f32>>, Vec<usize>) {
+        let mut s = self.decoder(encoded, pool);
+        match language {
+            Some(lang) => (lang, s, None, self.prompt(lang, task, timestamps)),
+            None => {
+                let logits = self.step(&mut s, self.tokens.sot, pool);
+                let lang = self.language_of(&logits);
+                let prompt = self.prompt(lang, task, timestamps);
+                (lang, s, Some(logits), prompt[1..].to_vec())
+            }
+        }
     }
 
     /// The decoder prompt: start of transcript, language, task, and
@@ -477,14 +507,28 @@ impl Whisper {
     /// the generated tokens without `<|endoftext|>`, and whether it came
     /// (rather than the length limit).
     pub fn generate(&self, encoded: &[f32], prompt: &[usize], timestamps: bool, pool: Option<&ThreadPool>) -> (Vec<usize>, bool) {
-        let t = &self.tokens;
         let mut s = self.decoder(encoded, pool);
-        let mut logits = Vec::new();
+        self.generate_from(&mut s, None, prompt, timestamps, pool)
+    }
+
+    /// [`Whisper::generate`] from a state that may already hold some of the
+    /// prompt: `logits` are the logits of the last token stepped, and
+    /// `prompt` the tokens that follow it.
+    fn generate_from(
+        &self,
+        s: &mut DecoderState,
+        mut logits: Option<Vec<f32>>,
+        prompt: &[usize],
+        timestamps: bool,
+        pool: Option<&ThreadPool>,
+    ) -> (Vec<usize>, bool) {
+        let t = &self.tokens;
         for &id in prompt {
-            logits = self.step(&mut s, id, pool);
+            logits = Some(self.step(s, id, pool));
         }
+        let mut logits = logits.expect("the prompt or its logits");
         let mut out: Vec<usize> = Vec::new();
-        while prompt.len() + out.len() < t.max_length {
+        while s.pos < t.max_length {
             if out.is_empty() {
                 for &id in &t.begin_suppress {
                     logits[id] = f32::NEG_INFINITY;
@@ -501,10 +545,10 @@ impl Whisper {
                 return (out, true);
             }
             out.push(next);
-            if prompt.len() + out.len() == t.max_length {
+            if s.pos + 1 == t.max_length {
                 break;
             }
-            logits = self.step(&mut s, next, pool);
+            logits = self.step(s, next, pool);
         }
         (out, false)
     }
@@ -615,8 +659,9 @@ impl Whisper {
         while seek < total {
             let frames = (total - seek).min(self.mel.frames());
             let encoded = self.encode(&self.mel.window(&features, seek), pool);
-            let lang = *language.get_or_insert_with(|| self.detect_language(&encoded, pool));
-            let (tokens, _) = self.generate(&encoded, &self.prompt(lang, task, true), true, pool);
+            let (lang, mut s, logits, prompt) = self.prepare(&encoded, language, task, true, pool);
+            language = Some(lang);
+            let (tokens, _) = self.generate_from(&mut s, logits, &prompt, true, pool);
             let (mut segs, consumed) = self.segments(&tokens, seek, frames);
             segments.append(&mut segs);
             // A window that ends on a timestamp at 0 would not advance; the
@@ -654,26 +699,72 @@ impl Transcript {
     }
 }
 
-/// Bidirectional attention of `n` positions, every head at once as matrix
-/// products: per head, `S = Q·Kᵀ / √hs` (`[n][n]`), a softmax per row, then
-/// `O = S·V`. `q`, `k`, `v` and `out` are `[n][heads · hs]`. The scores are
-/// `4n²` bytes a head (9 MB for Whisper's 1500), made one head at a time.
+/// Bidirectional attention of `n` positions as matrix products over blocks
+/// of query rows, threaded over (head, block): `S = Q·Kᵀ / √hs` for the
+/// block (`[block][n]`), a softmax per row, then `O = S·V` (`[block][hs]`).
+/// `q`, `k`, `v` and `out` are `[n][heads · hs]`.
+///
+/// The three heads' matrices are copied once to per-head contiguous
+/// `[n][hs]` (and V transposed to `[hs][n]`), so every product is the plain
+/// batched one. A thread's scores are `block · n` floats (under 1 MB for
+/// Whisper's 1500), not the whole `n²` a head.
 #[allow(clippy::too_many_arguments)]
 fn full_attention(pool: Option<&ThreadPool>, out: &mut [f32], q: &[f32], kk: &[f32], v: &[f32], n: usize, heads: usize, hs: usize) {
     let dim = heads * hs;
     let scale = 1.0 / (hs as f32).sqrt();
-    let (mut qh, mut kh, mut vt) = (vec![0f32; n * hs], vec![0f32; n * hs], vec![0f32; hs * n]);
-    let (mut scores, mut oh) = (vec![0f32; n * n], vec![0f32; n * hs]);
-    for h in 0..heads {
-        // The head's rows, contiguous: Q and K as [n][hs], V transposed to
-        // [hs][n] so that S·V is another product by rows.
-        par_chunks_mut(pool, &mut qh, hs, &|i, row| row.iter_mut().zip(&q[i * dim + h * hs..][..hs]).for_each(|(o, &x)| *o = x * scale));
-        par_chunks_mut(pool, &mut kh, hs, &|i, row| row.copy_from_slice(&kk[i * dim + h * hs..][..hs]));
-        par_chunks_mut(pool, &mut vt, n, &|d, row| row.iter_mut().enumerate().for_each(|(j, o)| *o = v[j * dim + h * hs + d]));
-        k::matmul_batch_on(pool, &mut scores, &qh, &kh, n);
-        par_chunks_mut(pool, &mut scores, n, &|_, row| k::softmax(row));
-        k::matmul_batch_on(pool, &mut oh, &scores, &vt, n);
-        par_chunks_mut(pool, out, dim, &|i, row| row[h * hs..(h + 1) * hs].copy_from_slice(&oh[i * hs..(i + 1) * hs]));
+    let mut qh = vec![0f32; heads * n * hs];
+    let mut kh = vec![0f32; heads * n * hs];
+    let mut vt = vec![0f32; heads * hs * n];
+    par_chunks_mut(pool, &mut qh, n * hs, &|h, dst| {
+        for i in 0..n {
+            dst[i * hs..][..hs].iter_mut().zip(&q[i * dim + h * hs..][..hs]).for_each(|(o, &x)| *o = x * scale);
+        }
+    });
+    par_chunks_mut(pool, &mut kh, n * hs, &|h, dst| {
+        for i in 0..n {
+            dst[i * hs..][..hs].copy_from_slice(&kk[i * dim + h * hs..][..hs]);
+        }
+    });
+    par_chunks_mut(pool, &mut vt, hs * n, &|h, dst| {
+        for d in 0..hs {
+            for j in 0..n {
+                dst[d * n + j] = v[j * dim + h * hs + d];
+            }
+        }
+    });
+
+    let block = 128.min(n);
+    let blocks = n.div_ceil(block);
+    let tasks = heads * blocks;
+    let o = crate::pool::SharedOut(out.as_mut_ptr());
+    let run = |share: usize, threads: usize| {
+        let mut scores = vec![0f32; block * n];
+        let mut oh = vec![0f32; block * hs];
+        let mut task = share;
+        while task < tasks {
+            let h = task / blocks;
+            let start = (task % blocks) * block;
+            let rows = block.min(n - start);
+            let sc = &mut scores[..rows * n];
+            k::matmul_batch(sc, &qh[h * n * hs + start * hs..h * n * hs + (start + rows) * hs], &kh[h * n * hs..(h + 1) * n * hs], rows);
+            for r in 0..rows {
+                k::softmax(&mut sc[r * n..(r + 1) * n]);
+            }
+            let oh = &mut oh[..rows * hs];
+            k::matmul_batch(oh, sc, &vt[h * hs * n..(h + 1) * hs * n], rows);
+            // SAFETY: each (head, block) task writes its own rows of `out`,
+            // at its own head's columns; no other task touches them.
+            unsafe {
+                for r in 0..rows {
+                    std::ptr::copy_nonoverlapping(oh[r * hs..].as_ptr(), o.ptr().add((start + r) * dim + h * hs), hs);
+                }
+            }
+            task += threads;
+        }
+    };
+    match pool.filter(|p| p.threads() > 1) {
+        Some(p) => p.run(&run),
+        None => run(0, 1),
     }
 }
 

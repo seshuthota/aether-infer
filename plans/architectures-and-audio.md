@@ -44,8 +44,8 @@ relative (S / M / L), not days.
 | E3 | done for 270M and 1B on the CPU, the Adreno and the Hexagon; the 4B owed |
 | F0–F4 | done on the CPU for Whisper tiny and base (branch `whisper-stt`) |
 | F5 | done: API (`Transcriber`), CLI (`aether transcribe`), C ABI (`aether_transcribe`), server (`--whisper`, `/v1/audio/*`), AAR (`dev.aether.Transcriber`). Owed: the AAR and the phone suite run on the phone; small against transformers |
-| F-speed | **next** (3.4 step 1): the encoder is ~90% of the time; base takes ~4 s for 11 s of audio on the PC |
-| F6, F7 | planned (3.4 steps 3–4; F7 needs F-speed and the phone) |
+| F-speed | done on the PC: base's encoder ~0.6 s and a whole 11 s transcription 0.71–0.79 s at 8 threads (was 6.2–6.6 s); decoder ~9.6 ms/token (3.3) |
+| F6, F7 | planned (3.4 steps 3–4; F7 needs the phone; the phone was not connected for 3.4 step 2) |
 | G, H, I | planned |
 
 Part D's numbers, the files it touched and its findings are in section 1;
@@ -629,6 +629,69 @@ with the class and the three JNI symbols; not run on the phone (not
 connected). The host suite passes (the big GGUF tests one per process,
 see above); clippy is clean on the host and `aarch64-linux-android`.
 
+### F-speed as done (2026-11-11, branch `whisper-stt`)
+
+**How it was measured.** `perf` is unavailable on this PC: `kernel.perf_event_paranoid`
+is 4 and lowering it needs root, so `perf stat` / `perf record` refuse every
+process. The attribution below is instead from temporary `Instant` marks
+inside `encode` / `step` (removed before the commit), one encode per run; the
+checks are the same tests as F2–F4. Conditions: i7-13620H (6 P + 4 E
+cores, 16 threads), `-t 8`, while an unrelated ML training held the machine
+(load average 9.8–13.1 during the runs); the numbers therefore move by
+10–20 % between runs and the medians, not single runs, are the record.
+
+**Before / after** (`aether transcribe -m testdata/models/whisper-base -f
+testdata/audio/jfk.wav -t 8 -nt`, 11.0 s of audio, internal timer):
+
+| | before | after |
+| --- | ---: | ---: |
+| Whole transcription | 6.22–6.64 s | **0.71–0.79 s** |
+| Encoder (stage trace) | — | ~0.55–0.60 s |
+| Decoder, per token | ~25 ms | **9.6 ms** (30 tokens) |
+
+The decoder is 30 steps (prompt + 25 text tokens + `<|endoftext|>`) plus one
+`detect_language` step; the cross-attention K/V is now built once, not twice.
+The stage trace of one encode (a loaded run): conv1 9.4, conv2 10.2, QKV
+56.0, attention 344.9 (57.5 a layer), attention-out 19, MLP up 110.5, MLP
+down 65.4, norms + ranches ~10 ms. The encoder's attention is the largest
+single stage; its softmax is still scalar `exp`.
+
+**What changed, by file.**
+
+- `kernels/x86.rs` (new): AVX2 + FMA f32 `gemv`, `gemm`/`gemm_rows` (4 weight
+  rows × 2 tokens, 8 vector accumulators, a 4-row weight panel held in L1
+  while the token pairs sweep it) and `attention_head` (vector dots and
+  value sums). `has_avx2` detects AVX2 + FMA once. Without them the scalar
+  kernels stay, so the x86 host no longer re-reads a weight matrix once per
+  token on batched products.
+- `kernels/mod.rs`: `matmul`, `matmul_batch`, `matmul_batch_on` and
+  `attention_head` dispatch to `x86` on x86-64 (AArch64 still uses `neon`;
+  `attention_group`'s non-AArch64 path now uses the dispatched head).
+  Threads still split output rows, and row blocks stay whole 4-row tiles, so
+  the threaded and single-threaded results are bit-identical.
+- `model/whisper.rs`: `full_attention` copies each head's Q/K once (and V
+  transposed) and runs S = Q·Kᵀ, a per-row softmax and S·V **per block of 128
+  query rows**, with (head, block) tasks handed round-robin to the pool; a
+  thread's score scratch is `128 · n` floats, not a whole 9 MB `n²` head.
+  `prepare` + `generate_from` reuse one `DecoderState` when the language is
+  detected, so the cross-attention K/V and the `<|startoftranscript|>` step
+  are not run twice; the length limit is now counted from `state.pos`.
+
+**Checks.** `cargo test --release -p aether-infer --lib kernels` (the
+dispatched GEMV/GEMM and attention against the numpy goldens, including the
+odd shapes 1×8×8, 2×3×5, 5×17×33, 7×64×100; threads bit-identical), `--lib
+whisper` (7 tests) and `--lib audio` (4) all pass with the existing bounds —
+the attention products are the same values in the same order (block starts
+are multiples of 4), so every tap is unchanged. No weights were quantized;
+there is no new numeric bound to state, and the five clips' transcripts are
+still identical.
+
+**Owed.** The phone (3.4 step 2): not connected for this run, so no phone
+number is recorded; F7 against whisper.cpp still needs it. A vectorized
+softmax (`exp`) is the next encoder win if it is wanted; it would need its
+own bound. Quantized Whisper weights (Q8_0) are not done, so the batched
+quantized path is not involved.
+
 ### 3.4 Next, in order (written 2026-11-11)
 
 Focus: **speed, then the phone, then breadth.** Whisper is correct; what
@@ -636,7 +699,7 @@ it is not yet is fast enough to be worth comparing with whisper.cpp, and
 nothing of Part F has run on the phone. Do not start F6 or Part G before
 steps 1 and 2.
 
-1. **Encoder speed (F-speed), on the PC first — M.** Profile one
+1. **Encoder speed (F-speed), on the PC first — M — DONE 2026-11-11.** Profile one
    `encode` of base (`perf record` on the PC; `simpleperf` on the phone)
    and attribute the time to the conv stem, the linears (QKV, out, MLP),
    attention and the norms. Then, by what the profile says:
@@ -657,7 +720,8 @@ steps 1 and 2.
    option) changes the output; leave it out, or add it off by default with
    its own check. Target: base's encoder well under 1 s on the PC at 8
    threads; record before / after in section 3.3.
-2. **The phone — S, needs the phone connected.** The phone suite
+2. **The phone — S, needs the phone connected — NOT RUN 2026-11-11** (the
+   phone was not available; no numbers are estimated). The phone suite
    (`cargo test --release --target aarch64-linux-android -- --test-threads=1`,
    the Whisper tests included); the AAR's `Transcriber` in the sample app
    or an instrumented test on jfk.wav (the same transcript as the CLI);
