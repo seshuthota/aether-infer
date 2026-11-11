@@ -15,7 +15,10 @@ detail.
 Updated 2026-11-11 (later): Part F's F0–F5 are done on branch
 `whisper-stt` (Whisper tiny and base against transformers, through the API,
 CLI, C ABI, server and AAR; section 3.3), last commit `73dc024`, not pushed
-or merged. **What comes next, in order, is section 3.4.**
+or merged. Section 3.4's step 1 (F-speed) and step 4 (small) are now done
+too (`f82857f` and the small commit after it); step 2 (the phone) was not
+run because no phone was connected, so step 3 (F7) waits on it and F6 /
+Part G have not started.
 
 Updated 2026-11-11: the phone rows for D5 and E3 are measured (the whole
 phone suite passes after three test fixes, `503ec46`; perplexity / KL and
@@ -42,8 +45,8 @@ relative (S / M / L), not days.
 | D6 | done on the CPU; the Q8_0 PPL / KL row and phone speed owed |
 | E0, E1, E2 | done |
 | E3 | done for 270M and 1B on the CPU, the Adreno and the Hexagon; the 4B owed |
-| F0–F4 | done on the CPU for Whisper tiny and base (branch `whisper-stt`) |
-| F5 | done: API (`Transcriber`), CLI (`aether transcribe`), C ABI (`aether_transcribe`), server (`--whisper`, `/v1/audio/*`), AAR (`dev.aether.Transcriber`). Owed: the AAR and the phone suite run on the phone; small against transformers |
+| F0–F4 | done on the CPU for Whisper tiny, base and small (small's reduced dump is host-only; 3.3) |
+| F5 | done: API (`Transcriber`), CLI (`aether transcribe`), C ABI (`aether_transcribe`), server (`--whisper`, `/v1/audio/*`), AAR (`dev.aether.Transcriber`). Owed: the AAR and the phone suite run on the phone (no phone connected 2026-11-11) |
 | F-speed | done on the PC: base's encoder ~0.6 s and a whole 11 s transcription 0.71–0.79 s at 8 threads (was 6.2–6.6 s); decoder ~9.6 ms/token (3.3) |
 | F6, F7 | planned (3.4 steps 3–4; F7 needs the phone; the phone was not connected for 3.4 step 2) |
 | G, H, I | planned |
@@ -692,6 +695,34 @@ softmax (`exp`) is the next encoder win if it is wanted; it would need its
 own bound. Quantized Whisper weights (Q8_0) are not done, so the batched
 quantized path is not involved.
 
+### Whisper small as done (3.4 step 4, 2026-11-11, branch `whisper-stt`)
+
+`tools/hf_dump_whisper.py` grew a `reduced` mode (an optional fourth
+argument): it leaves out the per-block encoder and decoder taps and keeps
+the processor's features, the encoder's output, the teacher-forced logits,
+the greedy and timestamped tokens, and the long-form segments — 41 tensors,
+**81 MB** instead of the ~1 GB full dump. It ran on the host's six P cores
+(`taskset -c 0-5`, one model job) into `hostdata/whisper-small/` (not
+committed; the checkpoint is there already, tokenizer and config included).
+
+The tests resolve small through `hostdata/` (`model_dir` / `reference`, with
+`host_golden`), so they skip on the phone (`AETHER_TESTDATA` set) and on a
+checkout without the dump. `check_decoder` now skips a block tap the dump
+does not carry instead of unwrapping it.
+
+Against transformers 5.22.1, torch 2.15.0, f32, CPU, release build:
+
+| Check | Measured | Bound |
+| --- | --- | --- |
+| Encoder output, 8 clips (5 speech, tone, noise, near-silence) | 2.69e-5 – **9.68e-5** relative | 1e-3 |
+| Decoder logits, every position, 5 clips (30, 45, 16, 27, 25 tokens) | 2.43e-6 – **5.89e-6** | 1e-3 |
+| Greedy tokens (no timestamps), detected language | identical (clip 4 is `es`, as in the reference) | |
+| Timestamped tokens, 5 clips | identical | |
+| 84.74 s clip: 15 segments' tokens, start and end; the text; `en` and detected | identical | |
+
+No block taps are stored for small by design, so this is the encoder's
+output and the logits, not every layer.
+
 ### 3.4 Next, in order (written 2026-11-11)
 
 Focus: **speed, then the phone, then breadth.** Whisper is correct; what
@@ -727,13 +758,13 @@ steps 1 and 2.
    or an instrumented test on jfk.wav (the same transcript as the CLI);
    `aether transcribe` timings for tiny / base / small on cores 0–5 and
    6–7, the SoC temperature noted.
-3. **F7 against whisper.cpp — S.** whisper.cpp at a pinned commit, built
+3. **F7 against whisper.cpp — S — needs the phone, not run** (see step 2). whisper.cpp at a pinned commit, built
    for the phone with its own flags, the same checkpoints converted by its
    own script (f16, and q8_0 if step 1 quantizes), the same clips and
    threads: real-time factor, encoder ms and decoder ms per token, and the
    transcripts side by side. Raw numbers and conditions in the journal
    repository's `results/` (`phase-whisper-phone.md`).
-4. **Whisper small against transformers — S.** Its full dump is ~1 GB;
+4. **Whisper small against transformers — S — DONE 2026-11-11.** Its full dump is ~1 GB;
    dump only the encoder output, the logits and the tokens / segments
    (`hostdata/whisper-small/`, not committed) and test those, skipping
    when absent. One Python job at a time; never beside a Gemma test.

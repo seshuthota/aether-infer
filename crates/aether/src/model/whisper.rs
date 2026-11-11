@@ -799,7 +799,20 @@ fn residual(x: &mut [f32], y: &[f32], b: &[f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{golden, max_errors};
+    use crate::testutil::{golden, host_golden, max_errors};
+
+    /// A model's checkpoint directory: tiny and base in `testdata/`, small in
+    /// `hostdata/` (its f32 checkpoint is host-only, so its reduced dump is
+    /// too and the phone skips it; the fetch step copies the tokenizer and
+    /// config there as well).
+    fn model_dir(model: &str) -> Option<std::path::PathBuf> {
+        if model == "small" { host_golden("whisper-small") } else { golden(&format!("models/whisper-{model}")) }
+    }
+
+    /// A model's reference dump, beside its checkpoint.
+    fn reference(model: &str, file: &str) -> Option<std::path::PathBuf> {
+        if model == "small" { host_golden(&format!("whisper-small/{file}")) } else { golden(&format!("whisper-{model}/{file}")) }
+    }
 
     fn get(st: &SafeTensors, name: &str) -> Option<(Vec<usize>, Vec<f32>)> {
         let v = st.get(name)?;
@@ -829,7 +842,7 @@ mod tests {
     /// F2: every encoder block against transformers, on the reference's own
     /// features (so the front end's error is not in it), every clip.
     fn check_encoder(model: &str, bound: f32) {
-        let (Some(dir), Some(refp)) = (golden(&format!("models/whisper-{model}")), golden(&format!("whisper-{model}/ref.safetensors"))) else { return };
+        let (Some(dir), Some(refp)) = (model_dir(model), reference(model, "ref.safetensors")) else { return };
         let w = Whisper::load(dir).unwrap();
         let st = SafeTensors::open(refp).unwrap();
         let pool = pool();
@@ -864,12 +877,20 @@ mod tests {
         check_encoder("base", 1e-3);
     }
 
+    /// Small: its checkpoint and reduced dump are host-only
+    /// (`hostdata/whisper-small/`, tools/hf_dump_whisper.py's `reduced`
+    /// mode), so this skips wherever they are absent.
+    #[test]
+    fn whisper_small_encoder_matches_transformers() {
+        check_encoder("small", 1e-3);
+    }
+
     /// F3: the decoder teacher-forced on the reference's greedy tokens:
     /// every block and the logits at every position; then greedy decoding
     /// from the features under the generation rules gives the same tokens,
     /// and with no language given the same language.
     fn check_decoder(model: &str, bound: f32) {
-        let (Some(dir), Some(refp)) = (golden(&format!("models/whisper-{model}")), golden(&format!("whisper-{model}/ref.safetensors"))) else { return };
+        let (Some(dir), Some(refp)) = (model_dir(model), reference(model, "ref.safetensors")) else { return };
         let w = Whisper::load(dir).unwrap();
         let st = SafeTensors::open(refp).unwrap();
         let pool = pool();
@@ -882,7 +903,7 @@ mod tests {
             let (_, enc) = get(&st, &format!("clip{i}.enc_out")).unwrap();
             let (_, want_logits) = get(&st, &format!("clip{i}.logits")).unwrap();
             let mut s = w.decoder(&enc, Some(&pool));
-            let (mut worst_layer, mut worst_logit) = (0f32, 0f32);
+            let (mut worst_layer, mut worst_logit, mut layer_taps) = (0f32, 0f32, 0);
             for (pos, &id) in ids[..ids.len() - 1].iter().enumerate() {
                 let mut taps: Vec<(String, Vec<f32>)> = Vec::new();
                 let logits = w.step_traced(&mut s, id, Some(&pool), &mut |name, x| taps.push((name.to_string(), x.to_vec())));
@@ -894,10 +915,13 @@ mod tests {
                     } else {
                         name.clone()
                     };
-                    let (_, all) = get(&st, &format!("clip{i}.{key}")).unwrap();
+                    // A reduced dump (small) keeps only the encoder's output,
+                    // the logits and the tokens.
+                    let Some((_, all)) = get(&st, &format!("clip{i}.{key}")) else { continue };
                     let (_, rel) = max_errors(x, &all[pos * w.dim..(pos + 1) * w.dim]);
                     assert!(rel < bound, "whisper-{model} clip {i} pos {pos} {name}: relative error {rel:.2e}");
                     worst_layer = worst_layer.max(rel);
+                    layer_taps += 1;
                 }
                 let (_, rel) = max_errors(&logits, &want_logits[pos * w.vocab..(pos + 1) * w.vocab]);
                 assert!(rel < bound, "whisper-{model} clip {i} pos {pos}: logits relative error {rel:.2e}");
@@ -909,11 +933,8 @@ mod tests {
             let (_, want_lang) = get(&st, &format!("clip{i}.lang")).unwrap();
             let lang = w.detect_language(&enc, Some(&pool));
             assert_eq!(lang, want_lang[0] as usize, "whisper-{model} clip {i}: detected language");
-            eprintln!(
-                "whisper-{model} clip {i}: {} tokens, layers {worst_layer:.2e}, logits {worst_logit:.2e}, language {}",
-                ids.len(),
-                w.tokens.language_code(lang).unwrap()
-            );
+            let layers = if layer_taps > 0 { format!("layers {worst_layer:.2e}, ") } else { "no layer taps, ".into() };
+            eprintln!("whisper-{model} clip {i}: {} tokens, {layers}logits {worst_logit:.2e}, language {}", ids.len(), w.tokens.language_code(lang).unwrap());
             speech += 1;
         }
         assert!(speech >= 5, "{speech} speech clips in the reference");
@@ -924,8 +945,8 @@ mod tests {
     /// decoded (`skip_special_tokens`), through the byte-level tokenizer.
     #[test]
     fn whisper_transcripts_decode_as_hf() {
-        for model in ["tiny", "base"] {
-            let (Some(dir), Some(t)) = (golden(&format!("models/whisper-{model}")), golden(&format!("whisper-{model}/transcripts.json"))) else { continue };
+        for model in ["tiny", "base", "small"] {
+            let (Some(dir), Some(t)) = (model_dir(model), reference(model, "transcripts.json")) else { continue };
             let tok = crate::tokenizer::bytelevel::Tokenizer::load(dir.join("tokenizer.json")).unwrap();
             let w = Whisper::load(&dir).unwrap();
             let j = Json::parse(&std::fs::read_to_string(t).unwrap()).unwrap();
@@ -945,12 +966,9 @@ mod tests {
     /// by window, gives its segments (tokens, start and end) and its text,
     /// with English given and with the language detected.
     fn check_timestamps(model: &str) {
-        let Some(dir) = golden(&format!("models/whisper-{model}")) else { return };
-        let (Some(refp), Some(tj), Some(lj)) = (
-            golden(&format!("whisper-{model}/ref.safetensors")),
-            golden(&format!("whisper-{model}/transcripts.json")),
-            golden(&format!("whisper-{model}/long.json")),
-        ) else {
+        let Some(dir) = model_dir(model) else { return };
+        let (Some(refp), Some(tj), Some(lj)) = (reference(model, "ref.safetensors"), reference(model, "transcripts.json"), reference(model, "long.json"))
+        else {
             return;
         };
         let w = Whisper::load(&dir).unwrap();
@@ -1012,6 +1030,11 @@ mod tests {
     }
 
     #[test]
+    fn whisper_small_timestamps_match_transformers() {
+        check_timestamps("small");
+    }
+
+    #[test]
     fn whisper_tiny_decoder_matches_transformers() {
         check_decoder("tiny", 1e-3);
     }
@@ -1019,5 +1042,10 @@ mod tests {
     #[test]
     fn whisper_base_decoder_matches_transformers() {
         check_decoder("base", 1e-3);
+    }
+
+    #[test]
+    fn whisper_small_decoder_matches_transformers() {
+        check_decoder("small", 1e-3);
     }
 }

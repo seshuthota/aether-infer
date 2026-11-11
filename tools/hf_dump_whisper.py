@@ -2,6 +2,13 @@
 
     tools/.venv/bin/python -I tools/hf_dump_whisper.py \
         testdata/models/whisper-tiny testdata/audio testdata/whisper-tiny
+    tools/.venv/bin/python -I tools/hf_dump_whisper.py \
+        hostdata/whisper-small testdata/audio hostdata/whisper-small reduced
+
+The optional fourth argument `reduced` (used for small, whose dump lives in
+hostdata and is not committed) leaves out the per-block encoder and decoder
+taps and keeps the encoder's output, the logits, the tokens and the
+segments: enough for `check_encoder`, `check_decoder` and `check_timestamps`.
 
 Reads the 16 kHz mono WAV clips of AUDIO (tools/fetch_models.sh whisper) and
 adds three synthetic ones, drawn here (deterministic): a 440 Hz tone, white
@@ -70,6 +77,7 @@ def synthetic():
 
 def main():
     model_dir, audio_dir, out = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+    reduced = len(sys.argv) > 4 and sys.argv[4] == "reduced"
     out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(0)
     processor = WhisperProcessor.from_pretrained(model_dir)
@@ -88,9 +96,10 @@ def main():
         tensors[f"clip{i}.features"] = f32(feats[0])
         with torch.no_grad():
             enc = model.model.encoder(feats, output_hidden_states=True)
-        tensors[f"clip{i}.embed"] = f32(enc.hidden_states[0][0])
-        for l, h in enumerate(enc.hidden_states[1:]):
-            tensors[f"clip{i}.enc{l}"] = f32(h[0])
+        if not reduced:
+            tensors[f"clip{i}.embed"] = f32(enc.hidden_states[0][0])
+            for l, h in enumerate(enc.hidden_states[1:]):
+                tensors[f"clip{i}.enc{l}"] = f32(h[0])
         tensors[f"clip{i}.enc_out"] = f32(enc.last_hidden_state[0])
         entry = {"name": name, "speech": speech, "samples": len(samples)}
         if speech:
@@ -107,8 +116,9 @@ def main():
             with torch.no_grad():
                 dec = model.model.decoder(input_ids=torch.tensor([ids[:-1]]), encoder_hidden_states=enc.last_hidden_state, output_hidden_states=True)
                 logits = model.proj_out(dec.last_hidden_state)
-            for l, h in enumerate(dec.hidden_states[1:]):
-                tensors[f"clip{i}.dec{l}"] = f32(h[0])
+            if not reduced:
+                for l, h in enumerate(dec.hidden_states[1:]):
+                    tensors[f"clip{i}.dec{l}"] = f32(h[0])
             tensors[f"clip{i}.ids"] = np.array(ids, dtype=np.float32)
             tensors[f"clip{i}.logits"] = f32(logits[0])
             tensors[f"clip{i}.lang"] = np.array([auto.tolist()[1]], dtype=np.float32)
