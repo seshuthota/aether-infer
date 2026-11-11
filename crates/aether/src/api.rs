@@ -1715,18 +1715,26 @@ mod tests {
         assert_eq!(String::from_utf8(reply).unwrap(), &expected[prompt.len()..]);
 
         // The prompt in one batched pass gives the same first logits as the
-        // per-token walk, and the last row is what the vocabulary holds.
+        // per-token walk up to the kernels' summation order, and the last row
+        // is what the vocabulary holds.
         let mut s = Model::load(&model, &LoadOptions { context: 64, ..Default::default() }).unwrap().session().unwrap();
         let prompt_ids = s.tokenize(prompt);
         let batched = s.eval(&prompt_ids, 0).unwrap();
         assert_eq!(batched.len(), s.engine.vocab_size());
 
         // Stepping back on an attention-only model re-runs a position: the
-        // KV cache is the whole state, so the logits come out as before.
+        // KV cache is the whole state, so the logits come out as before, up
+        // to the batched and single-token kernels' summation order (the host's
+        // AVX2 GEMM and GEMV round differently, as NEON's already do).
         let next = s.eval(&[1], prompt_ids.len()).unwrap();
         let again = s.eval(&prompt_ids[prompt_ids.len() - 1..], prompt_ids.len() - 1).unwrap();
-        assert_eq!(again, batched);
-        assert_eq!(s.eval(&[1], prompt_ids.len()).unwrap(), next);
+        let (_, rel) = max_errors(&again, &batched);
+        assert!(rel < 1e-4, "re-running the last position: relative error {rel:.2e}");
+        // The KV the re-run wrote is the same value, so the next token's
+        // logits again agree up to the kernels' rounding.
+        let after = s.eval(&[1], prompt_ids.len()).unwrap();
+        let (_, rel) = max_errors(&after, &next);
+        assert!(rel < 1e-4, "the next token after stepping back: relative error {rel:.2e}");
         // A gap would read KV entries nobody wrote.
         assert_eq!(s.eval(&[1], prompt_ids.len() + 2).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
 
