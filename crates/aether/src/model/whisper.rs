@@ -337,15 +337,7 @@ impl Whisper {
             k::linear_many_batch_on(pool, &mut [&mut q, &mut kk, &mut v], &h, &[&b.attn.q, &b.attn.k, &b.attn.v], n);
             par_chunks_mut(pool, &mut q, dim, &|_, row| add(row, &b.attn.q_b));
             par_chunks_mut(pool, &mut v, dim, &|_, row| add(row, &b.attn.v_b));
-            let (q, kk, v) = (&q, &kk, &v);
-            par_chunks_mut(pool, &mut att, dim, &|i, o| {
-                let mut scores = vec![0f32; n];
-                for hd in 0..self.heads {
-                    let keys = |j: usize| &kk[j * dim + hd * hs..][..hs];
-                    let values = |j: usize| &v[j * dim + hd * hs..][..hs];
-                    k::attention_head(&mut o[hd * hs..(hd + 1) * hs], &q[i * dim + hd * hs..][..hs], keys, values, n - 1, &mut scores);
-                }
-            });
+            full_attention(pool, &mut att, &q, &kk, &v, n, self.heads, hs);
             k::linear_batch_on(pool, &mut h, &att, &b.attn.o, n);
             par_chunks_mut(pool, &mut x, dim, &|i, row| residual(row, &h[i * dim..(i + 1) * dim], &b.attn.o_b));
             par_chunks_mut(pool, &mut h, dim, &|i, o| layer_norm(o, &x[i * dim..(i + 1) * dim], &b.ln2, self.eps));
@@ -659,6 +651,29 @@ impl Transcript {
     /// left out), in order: decode them for the text.
     pub fn text_tokens(&self, eot: usize) -> Vec<usize> {
         self.segments.iter().flat_map(|s| s.tokens.iter().copied().filter(|&id| id < eot)).collect()
+    }
+}
+
+/// Bidirectional attention of `n` positions, every head at once as matrix
+/// products: per head, `S = Q·Kᵀ / √hs` (`[n][n]`), a softmax per row, then
+/// `O = S·V`. `q`, `k`, `v` and `out` are `[n][heads · hs]`. The scores are
+/// `4n²` bytes a head (9 MB for Whisper's 1500), made one head at a time.
+#[allow(clippy::too_many_arguments)]
+fn full_attention(pool: Option<&ThreadPool>, out: &mut [f32], q: &[f32], kk: &[f32], v: &[f32], n: usize, heads: usize, hs: usize) {
+    let dim = heads * hs;
+    let scale = 1.0 / (hs as f32).sqrt();
+    let (mut qh, mut kh, mut vt) = (vec![0f32; n * hs], vec![0f32; n * hs], vec![0f32; hs * n]);
+    let (mut scores, mut oh) = (vec![0f32; n * n], vec![0f32; n * hs]);
+    for h in 0..heads {
+        // The head's rows, contiguous: Q and K as [n][hs], V transposed to
+        // [hs][n] so that S·V is another product by rows.
+        par_chunks_mut(pool, &mut qh, hs, &|i, row| row.iter_mut().zip(&q[i * dim + h * hs..][..hs]).for_each(|(o, &x)| *o = x * scale));
+        par_chunks_mut(pool, &mut kh, hs, &|i, row| row.copy_from_slice(&kk[i * dim + h * hs..][..hs]));
+        par_chunks_mut(pool, &mut vt, n, &|d, row| row.iter_mut().enumerate().for_each(|(j, o)| *o = v[j * dim + h * hs + d]));
+        k::matmul_batch_on(pool, &mut scores, &qh, &kh, n);
+        par_chunks_mut(pool, &mut scores, n, &|_, row| k::softmax(row));
+        k::matmul_batch_on(pool, &mut oh, &scores, &vt, n);
+        par_chunks_mut(pool, out, dim, &|i, row| row[h * hs..(h + 1) * hs].copy_from_slice(&oh[i * hs..(i + 1) * hs]));
     }
 }
 
