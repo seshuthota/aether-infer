@@ -13,6 +13,7 @@ pub(crate) mod reference;
 pub mod sampler;
 pub mod transformer;
 pub mod vision;
+pub mod whisper;
 
 pub use config::{Config, RopeLayout};
 pub use transformer::{Multimodal, NoTrace, Observer, Transformer};

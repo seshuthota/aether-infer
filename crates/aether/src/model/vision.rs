@@ -293,7 +293,7 @@ fn add(x: &mut [f32], b: &[f32]) {
 }
 
 /// LayerNorm: `(x − mean) / √(var + eps) · w + b`, the variance biased.
-fn layer_norm(out: &mut [f32], x: &[f32], (w, b): &(AlignedBuf, AlignedBuf), eps: f32) {
+pub(crate) fn layer_norm(out: &mut [f32], x: &[f32], (w, b): &(AlignedBuf, AlignedBuf), eps: f32) {
     let n = x.len() as f64;
     let mean = x.iter().map(|&v| v as f64).sum::<f64>() / n;
     let var = x.iter().map(|&v| (v as f64 - mean) * (v as f64 - mean)).sum::<f64>() / n;
@@ -310,7 +310,7 @@ fn gelu_tanh(x: f32) -> f32 {
 }
 
 /// GELU, exact: `x · Φ(x) = ½ x (1 + erf(x / √2))` (`nn.GELU()`).
-fn gelu_erf(x: f32) -> f32 {
+pub(crate) fn gelu_erf(x: f32) -> f32 {
     let x = x as f64;
     (0.5 * x * (1.0 + erf(x / std::f64::consts::SQRT_2))) as f32
 }

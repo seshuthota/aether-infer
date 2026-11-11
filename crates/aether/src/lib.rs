@@ -24,6 +24,12 @@ pub mod aligned;
 pub(crate) mod aligned;
 #[cfg(feature = "internals")]
 #[doc(hidden)]
+pub mod audio;
+#[cfg(not(feature = "internals"))]
+#[allow(dead_code, unused_imports)]
+pub(crate) mod audio;
+#[cfg(feature = "internals")]
+#[doc(hidden)]
 pub mod bench;
 #[cfg(not(feature = "internals"))]
 #[allow(dead_code, unused_imports)]
