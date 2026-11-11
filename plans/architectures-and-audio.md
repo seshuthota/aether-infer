@@ -54,7 +54,7 @@ relative (S / M / L), not days.
 | F5 | done: API (`Transcriber`), CLI (`aether transcribe`), C ABI (`aether_transcribe`), server (`--whisper`, `/v1/audio/*`), AAR (`dev.aether.Transcriber`). Owed: the AAR and the phone suite run on the phone (no phone connected 2026-11-11) |
 | F-speed | done on the PC: base's encoder ~0.6 s and a whole 11 s transcription 0.71–0.79 s at 8 threads (was 6.2–6.6 s); decoder ~9.6 ms/token (3.3) |
 | F7 | done on the phone against whisper.cpp: encoder ~2× faster, decoder 1.8–2.8× slower per token; same text on the five clips (3.3) |
-| F6 | done for tiny on the CPU: frontend, windowed encoder, adapter, RoPE decoder, greedy, streaming prefixes and the API (3.3); small fetched but not checked; a true incremental encoder is owed |
+| F6 | done for tiny on the CPU, PC and phone: frontend, windowed encoder, adapter, RoPE decoder, greedy, streaming prefixes and the API (3.3); small fetched but not checked; a true incremental encoder is owed |
 | G, H, I | planned |
 
 Part D's numbers, the files it touched and its findings are in section 1;
@@ -873,12 +873,18 @@ found and fixed on the way: the decoder adds its position embedding to the
 encoder output **in place**, so `enc_out`/`enc5` must be copied before the
 decoder call.
 
+**On the phone (2026-11-11).** The three Moonshine tests (model, prefixes,
+API) pass on the aarch64 build (NEON), in 11.3 s including the 1 s pushes.
+`aether transcribe` picks the model up through `Transcriber`: jfk at 6
+threads (cores 0–5) takes 0.22 s (49.7× real time), one segment, the
+reference text; the CPU zones were 42.6 °C before and 46.5 °C after. The
+C ABI and the AAR were not run with it.
+
 **Owed.** Small (10 / 10 layers, encoder 620, decoder 512, a projection
 between them) — fetched but not dumped or checked. The stream re-runs the
 encoder and decoder over the accumulated prefix after every push, so a long
 session costs O(n²); the model's encoder is windowed, so an incremental
-version can replace it behind the same handle. The CLI and the C ABI pick
-the model up through `Transcriber` but have not been run on the phone.
+version can replace it behind the same handle.
 
 ### 3.4 Next, in order (written 2026-11-11)
 
