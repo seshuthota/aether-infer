@@ -16,9 +16,9 @@ Updated 2026-11-11 (later): Part F's F0–F5 are done on branch
 `whisper-stt` (Whisper tiny and base against transformers, through the API,
 CLI, C ABI, server and AAR; section 3.3), last commit `73dc024`, not pushed
 or merged. Section 3.4's step 1 (F-speed) and step 4 (small) are now done
-too (`f82857f` and the small commit after it); step 2 (the phone) was not
-run because no phone was connected, so step 3 (F7) waits on it and F6 /
-Part G have not started.
+too (`f82857f` and the small commit after it), and step 2 (the phone) is
+done: the suite, the AAR's `Transcriber` and the tiny/base/small timings.
+Step 3 (F7 against whisper.cpp) is next; F6 / Part G have not started.
 
 Updated 2026-11-11: the phone rows for D5 and E3 are measured (the whole
 phone suite passes after three test fixes, `503ec46`; perplexity / KL and
@@ -48,7 +48,7 @@ relative (S / M / L), not days.
 | F0–F4 | done on the CPU for Whisper tiny, base and small (small's reduced dump is host-only; 3.3) |
 | F5 | done: API (`Transcriber`), CLI (`aether transcribe`), C ABI (`aether_transcribe`), server (`--whisper`, `/v1/audio/*`), AAR (`dev.aether.Transcriber`). Owed: the AAR and the phone suite run on the phone (no phone connected 2026-11-11) |
 | F-speed | done on the PC: base's encoder ~0.6 s and a whole 11 s transcription 0.71–0.79 s at 8 threads (was 6.2–6.6 s); decoder ~9.6 ms/token (3.3) |
-| F6, F7 | planned (3.4 steps 3–4; F7 needs the phone; the phone was not connected for 3.4 step 2) |
+| F6, F7 | F7 is next (3.4 step 3, against whisper.cpp on the phone); F6 planned after it |
 | G, H, I | planned |
 
 Part D's numbers, the files it touched and its findings are in section 1;
@@ -689,11 +689,10 @@ are multiples of 4), so every tap is unchanged. No weights were quantized;
 there is no new numeric bound to state, and the five clips' transcripts are
 still identical.
 
-**Owed.** The phone (3.4 step 2): not connected for this run, so no phone
-number is recorded; F7 against whisper.cpp still needs it. A vectorized
-softmax (`exp`) is the next encoder win if it is wanted; it would need its
-own bound. Quantized Whisper weights (Q8_0) are not done, so the batched
-quantized path is not involved.
+**Owed.** F7 against whisper.cpp. A vectorized softmax (`exp`) is the next
+encoder win if it is wanted; it would need its own bound. Quantized Whisper
+weights (Q8_0) are not done, so the batched quantized path is not involved.
+The phone numbers are in the step-2 subsection below.
 
 ### Whisper small as done (3.4 step 4, 2026-11-11, branch `whisper-stt`)
 
@@ -723,6 +722,41 @@ Against transformers 5.22.1, torch 2.15.0, f32, CPU, release build:
 No block taps are stored for small by design, so this is the encoder's
 output and the logits, not every layer.
 
+### The phone (3.4 step 2) as done (2026-11-11, branch `whisper-stt`)
+
+**Suite.** `cargo test --release --target aarch64-linux-android --
+--test-threads=1`: the library's **203 tests pass, 0 fail, 1 ignored** in
+270 s (Whisper included; small's host-only dump skips as designed). The C
+ABI separately: **11 pass**, `c_abi_transcribe` among them.
+
+**AAR.** A new instrumented test,
+`android/aether/src/androidTest/java/dev/aether/TranscriberTest.kt`, reads
+jfk.wav's PCM, opens the pushed checkpoint through `Transcriber.open(…,
+"0-5")`, and requires the CLI's text, `language: "en"` and one segment;
+it skips when `/data/local/tmp/aether/testdata` is absent. Gradle gained
+`android.useAndroidX=true`, `AndroidJUnitRunner` and the `androidx.test`
+runner/junit dependencies. The `.so` was rebuilt CPU-only (the transcribe
+path is CPU) with `cargo build -p aether-capi` and the script's strip + JNI
+link. `./gradlew :aether:connectedDebugAndroidTest`: **1 test, 0 failures,
+0 skipped**, 2.47 s. The Gradle daemon was stopped afterwards.
+
+**Timings**, `aether transcribe -f jfk.wav --cores 0-5 -t 6` and
+`--cores 6-7 -t 2`, one run per configuration at the cooled floor (max CPU
+zone 40–44 °C, the phone's ~42 °C idle floor; a run itself heats the cores
+to 49–59 °C, so these are floor numbers and the warm sweep is ~10–20 %
+slower). 11.0 s of audio:
+
+| Model | 0–5 (6 threads) | 6–7 (2 threads) |
+| --- | ---: | ---: |
+| tiny | **0.58 s (19.1×)** | 0.77 s (14.4×) |
+| base | **1.22 s (9.0×)** | 1.51 s (7.3×) |
+| small | **3.73 s (2.9×)** | 4.91 s (2.2×) |
+
+Small's checkpoint was pushed to `/data/local/tmp/aether/models/whisper-small`
+(it is host-only in the repo). The six performance cores beat the two prime
+cores on all three: this is compute-bound and six threads win, unlike text
+decode (D/E), where the prime cores' clock does.
+
 ### 3.4 Next, in order (written 2026-11-11)
 
 Focus: **speed, then the phone, then breadth.** Whisper is correct; what
@@ -751,14 +785,14 @@ steps 1 and 2.
    option) changes the output; leave it out, or add it off by default with
    its own check. Target: base's encoder well under 1 s on the PC at 8
    threads; record before / after in section 3.3.
-2. **The phone — S, needs the phone connected — NOT RUN 2026-11-11** (the
-   phone was not available; no numbers are estimated). The phone suite
+2. **The phone — S — DONE 2026-11-11** (suite, AAR test and tiny/base/small
+   timings in 3.3). The phone suite
    (`cargo test --release --target aarch64-linux-android -- --test-threads=1`,
    the Whisper tests included); the AAR's `Transcriber` in the sample app
    or an instrumented test on jfk.wav (the same transcript as the CLI);
    `aether transcribe` timings for tiny / base / small on cores 0–5 and
    6–7, the SoC temperature noted.
-3. **F7 against whisper.cpp — S — needs the phone, not run** (see step 2). whisper.cpp at a pinned commit, built
+3. **F7 against whisper.cpp — S — next.** whisper.cpp at a pinned commit, built
    for the phone with its own flags, the same checkpoints converted by its
    own script (f16, and q8_0 if step 1 quantizes), the same clips and
    threads: real-time factor, encoder ms and decoder ms per token, and the
