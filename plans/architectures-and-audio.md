@@ -13,7 +13,9 @@ perplexity and KL against llama.cpp, on the CPU) are done on branch
 detail.
 
 Updated 2026-11-11 (later): Part F's F0–F5 are done on branch
-`whisper-stt` (Whisper tiny and base against transformers; section 3.3).
+`whisper-stt` (Whisper tiny and base against transformers, through the API,
+CLI, C ABI, server and AAR; section 3.3), last commit `73dc024`, not pushed
+or merged. **What comes next, in order, is section 3.4.**
 
 Updated 2026-11-11: the phone rows for D5 and E3 are measured (the whole
 phone suite passes after three test fixes, `503ec46`; perplexity / KL and
@@ -41,8 +43,9 @@ relative (S / M / L), not days.
 | E0, E1, E2 | done |
 | E3 | done for 270M and 1B on the CPU, the Adreno and the Hexagon; the 4B owed |
 | F0–F4 | done on the CPU for Whisper tiny and base (branch `whisper-stt`) |
-| F5 | API (`Transcriber`), CLI (`aether transcribe`), C ABI (`aether_transcribe`) and server (`--whisper`, `/v1/audio/*`) and the AAR (`dev.aether.Transcriber`; built, not run on the phone) done |
-| F6, F7 | planned (F7 needs a faster encoder first, see F) |
+| F5 | done: API (`Transcriber`), CLI (`aether transcribe`), C ABI (`aether_transcribe`), server (`--whisper`, `/v1/audio/*`), AAR (`dev.aether.Transcriber`). Owed: the AAR and the phone suite run on the phone; small against transformers |
+| F-speed | **next** (3.4 step 1): the encoder is ~90% of the time; base takes ~4 s for 11 s of audio on the PC |
+| F6, F7 | planned (3.4 steps 3–4; F7 needs F-speed and the phone) |
 | G, H, I | planned |
 
 Part D's numbers, the files it touched and its findings are in section 1;
@@ -586,10 +589,19 @@ needs most. The Gemma 4 audio encoder is optional, after.
 - Timestamped decoding gives different text from no-timestamp decoding
   (a comma on jfk.wav): the API's text is checked against the timestamped
   tokens, which is what it runs.
-- Speed: the encoder's 1500-position attention runs the scalar per-head
-  kernel. On the PC, base takes ~4 s for 11 s of audio and small ~30 s (4
-  threads, beside the test suite). F7 against whisper.cpp needs the
-  encoder's attention as matrix products (Q·Kᵀ and P·V by blocks) first.
+- Speed: on the PC, base takes ~4 s for 11 s of audio (mel 22 ms, encoder
+  ~3.6 s, decoder ~25 ms a token) and small ~30 s (4 threads, beside the
+  test suite). The encoder always runs the full 30 s window (1500
+  positions), whatever the clip's length. F7 against whisper.cpp needs a
+  faster encoder first (3.4).
+- The host suite does not fit beside a Gradle and a Kotlin daemon (~7.5 GB):
+  `gemma4_matches_transformers` and `lfm3_matches_transformers` were
+  OOM-killed in the full run and pass alone. Run the suite with
+  `--skip model::gguf::tests`, then those tests one per process, or stop
+  the daemons first (`cd android && ./gradlew --stop`).
+- Pre-existing, fixed on the branch: `GpuModel::with` asserted
+  `head_size <= 64` and uniform RoPE, so loading Llama 3.2 3B or Qwen3 on
+  the GPU panicked; it returns an error now.
 
 The C ABI followed: `aether_transcriber_open` / `aether_transcribe` /
 `aether_transcriber_close`, the transcript as `Transcript::to_json` (the
@@ -610,10 +622,70 @@ verbose_json, srt, vtt; a `prompt` or a non-zero `temperature` is a 400).
 Checked with curl against the CLI on jfk.wav: the same text in every
 format; the Spanish clip translates.
 
-**Owed (F5–F7).** The AAR's `Transcriber` run on the phone (built; the phone was not connected); small against transformers (it loads and
-transcribes; its reference dump is ~1 GB of activations, not made yet);
-the encoder's speed, then the phone suite and F7 against whisper.cpp;
-F6, Moonshine streaming.
+The AAR followed: `dev.aether.Transcriber` (`open(dir, cores)`,
+`transcribe(samples, rate, language, translate)` → the transcript's JSON,
+`close()`) over the C calls, through `aether_jni.c`. The release AAR builds
+with the class and the three JNI symbols; not run on the phone (not
+connected). The host suite passes (the big GGUF tests one per process,
+see above); clippy is clean on the host and `aarch64-linux-android`.
+
+### 3.4 Next, in order (written 2026-11-11)
+
+Focus: **speed, then the phone, then breadth.** Whisper is correct; what
+it is not yet is fast enough to be worth comparing with whisper.cpp, and
+nothing of Part F has run on the phone. Do not start F6 or Part G before
+steps 1 and 2.
+
+1. **Encoder speed (F-speed), on the PC first — M.** Profile one
+   `encode` of base (`perf record` on the PC; `simpleperf` on the phone)
+   and attribute the time to the conv stem, the linears (QKV, out, MLP),
+   attention and the norms. Then, by what the profile says:
+   - the linears over 1500 positions are GEMMs, not 1500 matvecs: run them
+     on the engine's batched kernels (f32, or the weights quantized to
+     Q8_0 / F16 with the batched quantized path the text models' prompts
+     use), threaded over the pool;
+   - attention: Q·Kᵀ and S·V by blocks of rows on the same GEMM, softmax
+     fused per row, threaded over heads;
+   - the conv stem as one GEMM per layer (it already is a matrix product;
+     check it is batched and threaded);
+   - the decoder: cross-attention K/V once per window (done); check the
+     per-token cost (~25 ms on base is high for a 6-layer 512-wide stack).
+   Every change keeps every tap against transformers within the existing
+   bounds (`model::whisper::tests`); quantized weights get their own
+   bound against the f32 reference and a transcript-identity check on the
+   five clips. An `audio_ctx`-style shortened encoder (whisper.cpp's
+   option) changes the output; leave it out, or add it off by default with
+   its own check. Target: base's encoder well under 1 s on the PC at 8
+   threads; record before / after in section 3.3.
+2. **The phone — S, needs the phone connected.** The phone suite
+   (`cargo test --release --target aarch64-linux-android -- --test-threads=1`,
+   the Whisper tests included); the AAR's `Transcriber` in the sample app
+   or an instrumented test on jfk.wav (the same transcript as the CLI);
+   `aether transcribe` timings for tiny / base / small on cores 0–5 and
+   6–7, the SoC temperature noted.
+3. **F7 against whisper.cpp — S.** whisper.cpp at a pinned commit, built
+   for the phone with its own flags, the same checkpoints converted by its
+   own script (f16, and q8_0 if step 1 quantizes), the same clips and
+   threads: real-time factor, encoder ms and decoder ms per token, and the
+   transcripts side by side. Raw numbers and conditions in the journal
+   repository's `results/` (`phase-whisper-phone.md`).
+4. **Whisper small against transformers — S.** Its full dump is ~1 GB;
+   dump only the encoder output, the logits and the tokens / segments
+   (`hostdata/whisper-small/`, not committed) and test those, skipping
+   when absent. One Python job at a time; never beside a Gemma test.
+5. **Merge `whisper-stt` into `main`** (a PR; the user pushes or approves
+   the push) once steps 1–2 pass, so F6 starts from main.
+6. **F6, Moonshine streaming — M/L.** As in 3.2: fetch step reads its
+   `config.json`, license (English model, MIT) and the transformers
+   class; then preprocessor, sliding-window encoder, adapter, decoder,
+   streaming state, each against transformers chunk by chunk. API: a
+   streaming variant on `Transcriber` (feed samples, get partial text).
+7. Then Part G (Qwen3-TTS 0.6B), per section 7.
+
+Not Part F, still owed from D / E: Qwen3 and Llama 3.2 3B on the GPU
+(heads wider than 64) and the DSP, >8192-position GPU / DSP runs, D6's
+Q8_0 PPL / KL and phone speed, Gemma 3 4B (the loader refuses "linear"
+RoPE scaling).
 
 ## 4. Part G — text to speech (TTS) — L
 
