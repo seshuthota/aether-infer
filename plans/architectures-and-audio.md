@@ -78,7 +78,7 @@ done, D5 done (D6 next) — the records are below the table.
 | D2 | `llama3` RoPE frequency scaling (GGUF `rope_freqs`, HF `rope_scaling`): CPU, Vulkan, Hexagon | logits against HF below and above 8192 positions | CPU done; GPU / DSP carry it, PPL matches, no >8192 run on either yet |
 | D3 | Llama 3 pre-tokenizer (`llama-bpe`) and chat template | tokenizer corpus against HF `tokenizers` | done |
 | D4 | 1B then 3B on the three backends | PPL / KL against llama.cpp; `llama-bench` on the phone | 1B on all three; 3B on CPU and DSP; the 3B on the GPU waits for a wider-head shader |
-| D5 | Qwen3 dense (0.6B, 1.7B, 4B): Qwen2 without QKV bias, plus an RMSNorm per head on Q and K; thinking-mode chat template | every layer against transformers, PPL / KL against llama.cpp | 0.6B and 1.7B done (CPU); 4B not fetched |
+| D5 | Qwen3 dense (0.6B, 1.7B, 4B): Qwen2 without QKV bias, plus an RMSNorm per head on Q and K; thinking-mode chat template | every layer against transformers, PPL / KL against llama.cpp | 0.6B and 1.7B done on the CPU (PC and phone); not on the GPU / DSP (their paths need Gemma's sandwich norms); 4B not fetched |
 | D6 | Check whether the Qwen3.5 chat models (2B, 4B) load as they are on our `qwen35` path | logits against transformers | 2B loads unchanged (seen below); 4B not attempted (memory, and 32 v heads over 16) |
 | **CHECKPOINT D** | | | |
 
@@ -350,7 +350,7 @@ with the whole suite unchanged as the check, as for D0.
 | E0 | The RoPE divisors move into each layer's `config::Rope` | done: the whole suite passes unchanged |
 | E1 | Fetch 270M and 1B (`google/gemma-3-*-it`, or an ungated copy) | done: goldens |
 | E2 | The `gemma3` entry of the table; the differences from `gemma4` (no per-layer embeddings, no KV sharing) | done on the CPU: every layer against transformers, the tokenizer and the template against HF |
-| E3 | Three backends | PPL / KL against llama.cpp done on the CPU; the GPU, the DSP and `llama-bench` owed (no phone) |
+| E3 | Three backends | 270M and 1B done: PPL / KL against llama.cpp on the CPU, the Adreno and the Hexagon, `llama-bench` on the phone; the 4B owed |
 | **CHECKPOINT E** | | |
 
 ### E0 as done (2026-11-10, branch `qwen3-gemma3`)
