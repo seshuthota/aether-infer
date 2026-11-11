@@ -100,6 +100,76 @@ impl Tokenizer {
         Ok(Tokenizer { id_to_token, vocab, merges, added, is_added, byte_token, token_byte })
     }
 
+    /// A Hugging Face `tokenizer.json` of the same kind (BPE, no
+    /// pre-tokenizer, `▁` for spaces, byte fallback): Moonshine Streaming's.
+    /// Its normalizer prepends `▁` to the text; [`Tokenizer::decode`] keeps
+    /// that leading space, so a caller that wants the reference's
+    /// `skip_special_tokens` text strips it.
+    pub fn from_hf_json(path: &std::path::Path) -> io::Result<Tokenizer> {
+        use crate::format::json::Json;
+        let text = std::fs::read_to_string(path)?;
+        let j = Json::parse(&text).map_err(|e| bad(format!("{}: {e}", path.display())))?;
+        let model = j.get("model").ok_or_else(|| bad("tokenizer.json: no model".into()))?;
+        let vocab_obj = model.get("vocab").and_then(Json::as_object).ok_or_else(|| bad("tokenizer.json: no model.vocab".into()))?;
+        let mut added: Vec<(String, usize)> = j
+            .get("added_tokens")
+            .and_then(Json::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter(|t| t.get("special").and_then(Json::as_bool) == Some(true))
+                    .filter_map(|t| Some((t.get("content").and_then(Json::as_str)?.to_string(), t.get("id").and_then(Json::as_usize)?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let n = vocab_obj.iter().filter_map(|(_, v)| v.as_usize()).chain(added.iter().map(|&(_, i)| i)).max().unwrap_or(0) + 1;
+        let mut id_to_token = vec![String::new(); n];
+        let mut vocab = HashMap::new();
+        for (t, id) in vocab_obj {
+            let i = id.as_usize().ok_or_else(|| bad(format!("vocab entry {t:?} has no id")))?;
+            if i >= n {
+                return Err(bad(format!("vocab id {i} is not the largest")));
+            }
+            id_to_token[i] = t.clone();
+            vocab.insert(t.clone(), i);
+        }
+        for (t, i) in &added {
+            if id_to_token[*i].is_empty() {
+                id_to_token[*i] = t.clone();
+            }
+        }
+        let id = |s: &str| vocab.get(s).map(|&i| i as u32).ok_or_else(|| bad(format!("merge uses unknown token {s:?}")));
+        let mut merges = HashMap::new();
+        for (rank, v) in model.get("merges").and_then(Json::as_array).ok_or_else(|| bad("tokenizer.json: no model.merges".into()))?.iter().enumerate() {
+            // `"a b"`, or `["a", "b"]` in newer tokenizer.json files.
+            let (a, b) = match (v.as_str(), v.as_array()) {
+                (Some(s), _) => s.split_once(' ').ok_or_else(|| bad(format!("bad merge {s:?}")))?,
+                (_, Some([a, b])) => (
+                    a.as_str().ok_or_else(|| bad("a merge part is not a string".into()))?,
+                    b.as_str().ok_or_else(|| bad("a merge part is not a string".into()))?,
+                ),
+                _ => return Err(bad("a merge is neither \"a b\" nor [a, b]".into())),
+            };
+            merges.insert((id(a)?, id(b)?), (rank as u32, id(&format!("{a}{b}"))?));
+        }
+        added.sort_by_key(|(s, _)| Reverse(s.len()));
+        let mut is_added = vec![false; n];
+        for &(_, i) in &added {
+            if i >= n {
+                return Err(bad(format!("added token id {i} is outside the vocabulary")));
+            }
+            is_added[i] = true;
+        }
+        let mut byte_token = [None; 256];
+        let mut token_byte = HashMap::new();
+        for (i, t) in id_to_token.iter().enumerate() {
+            if let Some(b) = t.strip_prefix("<0x").and_then(|h| h.strip_suffix('>')).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                byte_token[b as usize] = Some(i);
+                token_byte.insert(i, b);
+            }
+        }
+        Ok(Tokenizer { id_to_token, vocab, merges, added, is_added, byte_token, token_byte })
+    }
+
     pub fn vocab_size(&self) -> usize {
         self.id_to_token.len()
     }

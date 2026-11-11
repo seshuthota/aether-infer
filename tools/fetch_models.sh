@@ -3,7 +3,7 @@
 # GGUF files with llama.cpp's own tools (so both engines read the same bytes).
 # Files that already exist are skipped, so it is safe to re-run.
 #
-#   tools/fetch_models.sh [stories15m|smollm2-135m|smollm2-360m|smollm2-instruct|qwen2.5|lfm3|decision|llama32|qwen3|qwen35chat|gemma3|whisper|gguf|wikitext|all]
+#   tools/fetch_models.sh [stories15m|smollm2-135m|smollm2-360m|smollm2-instruct|qwen2.5|lfm3|decision|llama32|qwen3|qwen35chat|gemma3|whisper|moonshine|gguf|wikitext|all]
 #
 # Fetch only what the phase being worked on needs: the full set is ~14 GB.
 #
@@ -53,6 +53,11 @@
 #                  testdata/models/, small ~970 MB host-only) and five 16 kHz
 #                  clips in testdata/audio/ (needs ffmpeg). License: MIT; the
 #                  clips are public domain (jfk) and CC BY 4.0 (LibriSpeech).
+#   moonshine      Moonshine Streaming tiny and small (plans/architectures-and-audio.md,
+#                  F6): the HF checkpoints, MIT, English (tiny ~140 MB in
+#                  testdata/models/, small ~500 MB host-only). It is not a
+#                  log-mel model: the frontend is time-domain (50 Hz), then a
+#                  sliding-window encoder, an adapter and a RoPE decoder.
 #   imatrix        hostdata/imatrix/ (host-only, ~1.3 GB; needs gguf and
 #                  wikitext): llama-imatrix importance matrices on the second
 #                  half of wiki.test.raw (perplexity scores the first chunks),
@@ -198,6 +203,26 @@ WHISPER_BASE_REV=e37978b90ca9030d5170a5c07aadb050351a65bb
 WHISPER_SMALL_REV=973afd24965f72e36ca33b3055d56a652f456b4d
 WHISPER_CPP_REV=d2c6f05a46dacf663e357bcf0ed40f542a72825d
 ASR_DUMMY_REV=8d141c84e3f84c54cd7bbaa851d24edd0f559734
+# Moonshine Streaming (plans/architectures-and-audio.md, F6): MIT, English.
+# Revisions pinned 2026-11-11; tiny is small enough for testdata/, small's
+# weights are host-only.
+MOONSHINE_TINY_REV=f8e9dfd8c562c257c151a907b7b7f2fe8ff8511a
+MOONSHINE_SMALL_REV=2c036506f23a09c18df5a50057599ba6d9280999
+moonshine() {
+  local files=(README.md config.json generation_config.json preprocessor_config.json processor_config.json special_tokens_map.json tokenizer.json tokenizer_config.json)
+  local name rev
+  for name in tiny small; do
+    case $name in tiny) rev=$MOONSHINE_TINY_REV ;; small) rev=$MOONSHINE_SMALL_REV ;; esac
+    for f in "${files[@]}"; do fetch "$HF/moonshine-ai/moonshine-streaming-$name/resolve/$rev/$f" "testdata/models/moonshine-streaming-$name/$f"; done
+    if [ $name = small ]; then
+      mkdir -p hostdata/moonshine-streaming-small
+      for f in "${files[@]}"; do [ -f hostdata/moonshine-streaming-small/$f ] || cp "testdata/models/moonshine-streaming-$name/$f" "hostdata/moonshine-streaming-small/$f"; done
+      fetch "$HF/moonshine-ai/moonshine-streaming-$name/resolve/$rev/model.safetensors" hostdata/moonshine-streaming-small/model.safetensors
+    else
+      fetch "$HF/moonshine-ai/moonshine-streaming-$name/resolve/$rev/model.safetensors" "testdata/models/moonshine-streaming-$name/model.safetensors"
+    fi
+  done
+}
 whisper() {
   local small=(config.json generation_config.json preprocessor_config.json tokenizer.json tokenizer_config.json vocab.json merges.txt added_tokens.json special_tokens_map.json normalizer.json)
   local name rev
@@ -405,6 +430,7 @@ case "${1:-all}" in
   qwen35chat) qwen35chat ;;
   gemma3) gemma3 ;;
   whisper) whisper ;;
+  moonshine) moonshine ;;
   imatrix) imatrix ;;
   all) stories15m; smollm2_135m; smollm2_360m; smollm2_instruct; qwen25; lfm3; gguf; wikitext ;;
   *) sed -n 2,34p "$0"; exit 1 ;;

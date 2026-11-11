@@ -19,8 +19,11 @@ or merged. Section 3.4's step 1 (F-speed) and step 4 (small) are now done
 too (`f82857f` and the small commit after it), and step 2 (the phone) is
 done: the suite, the AAR's `Transcriber` and the tiny/base/small timings;
 so is step 3 (F7 against whisper.cpp: encoder ~2× faster, decoder slower
-per token). Step 4 (small) was done earlier. F6 is next; Part G has not
-started.
+per token). Step 4 (small) was done earlier, and step 5 merged the branch
+into `main` (PR #3, `de73cd3`). F6 is done for Moonshine Streaming tiny on
+`moonshine-streaming` (3.3): frontend, encoder, adapter, decoder, greedy
+decoding, streaming prefixes and the API; small and a true incremental
+encoder are owed. Part G has not started.
 
 Updated 2026-11-11: the phone rows for D5 and E3 are measured (the whole
 phone suite passes after three test fixes, `503ec46`; perplexity / KL and
@@ -51,7 +54,7 @@ relative (S / M / L), not days.
 | F5 | done: API (`Transcriber`), CLI (`aether transcribe`), C ABI (`aether_transcribe`), server (`--whisper`, `/v1/audio/*`), AAR (`dev.aether.Transcriber`). Owed: the AAR and the phone suite run on the phone (no phone connected 2026-11-11) |
 | F-speed | done on the PC: base's encoder ~0.6 s and a whole 11 s transcription 0.71–0.79 s at 8 threads (was 6.2–6.6 s); decoder ~9.6 ms/token (3.3) |
 | F7 | done on the phone against whisper.cpp: encoder ~2× faster, decoder 1.8–2.8× slower per token; same text on the five clips (3.3) |
-| F6 | next (3.4 step 6); F-speed and the phone are done |
+| F6 | done for tiny on the CPU, PC and phone: frontend, windowed encoder, adapter, RoPE decoder, greedy, streaming prefixes and the API (3.3); small fetched but not checked; a true incremental encoder is owed |
 | G, H, I | planned |
 
 Part D's numbers, the files it touched and its findings are in section 1;
@@ -797,6 +800,108 @@ engines (base, language auto, timestamped), including the Spanish
 `librispeech-4`. Raw runs and conditions:
 `../Aether/results/phase-whisper-phone.md`.
 
+### F6 fetch as done (2026-11-11, branch `moonshine-streaming`)
+
+`tools/fetch_models.sh moonshine`: `moonshine-ai/moonshine-streaming-tiny`
+(`f8e9dfd8…`) whole in `testdata/models/` (170 MB) and small
+(`2c036506…`) with its config and tokenizer in testdata but its weights
+host-only (`hostdata/moonshine-streaming-small/`, 537 MB). MIT, English.
+Tiny is 34M: encoder 6 × 320 (8 heads × 40), FFN 1280, GELU, sliding
+windows `[(16,4), (16,4), (16,0), (16,0), (16,4), (16,4)]`; decoder 6 ×
+320, 8 heads, SiLU, RoPE θ 10000 with `partial_rotary_factor` 0.8, vocab
+32 768, untied embeddings, no attention bias. Small is 10 / 10 layers,
+encoder 620, decoder 512.
+
+**It is not a log-mel model.** The preprocessor is
+`Wav2Vec2FeatureExtractor` with `do_normalize=false`,
+`pad_to_multiple_of=80`; the model computes its own frontend from raw
+samples: 80-sample frames (5 ms, 200 Hz), per-frame CMVN (mean, RMS), an
+`asinh(exp(log_k) · x)` compression with a learned `log_k` (init 0.75), a
+bias-free `Linear(80 → hidden)` + SiLU, then two causal `Conv1d` (k5,
+stride 2) with SiLU between them, 320 → 640 → 320, giving 50 Hz encoder
+frames. The encoder has **no positional embeddings**; its per-layer mask
+is a left/right window `(16, right)` in encoder frames (20 ms): 320 ms of
+context and 0 or 80 ms of lookahead. The adapter adds a learned position
+embedding (`decoder.pos_emb`, 4096 × encoder width) to the encoder output
+before cross-attention; the decoder is a standard causal RoPE
+transformer.
+
+Next: a reference dump chunk by chunk (frontend frames, encoder taps,
+adapter output, logits and tokens) and then the implementation.
+
+### F6 as done (tiny, 2026-11-11, branch `moonshine-streaming`)
+
+**What changed, by file.**
+
+- `tools/hf_dump_moonshine.py` (new): the frontend's output, every encoder
+  layer and the final norm, the adapter, the teacher-forced logits and
+  decoder layers, the greedy tokens and text, and the 1/2/4/8 s prefixes
+  (tokens and text), and an `odd`-length prefix, for four English clips.
+  35 MB, 72 tensors, in
+  `testdata/moonshine-streaming-tiny/`.
+- `model/moonshine.rs` (new): the time-domain frontend (frame CMVN, learned
+  `asinh`, bias-free linear, two causal k5/stride-2 convs with the padding
+  masks), the ergodic encoder (no positions, per-layer `(left, right)`
+  windows, `gamma + 1` LayerNorms, exact GELU), the adapter (learned
+  positions, optional projection), and the decoder (partial adjacent-pair
+  RoPE, cached causal self-attention, cross-attention over the adapter,
+  gated SiLU MLP, untied `proj_out`). Also `Stream`, which accumulates
+  samples and returns the tokens of the prefix.
+- `tokenizer/spm_bpe.rs`: `from_hf_json`, the same BPE from a Hugging Face
+  `tokenizer.json` (vocab, merge list, special tokens, byte fallback) for
+  Moonshine's no-pre-tokenizer, `▁`-normalized vocabulary.
+- `api.rs`: `Transcriber` now holds a `Speech` enum (`Whisper` or
+  `Moonshine` with its tokenizer); `load` selects it from `config.json`'s
+  `model_type`. Moonshine returns one segment over the clip and refuses a
+  rate other than 16 kHz, translation, and non-`en` languages. New
+  `Transcriber::stream(rate, opts)` returns a `TranscribeStream` whose
+  `push(samples)` transcribes the prefix so far.
+
+**Checks** (transformers 5.22.1, torch 2.15.0, f32, CPU; release build):
+
+| Check | Measured | Bound |
+| --- | --- | --- |
+| Frontend output, encoder layers, final norm and adapter, 4 clips | ≤ **3.8e-6** relative | 1e-3 |
+| Decoder layers and logits at every teacher-forced position | ≤ **2.1e-6** | 1e-3 |
+| Greedy tokens, 4 clips (28, 45, 16, 28 tokens) | identical to `generate` | |
+| Prefixes at 1, 2, 4 and 8 s, and `Stream` pushing 1 s chunks | identical tokens | |
+| API text and one segment; the streaming handle at 4 s and 8 s | identical to the prefixes | |
+| Refusals: 8 kHz, `translate`, `language: "de"` | `InvalidInput` / `Unsupported` | |
+
+The frontend is checked before the encoder: it is not log-mel, and a wrong
+frame or mask would show up as a frontend error first. Two dump bugs were
+found and fixed on the way: the decoder adds its position embedding to the
+encoder output **in place**, so `enc_out`/`enc5` must be copied before the
+decoder call.
+
+**On the phone (2026-11-11).** The three Moonshine tests (model, prefixes,
+API) pass on the aarch64 build (NEON), in 11.3 s including the 1 s pushes.
+`aether transcribe` picks the model up through `Transcriber`: jfk at 6
+threads (cores 0–5) takes 0.22 s (49.7× real time), one segment, the
+reference text; the CPU zones were 42.6 °C before and 46.5 °C after. The
+C ABI and the AAR were not run with it.
+
+**Review fixes (2026-11-11, before the merge).** Every golden clip and
+prefix was a whole number of 80-sample frames, so the partial-frame path
+had never been checked. transformers masks the encoder's padding frames in
+the decoder's cross-attention; the decoder now does too (`encode` returns
+the number of valid frames). A new golden, `odd` (3 s + 37 samples, per
+clip), checks it directly and through `Stream` in 4099-sample pushes:
+identical tokens. Also: the self-attention cache grows per token instead of
+being allocated at `max_position_embeddings` (63 MB for tiny, 168 MB for
+small per transcription); the API refuses clips shorter than one frame or
+longer than the adapter's positions cover (81.9 s) instead of panicking;
+`Transcriber::stream` returns a `Result` (a rate of 0), and
+`TranscribeStream` no longer copies the whole prefix on each push and
+refuses a non-finite chunk without keeping it; `from_hf_json` also reads
+the `["a", "b"]` merge form.
+
+**Owed.** Small (10 / 10 layers, encoder 620, decoder 512, a projection
+between them) — fetched but not dumped or checked. The stream re-runs the
+encoder and decoder over the accumulated prefix after every push, so a long
+session costs O(n²); the model's encoder is windowed, so an incremental
+version can replace it behind the same handle.
+
 ### 3.4 Next, in order (written 2026-11-11)
 
 Focus: **speed, then the phone, then breadth.** Whisper is correct; what
@@ -845,11 +950,13 @@ steps 1 and 2.
    when absent. One Python job at a time; never beside a Gemma test.
 5. **Merge `whisper-stt` into `main`** (a PR; the user pushes or approves
    the push) once steps 1–2 pass, so F6 starts from main.
-6. **F6, Moonshine streaming — M/L.** As in 3.2: fetch step reads its
-   `config.json`, license (English model, MIT) and the transformers
-   class; then preprocessor, sliding-window encoder, adapter, decoder,
-   streaming state, each against transformers chunk by chunk. API: a
-   streaming variant on `Transcriber` (feed samples, get partial text).
+6. **F6, Moonshine streaming — M/L — DONE for tiny 2026-11-11; small and a
+   true incremental encoder owed.** As in 3.2: fetch step reads its
+   `config.json`, license (English model, MIT) and the transformers class;
+   then preprocessor, sliding-window encoder, adapter, decoder, streaming
+   state, each against transformers chunk by chunk. API: a streaming variant
+   on `Transcriber` (feed samples, get partial text). The implementation and
+   checks are in 3.3; the stream re-runs the prefix for now.
 7. Then Part G (Qwen3-TTS 0.6B), per section 7.
 
 Not Part F, still owed from D / E: Qwen3 and Llama 3.2 3B on the GPU
