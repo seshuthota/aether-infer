@@ -219,13 +219,44 @@ impl LogMel {
 
     /// The features of the window starting at `samples[0]`, frame-major:
     /// `[frames][mels]` (the reference's `input_features` is the transpose).
-    /// Samples past the window are ignored; a short clip is zero-padded.
+    /// Samples past the window are ignored; a short clip is zero-padded to
+    /// the window first (the processor's default, `max_length` padding).
     pub fn features(&self, samples: &[f32], pool: Option<&ThreadPool>) -> Vec<f32> {
-        let len = self.window_samples;
-        let x = &samples[..samples.len().min(len)];
+        let x = &samples[..samples.len().min(self.window_samples)];
+        self.log_mel(x, self.window_samples, self.frames(), pool)
+    }
+
+    /// The features of a whole clip, any length: `len / hop` frames, the
+    /// reflection at the clip's own ends and the clamp at the clip's own
+    /// maximum. This is the processor's long-form setting (`truncation=False,
+    /// padding="longest"`), whose windows [`LogMel::window`] cuts. A clip of
+    /// at most one window gets [`LogMel::features`] instead, as the
+    /// processor gives it by default.
+    pub fn features_long(&self, samples: &[f32], pool: Option<&ThreadPool>) -> Vec<f32> {
+        if samples.len() <= self.window_samples {
+            return self.features(samples, pool);
+        }
+        self.log_mel(samples, samples.len(), samples.len() / self.hop, pool)
+    }
+
+    /// The window of `frames()` frames of `features` (`[n][mels]`) starting
+    /// at frame `seek`, zero-padded past the end (zeros of the normalized
+    /// features, as the reference pads a window's input).
+    pub fn window(&self, features: &[f32], seek: usize) -> Vec<f32> {
+        let (mels, frames) = (self.mels, self.frames());
+        let n = features.len() / mels;
+        let mut out = vec![0f32; frames * mels];
+        let take = n.saturating_sub(seek).min(frames);
+        out[..take * mels].copy_from_slice(&features[seek * mels..(seek + take) * mels]);
+        out
+    }
+
+    /// `frames` frames over a signal of `len` samples whose first
+    /// `x.len()` are `x` and the rest zeros.
+    fn log_mel(&self, x: &[f32], len: usize, frames: usize, pool: Option<&ThreadPool>) -> Vec<f32> {
         let at = |i: usize| x.get(i).map_or(0.0, |&v| v as f64);
-        // `center=True`: the window reflected by n_fft / 2 at each end, its
-        // edge sample not repeated; past the clip the window is zeros.
+        // `center=True`: the signal reflected by n_fft / 2 at each end, its
+        // edge sample not repeated.
         let half = self.n_fft / 2;
         let sample = |e: isize| -> f64 {
             let i = if e < 0 {
@@ -237,7 +268,7 @@ impl LogMel {
             };
             at(i)
         };
-        let (frames, mels, bins) = (self.frames(), self.mels, self.n_fft / 2 + 1);
+        let (mels, bins) = (self.mels, self.n_fft / 2 + 1);
         let mut out = vec![0f32; frames * mels];
         par_chunks_mut(pool, &mut out, mels, &|t, row| {
             let start = (t * self.hop) as isize - half as isize;
@@ -341,5 +372,30 @@ mod tests {
             clips += 1;
         }
         assert!(clips >= 8, "{clips} clips in the reference");
+    }
+
+    /// F4: a clip longer than a window, through the processor's long-form
+    /// setting: the whole clip's frames, clamped at its own maximum.
+    #[test]
+    fn long_features_match_the_processor() {
+        let Some(p) = golden("whisper-tiny/ref.safetensors") else { return };
+        let st = SafeTensors::open(p).unwrap();
+        let Some((_, samples)) = get(&st, "long.samples") else { panic!("the reference has no long clip (tools/hf_dump_whisper.py)") };
+        let (shape, want) = get(&st, "long.features").unwrap();
+        let mel = LogMel::whisper(80);
+        let pool = ThreadPool::new(&(0..std::thread::available_parallelism().map_or(4, |n| n.get()).min(8)).collect::<Vec<_>>()).unwrap();
+        let ours = mel.features_long(&samples, Some(&pool));
+        let frames = shape[1];
+        assert_eq!((shape[0], ours.len() / 80), (80, frames), "{} samples", samples.len());
+        let mut worst = 0f32;
+        for t in 0..frames {
+            for m in 0..80 {
+                worst = worst.max((ours[t * 80 + m] - want[m * frames + t]).abs());
+            }
+        }
+        eprintln!("long clip ({} samples, {frames} frames): features differ by at most {worst:.2e}", samples.len());
+        assert!(worst < 1e-4, "long clip: features differ by {worst:.2e}");
+        let last = mel.window(&ours, frames - 100);
+        assert!(last[100 * 80..].iter().all(|&v| v == 0.0) && last[..100 * 80] == ours[(frames - 100) * 80..]);
     }
 }

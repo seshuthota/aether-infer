@@ -27,7 +27,15 @@ noise and near-silence. Writes into OUT, from transformers in f32 on the CPU:
   - `clip{i}.lang`: the language token `generate` detects when it is given
     no language.
 - `transcripts.json`: per clip its name, whether it is speech, the tokens
-  and the text (`skip_special_tokens`).
+  and the text (`skip_special_tokens`), and the tokens `generate` gives
+  with timestamps (`timestamp_ids`, English: the generated tokens alone, as
+  it returns them, without the prompt or `<|endoftext|>`).
+- `long.json` (and `long.samples`, `long.features` in `ref.safetensors`):
+  the speech clips twice over with a second of silence after each, through
+  the processor's long-form settings (`truncation=False`,
+  `padding="longest"`: the whole clip's features) and `generate`'s
+  sequential long-form decoding with timestamps, for English and with the
+  language detected: each segment's start, end and tokens, and the text.
 
 Everything is stored as f32 (token ids included: they are below 2^24).
 """
@@ -104,15 +112,46 @@ def main():
             tensors[f"clip{i}.ids"] = np.array(ids, dtype=np.float32)
             tensors[f"clip{i}.logits"] = f32(logits[0])
             tensors[f"clip{i}.lang"] = np.array([auto.tolist()[1]], dtype=np.float32)
+            with torch.no_grad():
+                ts = model.generate(feats, language="en", **{**kw, "return_timestamps": True})["sequences"][0].tolist()
             entry["ids"] = ids
+            entry["timestamp_ids"] = ts
             entry["text"] = processor.tokenizer.decode(ids, skip_special_tokens=True)
             entry["language_token"] = processor.tokenizer.convert_ids_to_tokens(auto.tolist()[1])
             print(f"{name}: {len(ids)} tokens, {entry['language_token']}: {entry['text']!r}")
         meta.append(entry)
 
+    # Long-form: the speech clips twice over, a second of silence after
+    # each (~85 s, three or more windows), through the processor's long-form
+    # settings (the whole clip's features, no 30-second cut) and generate's
+    # sequential decoding with timestamps.
+    gap = np.zeros(16000, dtype=np.float32)
+    long = np.concatenate([np.concatenate([x, gap]) for _, x, speech in clips * 2 if speech]).astype(np.float32)
+    inp = processor.feature_extractor(long, sampling_rate=16000, return_tensors="pt", truncation=False, padding="longest", return_attention_mask=True)
+    tensors["long.samples"] = long
+    tensors["long.features"] = f32(inp.input_features[0])
+    long_meta = {"samples": len(long), "frames": int(inp.input_features.shape[-1])}
+    for key, lang in [("en", "en"), ("auto", None)]:
+        with torch.no_grad():
+            res = model.generate(
+                inp.input_features,
+                attention_mask=inp.attention_mask,
+                language=lang,
+                task="transcribe",
+                return_timestamps=True,
+                return_segments=True,
+                do_sample=False,
+                num_beams=1,
+            )
+        segs = [{"start": float(s["start"]), "end": float(s["end"]), "tokens": s["tokens"].tolist()} for s in res["segments"][0]]
+        text = processor.batch_decode(res["sequences"], skip_special_tokens=True)[0]
+        long_meta[key] = {"segments": segs, "text": text}
+        print(f"long ({key}): {len(segs)} segments: {text[:120]!r}...")
+    (out / "long.json").write_text(json.dumps(long_meta, indent=1, ensure_ascii=False) + "\n")
+
     save_file(tensors, str(out / "ref.safetensors"))
     (out / "transcripts.json").write_text(json.dumps(meta, indent=1, ensure_ascii=False) + "\n")
-    print(f"wrote {out}/ref.safetensors ({len(tensors)} tensors) and transcripts.json")
+    print(f"wrote {out}/ref.safetensors ({len(tensors)} tensors), transcripts.json and long.json")
 
 
 if __name__ == "__main__":

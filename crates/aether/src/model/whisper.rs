@@ -101,6 +101,17 @@ pub struct Tokens {
     pub begin_suppress: Vec<usize>,
     /// Most tokens of a window's sequence, prompt included.
     pub max_length: usize,
+    /// The first timestamp of a window is at most this many steps (of
+    /// 0.02 s) in (`max_initial_timestamp_index`: 1 s).
+    pub max_initial_timestamp: Option<usize>,
+}
+
+impl Tokens {
+    /// `<|0.00|>`: the first timestamp token; every token from it up is a
+    /// timestamp, `<|0.00|> + i` standing for `0.02 · i` seconds.
+    pub fn timestamp_begin(&self) -> usize {
+        self.no_timestamps + 1
+    }
 }
 
 impl Tokens {
@@ -198,6 +209,7 @@ impl Whisper {
             suppress: list(&g, "suppress_tokens"),
             begin_suppress: list(&g, "begin_suppress_tokens"),
             max_length: g.get("max_length").and_then(Json::as_usize).unwrap_or(text_ctx).min(text_ctx),
+            max_initial_timestamp: g.get("max_initial_timestamp_index").and_then(Json::as_usize),
         };
 
         let st = SafeTensors::open(dir.join("model.safetensors"))?;
@@ -436,42 +448,217 @@ impl Whisper {
         self.tokens.languages.iter().map(|&(_, t)| t).max_by(|&a, &b| logits[a].total_cmp(&logits[b]).then(b.cmp(&a))).expect("languages")
     }
 
-    /// One window, greedy: the whole sequence (prompt, text tokens, and
-    /// `<|endoftext|>` unless the length limit came first) and the language
-    /// token used. `language`: a token from [`Tokens::language`], or `None`
-    /// to detect it.
+    /// One window, greedy, without timestamps: the whole sequence (prompt,
+    /// text tokens, and `<|endoftext|>` unless the length limit came first)
+    /// and the language token used. `language`: a token from
+    /// [`Tokens::language`], or `None` to detect it.
     pub fn transcribe_window(&self, features: &[f32], language: Option<usize>, task: Task, pool: Option<&ThreadPool>) -> (Vec<usize>, usize) {
         let encoded = self.encode(features, pool);
-        let t = &self.tokens;
         let lang = language.unwrap_or_else(|| self.detect_language(&encoded, pool));
+        let mut ids = self.prompt(lang, task, false);
+        let (generated, ended) = self.generate(&encoded, &ids, false, pool);
+        ids.extend(generated);
+        if ended {
+            ids.push(self.tokens.eot);
+        }
+        (ids, lang)
+    }
+
+    /// The decoder prompt: start of transcript, language, task, and
+    /// `<|notimestamps|>` unless timestamps are wanted.
+    pub fn prompt(&self, language: usize, task: Task, timestamps: bool) -> Vec<usize> {
+        let t = &self.tokens;
         let task = match task {
             Task::Transcribe => t.transcribe,
             Task::Translate => t.translate,
         };
-        let mut ids = vec![t.sot, lang, task, t.no_timestamps];
-        let mut s = self.decoder(&encoded, pool);
+        let mut p = vec![t.sot, language, task];
+        if !timestamps {
+            p.push(t.no_timestamps);
+        }
+        p
+    }
+
+    /// Greedy decoding of one window after `prompt`, under the generation
+    /// rules in the reference's order (`begin_suppress_tokens` at the first
+    /// step, `suppress_tokens`, then with `timestamps` the timestamp rules):
+    /// the generated tokens without `<|endoftext|>`, and whether it came
+    /// (rather than the length limit).
+    pub fn generate(&self, encoded: &[f32], prompt: &[usize], timestamps: bool, pool: Option<&ThreadPool>) -> (Vec<usize>, bool) {
+        let t = &self.tokens;
+        let mut s = self.decoder(encoded, pool);
         let mut logits = Vec::new();
-        for &id in &ids {
+        for &id in prompt {
             logits = self.step(&mut s, id, pool);
         }
-        let prompt = ids.len();
-        while ids.len() < t.max_length {
-            for &id in &t.suppress {
-                logits[id] = f32::NEG_INFINITY;
-            }
-            if ids.len() == prompt {
+        let mut out: Vec<usize> = Vec::new();
+        while prompt.len() + out.len() < t.max_length {
+            if out.is_empty() {
                 for &id in &t.begin_suppress {
                     logits[id] = f32::NEG_INFINITY;
                 }
             }
+            for &id in &t.suppress {
+                logits[id] = f32::NEG_INFINITY;
+            }
+            if timestamps {
+                self.timestamp_rules(&mut logits, &out);
+            }
             let next = k::argmax(&logits);
-            ids.push(next);
-            if next == t.eot || ids.len() == t.max_length {
+            if next == t.eot {
+                return (out, true);
+            }
+            out.push(next);
+            if prompt.len() + out.len() == t.max_length {
                 break;
             }
             logits = self.step(&mut s, next, pool);
         }
-        (ids, lang)
+        (out, false)
+    }
+
+    /// transformers' `WhisperTimeStampLogitsProcessor` on the logits after
+    /// the tokens generated so far (`seq`, the prompt excluded):
+    ///
+    /// - `<|notimestamps|>` never;
+    /// - timestamps come in pairs: after two timestamps (or one at the
+    ///   start) text must follow; after text and one timestamp, a timestamp
+    ///   or the end;
+    /// - timestamps do not go back: below the last one never, and not equal
+    ///   to it unless it closes a pair;
+    /// - the first token is a timestamp, at most `max_initial_timestamp` in;
+    /// - when the timestamps together are likelier than the likeliest text
+    ///   token, a timestamp.
+    fn timestamp_rules(&self, logits: &mut [f32], seq: &[usize]) {
+        let t = &self.tokens;
+        let (begin, eot) = (t.timestamp_begin(), t.eot);
+        let ninf = f32::NEG_INFINITY;
+        logits[t.no_timestamps] = ninf;
+        let is_ts = |id: usize| id >= begin;
+        let last = seq.last().is_some_and(|&id| is_ts(id));
+        let penultimate = seq.len() < 2 || is_ts(seq[seq.len() - 2]);
+        if last {
+            if penultimate {
+                logits[begin..].fill(ninf);
+            } else {
+                logits[..eot].fill(ninf);
+            }
+        }
+        let floor = match seq.iter().rev().find(|&&id| is_ts(id)) {
+            Some(&ts) if last && !penultimate => ts,
+            Some(&ts) => ts + 1,
+            None => begin,
+        };
+        let floor = floor.min(logits.len());
+        logits[begin..floor].fill(ninf);
+        if seq.is_empty() {
+            logits[..begin].fill(ninf);
+            if let Some(m) = t.max_initial_timestamp {
+                let first_banned = (begin + m + 1).min(logits.len());
+                logits[first_banned..].fill(ninf);
+            }
+        }
+        // log_softmax shifts every logit alike, so comparing the log of the
+        // timestamps' summed mass with the best text logit needs no
+        // normalization: logsumexp(ts) > max(text).
+        let text_max = logits[..begin].iter().fold(f64::NEG_INFINITY, |m, &v| m.max(v as f64));
+        let ts_max = logits[begin..].iter().fold(f64::NEG_INFINITY, |m, &v| m.max(v as f64));
+        if ts_max > f64::NEG_INFINITY {
+            let ts_lse = ts_max + logits[begin..].iter().map(|&v| (v as f64 - ts_max).exp()).sum::<f64>().ln();
+            if ts_lse > text_max {
+                logits[..begin].fill(ninf);
+            }
+        }
+    }
+
+    /// A window's generated tokens as segments, as transformers'
+    /// `_retrieve_segment` splits them, and how many feature frames the
+    /// window consumed (where the next one starts). `seek` is the window's
+    /// first frame; `frames` the frames it covered (at most a window's).
+    pub fn segments(&self, tokens: &[usize], seek: usize, frames: usize) -> (Vec<Segment>, usize) {
+        let begin = self.tokens.timestamp_begin();
+        // 0.02 s a timestamp step, two feature frames (0.01 s each) a step.
+        let offset = seek as f64 * 0.01;
+        let time = |id: usize| offset + (id - begin) as f64 * 0.02;
+        let is_ts: Vec<bool> = tokens.iter().map(|&id| id >= begin).collect();
+        let single_ending = is_ts.len() >= 2 && !is_ts[is_ts.len() - 2] && is_ts[is_ts.len() - 1];
+        let mut cuts: Vec<usize> = (0..is_ts.len().saturating_sub(1)).filter(|&i| is_ts[i] && is_ts[i + 1]).map(|i| i + 1).collect();
+        if cuts.is_empty() {
+            // No pair of timestamps: one segment, to the last timestamp if
+            // there is one past zero, else to the window's end.
+            let end = match tokens.iter().rev().find(|&&id| id >= begin) {
+                Some(&id) if id != begin => time(id),
+                _ => offset + (frames / 2) as f64 * 0.02,
+            };
+            return (vec![Segment { start: offset, end, tokens: tokens.to_vec() }], frames);
+        }
+        if single_ending {
+            cuts.push(tokens.len());
+        } else {
+            *cuts.last_mut().unwrap() += 1;
+        }
+        let mut segments = Vec::with_capacity(cuts.len());
+        let mut from = 0;
+        for (i, &to) in cuts.iter().enumerate() {
+            let piece = &tokens[from..to];
+            let end_at = if i + 1 < cuts.len() || single_ending { piece.len() - 1 } else { piece.len() - 2 };
+            segments.push(Segment { start: time(piece[0]), end: time(piece[end_at]), tokens: piece.to_vec() });
+            from = to;
+        }
+        let consumed = if single_ending { frames } else { (tokens[from - 2] - begin) * 2 };
+        (segments, consumed)
+    }
+
+    /// A clip of any length, greedy, with timestamps: transformers'
+    /// sequential long-form decoding (`generate` with `return_timestamps`)
+    /// with its defaults — no temperature fallback, no conditioning on the
+    /// previous window's text. A clip of at most 30 s is one window. The
+    /// language, when not given, is detected on the first window.
+    pub fn transcribe(&self, samples: &[f32], language: Option<usize>, task: Task, pool: Option<&ThreadPool>) -> Transcript {
+        let features = self.mel.features_long(samples, pool);
+        let total = features.len() / self.mels;
+        let mut language = language;
+        let mut segments = Vec::new();
+        let mut seek = 0;
+        while seek < total {
+            let frames = (total - seek).min(self.mel.frames());
+            let encoded = self.encode(&self.mel.window(&features, seek), pool);
+            let lang = *language.get_or_insert_with(|| self.detect_language(&encoded, pool));
+            let (tokens, _) = self.generate(&encoded, &self.prompt(lang, task, true), true, pool);
+            let (mut segs, consumed) = self.segments(&tokens, seek, frames);
+            segments.append(&mut segs);
+            // A window that ends on a timestamp at 0 would not advance; the
+            // reference has the same rule and would loop, so this is a
+            // guard, not a behaviour it shows.
+            seek += consumed.max(1);
+        }
+        Transcript { language: language.unwrap_or(self.tokens.languages[0].1), segments }
+    }
+}
+
+/// A stretch of a transcript, as the reference's `segments` give it: its
+/// times in seconds from the clip's start and its tokens (timestamps
+/// included).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Segment {
+    pub start: f64,
+    pub end: f64,
+    pub tokens: Vec<usize>,
+}
+
+/// What [`Whisper::transcribe`] gives.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Transcript {
+    /// The language token used (given or detected).
+    pub language: usize,
+    pub segments: Vec<Segment>,
+}
+
+impl Transcript {
+    /// Every segment's text tokens (timestamps and other special tokens
+    /// left out), in order: decode them for the text.
+    pub fn text_tokens(&self, eot: usize) -> Vec<usize> {
+        self.segments.iter().flat_map(|s| s.tokens.iter().copied().filter(|&id| id < eot)).collect()
     }
 }
 
@@ -645,6 +832,77 @@ mod tests {
             }
             assert!(n >= 5);
         }
+    }
+
+    /// F4: each speech clip decoded with timestamps (one window) gives the
+    /// reference's sequence token for token; the ~85 s clip, decoded window
+    /// by window, gives its segments (tokens, start and end) and its text,
+    /// with English given and with the language detected.
+    fn check_timestamps(model: &str) {
+        let Some(dir) = golden(&format!("models/whisper-{model}")) else { return };
+        let (Some(refp), Some(tj), Some(lj)) = (
+            golden(&format!("whisper-{model}/ref.safetensors")),
+            golden(&format!("whisper-{model}/transcripts.json")),
+            golden(&format!("whisper-{model}/long.json")),
+        ) else {
+            return;
+        };
+        let w = Whisper::load(&dir).unwrap();
+        let tok = crate::tokenizer::bytelevel::Tokenizer::load(dir.join("tokenizer.json")).unwrap();
+        let st = SafeTensors::open(refp).unwrap();
+        let pool = pool();
+        let en = w.tokens.language("en").unwrap();
+        let clips = Json::parse(&std::fs::read_to_string(tj).unwrap()).unwrap();
+        let mut n = 0;
+        for (i, clip) in clips.as_array().unwrap().iter().enumerate() {
+            let Some(want) = clip.get("timestamp_ids").and_then(Json::as_array) else { continue };
+            let want: Vec<usize> = want.iter().filter_map(Json::as_usize).collect();
+            let encoded = w.encode(&features(&st, i).unwrap(), Some(&pool));
+            let prompt = w.prompt(en, Task::Transcribe, true);
+            // With timestamps the reference returns the generated tokens
+            // alone: no prompt, no `<|endoftext|>`.
+            let (generated, ended) = w.generate(&encoded, &prompt, true, Some(&pool));
+            assert!(ended, "whisper-{model} clip {i}: no <|endoftext|>");
+            assert_eq!(generated, want, "whisper-{model} clip {i}: timestamped tokens");
+            n += 1;
+        }
+        assert!(n >= 5);
+
+        let long = Json::parse(&std::fs::read_to_string(lj).unwrap()).unwrap();
+        let (_, samples) = get(&st, "long.samples").unwrap();
+        for (key, language) in [("en", Some(en)), ("auto", None)] {
+            let want = long.get(key).unwrap();
+            let t = w.transcribe(&samples, language, Task::Transcribe, Some(&pool));
+            let segs = want.get("segments").and_then(Json::as_array).unwrap();
+            assert_eq!(t.segments.len(), segs.len(), "whisper-{model} long ({key}): segments");
+            for (j, (ours, want)) in t.segments.iter().zip(segs).enumerate() {
+                let tokens: Vec<usize> = want.get("tokens").and_then(Json::as_array).unwrap().iter().filter_map(Json::as_usize).collect();
+                assert_eq!(ours.tokens, tokens, "whisper-{model} long ({key}) segment {j}: tokens");
+                let (start, end) = (want.get("start").and_then(Json::as_f64).unwrap(), want.get("end").and_then(Json::as_f64).unwrap());
+                assert!(
+                    (ours.start - start).abs() < 1e-6 && (ours.end - end).abs() < 1e-6,
+                    "whisper-{model} long ({key}) segment {j}: {ours:?} vs {start}..{end}"
+                );
+            }
+            let text = tok.decode(&t.text_tokens(w.tokens.eot));
+            assert_eq!(text, want.get("text").and_then(Json::as_str).unwrap(), "whisper-{model} long ({key}): text");
+            eprintln!(
+                "whisper-{model} long ({key}): {} segments, {} s, language {}",
+                t.segments.len(),
+                t.segments.last().unwrap().end,
+                w.tokens.language_code(t.language).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn whisper_tiny_timestamps_match_transformers() {
+        check_timestamps("tiny");
+    }
+
+    #[test]
+    fn whisper_base_timestamps_match_transformers() {
+        check_timestamps("base");
     }
 
     #[test]
