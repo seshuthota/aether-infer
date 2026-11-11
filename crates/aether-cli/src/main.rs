@@ -95,6 +95,7 @@ mod args;
 mod bench;
 mod decide;
 mod images;
+mod multipart;
 mod perplexity;
 mod quantize;
 mod run;

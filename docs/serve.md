@@ -29,6 +29,8 @@ print(r.choices[0].message.content)
 | `POST /tokenize` | `content`, `add_special`, `with_pieces` |
 | `POST /detokenize` | `tokens` |
 | `POST /v1/decide` | a decision request (decision models only; [decision.md](decision.md)); the answer's JSON. With `--mmproj`, its `"images"` are data URLs |
+| `POST /v1/audio/transcriptions` | with `--whisper DIR`: OpenAI's multipart form, `file` (a 16 kHz WAV), `language`, `response_format` (`json`, `text`, `verbose_json`, `srt`, `vtt`); [speech.md](speech.md) |
+| `POST /v1/audio/translations` | the same, translated into English |
 
 The `/v1` prefix is optional, as in `llama-server`. Responses carry
 `usage` (with `prompt_tokens_details.cached_tokens`: the prompt tokens the
@@ -117,6 +119,11 @@ slot (`-np 1`).
   `reasoning_content`); `"chat_template_kwargs": {"enable_thinking": false}`
   turns reasoning off for LFM3 and Gemma 4.
 - `/metrics`, `/slots`, the web UI, `/infill`, `/embeddings`, `/rerank`.
+- Audio other than a 16 kHz WAV (OpenAI takes mp3, m4a, …: convert with
+  ffmpeg first), a `prompt`, a `temperature` other than 0 (both a 400),
+  `timestamp_granularities` (segments only; no word times), and
+  `verbose_json`'s language as a name (it is the code, `en`). The speech
+  model runs on the slots' cores, one transcription at a time.
 
 ## Checking it against llama-server
 

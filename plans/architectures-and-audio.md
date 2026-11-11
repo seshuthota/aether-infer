@@ -41,7 +41,7 @@ relative (S / M / L), not days.
 | E0, E1, E2 | done |
 | E3 | done for 270M and 1B on the CPU, the Adreno and the Hexagon; the 4B owed |
 | F0–F4 | done on the CPU for Whisper tiny and base (branch `whisper-stt`) |
-| F5 | API (`Transcriber`), CLI (`aether transcribe`) and C ABI (`aether_transcribe`) done; server and AAR owed |
+| F5 | API (`Transcriber`), CLI (`aether transcribe`), C ABI (`aether_transcribe`) and server (`--whisper`, `/v1/audio/*`) done; the AAR owed |
 | F6, F7 | planned (F7 needs a faster encoder first, see F) |
 | G, H, I | planned |
 
@@ -603,9 +603,14 @@ is unchanged against transformers. The PC shows no gain (its batched
 kernel is a scalar dot per row); the phone was not connected, so the gain
 there is unmeasured.
 
-**Owed (F5–F7).** The server's
-`POST /v1/audio/transcriptions` (multipart upload, OpenAI's shape),
-`Aether.transcribe` in the AAR; small against transformers (it loads and
+The server followed: `aether serve --whisper DIR` with OpenAI's
+`POST /v1/audio/transcriptions` and `/v1/audio/translations` (multipart,
+`crates/aether-cli/src/multipart.rs`; `response_format` json, text,
+verbose_json, srt, vtt; a `prompt` or a non-zero `temperature` is a 400).
+Checked with curl against the CLI on jfk.wav: the same text in every
+format; the Spanish clip translates.
+
+**Owed (F5–F7).** `Aether.transcribe` in the AAR; small against transformers (it loads and
 transcribes; its reference dump is ~1 GB of activations, not made yet);
 the encoder's speed, then the phone suite and F7 against whisper.cpp;
 F6, Moonshine streaming.

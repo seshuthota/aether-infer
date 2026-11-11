@@ -71,8 +71,16 @@ From C: `aether_transcriber_open`, `aether_transcribe` (samples in, the
 transcript as JSON out: `{"text", "language", "segments": [{"start", "end",
 "text"}], "elapsed_ms"}`) and `aether_transcriber_close` ([c-api.md](c-api.md)).
 
-Not done yet (`plans/architectures-and-audio.md`, Part F): the server's
-`POST /v1/audio/transcriptions`, the Android library, speed on the
-phone against whisper.cpp, and Moonshine's streaming models. The encoder's
-attention is the plain scalar kernel, so speed is far from what it will be:
-on the PC, base transcribes an 11-second clip in about 4 s.
+Over HTTP: `aether serve -m MODEL --whisper DIR` adds OpenAI's
+`POST /v1/audio/transcriptions` and `/v1/audio/translations`
+([serve.md](serve.md)):
+
+```
+curl localhost:8080/v1/audio/transcriptions -F file=@clip.wav -F response_format=srt
+```
+
+Not done yet (`plans/architectures-and-audio.md`, Part F): the Android library, speed on the
+phone against whisper.cpp, and Moonshine's streaming models. Speed is not
+tuned yet: on the PC, base transcribes an 11-second clip in about 4 s, most
+of it in the encoder. Its attention runs as matrix products (the NEON GEMM
+on the phone), not measured on the phone yet.
