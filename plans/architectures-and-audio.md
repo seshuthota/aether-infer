@@ -9,8 +9,14 @@ Updated 2026-11-10: Part D's D0–D4 are done (branch `arch-table-llama`, from
 `fdb7b38`), measured on the PC and the phone; D5 (Qwen3 dense 0.6B / 1.7B),
 D6 (Qwen3.5-2B) and Part E's E0–E2 with half of E3 (Gemma 3 270M / 1B's
 perplexity and KL against llama.cpp, on the CPU) are done on branch
-`qwen3-gemma3`; the phone rows stay owed. Sections 1 and 2 record them in
+`qwen3-gemma3`, merged as `98ed836`. Sections 1 and 2 record them in
 detail.
+
+Updated 2026-11-11: the phone rows for D5 and E3 are measured (the whole
+phone suite passes after three test fixes, `503ec46`; perplexity / KL and
+`llama-bench` in the journal repository's `results/phase-qwen3-gemma3-phone.md`).
+Gemma 3 runs on the Adreno and the Hexagon; Qwen3 runs on neither (E3 and D5
+below).
 
 Model facts below come from web searches on 2026-11-09 (model cards, vendor
 blogs, roundups); the ones marked *unverified* rest on one secondary source.
@@ -26,10 +32,11 @@ relative (S / M / L), not days.
 | D1 | done |
 | D2 | done, except a >8192-position run on the GPU and the DSP, and the 3B on the GPU |
 | D3 | done |
-| D4 | done, except the 3B on the GPU and the phone test suite |
-| D5, D6 | done on the CPU; phone rows owed |
-| E0, E1, E2 | done on the CPU |
-| E3 | PPL / KL done; GPU, DSP and `llama-bench` owed |
+| D4 | done, except the 3B on the GPU; the phone suite passes |
+| D5 | done on the CPU, PC and phone (PPL, KL, `llama-bench`); **Qwen3 on the GPU and the DSP owed** (see D5) |
+| D6 | done on the CPU; the Q8_0 PPL / KL row and phone speed owed |
+| E0, E1, E2 | done |
+| E3 | done for 270M and 1B on the CPU, the Adreno and the Hexagon; the 4B owed |
 | F, G, H, I | planned |
 
 Part D's numbers, the files it touched and its findings are in section 1;
@@ -289,14 +296,21 @@ arithmetic, not quantization. PPL agrees to 0.0004 % (0.6B) and 0.026 %
 - `ChatTemplate::detect` needed a second Qwen marker: both Qwen3 and Qwen3.5
   write `<think>` blocks, and only their `enable_thinking` defaults differ.
 
-**Owed.**
+**On the phone (2026-11-11).** The suite passes. 5 chunks of 512 against
+llama.cpp's own logits: 0.6B 19.5405 against 19.5426 (KL 0.0016), 1.7B
+15.5342 against 15.6079 (KL 0.0020). `llama-bench`, two rounds: decode
+1.04× / 0.92× at depth 0 and 1.15× / 1.11× at 512; pp64 1.14× / 1.11×;
+pp512 0.97× / 0.86× (head-128 attention in the prompt pass, as on the
+Llama 3.2 3B).
 
-- The phone: the model test suite (`AETHER_REQUIRED_GOLDENS` including the
-  `qwen3` goldens) and speed rows for 0.6B / 1.7B against `llama-bench`.
-- The Adreno and the Hexagon: neither has run. Both per-layer device paths
-  accept these shapes (head width 128 with q/k norms and no biases; the
-  GPU's `head_size <= 64` assertion is on its uniform path, the DSP's is
-  64–512 in steps of 64), but nothing was measured.
+**Owed: Qwen3 on the Adreno and the Hexagon.** The earlier note that the
+per-layer paths accept these shapes was wrong once run: Q/K norms make Qwen3
+non-`uniform`, so it goes to `GemmaGpu` / `dsp/gemma.c`, and both require
+Gemma's post-attention and post-FFN norms (`dsp_ppl`: "layer 0 lacks a
+post-norm"); the uniform paths have no Q/K norm, and the GPU's asserts
+`head_size <= 64`. Either the per-layer paths make the sandwich norms
+optional, or the uniform paths grow Q/K norms (and the GPU wider heads, the
+same work as the Llama 3.2 3B's).
 ### D6 as done (2026-11-10, branch `qwen3-gemma3`)
 
 The Qwen3.5 chat models load on the existing `qwen35` path with no engine
@@ -430,13 +444,21 @@ spreads its mass across many more plausible tokens. This check is what found
 the missing `freq_base_swa` fallback: with the local layers at 10^6 the
 270M measured 109.84 against llama.cpp's 25.25 on the first chunk.
 
-**Owed:** the GPU and DSP paths for `gemma3` (builds and clippy pass, nothing
-was run — no phone), the phone test suite and `llama-bench` rows, and the
-4B (whose scaled global layers are what E0 was for).
+**On the phone (2026-11-11), Q8_0, 5 chunks of 512** against llama.cpp's
+own logits (`results/phase-qwen3-gemma3-phone.md`):
 
-**Owed:** the GPU and DSP paths for `gemma3` (builds and clippy pass, nothing
-was run — no phone), the phone test suite and `llama-bench` rows, and the
-4B (whose scaled global layers are what E0 was for).
+| Model | llama.cpp | CPU | Adreno | Hexagon |
+| --- | ---: | ---: | ---: | ---: |
+| 270M | 48.2027 | 48.3605 (KL 0.0044) | 48.0097 (KL 0.0040) | 48.0167 (KL 0.0040) |
+| 1B | 25.1669 | 25.0958 (KL 0.0029) | 25.1910 (KL 0.0022) | 25.1893 (KL 0.0022) |
+
+The GPU and DSP paths ran Gemma 3 correctly on their first run. Speed on
+the CPU against `llama-bench` (two rounds): decode 1.00× at depth 0 and
+0.95–0.96× at 512; prompts 0.94–2.35× (pp64 @ d512: 2.35× on the 270M, 1.69×
+on the 1B).
+
+**Owed:** the 4B (whose scaled global layers are what E0 was for; the GGUF
+loader refuses "linear" scaling).
 
 ## 3. Part F — speech to text (STT) — M
 
