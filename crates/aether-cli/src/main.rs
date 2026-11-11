@@ -10,6 +10,7 @@
 //!   aether perplexity -m MODEL -f TEXT ...   as llama-perplexity
 //!   aether quantize IN OUT TYPE ...          as llama-quantize
 //!   aether imatrix -m MODEL -f TEXT -o OUT   as llama-imatrix
+//!   aether transcribe -m DIR -f AUDIO.wav    as whisper.cpp's whisper-cli
 //!
 //! The bare form below keeps llama2.c's `run` flags (the learning track's
 //! comparisons with llama2.c use it); `-t`, `-p`, `-c`, `-i` and `-n` mean
@@ -98,6 +99,8 @@ mod perplexity;
 mod quantize;
 mod run;
 mod serve;
+mod transcribe;
+mod wav;
 
 use aether::format::imatrix::Imatrix;
 use aether::session::Session;
@@ -117,6 +120,7 @@ fn main() {
         Some("bench") => bench::main(rest(all)),
         Some("perplexity") => perplexity::main(rest(all)),
         Some("decide") => decide::main(rest(all)),
+        Some("transcribe") => transcribe::main(rest(all)),
         Some("quantize") => quantize::main(rest(all)),
         Some("imatrix") => quantize::imatrix(rest(all)),
         Some("-h" | "--help") => help(),
@@ -137,6 +141,7 @@ fn help() {
   aether perplexity -m MODEL -f TEXT [flags]    perplexity, KL (llama-perplexity's flags)
   aether quantize [--imatrix F] IN OUT TYPE     quantize a GGUF (llama-quantize's)
   aether decide -m MODEL -f REQUEST.json        typed answers from a decision model (JSON)
+  aether transcribe -m WHISPER_DIR -f AUDIO.wav  speech to text (whisper.cpp's flags)
   aether imatrix -m MODEL -f TEXT -o OUT        importance matrix (llama-imatrix's)
   aether MODEL [-i PROMPT] [-t temp] ...        the llama2.c-style form (its flags: see main.rs)
 

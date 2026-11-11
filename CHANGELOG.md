@@ -7,6 +7,21 @@ change between minor versions.
 
 ## Unreleased
 
+- Speech to text: Whisper (tiny, base, small; multilingual), from Hugging
+  Face checkpoint directories, on the CPU. `audio.rs` (`Audio`, a
+  mixed-radix FFT, Slaney's mel filter bank, Whisper's log-mel for one
+  window or a whole clip), `model/whisper.rs` (the conv stem, the encoder,
+  the decoder with a self-attention cache and per-window cross-attention
+  K/V, greedy decoding under transformers' rules, language detection,
+  timestamps and long-form decoding), the public `Transcriber` /
+  `TranscribeOptions` / `Transcript`, and `aether transcribe` with
+  whisper.cpp's flags and a WAV reader. Checked against transformers on
+  tiny and base: features to 1.9e-5, every block and the logits to 3e-5,
+  and the greedy tokens, detected language, timestamped tokens and an 86 s
+  clip's 13 segments and text identical (`docs/speech.md`).
+- Fixed: the GPU's uniform path panicked on heads wider than 64 (Llama 3.2
+  3B, Qwen3) and on layers with different RoPE; it now refuses them with an
+  error.
 - Fixed: a refused core pin (an Android app in the background cpuset may
   not use the cores it asks for) failed the model load with "Invalid
   argument"; the calling thread now stays unpinned, as the workers already

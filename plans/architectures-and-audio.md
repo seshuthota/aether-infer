@@ -12,6 +12,9 @@ perplexity and KL against llama.cpp, on the CPU) are done on branch
 `qwen3-gemma3`, merged as `98ed836`. Sections 1 and 2 record them in
 detail.
 
+Updated 2026-11-11 (later): Part F's F0–F4 and half of F5 are done on branch
+`whisper-stt` (Whisper tiny and base against transformers; section 3.3).
+
 Updated 2026-11-11: the phone rows for D5 and E3 are measured (the whole
 phone suite passes after three test fixes, `503ec46`; perplexity / KL and
 `llama-bench` in the journal repository's `results/phase-qwen3-gemma3-phone.md`).
@@ -37,7 +40,10 @@ relative (S / M / L), not days.
 | D6 | done on the CPU; the Q8_0 PPL / KL row and phone speed owed |
 | E0, E1, E2 | done |
 | E3 | done for 270M and 1B on the CPU, the Adreno and the Hexagon; the 4B owed |
-| F, G, H, I | planned |
+| F0–F4 | done on the CPU for Whisper tiny and base (branch `whisper-stt`) |
+| F5 | API (`Transcriber`) and CLI (`aether transcribe`) done; C ABI, server, AAR owed |
+| F6, F7 | planned (F7 needs a faster encoder first, see F) |
+| G, H, I | planned |
 
 Part D's numbers, the files it touched and its findings are in section 1;
 the raw runs, tables and conditions are in the journal repository's
@@ -494,8 +500,9 @@ needs most. The Gemma 4 audio encoder is optional, after.
 - **Decoding rules**: Whisper's special tokens (language, task, timestamps,
   no-timestamps), the suppress lists and timestamp rules the reference
   applies; 30-second windows and how long audio is stitched.
-- **API**: `Model::transcribe(audio, options) -> Transcript` (text,
-  segments with times, language) with a streaming variant for Moonshine;
+- **API**: `Transcriber::transcribe(audio, options) -> Transcript` (text,
+  segments with times, language; a handle of its own rather than
+  `Model::transcribe`, see 3.3) with a streaming variant for Moonshine;
   C ABI `aether_transcribe`; `aether transcribe -m … -f clip.wav`;
   `POST /v1/audio/transcriptions` (OpenAI's shape); `Aether.transcribe` in
   the AAR.
@@ -511,6 +518,85 @@ needs most. The Gemma 4 audio encoder is optional, after.
 | F6 | Moonshine streaming tiny / small: its preprocessor, the sliding-window encoder, the adapter, streaming state | against transformers, chunk by chunk |
 | F7 (phone) | Real-time factor and first-word latency against whisper.cpp | phone |
 | **CHECKPOINT F** | | |
+
+### 3.3 F as done (2026-11-11, branch `whisper-stt`)
+
+**What changed, by file.**
+
+- `tools/fetch_models.sh whisper`: `openai/whisper-{tiny,base,small}` at
+  pinned revisions (MIT; tiny and base whole in `testdata/models/`, small's
+  weights in `hostdata/`), and five clips in `testdata/audio/`: whisper.cpp's
+  `jfk.wav` and four utterances from `Narsil/asr_dummy` (LibriSpeech
+  test-clean, CC BY 4.0; the fourth is in fact Spanish), decoded to 16 kHz
+  mono WAV with ffmpeg.
+- `tools/hf_dump_whisper.py`: per clip (the five plus a tone, noise and
+  near-silence) the processor's features, the encoder's input and every
+  block, and for speech the greedy tokens (English, no timestamps), every
+  decoder block and the logits teacher-forced, the detected language, the
+  text and the timestamped tokens; an 86 s clip (the speech clips twice,
+  1 s of silence after each) through the long-form settings, its segments
+  and text with English given and detected. transformers 5.22.1 records the
+  last block of either stack **after** the final LayerNorm, and the
+  encoder's hidden states carry the conv stem's transposed strides (saved
+  with `ascontiguousarray`, or safetensors writes them scrambled).
+- `audio.rs`: `Audio`; a mixed-radix FFT (Cooley–Tukey over 4, 2, 3, 5 and
+  odd primes; 400 = 4·4·5·5); Slaney's mel filter bank; `LogMel::features`
+  (one window, zero-padded to 30 s as the processor's default) and
+  `features_long` / `window` (the whole clip, clamped at its own maximum,
+  then 3000-frame windows zero-padded in feature space).
+- `model/whisper.rs`: the conv stem as a matrix product over each
+  position's 3-tap windows (torch's `[out, in, 3]` weight is already the
+  matrix), the pre-norm encoder, the decoder (self-attention cache,
+  cross-attention K/V once per window), greedy `generate` with the
+  reference's processors in its order (begin-suppress, suppress, the
+  timestamp rules last, its log-prob test included), `segments` (as
+  `_retrieve_segment`, including where the next window starts) and the
+  long-form `transcribe` loop with generate's defaults (no temperature
+  fallback, no conditioning on earlier text, the language detected once).
+- `api.rs`: `Transcriber`, `TranscribeOptions`, `Transcript`,
+  `TranscriptSegment`, and `Audio` re-exported. **A deviation from 3.2**:
+  not `Model::transcribe` but a handle of its own, because `Model` is a text
+  LM's (tokenizer, KV-cache engine, sessions, chat) and none of that
+  applies; `Transcriber` keeps `Model`'s shape (cheap clone, `Send + Sync`).
+- `aether-cli`: `aether transcribe` (whisper.cpp's `-m -f -l -tr -nt`,
+  segment lines as whisper-cli prints them) and `wav.rs` (PCM 8–32-bit and
+  float, extensible headers, channels averaged).
+- `model/vision.rs`: `layer_norm` and `gelu_erf` are `pub(crate)` for the
+  speech model.
+
+**Checks** (transformers 5.22.1, torch 2.15.0, f32, CPU; release build):
+
+| Check | Measured | Bound |
+| --- | --- | --- |
+| Mel filter bank against the stored matrix | 1.3e-9 (its f32 rounding) | 1e-8 |
+| Features, 8 clips | ≤ 1.4e-5 absolute | 1e-4 |
+| Features of the 86 s clip, 8582 frames | 1.9e-5 | 1e-4 |
+| Encoder, every block, 8 clips | tiny ≤ 2.9e-5, base ≤ 2.4e-5 relative; output ≤ 1.3e-4 / 1.6e-4 | 1e-3 |
+| Decoder, every block and the logits at every position, 5 clips | ≤ 2.8e-5 / 1.6e-5 relative | 1e-3 |
+| Greedy tokens (no timestamps), detected language, decoded text | identical | |
+| Timestamped tokens, 5 clips | identical | |
+| 86 s clip: 13 segments' tokens, start, end; the text; English and detected | identical (times to 1e-6) | |
+| jfk.wav through `wav.rs` | the reference's samples exactly | |
+
+**Findings.**
+
+- The reference's "English" transcripts of librispeech-4 were poor because
+  the clip is Spanish; both models detect `es`, and transcribe it well in
+  Spanish.
+- Timestamped decoding gives different text from no-timestamp decoding
+  (a comma on jfk.wav): the API's text is checked against the timestamped
+  tokens, which is what it runs.
+- Speed: the encoder's 1500-position attention runs the scalar per-head
+  kernel. On the PC, base takes ~4 s for 11 s of audio and small ~30 s (4
+  threads, beside the test suite). F7 against whisper.cpp needs the
+  encoder's attention as matrix products (Q·Kᵀ and P·V by blocks) first.
+
+**Owed (F5–F7).** The C ABI (`aether_transcribe`), the server's
+`POST /v1/audio/transcriptions` (multipart upload, OpenAI's shape),
+`Aether.transcribe` in the AAR; small against transformers (it loads and
+transcribes; its reference dump is ~1 GB of activations, not made yet);
+the encoder's speed, then the phone suite and F7 against whisper.cpp;
+F6, Moonshine streaming.
 
 ## 4. Part G — text to speech (TTS) — L
 
