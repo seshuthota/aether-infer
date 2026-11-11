@@ -562,7 +562,7 @@ mod tests {
     /// The names of dsp/gemma.c's `name { ... }` enum (the one whose first
     /// entry is `first`), in order.
     fn c_enum(first: &str) -> Vec<String> {
-        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/dsp/gemma.c")).unwrap();
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/dsp/gemma.c"));
         let start = src.find(&format!("    {first},")).unwrap_or_else(|| panic!("{first} not in dsp/gemma.c"));
         let body = &src[start..src[start..].find("};").unwrap() + start];
         body.lines()
@@ -602,7 +602,7 @@ mod tests {
         ];
         assert_eq!(per[g::L_NAMES.len()..], after.map(String::from));
         // The run slots are spaced as here.
-        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/dsp/gemma.c")).unwrap();
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/dsp/gemma.c"));
         for (line, want) in [
             ("GL_GATE = GL_QKV + ", g::L_GATE - g::L_QKV),
             ("GL_WO = GL_GATE + ", g::L_WO - g::L_GATE),

@@ -1215,8 +1215,12 @@ mod tests {
 
     /// Multi-turn chat as a chat app runs it: the length of the
     /// conversation, a first turn, then the conversation with the reply and
-    /// a new user message, which reuses the first turn's cache and replies as
-    /// a fresh session does. Plus the stats' size rule, the finish reasons,
+    /// a new user message, which reuses the first turn's cache (and the same
+    /// request again reuses all but its last token, with the same reply).
+    /// Whether a reused cache holds what a fresh pass writes is the
+    /// library's `the_next_turn_reuses_the_cache`: one fresh batch over the
+    /// whole prompt rounds differently on the phone, so its greedy text may
+    /// break a near tie the other way. Plus the stats' size rule, the finish reasons,
     /// `aether_last_stats` after `aether_generate`, and bad messages.
     #[test]
     fn c_abi_multi_turn_chat() {
@@ -1251,9 +1255,10 @@ mod tests {
         let (second, st) = chat(s, &msgs, 6);
         assert!(st.reused_tokens > 10, "reused {}", st.reused_tokens);
         assert_eq!((st.reused_tokens + st.prefill_tokens) as usize, n);
+        let (again, st) = chat(s, &msgs, 6);
+        assert_eq!((again, st.prefill_tokens), (second, 1));
         let fresh = open();
-        let (want, fresh_st) = chat(fresh, &msgs, 6);
-        assert_eq!(second, want);
+        let (_, fresh_st) = chat(fresh, &msgs, 6);
         assert_eq!(fresh_st.prefill_tokens as usize, n);
         let (_, st) = chat(fresh, &msgs[..1], 6);
         assert_eq!((st.finish, st.reply_tokens), (AETHER_FINISH_LENGTH, 6));

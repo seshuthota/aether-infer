@@ -186,7 +186,7 @@ impl Sampler {
 
     /// The penalties, then min-p, on the raw logits, in llama.cpp's order;
     /// a token min-p drops becomes -inf.
-    fn shape(&self, logits: &mut [f32]) {
+    pub(crate) fn shape(&self, logits: &mut [f32]) {
         let p = &self.penalties;
         if !p.off() {
             for (&id, &count) in &self.window.count {

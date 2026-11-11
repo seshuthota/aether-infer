@@ -1440,7 +1440,7 @@ fn detokenize(text: &Text, tokens: &[u32]) -> Result<Vec<u8>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{golden, optional_golden};
+    use crate::testutil::{golden, max_errors, optional_golden};
 
     fn stories() -> Option<PathBuf> {
         golden("models/stories15M/stories15M.bin")
@@ -1708,23 +1708,62 @@ mod tests {
 
     /// Greedy text with the repetition / frequency / presence penalties is
     /// llama.cpp's (`tools/penalty_text_golden.sh`: `llama-completion` on
-    /// the same GGUF, 24 tokens, the prompt counted in the window). Longer
-    /// runs reach a near tie (" just" against " come", 0.06 apart in our
-    /// logits) that the two engines' kernels break differently.
+    /// the same GGUF, 24 tokens, the prompt counted in the window).
+    ///
+    /// The two engines' kernels round differently, so a near tie can break
+    /// either way. llama.cpp's tokens, fed back one by one, must each be our
+    /// pick after the penalties or within `TIE` of it; our own greedy text
+    /// must be llama.cpp's up to the first step where its token is not our
+    /// pick (on the PC that is all 24 tokens; on the phone, "repeat" reaches
+    /// " smile" against " heavy" at step 12, 0.0055 behind, and its worst is
+    /// 0.097 at step 20).
     #[test]
     fn penalties_give_llama_cpp_greedy_text() {
+        const TIE: f32 = 0.25;
         let Some(model) = optional_golden("gguf/smollm2-135m-q8_0.gguf") else { return };
         let model = Model::load(&model, &LoadOptions { context: 128, ..Default::default() }).unwrap();
         let mut session = model.session().unwrap();
+        let prompt = "The cat sat on the mat. The cat sat on the";
+        let p = model.tokenize(prompt);
         for case in ["repeat", "freq", "all"] {
             let Some(path) = golden(&format!("sampler/penalty_text_{case}.txt")) else { return };
             let file = std::fs::read_to_string(path).unwrap();
             let (settings, want) = file.split_once('\n').unwrap();
+            let want = want.trim_end();
             let v: Vec<f32> = settings.split(' ').map(|x| x.parse().unwrap()).collect();
             let penalties = Penalties { last_n: v[0] as usize, repeat: v[1], frequency: v[2], presence: v[3] };
+
+            let all = model.tokenize(&format!("{prompt}{want}"));
+            assert_eq!(all[..p.len()], p[..], "{case}");
+            let reply = &all[p.len()..];
+            let mut sampler = Sampler::new(0.0, 0.9, 0, 1).unwrap();
+            sampler.set_penalties(penalties).unwrap();
+            for &t in &p {
+                sampler.accept(t as usize);
+            }
+            let mut forced = model.session().unwrap();
+            let mut logits = forced.eval(&p, 0).unwrap();
+            let mut agree = reply.len();
+            for (k, &t) in reply.iter().enumerate() {
+                sampler.shape(&mut logits);
+                let rival = logits.iter().enumerate().filter(|&(i, _)| i != t as usize).fold(f32::MIN, |m, (_, &l)| m.max(l));
+                let behind = rival - logits[t as usize];
+                assert!(behind < TIE, "{case}: step {k}: llama.cpp's token is {behind} behind ours");
+                if behind > 0.0 {
+                    agree = agree.min(k);
+                }
+                sampler.accept(t as usize);
+                logits = forced.eval(&[t], p.len() + k).unwrap();
+            }
+
             let opts = GenerateOptions { temperature: Some(0.0), max_tokens: 24, penalties, ..Default::default() };
-            let (got, stats) = collect(&mut session, "The cat sat on the mat. The cat sat on the", &opts);
-            assert_eq!(got.trim_end(), want.trim_end(), "{case}");
+            let (got, stats) = collect(&mut session, prompt, &opts);
+            let same = String::from_utf8(model.detokenize(&reply[..agree]).unwrap()).unwrap();
+            if agree == reply.len() {
+                assert_eq!(got.trim_end(), want, "{case}");
+            } else {
+                assert!(got.starts_with(&same), "{case}: {got:?} does not start with {same:?}");
+            }
             assert_eq!((stats.reply_tokens, stats.finish), (24, Finish::Length), "{case}");
         }
     }
@@ -1777,17 +1816,25 @@ mod tests {
     }
 
     /// The next turn of a chat runs only from where it differs from the
-    /// last prompt and reply, and replies as a fresh session does; a model
-    /// with a running state (LFM3) reuses a prompt that continues its cache
-    /// and restarts otherwise, with the same text either way.
+    /// last prompt and reply; a model with a running state (LFM3) reuses a
+    /// prompt that continues its cache and restarts otherwise.
+    ///
+    /// What the cache holds is checked bit for bit: a session that ran the
+    /// first turn and then the second turn's new part gives the logits of a
+    /// fresh session that runs the same positions through `eval` the same
+    /// way (the first prompt as one batch, the reply one token at a time).
+    /// Against one fresh batch over the whole prompt it is close, not equal:
+    /// the reply's KV entries come from the decode kernel rather than the
+    /// batch kernel, which differ in rounding on the phone (0.55 of logits
+    /// near 33 for SmolLM2 Q8_0), so a near tie in greedy text (here 0.03)
+    /// may break either way.
     #[test]
     fn the_next_turn_reuses_the_cache() {
-        for (file, context) in [("gguf/smollm2-135m-q8_0.gguf", 256), ("gguf/LFM3-1.7B-QAD-Q4_0.gguf", 96)] {
+        for (file, context, bound) in [("gguf/smollm2-135m-q8_0.gguf", 256, 5e-2), ("gguf/LFM3-1.7B-QAD-Q4_0.gguf", 96, 5e-2)] {
             let Some(path) = optional_golden(file) else { continue };
             let model = Model::load(&path, &LoadOptions { context, ..Default::default() }).unwrap();
             let opts = GenerateOptions { temperature: Some(0.0), max_tokens: 6, thinking: Some(false), ..Default::default() };
             let mut chat = vec![Message::user("Name a colour.")];
-            let mut session = model.session().unwrap();
             let reply = |s: &mut Session, chat: &[Message]| {
                 let mut out = Vec::new();
                 let stats = s
@@ -1798,23 +1845,48 @@ mod tests {
                     .unwrap();
                 (String::from_utf8(out).unwrap(), stats)
             };
+            let tokens = |chat: &[Message]| model.tokenize(&model.render_chat(chat, Some(false)).unwrap());
+            let mut session = model.session().unwrap();
             let (first, stats) = reply(&mut session, &chat);
             assert_eq!(stats.reused_tokens, 0);
+            let p1 = tokens(&chat);
             chat.push(Message::assistant(first.clone()));
             chat.push(Message::user("Another one."));
+            let p2 = tokens(&chat);
+            // The conversation's length is what the turn runs.
+            assert_eq!(session.chat_prompt_len(&chat, &opts).unwrap(), p2.len(), "{file}");
+            let ids: Vec<usize> = p2.iter().map(|&t| t as usize).collect();
+            let start = session.reusable(&ids);
+            let held = session.history.len();
+
+            // The cache after the first turn, then the new part.
+            let mut s = model.session().unwrap();
+            reply(&mut s, &chat[..1]);
+            let reused = s.eval(&p2[start..], start).unwrap();
+            // The same positions from scratch, the same way.
+            let mut replay = model.session().unwrap();
+            if start > 0 {
+                replay.eval(&p2[..p1.len()], 0).unwrap();
+                for k in p1.len()..start {
+                    replay.eval(&p2[k..k + 1], k).unwrap();
+                }
+            }
+            let replayed = replay.eval(&p2[start..], start).unwrap();
+            assert!(reused == replayed, "{file}: {:?}", max_errors(&reused, &replayed));
+            let fresh = model.session().unwrap().eval(&p2, 0).unwrap();
+            let (abs, rel) = max_errors(&reused, &fresh);
+            eprintln!("{file}: {start} of {} positions reused ({held} held), logits {abs:.3} ({rel:.2e}) from one fresh batch", p2.len());
+            assert!(rel < bound, "{file}: {abs} ({rel})");
+
             let (second, stats) = reply(&mut session, &chat);
-            let (fresh, fresh_stats) = reply(&mut model.session().unwrap(), &chat);
-            assert_eq!(second, fresh, "{file}");
-            assert_eq!(stats.reused_tokens + stats.prefill_tokens, fresh_stats.prefill_tokens);
-            // The conversation's length is what the turn ran.
-            assert_eq!(session.chat_prompt_len(&chat, &opts).unwrap(), fresh_stats.prefill_tokens, "{file}");
+            assert_eq!((stats.reused_tokens, stats.reused_tokens + stats.prefill_tokens), (start, p2.len()), "{file}");
             if file.contains("smollm2") {
                 assert!(stats.reused_tokens > 10, "{file}: {stats:?}");
             }
             // The same request again: everything but the last prompt token
             // comes from the cache on a model that can step back.
             let (third, stats) = reply(&mut session, &chat);
-            assert_eq!(third, fresh);
+            assert_eq!(third, second, "{file}");
             if file.contains("smollm2") {
                 assert_eq!(stats.prefill_tokens, 1, "{stats:?}");
             }
