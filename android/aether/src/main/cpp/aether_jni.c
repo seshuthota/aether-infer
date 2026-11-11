@@ -324,3 +324,50 @@ Java_dev_aether_Aether_nativeClose(JNIEnv *env, jclass cls, jlong handle) {
     (void)cls;
     aether_close((AetherSession *)(intptr_t)handle);
 }
+
+/* Whisper: dev.aether.Transcriber. */
+
+JNIEXPORT jlong JNICALL
+Java_dev_aether_Transcriber_nativeOpen(JNIEnv *env, jclass cls, jbyteArray dir, jbyteArray cores) {
+    (void)cls;
+    char *d = cstr(env, dir), *c = cstr(env, cores);
+    AetherTranscriber *t = NULL;
+    int code = aether_transcriber_open(d, c, &t);
+    free(d);
+    free(c);
+    if (code != AETHER_OK) {
+        throw_error(env);
+        return 0;
+    }
+    return (jlong)(intptr_t)t;
+}
+
+/* aether_transcribe: float[] samples in, the transcript's JSON out (UTF-8
+ * bytes, copied before the handle's buffer is reused). */
+JNIEXPORT jbyteArray JNICALL
+Java_dev_aether_Transcriber_nativeTranscribe(JNIEnv *env, jclass cls, jlong handle, jfloatArray samples, jint rate, jbyteArray language,
+                                             jboolean translate) {
+    (void)cls;
+    jsize n = (*env)->GetArrayLength(env, samples);
+    jfloat *s = (*env)->GetFloatArrayElements(env, samples, NULL);
+    char *l = cstr(env, language);
+    const char *json = NULL;
+    int code = aether_transcribe((AetherTranscriber *)(intptr_t)handle, (const float *)s, (size_t)n, (uint32_t)rate, l, translate ? 1 : 0, &json);
+    free(l);
+    (*env)->ReleaseFloatArrayElements(env, samples, s, JNI_ABORT);
+    if (code != AETHER_OK) {
+        throw_error(env);
+        return NULL;
+    }
+    jsize len = (jsize)strlen(json);
+    jbyteArray out = (*env)->NewByteArray(env, len);
+    if (out) (*env)->SetByteArrayRegion(env, out, 0, len, (const jbyte *)json);
+    return out;
+}
+
+JNIEXPORT void JNICALL
+Java_dev_aether_Transcriber_nativeClose(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    aether_transcriber_close((AetherTranscriber *)(intptr_t)handle);
+}

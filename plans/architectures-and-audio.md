@@ -12,7 +12,7 @@ perplexity and KL against llama.cpp, on the CPU) are done on branch
 `qwen3-gemma3`, merged as `98ed836`. Sections 1 and 2 record them in
 detail.
 
-Updated 2026-11-11 (later): Part F's F0–F4 and half of F5 are done on branch
+Updated 2026-11-11 (later): Part F's F0–F5 are done on branch
 `whisper-stt` (Whisper tiny and base against transformers; section 3.3).
 
 Updated 2026-11-11: the phone rows for D5 and E3 are measured (the whole
@@ -41,7 +41,7 @@ relative (S / M / L), not days.
 | E0, E1, E2 | done |
 | E3 | done for 270M and 1B on the CPU, the Adreno and the Hexagon; the 4B owed |
 | F0–F4 | done on the CPU for Whisper tiny and base (branch `whisper-stt`) |
-| F5 | API (`Transcriber`), CLI (`aether transcribe`), C ABI (`aether_transcribe`) and server (`--whisper`, `/v1/audio/*`) done; the AAR owed |
+| F5 | API (`Transcriber`), CLI (`aether transcribe`), C ABI (`aether_transcribe`) and server (`--whisper`, `/v1/audio/*`) and the AAR (`dev.aether.Transcriber`; built, not run on the phone) done |
 | F6, F7 | planned (F7 needs a faster encoder first, see F) |
 | G, H, I | planned |
 
@@ -610,7 +610,7 @@ verbose_json, srt, vtt; a `prompt` or a non-zero `temperature` is a 400).
 Checked with curl against the CLI on jfk.wav: the same text in every
 format; the Spanish clip translates.
 
-**Owed (F5–F7).** `Aether.transcribe` in the AAR; small against transformers (it loads and
+**Owed (F5–F7).** The AAR's `Transcriber` run on the phone (built; the phone was not connected); small against transformers (it loads and
 transcribes; its reference dump is ~1 GB of activations, not made yet);
 the encoder's speed, then the phone suite and F7 against whisper.cpp;
 F6, Moonshine streaming.

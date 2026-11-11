@@ -18,7 +18,10 @@ change between minor versions.
   whisper.cpp's flags and a WAV reader. Checked against transformers on
   tiny and base: features to 1.9e-5, every block and the logits to 3e-5,
   and the greedy tokens, detected language, timestamped tokens and an 86 s
-  clip's 13 segments and text identical (`docs/speech.md`).
+  clip's 13 segments and text identical (`docs/speech.md`). Also through
+  the C ABI (`aether_transcribe`), `aether serve --whisper` (OpenAI's
+  `/v1/audio/transcriptions` and `/translations`) and the AAR
+  (`dev.aether.Transcriber`).
 - Fixed: the GPU's uniform path panicked on heads wider than 64 (Llama 3.2
   3B, Qwen3) and on layers with different RoPE; it now refuses them with an
   error.

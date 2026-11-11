@@ -79,7 +79,15 @@ Over HTTP: `aether serve -m MODEL --whisper DIR` adds OpenAI's
 curl localhost:8080/v1/audio/transcriptions -F file=@clip.wav -F response_format=srt
 ```
 
-Not done yet (`plans/architectures-and-audio.md`, Part F): the Android library, speed on the
+On Android, the AAR's `dev.aether.Transcriber` wraps the C calls:
+
+```kotlin
+Transcriber.open(dir, cores = "2-7").use { w ->
+    val json = w.transcribe(samples, rate = 16000, language = "en")   // samples: FloatArray
+}
+```
+
+Not done yet (`plans/architectures-and-audio.md`, Part F): speed on the
 phone against whisper.cpp, and Moonshine's streaming models. Speed is not
 tuned yet: on the PC, base transcribes an 11-second clip in about 4 s, most
 of it in the encoder. Its attention runs as matrix products (the NEON GEMM

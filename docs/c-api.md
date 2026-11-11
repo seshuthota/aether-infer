@@ -87,4 +87,4 @@ top-k 50; a negative top-p brings the family's top-k too).
   length check and the reused tokens.
 - `crates/aether-capi/examples/c/logits.c`: a greedy loop of one's own with
   `aether_tokenize`, `aether_eval` and `aether_detokenize`.
-- `android/aether/`: the Android library (AAR): `dev.aether.Aether` in Kotlin and its JNI shim, `src/main/cpp/aether_jni.c`.
+- `android/aether/`: the Android library (AAR): `dev.aether.Aether` and `dev.aether.Transcriber` (Whisper) in Kotlin and their JNI shim, `src/main/cpp/aether_jni.c`.
