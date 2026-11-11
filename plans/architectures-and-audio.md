@@ -17,8 +17,10 @@ Updated 2026-11-11 (later): Part F's F0–F5 are done on branch
 CLI, C ABI, server and AAR; section 3.3), last commit `73dc024`, not pushed
 or merged. Section 3.4's step 1 (F-speed) and step 4 (small) are now done
 too (`f82857f` and the small commit after it), and step 2 (the phone) is
-done: the suite, the AAR's `Transcriber` and the tiny/base/small timings.
-Step 3 (F7 against whisper.cpp) is next; F6 / Part G have not started.
+done: the suite, the AAR's `Transcriber` and the tiny/base/small timings;
+so is step 3 (F7 against whisper.cpp: encoder ~2× faster, decoder slower
+per token). Step 4 (small) was done earlier. F6 is next; Part G has not
+started.
 
 Updated 2026-11-11: the phone rows for D5 and E3 are measured (the whole
 phone suite passes after three test fixes, `503ec46`; perplexity / KL and
@@ -48,7 +50,8 @@ relative (S / M / L), not days.
 | F0–F4 | done on the CPU for Whisper tiny, base and small (small's reduced dump is host-only; 3.3) |
 | F5 | done: API (`Transcriber`), CLI (`aether transcribe`), C ABI (`aether_transcribe`), server (`--whisper`, `/v1/audio/*`), AAR (`dev.aether.Transcriber`). Owed: the AAR and the phone suite run on the phone (no phone connected 2026-11-11) |
 | F-speed | done on the PC: base's encoder ~0.6 s and a whole 11 s transcription 0.71–0.79 s at 8 threads (was 6.2–6.6 s); decoder ~9.6 ms/token (3.3) |
-| F6, F7 | F7 is next (3.4 step 3, against whisper.cpp on the phone); F6 planned after it |
+| F7 | done on the phone against whisper.cpp: encoder ~2× faster, decoder 1.8–2.8× slower per token; same text on the five clips (3.3) |
+| F6 | next (3.4 step 6); F-speed and the phone are done |
 | G, H, I | planned |
 
 Part D's numbers, the files it touched and its findings are in section 1;
@@ -744,7 +747,10 @@ link. `./gradlew :aether:connectedDebugAndroidTest`: **1 test, 0 failures,
 `--cores 6-7 -t 2`, one run per configuration at the cooled floor (max CPU
 zone 40–44 °C, the phone's ~42 °C idle floor; a run itself heats the cores
 to 49–59 °C, so these are floor numbers and the warm sweep is ~10–20 %
-slower). 11.0 s of audio:
+slower). The phone was on **battery** for these runs, not AC: the screen-on
+cap is `scaling_max_freq` 2.4 GHz on 0–5 and 2.438 GHz on 6–7, against
+3.53 / 4.32 GHz on AC. Both engines in F7 ran under the same caps. 11.0 s
+of audio:
 
 | Model | 0–5 (6 threads) | 6–7 (2 threads) |
 | --- | ---: | ---: |
@@ -756,6 +762,40 @@ Small's checkpoint was pushed to `/data/local/tmp/aether/models/whisper-small`
 (it is host-only in the repo). The six performance cores beat the two prime
 cores on all three: this is compute-bound and six threads win, unlike text
 decode (D/E), where the prime cores' clock does.
+
+### F7 as done (3.4 step 3, 2026-11-11, branch `whisper-stt`)
+
+whisper.cpp at the pinned revision in `tools/fetch_models.sh`
+(`d2c6f05a…`), built for `arm64-v8a` with NDK 27.3, Release, static,
+OpenMP, CPU only; its own `convert-h5-to-ggml.py` made the f16 files from
+the same checkpoints. It has no CPU-affinity flag, so `taskset 3f` pinned
+the process to cores 0–5; `-t 6 -l en -bs 1 -bo 1 -nf` (greedy, one beam,
+no fallback, timestamps on) matches Aether's greedy decoder. Aether:
+`aether transcribe … -t 6 --cores 0-5 -l en`; its encoder / cross-K/V /
+step split came from a temporary public-API example (removed after), 30
+fixed-token steps.
+
+jfk.wav, 11.0 s, cores 0–5, on battery (screen-on caps 2.4 / 2.438 GHz;
+see the phone subsection), started at the cooled floor:
+
+| Model | Engine | Total | RTF | Encode | Decode |
+| --- | --- | ---: | ---: | ---: | ---: |
+| tiny | Aether | **0.59 s** | **18.6×** | **329.2 ms** | 5.59 ms/token |
+| tiny | whisper.cpp | 0.896 s | 12.3× | 641.4 ms | **2.44 ms/token** |
+| base | Aether | **1.34 s** | **8.2×** | **727.5 ms** | 11.81 ms/token |
+| base | whisper.cpp | 1.825 s | 6.0× | 1431.3 ms | **4.26 ms/token** |
+| small | Aether | **3.87 s** | **2.8×** | **2527.7 ms** | 27.41 ms/token |
+| small | whisper.cpp | 6.594 s | 1.7× | 5631.3 ms | **15.57 ms/token** |
+
+Aether's total is mel + encode + decode, without model load; whisper.cpp's
+includes its load (~180 ms on base), mel, encode and decode over 26
+tokens. **The encoder is 1.95–2.23× faster than whisper.cpp; the decoder is
+1.8–2.8× slower per token**, so the decoder is now the gap (its logits GEMM
+is bandwidth-bound on the 106 MB embedding table and its cross-attention
+still walks a strided K/V). The five clips give identical text in both
+engines (base, language auto, timestamped), including the Spanish
+`librispeech-4`. Raw runs and conditions:
+`../Aether/results/phase-whisper-phone.md`.
 
 ### 3.4 Next, in order (written 2026-11-11)
 
@@ -792,7 +832,8 @@ steps 1 and 2.
    or an instrumented test on jfk.wav (the same transcript as the CLI);
    `aether transcribe` timings for tiny / base / small on cores 0–5 and
    6–7, the SoC temperature noted.
-3. **F7 against whisper.cpp — S — next.** whisper.cpp at a pinned commit, built
+3. **F7 against whisper.cpp — S — DONE 2026-11-11** (3.3: encoder ~2× faster,
+   decoder 1.8–2.8× slower; identical text on the five clips). whisper.cpp at a pinned commit, built
    for the phone with its own flags, the same checkpoints converted by its
    own script (f16, and q8_0 if step 1 quantizes), the same clips and
    threads: real-time factor, encoder ms and decoder ms per token, and the
