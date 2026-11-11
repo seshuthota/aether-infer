@@ -19,7 +19,9 @@ or merged. Section 3.4's step 1 (F-speed) and step 4 (small) are now done
 too (`f82857f` and the small commit after it), and step 2 (the phone) is
 done: the suite, the AAR's `Transcriber` and the tiny/base/small timings;
 so is step 3 (F7 against whisper.cpp: encoder ~2× faster, decoder slower
-per token). Step 4 (small) was done earlier. F6 is next; Part G has not
+per token). Step 4 (small) was done earlier, and step 5 merged the branch
+into `main` (PR #3, `de73cd3`). F6's fetch step is done on
+`moonshine-streaming` (3.3); its implementation is next. Part G has not
 started.
 
 Updated 2026-11-11: the phone rows for D5 and E3 are measured (the whole
@@ -51,7 +53,7 @@ relative (S / M / L), not days.
 | F5 | done: API (`Transcriber`), CLI (`aether transcribe`), C ABI (`aether_transcribe`), server (`--whisper`, `/v1/audio/*`), AAR (`dev.aether.Transcriber`). Owed: the AAR and the phone suite run on the phone (no phone connected 2026-11-11) |
 | F-speed | done on the PC: base's encoder ~0.6 s and a whole 11 s transcription 0.71–0.79 s at 8 threads (was 6.2–6.6 s); decoder ~9.6 ms/token (3.3) |
 | F7 | done on the phone against whisper.cpp: encoder ~2× faster, decoder 1.8–2.8× slower per token; same text on the five clips (3.3) |
-| F6 | next (3.4 step 6); F-speed and the phone are done |
+| F6 | fetch done (tiny/small, MIT, revisions pinned; frontend/encoder/adapter/decoder facts in 3.3); implementation next |
 | G, H, I | planned |
 
 Part D's numbers, the files it touched and its findings are in section 1;
@@ -797,6 +799,35 @@ engines (base, language auto, timestamped), including the Spanish
 `librispeech-4`. Raw runs and conditions:
 `../Aether/results/phase-whisper-phone.md`.
 
+### F6 fetch as done (2026-11-11, branch `moonshine-streaming`)
+
+`tools/fetch_models.sh moonshine`: `moonshine-ai/moonshine-streaming-tiny`
+(`f8e9dfd8…`) whole in `testdata/models/` (170 MB) and small
+(`2c036506…`) with its config and tokenizer in testdata but its weights
+host-only (`hostdata/moonshine-streaming-small/`, 537 MB). MIT, English.
+Tiny is 34M: encoder 6 × 320 (8 heads × 40), FFN 1280, GELU, sliding
+windows `[(16,4), (16,4), (16,0), (16,0), (16,4), (16,4)]`; decoder 6 ×
+320, 8 heads, SiLU, RoPE θ 10000 with `partial_rotary_factor` 0.8, vocab
+32 768, untied embeddings, no attention bias. Small is 10 / 10 layers,
+encoder 620, decoder 512.
+
+**It is not a log-mel model.** The preprocessor is
+`Wav2Vec2FeatureExtractor` with `do_normalize=false`,
+`pad_to_multiple_of=80`; the model computes its own frontend from raw
+samples: 80-sample frames (5 ms, 200 Hz), per-frame CMVN (mean, RMS), an
+`asinh(exp(log_k) · x)` compression with a learned `log_k` (init 0.75), a
+bias-free `Linear(80 → hidden)` + SiLU, then two causal `Conv1d` (k5,
+stride 2) with SiLU between them, 320 → 640 → 320, giving 50 Hz encoder
+frames. The encoder has **no positional embeddings**; its per-layer mask
+is a left/right window `(16, right)` in encoder frames (20 ms): 320 ms of
+context and 0 or 80 ms of lookahead. The adapter adds a learned position
+embedding (`decoder.pos_emb`, 4096 × encoder width) to the encoder output
+before cross-attention; the decoder is a standard causal RoPE
+transformer.
+
+Next: a reference dump chunk by chunk (frontend frames, encoder taps,
+adapter output, logits and tokens) and then the implementation.
+
 ### 3.4 Next, in order (written 2026-11-11)
 
 Focus: **speed, then the phone, then breadth.** Whisper is correct; what
@@ -845,11 +876,12 @@ steps 1 and 2.
    when absent. One Python job at a time; never beside a Gemma test.
 5. **Merge `whisper-stt` into `main`** (a PR; the user pushes or approves
    the push) once steps 1–2 pass, so F6 starts from main.
-6. **F6, Moonshine streaming — M/L.** As in 3.2: fetch step reads its
-   `config.json`, license (English model, MIT) and the transformers
-   class; then preprocessor, sliding-window encoder, adapter, decoder,
-   streaming state, each against transformers chunk by chunk. API: a
-   streaming variant on `Transcriber` (feed samples, get partial text).
+6. **F6, Moonshine streaming — M/L — FETCH DONE 2026-11-11; implementation next.**
+   As in 3.2: fetch step reads its `config.json`, license (English model,
+   MIT) and the transformers class; then preprocessor, sliding-window
+   encoder, adapter, decoder, streaming state, each against transformers
+   chunk by chunk. API: a streaming variant on `Transcriber` (feed samples,
+   get partial text). The fetched facts are in 3.3.
 7. Then Part G (Qwen3-TTS 0.6B), per section 7.
 
 Not Part F, still owed from D / E: Qwen3 and Llama 3.2 3B on the GPU
