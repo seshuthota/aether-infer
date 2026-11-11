@@ -19,7 +19,10 @@ transformers in f32 on the CPU:
   every decoder layer's output for those positions;
 - `transcripts.json`: the text, and for the prefixes at 1, 2, 4 and 8 s
   (when the clip is that long) the tokens and text of the model run on that
-  prefix, for the streaming variant's chunk-by-chunk check.
+  prefix, for the streaming variant's chunk-by-chunk check; and `odd`, the
+  tokens and text of the first 3 s + 37 samples, a length that is not a
+  whole number of 80-sample frames (the processor pads it and masks the
+  partial frame).
 
 Only the English clips are used; librispeech-4 is Spanish and Moonshine is
 English-only.
@@ -66,7 +69,6 @@ def main():
             ids = model.generate(**inp, max_new_tokens=64)[0].tolist()
             pos = model.model.decoder.pos_emb(torch.arange(enc_out.shape[1]))
             adapter = model.model.decoder.proj(enc_out + pos)
-            # The decoder mutates its encoder_hidden_states; keep `enc_out`.
             dec = model.model.decoder(input_ids=torch.tensor([ids[:-1]]), encoder_hidden_states=enc_out.clone(), output_hidden_states=True)
             logits = model.proj_out(dec.last_hidden_state)
 
@@ -93,6 +95,12 @@ def main():
                 pids = model.generate(**pin, max_new_tokens=64)[0].tolist()
             prefixes.append({"seconds": secs, "ids": pids, "text": processor.decode(torch.tensor(pids), skip_special_tokens=True)})
         entry["prefixes"] = prefixes
+        n = 3 * 16000 + 37
+        if n < len(samples):
+            pin = processor(samples[:n], sampling_rate=16000, return_tensors="pt")
+            with torch.no_grad():
+                pids = model.generate(**pin, max_new_tokens=64)[0].tolist()
+            entry["odd"] = {"samples": n, "ids": pids, "text": processor.decode(torch.tensor(pids), skip_special_tokens=True)}
         meta.append(entry)
         print(f"{name}: {len(ids)} tokens, {len(emb[0])} frames: {entry['text']!r}")
 

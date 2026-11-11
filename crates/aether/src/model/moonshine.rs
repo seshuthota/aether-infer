@@ -5,9 +5,10 @@
 //! It is not a log-mel model. The frontend takes raw samples, cuts them into
 //! `frame_ms` frames (80 samples at 16 kHz), normalizes each frame (mean and
 //! RMS), compresses it with `asinh(k · x)` (`k` learned, `log_k` in the
-//! file), projects the 80 samples to the encoder's width (no bias) with an
-//! exact GELU? No: SiLU, then runs two causal stride-2 convolutions (kernel
-//! 5) with SiLU between them, giving one encoder frame per 20 ms.
+//! file), projects the 80 samples to the encoder's width (no bias) and
+//! applies SiLU, then runs two causal stride-2 convolutions (kernel 5) with
+//! SiLU between them, giving one encoder frame per 20 ms. A trailing partial
+//! frame is computed but masked out, as transformers' processor does.
 //!
 //! The encoder is *ergodic*: no positional embeddings; each layer's attention
 //! is a window `(left, right)` in encoder frames (`dist = q − kv`,
@@ -118,7 +119,8 @@ pub struct Moonshine {
 }
 
 /// A decoder over one clip: the cross-attention keys/values of every layer
-/// and the self-attention cache.
+/// and the self-attention cache (grown token by token, not sized to
+/// `max_position_embeddings`).
 pub struct DecoderState {
     cross_k: Vec<Vec<f32>>,
     cross_v: Vec<Vec<f32>>,
@@ -126,6 +128,9 @@ pub struct DecoderState {
     self_v: Vec<Vec<f32>>,
     pos: usize,
     frames: usize,
+    /// The leading frames cross-attention sees: the encoder's padding mask
+    /// (the frames whose input was only padding are left out).
+    valid: usize,
 }
 
 impl Moonshine {
@@ -279,16 +284,18 @@ impl Moonshine {
         })
     }
 
-    /// The frontend and the encoder: `(frames, adapter)` where `adapter` is
-    /// `[frames][dim]`, what the decoder cross-attends to.
-    pub fn encode(&self, samples: &[f32], pool: Option<&ThreadPool>) -> Vec<f32> {
+    /// The frontend and the encoder: `(adapter, valid)` where `adapter` is
+    /// `[frames][dim]`, what the decoder cross-attends to, and `valid` the
+    /// number of leading frames not masked as padding.
+    pub fn encode(&self, samples: &[f32], pool: Option<&ThreadPool>) -> (Vec<f32>, usize) {
         self.encode_traced(samples, pool, &mut |_, _| {})
     }
 
     /// [`Moonshine::encode`], showing `tap` the frontend's output (`embed`),
     /// each encoder layer (`enc{l}`), the encoder's final norm (`enc_out`)
     /// and the adapter's output (`adapter`).
-    pub fn encode_traced(&self, samples: &[f32], pool: Option<&ThreadPool>, tap: &mut dyn FnMut(&str, &[f32])) -> Vec<f32> {
+    pub fn encode_traced(&self, samples: &[f32], pool: Option<&ThreadPool>, tap: &mut dyn FnMut(&str, &[f32])) -> (Vec<f32>, usize) {
+        assert!(samples.len() <= self.max_samples(), "{} samples: the adapter's positions hold {}", samples.len(), self.max_samples());
         let (enc_dim, fl) = (self.enc_dim, self.frame_len);
         let frames = samples.len().div_ceil(fl);
         let nfull = samples.len() / fl;
@@ -363,13 +370,28 @@ impl Moonshine {
             adapter.copy_from_slice(&a);
         }
         tap("adapter", &adapter);
-        adapter
+        // The masks are a prefix: the valid frames are the leading ones.
+        let valid = m2.iter().take_while(|&&v| v).count();
+        (adapter, valid)
     }
 
-    /// A decoder over one clip's adapter output: cross-attention K/V per
-    /// layer, an empty self-attention cache.
-    pub fn decoder(&self, adapter: &[f32], pool: Option<&ThreadPool>) -> DecoderState {
+    /// The longest clip the adapter's learned positions cover: one encoder
+    /// frame per four frontend frames.
+    pub fn max_samples(&self) -> usize {
+        self.max_pos * 4 * self.frame_len
+    }
+
+    /// The shortest clip with one unmasked frame.
+    pub fn min_samples(&self) -> usize {
+        self.frame_len
+    }
+
+    /// A decoder over one clip's adapter output (`valid` leading frames
+    /// unmasked, as [`Moonshine::encode`] returns them): cross-attention K/V
+    /// per layer, an empty self-attention cache.
+    pub fn decoder(&self, adapter: &[f32], valid: usize, pool: Option<&ThreadPool>) -> DecoderState {
         let (dim, frames) = (self.dim, adapter.len() / self.dim);
+        assert!(valid > 0 && valid <= frames, "{valid} valid frames of {frames}");
         let mut cross_k = Vec::with_capacity(self.decoder.len());
         let mut cross_v = Vec::with_capacity(self.decoder.len());
         for b in &self.decoder {
@@ -378,8 +400,8 @@ impl Moonshine {
             cross_k.push(kk);
             cross_v.push(v);
         }
-        let cache = || (0..self.decoder.len()).map(|_| vec![0f32; self.max_pos * dim]).collect();
-        DecoderState { cross_k, cross_v, self_k: cache(), self_v: cache(), pos: 0, frames }
+        let cache = || (0..self.decoder.len()).map(|_| Vec::new()).collect();
+        DecoderState { cross_k, cross_v, self_k: cache(), self_v: cache(), pos: 0, frames, valid }
     }
 
     /// One token through the decoder: its logits over the vocabulary.
@@ -396,10 +418,12 @@ impl Moonshine {
         self.embed.row_f32(token, &mut x);
         let (mut h, mut q, mut att, mut o) = (vec![0f32; dim], vec![0f32; dim], vec![0f32; dim], vec![0f32; dim]);
         let mut up = vec![0f32; self.decoder.first().map_or(0, |l| l.mlp.fc1_b.len())];
-        let mut scores = vec![0f32; s.frames.max(self.max_pos)];
+        let mut scores = vec![0f32; s.frames.max(pos + 1)];
         for (l, b) in self.decoder.iter().enumerate() {
             // Causal self-attention with RoPE over the cache.
             ln_weight(&mut h, &x, &b.ln1, self.eps);
+            s.self_k[l].resize((pos + 1) * dim, 0.0);
+            s.self_v[l].resize((pos + 1) * dim, 0.0);
             {
                 let (kc, vc) = (&mut s.self_k[l][pos * dim..(pos + 1) * dim], &mut s.self_v[l][pos * dim..(pos + 1) * dim]);
                 k::linear_many_on(pool, &mut [&mut q, kc, vc], &h, &[&b.attn.q, &b.attn.k, &b.attn.v]);
@@ -414,14 +438,14 @@ impl Moonshine {
             }
             k::linear_on(pool, &mut o, &att, &b.attn.o);
             residual(&mut x, &o, &[]);
-            // Cross-attention over the clip.
+            // Cross-attention over the clip's unmasked frames.
             ln_weight(&mut h, &x, &b.ln_cross, self.eps);
             k::linear_on(pool, &mut q, &h, &b.cross.q);
             let (kc, vc) = (&s.cross_k[l], &s.cross_v[l]);
             for hd_i in 0..self.heads {
                 let keys = |j: usize| &kc[j * dim + hd_i * hd..][..hd];
                 let values = |j: usize| &vc[j * dim + hd_i * hd..][..hd];
-                k::attention_head(&mut att[hd_i * hd..(hd_i + 1) * hd], &q[hd_i * hd..(hd_i + 1) * hd], keys, values, s.frames - 1, &mut scores);
+                k::attention_head(&mut att[hd_i * hd..(hd_i + 1) * hd], &q[hd_i * hd..(hd_i + 1) * hd], keys, values, s.valid - 1, &mut scores);
             }
             k::linear_on(pool, &mut o, &att, &b.cross.o);
             residual(&mut x, &o, &[]);
@@ -451,8 +475,8 @@ impl Moonshine {
 
     /// Greedy decoding of up to `max_new` tokens after the start token.
     pub fn transcribe(&self, samples: &[f32], max_new: usize, pool: Option<&ThreadPool>) -> Vec<usize> {
-        let adapter = self.encode(samples, pool);
-        let mut s = self.decoder(&adapter, pool);
+        let (adapter, valid) = self.encode(samples, pool);
+        let mut s = self.decoder(&adapter, valid, pool);
         let mut ids = vec![self.bos];
         let mut logits = self.step(&mut s, self.bos, pool);
         while ids.len() <= max_new {
@@ -496,10 +520,12 @@ impl Stream {
         model.transcribe(&self.samples, max_new, pool)
     }
 
+    /// Everything pushed so far.
     pub fn samples(&self) -> &[f32] {
         &self.samples
     }
 
+    /// Drops the audio, for a new utterance.
     pub fn reset(&mut self) {
         self.samples.clear();
     }
@@ -569,8 +595,9 @@ fn window5(row: &mut [f32], x: &[f32], channels: usize, len: usize, first: isize
     }
 }
 
-/// One causal k5/stride-2 convolution with bias: returns the output length
-/// and the output, masked where every input frame in the window was padding.
+/// One causal k5/stride-2 convolution with bias (and SiLU when `act`):
+/// returns the output length, the output and its mask (an output is masked,
+/// and zero, where every input frame in its window was padding).
 #[allow(clippy::too_many_arguments)]
 fn conv(
     pool: Option<&ThreadPool>,
@@ -580,7 +607,7 @@ fn conv(
     w: &Weight,
     b: &[f32],
     channels: usize,
-    gelu: bool,
+    act: bool,
 ) -> (usize, Vec<f32>, Vec<bool>) {
     let out_frames = (frames.saturating_sub(1)) / 2 + 1;
     let mut cols = vec![0f32; out_frames * channels * 5];
@@ -601,7 +628,7 @@ fn conv(
         }
         for (v, &b) in row.iter_mut().zip(b) {
             *v += b;
-            if gelu {
+            if act {
                 *v = silu(*v);
             }
         }
@@ -679,7 +706,7 @@ mod tests {
         for i in 0.. {
             let Some((_, samples)) = get(&st, &format!("clip{i}.samples")) else { break };
             let mut taps = Vec::new();
-            m.encode_traced(&samples, Some(&pool), &mut |name, x| taps.push((name.to_string(), x.to_vec())));
+            let (_, valid) = m.encode_traced(&samples, Some(&pool), &mut |name, x| taps.push((name.to_string(), x.to_vec())));
             let mut worst_enc = 0f32;
             for (name, x) in &taps {
                 let (_, want) = get(&st, &format!("clip{i}.{name}")).unwrap();
@@ -691,7 +718,7 @@ mod tests {
             let (_, ids) = get(&st, &format!("clip{i}.ids")).unwrap();
             let ids: Vec<usize> = ids.iter().map(|&x| x as usize).collect();
             let (_, want_logits) = get(&st, &format!("clip{i}.logits")).unwrap();
-            let mut s = m.decoder(&adapter, Some(&pool));
+            let mut s = m.decoder(&adapter, valid, Some(&pool));
             let mut worst_logit = 0f32;
             for (pos, &id) in ids[..ids.len() - 1].iter().enumerate() {
                 let mut dtaps = Vec::new();
@@ -743,6 +770,21 @@ mod tests {
                     }
                     at += 1;
                 }
+                n += 1;
+            }
+            // A length that is not a whole number of frames, pushed in
+            // chunks that are not either: the partial frame is masked.
+            if let Some(odd) = clip.get("odd") {
+                let len = odd.get("samples").and_then(Json::as_usize).unwrap();
+                let want: Vec<usize> = odd.get("ids").and_then(Json::as_array).unwrap().iter().filter_map(Json::as_usize).collect();
+                assert_ne!(len % m.frame_len, 0);
+                assert_eq!(m.transcribe(&samples[..len], 64, Some(&pool)), want, "clip {i} odd length");
+                let mut stream = Stream::new();
+                let mut got = Vec::new();
+                for c in samples[..len].chunks(4099) {
+                    got = stream.push(c, &m, 64, Some(&pool));
+                }
+                assert_eq!(got, want, "clip {i} odd length, streamed");
                 n += 1;
             }
         }

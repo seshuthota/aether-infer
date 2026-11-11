@@ -140,8 +140,15 @@ impl Tokenizer {
         let id = |s: &str| vocab.get(s).map(|&i| i as u32).ok_or_else(|| bad(format!("merge uses unknown token {s:?}")));
         let mut merges = HashMap::new();
         for (rank, v) in model.get("merges").and_then(Json::as_array).ok_or_else(|| bad("tokenizer.json: no model.merges".into()))?.iter().enumerate() {
-            let s = v.as_str().ok_or_else(|| bad("a merge is not a string".into()))?;
-            let (a, b) = s.split_once(' ').ok_or_else(|| bad(format!("bad merge {s:?}")))?;
+            // `"a b"`, or `["a", "b"]` in newer tokenizer.json files.
+            let (a, b) = match (v.as_str(), v.as_array()) {
+                (Some(s), _) => s.split_once(' ').ok_or_else(|| bad(format!("bad merge {s:?}")))?,
+                (_, Some([a, b])) => (
+                    a.as_str().ok_or_else(|| bad("a merge part is not a string".into()))?,
+                    b.as_str().ok_or_else(|| bad("a merge part is not a string".into()))?,
+                ),
+                _ => return Err(bad("a merge is neither \"a b\" nor [a, b]".into())),
+            };
             merges.insert((id(a)?, id(b)?), (rank as u32, id(&format!("{a}{b}"))?));
         }
         added.sort_by_key(|(s, _)| Reverse(s.len()));

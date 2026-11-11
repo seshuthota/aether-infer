@@ -836,7 +836,8 @@ adapter output, logits and tokens) and then the implementation.
 - `tools/hf_dump_moonshine.py` (new): the frontend's output, every encoder
   layer and the final norm, the adapter, the teacher-forced logits and
   decoder layers, the greedy tokens and text, and the 1/2/4/8 s prefixes
-  (tokens and text) for four English clips. 35 MB, 72 tensors, in
+  (tokens and text), and an `odd`-length prefix, for four English clips.
+  35 MB, 72 tensors, in
   `testdata/moonshine-streaming-tiny/`.
 - `model/moonshine.rs` (new): the time-domain frontend (frame CMVN, learned
   `asinh`, bias-free linear, two causal k5/stride-2 convs with the padding
@@ -879,6 +880,21 @@ API) pass on the aarch64 build (NEON), in 11.3 s including the 1 s pushes.
 threads (cores 0–5) takes 0.22 s (49.7× real time), one segment, the
 reference text; the CPU zones were 42.6 °C before and 46.5 °C after. The
 C ABI and the AAR were not run with it.
+
+**Review fixes (2026-11-11, before the merge).** Every golden clip and
+prefix was a whole number of 80-sample frames, so the partial-frame path
+had never been checked. transformers masks the encoder's padding frames in
+the decoder's cross-attention; the decoder now does too (`encode` returns
+the number of valid frames). A new golden, `odd` (3 s + 37 samples, per
+clip), checks it directly and through `Stream` in 4099-sample pushes:
+identical tokens. Also: the self-attention cache grows per token instead of
+being allocated at `max_position_embeddings` (63 MB for tiny, 168 MB for
+small per transcription); the API refuses clips shorter than one frame or
+longer than the adapter's positions cover (81.9 s) instead of panicking;
+`Transcriber::stream` returns a `Result` (a rate of 0), and
+`TranscribeStream` no longer copies the whole prefix on each push and
+refuses a non-finite chunk without keeping it; `from_hf_json` also reads
+the `["a", "b"]` merge form.
 
 **Owed.** Small (10 / 10 layers, encoder 620, decoder 512, a projection
 between them) — fetched but not dumped or checked. The stream re-runs the

@@ -655,8 +655,15 @@ impl Transcriber {
         if audio.rate as usize != m.sample_rate {
             return Err(Error::invalid(format!("audio at {} Hz: Moonshine takes {} Hz (resample it first)", audio.rate, m.sample_rate)));
         }
-        if audio.samples.is_empty() {
-            return Err(Error::invalid("no samples"));
+        if audio.samples.len() < m.min_samples() {
+            return Err(Error::invalid(format!("{} samples: Moonshine needs at least one {}-sample frame", audio.samples.len(), m.min_samples())));
+        }
+        if audio.samples.len() > m.max_samples() {
+            return Err(Error::invalid(format!(
+                "{:.1} s of audio: Moonshine's positions cover {:.1} s (split it, or stream it in utterances)",
+                audio.seconds(),
+                m.max_samples() as f64 / m.sample_rate as f64
+            )));
         }
         if opts.translate {
             return Err(Error::unsupported("Moonshine Streaming is English-only and does not translate"));
@@ -684,34 +691,38 @@ impl Transcriber {
     /// everything pushed so far. The first implementation re-runs the model
     /// on the prefix after each push; a true incremental encoder can replace
     /// that behind the same handle.
-    pub fn stream(&self, rate: u32, opts: TranscribeOptions) -> TranscribeStream {
-        TranscribeStream { transcriber: self.clone(), samples: Vec::new(), rate, opts }
+    pub fn stream(&self, rate: u32, opts: TranscribeOptions) -> Result<TranscribeStream, Error> {
+        let audio = Audio::new(rate, Vec::new()).map_err(Error::invalid)?;
+        Ok(TranscribeStream { transcriber: self.clone(), audio, opts })
     }
 }
 
 /// The handle [`Transcriber::stream`] returns.
 pub struct TranscribeStream {
     transcriber: Transcriber,
-    samples: Vec<f32>,
-    rate: u32,
+    audio: Audio,
     opts: TranscribeOptions,
 }
 
 impl TranscribeStream {
-    /// Adds samples and transcribes the prefix so far.
+    /// Adds samples and transcribes the prefix so far. A chunk with a
+    /// non-finite sample is refused and not kept.
     pub fn push(&mut self, samples: &[f32]) -> Result<Transcript, Error> {
-        self.samples.extend_from_slice(samples);
-        let audio = Audio::new(self.rate, self.samples.clone()).map_err(Error::invalid)?;
-        self.transcriber.transcribe(&audio, &self.opts)
+        if let Some(i) = samples.iter().position(|s| !s.is_finite()) {
+            return Err(Error::invalid(format!("sample {i} of the chunk is not finite")));
+        }
+        self.audio.samples.extend_from_slice(samples);
+        self.transcriber.transcribe(&self.audio, &self.opts)
     }
 
     /// Everything pushed so far.
     pub fn samples(&self) -> &[f32] {
-        &self.samples
+        &self.audio.samples
     }
 
+    /// Drops the audio, for a new utterance.
     pub fn reset(&mut self) {
-        self.samples.clear();
+        self.audio.samples.clear();
     }
 }
 
@@ -1780,7 +1791,7 @@ mod tests {
                     if secs < 4 {
                         continue;
                     }
-                    let mut stream = t.stream(16000, TranscribeOptions::default());
+                    let mut stream = t.stream(16000, TranscribeOptions::default()).unwrap();
                     for c in 0..secs {
                         let tr = stream.push(&samples[c * 16000..(c + 1) * 16000]).unwrap();
                         if c + 1 == secs {
@@ -1798,6 +1809,16 @@ mod tests {
         assert_eq!(t.transcribe(&audio, &TranscribeOptions { translate: true, ..Default::default() }).unwrap_err().kind(), ErrorKind::Unsupported);
         let de = TranscribeOptions { language: Some("de".into()), ..Default::default() };
         assert_eq!(t.transcribe(&audio, &de).unwrap_err().kind(), ErrorKind::InvalidInput);
+        // Less than one frame, more than the positions cover, a non-finite
+        // chunk (refused and not kept).
+        let audio = Audio::new(16000, vec![0.0; 79]).unwrap();
+        assert_eq!(t.transcribe(&audio, &TranscribeOptions::default()).unwrap_err().kind(), ErrorKind::InvalidInput);
+        let audio = Audio::new(16000, vec![0.0; 4096 * 4 * 80 + 1]).unwrap();
+        assert_eq!(t.transcribe(&audio, &TranscribeOptions::default()).unwrap_err().kind(), ErrorKind::InvalidInput);
+        let mut stream = t.stream(16000, TranscribeOptions::default()).unwrap();
+        assert_eq!(stream.push(&[0.0, f32::NAN]).unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert!(stream.samples().is_empty());
+        assert_eq!(t.stream(0, TranscribeOptions::default()).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
     }
 
     fn stories() -> Option<PathBuf> {
