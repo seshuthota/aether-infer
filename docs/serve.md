@@ -82,6 +82,27 @@ accepted and ignored with a warning (`-cb`, `-kvu`, `--jinja`,
 The server binds to `127.0.0.1` unless `--host` says otherwise. With an
 API key, `/health` and `/v1/models` stay open, as in `llama-server`.
 
+## Docker
+
+The `Dockerfile` at the repository root builds a CPU-only image (the Vulkan
+and Hexagon builds need a GPU, a DSP and their SDKs at build time). It runs
+as an unprivileged user, listens on 8080, and serves the models mounted at
+`/models`:
+
+```
+docker build -t aether .
+docker run --rm -v "$PWD/testdata/gguf:/models:ro" -p 8080:8080 aether \
+  -m /models/smollm2-360m-instruct-q8_0.gguf
+curl http://127.0.0.1:8080/v1/models
+```
+
+The entrypoint is `aether serve --host 0.0.0.0`; the arguments after the
+image are `aether serve`'s (`-m`, `-t`, `-np`, ...). It has to keep
+`--host 0.0.0.0`: the container's `127.0.0.1` is not reachable from
+outside. The image is `linux/amd64` and 118 MB (slim Debian and a stripped
+binary); `linux/arm64` has not been built here (no QEMU). CI builds the
+image on every push and does not publish it.
+
 ## Slots, cores and the KV cache
 
 The model is loaded once. Each of the `-np` slots is a thread with a

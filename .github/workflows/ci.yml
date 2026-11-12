@@ -70,6 +70,18 @@ jobs:
       - run: cargo clippy -p aether-infer --all-targets -- -D warnings
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
+  docker:
+    name: docker image (amd64, no push)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      # One `docker run` for `aether serve` (plan next-six.md, W1). The image
+      # stays local: the repository is private, and publishing to a registry
+      # waits for a decision.
+      - run: docker build -t aether:ci .
+      - run: docker run --rm aether:ci --help
+
   android:
     name: aarch64-linux-android (clippy)
     runs-on: ubuntu-latest
