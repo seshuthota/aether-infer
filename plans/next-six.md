@@ -1,0 +1,588 @@
+# Plan: the next six pieces of work
+
+Written 2026-11-13 from `main` at `7773a31` (after the Qwen3-TTS merge, PR
+#6). The engine facts below were read from the tree at that commit. The
+model facts were read from the checkpoints' `config.json` and modeling code
+on Hugging Face (2026-11-13); the earlier facts on LFM3-VL come from
+`plans/new-architectures.md` (`df0fc7a`). The numbers come from the
+learning repo's `../Aether/results/`. Numbers marked *calculated* are
+arithmetic, not measurements. Anything marked *unverified* must be checked
+in the task's first step before code depends on it.
+
+| # | Task | Branch | Needs the phone | Size |
+| --- | --- | --- | --- | --- |
+| T1 | LFM3-VL-2B: images in chat | `lfm3-vl` | for speed (V7) | M |
+| T2 | LFM3-Audio-2B: speech in, speech out | `lfm3-audio` | for speed (H9) | L |
+| T3 | A smaller KV cache on the CPU (f16, then Q8_0) | `kv-f16` | baseline and speed | M |
+| T4 | Text-to-speech follow-ups: energy, memory, speed | `tts-phone` | yes | S–M |
+| T5 | GPU decode overhead (Gemma 4 first) | `gpu-decode` | yes | M |
+| T6 | `aether serve`: Open WebUI, Docker image, time to first token | `serve-owed` | the TTFT row | S |
+
+**Order.** T1 first, then T2, because T2 reuses T1's "chat message with
+media" API. T3 does not depend on either. Do it before or after T1, but
+not on the same branch, because both touch `model/transformer.rs`. Fit T4,
+T5 and T6 in around the others: they are small, and T4 and T5 mostly need
+the phone. A sensible sequence is **T6 → T1 → T3 → T2 → T4 → T5**. T6 is
+a short warm-up on code that is already done. T3 goes before T2 so that
+T2's long audio prompts get the smaller cache.
+
+---
+
+## 0. Rules for every task
+
+These are from `CLAUDE.md` and how past branches were run.
+
+- **One branch per task**, off the latest `main`. One commit per step, with
+  the step's check in the commit message. When a task's checks pass, push
+  and open a PR against `main`. **Do not merge without seshu's go.** Delete
+  the branch after it is merged.
+- **Engine code is written from scratch.** No code is copied from
+  llama.cpp, transformers or any other engine. They are references to
+  check numbers against. File formats (GGUF, mmproj) are followed from
+  their descriptions.
+- **Correctness comes from external references only:** HF `transformers`
+  (or the checkpoint's own remote code) for every new model,
+  numpy / PyTorch for kernels, llama.cpp for quantization formats,
+  perplexity, KL and `llama-bench`. Never write a second implementation of
+  our own as a test oracle. Generators go in `tools/`, goldens in
+  `testdata/` (large ones are regenerated, not committed), host-only data
+  in `hostdata/`.
+- **Formatting and lints:** `cargo fmt` (max width 160), and `cargo clippy
+  --workspace --all-targets -- -D warnings` clean on the host and on
+  `--target aarch64-linux-android`. CI also builds with Rust 1.98 (the
+  `rust-version`), so use no API newer than that (e.g.
+  `AtomicUsize::try_update` is out).
+- **The public surface is `api.rs`.** New user-facing functionality goes
+  into the API, and the C ABI (`crates/aether-capi`, `include/aether.h`),
+  the AAR (`android/aether`) and, where it fits, `aether serve` mirror it.
+  Every other module stays `pub(crate)`.
+- **Aether is an engine that other apps embed** (see the memory note
+  "engine, not product"). Prefer explicit API inputs to implicit
+  conveniences. One-time work (quantizing, importance matrices) goes in
+  offline tooling that produces an artifact an app ships. For every
+  feature, state what an app must ship (download size, load time, memory).
+- **PC memory (23 GB):** run the full suite with `--test-threads=1`. Never
+  run two big-model jobs at once (Gemma, LFM3 BF16, the TTS GGUF test, HF
+  reference dumps). If Claude Code reports low memory, stop and wait.
+- **The phone** (iQOO 13, SM8750, wireless adb, serial in
+  `ANDROID_SERIAL`): `scripts/adb-run.sh` serializes runs (lock
+  `/tmp/aether-phone.lock`). Check the SoC temperature before trusting a
+  number. For every phone number, record: cores, temperature at start and
+  end, battery or charger, and the clock caps (`scaling_cur_freq` of
+  cores 0 and 6). On battery, the governor capped cores 0–5 at 2.40 GHz and
+  6–7 at 2.44 GHz on 2026-11-12. Use cores 2–7 unless a step says
+  otherwise.
+- **Results:** each run's raw numbers and conditions go to
+  `../Aether/results/` next to the plan they belong to. Each task's
+  section in this file gets a "done" note with the numbers, as Part G's
+  did in `plans/architectures-and-audio.md`.
+- **Commits** end with the user's attribution lines. Never commit
+  `perf.data`, binaries, `.venv` or `__pycache__`.
+
+---
+
+## T1. LFM3-VL-2B: images in chat
+
+### Goal
+
+`Session::chat` takes images with a user message, on LFM3-VL-2B (whose
+language model is LFM3-1.7B, already on CPU, GPU and DSP). Today images go
+in only through the decision API (`Session::decide_images`, Qwen3.5 with
+the Qwen3-VL encoder). After T1, any app can send a picture and get an
+answer back, through the API, the C ABI, the AAR, `aether run` and
+`/v1/chat/completions`.
+
+### What exists
+
+- `crates/aether/src/image.rs`:
+  - `Image::new(w, h, rgb)`.
+  - `smart_resize`.
+  - torchvision's antialiased bicubic `resize`, in fixed point.
+  - `patches` in merge-block order (`Geometry`, `Patches`).
+  - All of it is checked on every pixel against the Qwen3.5 processor.
+- `crates/aether/src/model/vision.rs`: the Qwen3-VL ViT, loaded from
+  llama.cpp's mmproj GGUF. It refuses any projector except
+  `qwen3vl_merger` (`vision.rs:87`).
+- `LoadOptions::mmproj` and `LoadOptions::image_max_tokens` (default 256)
+  in `api.rs`. `Model::load` refuses an mmproj for any model without
+  multimodal RoPE (`api.rs:327`).
+- `decision::expand_images` and `Transformer::forward_batch_rows_mm`
+  (given embeddings, with M-RoPE).
+- `crates/aether/src/chat.rs`: `Message { role, content: String }`. There
+  are no images in chat.
+- `serve.rs`: `/v1/chat/completions` refuses `image_url` content parts
+  (the test at `serve.rs:1322` asserts the refusal). `/v1/decide` takes
+  data-URL images.
+- `crates/aether-cli/src/images.rs`: data-URL and file decoding (PNG and
+  JPEG) for the CLI.
+
+### LFM3-VL-2B facts
+
+From `config.json` (re-read 2026-11-13) and `modeling_lfm3_vl.py`
+(`df0fc7a`):
+
+- **Model:** `lfm3_vl`. Licence: LFM Open License v1.0. 1.92B parameters:
+  the 1.73B LM, a 164M encoder and a 25M projector.
+  - `text_config`: 24 layers, hidden 2048, vocab 128000, and the same
+    `layer_types` as LFM3-1.7B. *Unverified:* whether it is byte for byte
+    LFM3-1.7B's config (the weights are fine-tuned, so they differ).
+- **Preprocessing** (`Lfm3VlImageProcessor`; `processor_config.json`):
+  - Patch 16, merge 2, temporal 2. `resample: 3` (bicubic). Mean and std
+    0.5; rescale by 1/255.
+  - `size.shortest_edge` 65536 and `longest_edge` 16777216 are *pixel
+    counts* (`smart_resize`'s min and max), with sides multiples of 32.
+  - Patches go in merge-block order and are flattened as
+    `[channel, temporal (the frame repeated), 16, 16]`, 1536 values.
+  - So this is the same pipeline as Qwen3.5's, with different bounds.
+    Verify that `image::patches` gives LFM3-VL's `pixel_values` unchanged.
+- **Encoder** (`lfm3_vl_vision`): 14 layers, hidden 1024, MLP 2560 (SwiGLU:
+  `w2(silu(w1 x) * w3 x)`).
+  - `layer_types`: `C C A C A C A C A C A C A C` (8 conv, 6 attention).
+    Pre-norm (RMSNorm), no sandwich norm.
+  - Patchifier: Linear 1536 → 1024, no bias, then an RMSNorm
+    (`embedding_norm`).
+  - Attention: bidirectional, 16 q / 8 kv heads, head_dim 64, QK-RMSNorm
+    per head. Axial 2D RoPE (theta 1e6): the first half of each head
+    turns with the patch's row, the second half with its column, in
+    rotate-half layout.
+  - Conv: `in_proj` 1024 → 3072 gives `B, C, x`; then `u = B * x`; then
+    a **depthwise 3×3 2D convolution**, zero-padded, over the patch grid
+    in raster order. Tokens are stored in merge-block order, so they are
+    reordered around the conv. Then `out_proj(C * conv(u))`.
+- **Projector:** LayerNorm (eps 1e-6, with bias) per 1024-vector, then each
+  2×2 block concatenated to 4096, then `linear_1` 4096 → 4096 (bias), erf
+  GELU, `linear_2` 4096 → 2048 (bias). One LM token per 4 patches.
+- **Prompt:** `<|vision_start|>` (125009), N × `<|image|>` (125030), then
+  `<|vision_end|>` (125010), with N = grid_h · grid_w / 4. The rows at
+  the `<|image|>` positions are replaced by the projector's rows.
+  **Positions stay 1D (no M-RoPE)**, so the LM forward pass is LFM3's,
+  fed embedding rows.
+- **Files:**
+  - `LiquidAI/LFM3-VL-2B` (safetensors, remote code).
+  - `LiquidAI/LFM3-VL-2B-GGUF`: BF16, F16, Q8_0, Q6_K, Q5_K_M, Q4_K_M,
+    QAD-Q4_0, NVFP4, and `mmproj-LFM3-VL-2B-{BF16,F16,Q8_0}.gguf`.
+  - *Unverified:* the mmproj's `clip.projector_type` string and tensor
+    names. Read them in V0.
+- **Cost** (*calculated*): a 512×512 image is a 32×32 patch grid: 1024
+  patches, 256 LM tokens, about 0.33 TFLOP in the encoder. It is
+  matmul-bound, like a prompt pass.
+
+### Design
+
+- **API:**
+  - Add `images: Vec<Image>` to `chat::Message`, with constructors
+    (`Message::user(text)`, `Message::user_with_images(text, images)`) so
+    callers don't depend on the struct literal. Images go before the
+    message's text, as the HF chat template puts them. Check the template
+    in V0.
+  - `Session::chat` encodes the images on the session's threads; the
+    timing includes the encoding.
+  - `Session::has_vision()` already exists.
+  - `LoadOptions::mmproj` accepts an LFM3-VL mmproj with an LFM3 model,
+    and refuses mismatched pairs with `InvalidInput`.
+- **Code:**
+  - Decide in V0 whether `vision.rs` becomes an enum over two encoders
+    or the LFM3-VL encoder gets its own file (`model/vision_lfm3.rs`)
+    behind a small `VisionEncoder` trait. Either way,
+    `decide_images` keeps working unchanged.
+  - The LM side needs "prefill with embedding rows" for LFM3's 1D
+    positions. Check whether `forward_batch_rows_mm` covers it with
+    positions `0..n`, or whether a plain `forward_batch_embeds` is
+    cleaner.
+- **Backends:** the encoder runs on the CPU. On the GPU and the DSP, chat
+  with images returns `Unsupported` in the first version. Feeding the
+  CPU's rows to the device LM is V8, optional.
+- **Surfaces:**
+  - C ABI: `aether_open_vision` already exists; add images to the chat
+    call (an `AetherImage` array per message, or one array plus
+    per-message counts; choose what reads best in `aether.h`).
+  - AAR: `Aether.openVision` exists; add bitmaps to chat messages.
+  - CLI: `aether run --mmproj F --image PATH` (repeatable).
+  - Server: `/v1/chat/completions` accepts OpenAI's `image_url` parts as
+    data URLs. Remote URLs stay refused; the server does not fetch.
+- **What an app ships:** the LFM3-VL GGUF (Q4_K_M: about 1.1 GB, as LFM3)
+  plus the mmproj (F16: about 0.38 GB *calculated* from 189M params; Q8_0
+  about half). Record the real sizes.
+
+### Steps
+
+| Step | Work | Check (external only) |
+| --- | --- | --- |
+| V0 | Fetch into `hostdata/lfm3-vl/`: HF checkpoint, Q4_K_M and Q8_0 GGUFs, F16 and Q8_0 mmproj. Read the mmproj's keys and tensor names; diff `text_config` against LFM3-1.7B's. Write `tools/hf_dump_lfm3_vl.py` (transformers with remote code, f32 on the CPU): for 4 fixed images (a photo, a chart, a 1:8 strip, a tiny 40×40 icon) at a 256-token cap, dump `pixel_values`, the grid, every encoder layer, the projector rows, the full prompt ids from the chat template, the LM logits of the prompt's last position, and 32 greedy tokens. Record the findings in this section | the script runs; the goldens exist; the facts marked *unverified* above are confirmed or corrected here |
+| V1 | Preprocessing with LFM3-VL's bounds through `image::patches` | `pixel_values` equal to HF (exact layout, resize ≤ 1e-5) on all 4 images |
+| V2 | mmproj loader for LFM3-VL | every tensor present with the shape `config.json` implies; a wrong projector type is refused with a clear error |
+| V3 | Encoder on the CPU: patchifier and norm, conv layers (raster reorder, depthwise 3×3), attention (QK-norm, axial RoPE, bidirectional GQA), MLP. Reuse the prompt-pass matmuls | per-layer hidden states against V0: relative error < 1e-4 with an f32 mmproj (made from HF safetensors, host only); < 1e-2 with the F16 mmproj |
+| V4 | Projector and the prompt: `<|image|>` expansion, rows into LFM3's prefill | prompt ids equal to HF's template; last-position logits against V0 (f32: < 1e-4 relative to the largest logit); 32 greedy tokens equal on all 4 images (f32); with Q8_0 GGUF + F16 mmproj, the same answer text on at least 3 of 4, and any divergence at a near-tie (record the gap) |
+| V5 | API and surfaces: `Message` images, `Session::chat`, C ABI, AAR, `aether run --image`, `/v1/chat/completions` `image_url` data URLs; update the refusing test | an api test through `Session::chat` matches V4; a C ABI test; the server test sends a data URL and gets V4's greedy text; the `openai` Python package with an image part works against `aether serve` |
+| V6 | Second reference: `llama-mtmd-cli` with the same GGUF and mmproj (build it if missing) | the same greedy text on the 4 images, or a recorded explanation |
+| V7 | Phone: encode time per image (256 and 64 token caps), prompt and decode speed with an image in the prompt, peak RSS, on cores 2–7 | numbers recorded with conditions; the AAR test for chat with a bitmap passes on the phone |
+| V8 (optional) | GPU / DSP: encoder on the CPU, rows fed to the device LM | the device's greedy text equals the CPU's on V4's images (Q8_0), else an explained difference |
+
+**Done when** V0–V7 pass and the docs say how to ship image chat: a new
+`docs/vision.md` (or a section in `getting-started.md`), plus
+`docs/c-api.md`, `docs/serve.md` and the Kotlin docs.
+
+**Out of scope:** video (`video_token_id` 125029, `video_processing_lfm3_vl.py`),
+Gemma 4's own vision tower, and fetching remote image URLs in the server.
+
+---
+
+## T2. LFM3-Audio-2B: speech in, speech out
+
+### Goal
+
+One model that hears and speaks, in this order of value:
+1. **Audio in, text out:** ASR in 18 languages ("Perform ASR in
+   `<language>`."), and questions about a recording.
+2. **Text or audio in, speech out:** TTS, and replies in speech.
+3. **Interleaved replies:** text and speech in one reply, for a voice
+   assistant (voice chat is English only, per the model card).
+
+LFM3-Audio is plan Part H in `plans/architectures-and-audio.md`. This
+section replaces that section's sketch.
+
+### LFM3-Audio-2B facts
+
+Read 2026-11-13 from `config.json`, `audio_tokenizer/config.json`,
+`generation_config.json`, `modeling_lfm3_audio.py` and
+`modeling_liquid_codec.py` on HF.
+
+- **Model:** `lfm3_audio`, `Lfm3AudioForConditionalGeneration`. Licence:
+  LFM Open License v1.0. About 2B parameters. Context 32K. Needs
+  `transformers >= 5.20.2` (`tools/.venv` has 5.22.1).
+- **Files:**
+  - `LiquidAI/LFM3-Audio-2B`: `model.safetensors`, the codec in
+    `audio_tokenizer/model.safetensors`, remote code.
+  - `LiquidAI/LFM3-Audio-2B-GGUF`: BF16, F16, Q8_0, Q4_0 and Q4_K_M, each
+    with a matching `mmproj-LFM3-Audio-2B-*.gguf`.
+  - *Unverified:* what the mmproj holds (encoder, projector, depth
+    decoder, codec?) and under which names. Read it in H0. Also check
+    whether llama.cpp's `mtmd` runs this model; if it does, it is the
+    second reference for ASR text.
+- **Input features:** log-mel, 16 kHz, 128 mels, n_fft 400, window 400,
+  hop 160, periodic Hann window, `center: false`, power 2, slaney scale
+  and norm, f 0–8000.
+  - Then log10, floored at −12, then `(x + 4) / 4`. Right-padded to a
+    multiple of 160 after a 400-sample offset; at least 400 samples.
+  - This is close to Whisper's `audio::LogMel` (also 128 slaney mels,
+    log10, `(x + 4) / 4`), but **not equal**: there is no centre padding,
+    and the floor is fixed instead of `max − 8`. Parameterize, don't fork.
+- **Audio encoder:**
+  - Downsampler, 8× in time (100 mel frames per second becomes 12.5
+    tokens per second), each step a stride-2 kernel-3 padding-1 2D conv
+    with SiLU after it:
+    - `conv_in`: 1 → 256 channels.
+    - `conv_mid`: depthwise (groups 256), then the 1×1 `lin_mid`.
+    - `conv_end`: depthwise, then the 1×1 `lin_end`.
+    - `lin_out`: a 1×1 Conv1d over (128 mels / 8) × 256 = 4096 values
+      → 768.
+  - Then an **LFM2** model: 17 layers, hidden 768, MLP 2560, 8 heads /
+    4 kv, `conv_L_cache` 3, no token embedding. Layer types:
+    `c c A c c A c c A c c A c c A A A`.
+  - Attention is **causal with a sliding window of 32** encoder tokens.
+  - It is streamable: the reference's `stream()` encodes complete
+    stride-8 windows with 7 frames of lookahead.
+- **Audio projector:** LayerNorm(768), `linear_1` 768 → 2048, GELU,
+  `linear_2` 2048 → 2048. The rows replace audio placeholder tokens in
+  the prompt.
+- **LM:** LFM3, 24 layers, hidden 2048, `layer_types` like LFM3-1.7B,
+  sandwich norm, sliding window 256, vocab 128000.
+  - Ids: bos 124894, eos 124900 (and 125014 in `generation_config`), pad
+    124893.
+  - Text sampling defaults to greedy.
+- **Speech out:** 12 codebooks per 80 ms frame (12.5 Hz), 2017 entries
+  each (`audio_vocab_size`; 8·7·6·6 = 2016 FSQ codes, plus, *probably*,
+  an end-of-audio code: check in H0).
+  - **Audio into the LM:** a speech frame enters as the *sum* of its 12
+    codebooks' rows from one shared table (`codebook_embedding`, row
+    `code + 2017 · codebook`).
+  - **Depth decoder:** predicts one frame from the LM's hidden state h.
+    - `depth_linear` 2048 → 12 × 1024 gives one slot per codebook.
+    - Each slot adds its code's embedding, or a learned
+      `mask_embedding` if that codebook is still hidden.
+    - Then a **3-layer bidirectional LFM3** over the 12 slots: hidden
+      1024, MLP 2816, 32 heads / 8 kv, head_dim 32, all attention, RoPE
+      theta 1e6.
+    - Then per codebook: RMSNorm, then logits through that codebook's
+      own embedding table (tied).
+  - **MaskGIT sampling:** `maskgit_steps` 3. Each frame draws a random
+    order of the 12 codebooks (`torch.randperm`) and reveals them over 3
+    passes, each pass running the depth decoder with the hidden ones
+    masked.
+  - Audio sampling defaults: temperature 1.0, top-k 128, repetition
+    penalty 1.1 over a window of 4096.
+- **Generation modes:**
+  - Text is the default.
+  - `<|audio_start|>` switches to speech until the depth decoder emits
+    an end-of-audio frame.
+  - `<|mixed_start|>` switches to blocks of 6 text tokens and 12 speech
+    frames (`interleaved_n_text` / `interleaved_n_audio`) until
+    `<|text_end|>` closes the text; the rest of the speech then ends with
+    an end-of-audio frame.
+  - Text-only replies set `suppress_mixed` and `suppress_audio_out`.
+  - The prompt formats are in `chat_template.jinja` (218 lines).
+- **LiquidCodec decoder** (24 kHz, 1920 samples per frame):
+  - FSQ decode: each code becomes 4 levels from `[8, 7, 6, 6]`, scaled to
+    [−1, 1]. 12 × 4 = 48 values, then `project_out` 48 → 256, then
+    `from_quantizer` 256 → 512.
+  - Nearest-exact upsampling ×6 (`stft_frame_stack`).
+  - An **LFM3 model**: 8 layers, hidden 512, MLP 2304, 8 heads / 2 kv.
+    Attention at layers 2, 4 and 6, with a sliding window of 30; conv
+    elsewhere.
+  - Then `lin` 512 → 2 × 641 gives log-magnitude and angle; then
+    `polar(exp(logmag), angle)`.
+  - iSTFT: n_fft 1280, hop 320, periodic Hann window, overlap-add
+    divided by the summed squared-window envelope.
+  - It streams with a cache (`LiquidCodecStreamingCache`).
+
+### What exists to reuse
+
+- LFM3 on CPU, GPU and DSP (`Arch::Lfm3`; `plans/lfm3.md`). Check whether
+  the LFM2 encoder fits the same layer code with different
+  hyperparameters: LFM2 has no sandwich norm and `conv_L_cache` 3.
+- `audio.rs`: `Audio`, `LogMel` (Whisper).
+- `Transcriber` and `TranscribeStream` (`api.rs`), and `Synthesizer` with
+  its streaming callback.
+- The serve endpoints `/v1/audio/transcriptions` and `/v1/audio/speech`.
+- WAV I/O, and the Whisper-small intelligibility scoring from G6
+  (`hostdata/whisper-small`, `tools/.venv`).
+- T1's "message with media" API (`Message` with images). Audio follows the
+  same shape.
+
+### Design
+
+- **Weights:** LiquidAI's GGUF and mmproj first, as T1. If the mmproj
+  lacks the depth decoder or the codec, write one GGUF with
+  `aether quantize`, as Qwen3-TTS does (`qwen3tts::write_gguf`): the
+  artifact an app ships is **one file, or a model plus an mmproj**, never
+  a checkpoint directory.
+- **API, in phases:**
+  1. Audio in: `Message` gets `audio: Vec<Audio>`, encoded into the
+     prompt. `Session::chat` gives text. `Transcriber::load` also accepts
+     LFM3-Audio, so the existing transcription surfaces get it for free.
+     Whether that is worth it is a V0-style decision in H0.
+  2. Speech out: `Synthesizer::load` accepts LFM3-Audio (TTS from text,
+     same `speak` and callback).
+  3. Mixed: a new `Session` call that streams text pieces and audio
+     chunks through one callback with an enum event
+     (`Text(&[u8])` / `Audio(&[f32])`). C ABI and AAR mirror it.
+- **Reproducibility:** MaskGIT's random order makes sampled audio
+  irreproducible across engines. Goldens therefore fix the order:
+  - The dump script records the reference's `randperm` per frame (seed
+    it, and capture the orders).
+  - The engine gets a test-only hook to take a given order.
+  - Greedy runs use `audio_top_k` 1.
+- **Backends:** CPU first. The LM can later run on the GPU or the DSP
+  (it is LFM3), with the encoder, depth decoder and codec on the CPU, as
+  T1's V8.
+
+### Steps
+
+| Step | Work | Check (external only) |
+| --- | --- | --- |
+| H0 | Fetch `hostdata/lfm3-audio/` (HF checkpoint, Q4_K_M, Q8_0, F16 GGUFs and mmprojs). Read every mmproj key and tensor name; check what the end-of-audio code is; check llama.cpp `mtmd` support. Write `tools/hf_dump_lfm3_audio.py` (f32, CPU). For 4 clips (2 English, 1 Chinese, 1 French; reuse Whisper's test clips where possible), dump log-mel, downsampler output, every encoder layer, projector rows, prompt ids, and the greedy ASR text. For 3 TTS prompts, dump LM hidden states per frame, the MaskGIT orders, depth-decoder logits per pass, the codes, the codec's stages and the waveform. Write the findings into this section | goldens exist; *unverified* facts settled |
+| H1 | Log-mel with LFM3-Audio's parameters (parameterize `LogMel`) | features equal to the reference ≤ 1e-5; Whisper's goldens still pass unchanged |
+| H2 | Downsampler (2D convs as matrix products over windows, depthwise convs, SiLU, `lin_out`) | output ≤ 1e-4 relative error |
+| H3 | Audio encoder: LFM2 stack with causal sliding-window attention (32) | every layer ≤ 1e-4 (f32), last layer ≤ 1e-2 (F16 / Q8_0 mmproj) |
+| H4 | Projector, audio placeholders in the prompt, ASR | prompt ids equal; greedy ASR text equal to the reference on all 4 clips (f32), and Whisper-style WER against the reference transcript for Q8_0 / Q4_K_M |
+| H5 | API phase 1 (audio in messages; `Transcriber` on LFM3-Audio); C ABI; AAR; `aether transcribe -m`; server transcription endpoint | API test equals H4; the `openai` package's transcription call works against `aether serve --whisper LFM3-Audio` (or a new `--asr` flag if the name misleads) |
+| H6 | Depth decoder: `depth_linear`, mask embedding, 3-layer bidirectional LFM3 over 12 slots, tied per-codebook heads; MaskGIT with a given order | per-pass logits ≤ 1e-4 against H0's dump (f32), with the reference's codes and masks fed in; greedy codes equal with H0's orders |
+| H7 | LiquidCodec decoder: FSQ decode, projections, ×6 upsampling, the 8-layer LFM3 with window 30, iSTFT with envelope division; streaming in chunks | waveform SNR ≥ 100 dB against the reference for the same codes (f32); the streamed audio equals the whole decode ≤ 1e-6 |
+| H8 | Speech out (API phase 2): TTS through `Synthesizer`; audio frames fed back to the LM as summed codebook rows; end of audio; sampling with audio top-k 128 and repetition penalty 1.1/4096. Then phase 3: interleaved replies (the 6/12 blocks), the event callback, C ABI, AAR, `aether speak -m`, `/v1/audio/speech` | greedy codes equal to the reference for the 3 TTS prompts (f32, fixed orders); Whisper-small intelligibility on 24 sampled clips no worse than the reference's own audio by more than G6's margins; interleaved: the reference's text and codes for 2 prompts with fixed orders |
+| H9 | Phone: ASR real-time factor; TTS real-time factor and first-audio latency; interleaved reply latency; peak RSS; on Q4_K_M | numbers with conditions; AAR tests for audio in and speech out pass on the phone |
+| H10 (optional) | Streaming input: the encoder's streaming cache (7-frame lookahead, bounded left context), `TranscribeStream` on LFM3-Audio | streamed encoder rows equal to the whole-clip rows (the reference's `stream()` as the golden) |
+
+**Done when** H0–H9 pass and `docs/speech.md` and
+`docs/text-to-speech.md` cover LFM3-Audio: what to ship, the sizes, the
+three modes.
+
+**Risks:**
+- The remote code may change on HF. Pin the revision hash in the dump
+  script.
+- The interleaved generation rules are long (`_generate`, about 400
+  lines). Port the *behaviour*, checked by goldens, not the code.
+- Memory: LM + encoder + depth decoder + codec on a phone. Measure peak
+  RSS in H9 before promising anything.
+
+---
+
+## T3. A smaller KV cache on the CPU (f16, then Q8_0)
+
+### Goal
+
+The CPU cache is f32 today. f16 halves its memory and the bytes attention
+reads every token, as llama.cpp's default cache does. Q8_0 roughly halves
+it again. f32 stays selectable and bit-identical to today.
+
+### Starting point
+
+`plans/kv-cache.md` (2026-11-04) holds the method, steps C0–C5 and the
+review checklist. **Follow it, with these updates:**
+
+- It predates several models. The CPU models with a KV cache are now:
+  - llama2.c, SmolLM2, Qwen2.5, Llama 3.2, Qwen3 dense;
+  - Qwen3.5 (full-attention layers only; the Gated DeltaNet layers keep
+    a recurrent state, which is out of scope);
+  - Gemma 3 and Gemma 4 (sliding rings);
+  - LFM3 (full and sliding attention layers);
+  - Qwen3-TTS's talker and code predictor (they run on `Transformer`).
+  
+  Whisper and Moonshine keep their own caches: leave them out, but list
+  them in the write-up.
+- Find every place that writes or reads `State::key_cache` /
+  `value_cache` (`model/transformer.rs`: about lines 912, 1090, 1164,
+  1255 and 1269 at `7773a31`) and every attention kernel:
+  - `kernels/mod.rs`: `attention_head`, `attention_group`,
+    `attention_group_window`, `attention_head_window`;
+  - `kernels/neon.rs`: `attention_group_part` and the others;
+  - `kernels/x86.rs`, `kernels/scalar.rs`.
+  
+  Put the list in the C2 commit.
+- **API:** `LoadOptions::kv_cache` (an enum `F32 | F16 | Q8_0`).
+  - CLI: llama.cpp's `-ctk` / `-ctv` (`--cache-type-k` / `-v`), accepting
+    `f32`, `f16` and `q8_0`; a K/V pair other than equal types can be
+    refused at first.
+  - C ABI: a field or argument in the open call.
+  - Server: the same flags.
+  - The default is decided in C4 by measurement.
+- **Baselines** for C3:
+  - Qwen2.5-0.5B GPU: PPL 15.8560 / 15.8023 (batch / decode, 4 chunks).
+  - LFM3 Q4_K_M CPU: PPL 24.8542, against llama.cpp's 24.8278.
+  - Get the f16 numbers from llama.cpp's `llama-perplexity` with its
+    default f16 cache, and the Q8_0 ones with `-ctk q8_0 -ctv q8_0 -fa 1`.
+  - Add Qwen3-TTS: greedy codes for the 4 golden cases with `--kv f16`
+    (they may diverge at near-ties; report it), and Whisper
+    intelligibility on 24 clips.
+- C0 and C4 need the phone. C1–C3 are PC work.
+
+**Done when** `plans/kv-cache.md`'s section 4 (review) holds, with C0–C4
+done and C5 decided by measurement. Write the results in that file, and
+put the default in `docs/` and the CHANGELOG.
+
+---
+
+## T4. Text-to-speech follow-ups: energy, memory, speed
+
+### Where it stands
+
+These numbers are from `plans/architectures-and-audio.md`, G6, 2026-11-12.
+
+- **Phone**, shipped Q4_K_M + imatrix GGUF, 837 MB, cores 2–7, on battery
+  with clocks capped at about 2.4 GHz:
+  - loads in 1.4 s;
+  - a 4.2 s sentence runs at 1.32× real time, 137 ms to first audio;
+  - a 20.6 s passage runs at 1.14×;
+  - peak RSS 1.63 GB.
+- **PC:** the talker, the code predictor and the codec each cost the
+  same per frame from frame 0 to 300.
+  - The code predictor (5 layers, 15 sequential steps per frame) is about
+    two thirds of each frame.
+- **Codec memory:** the codec is stored in f16 in the GGUF but widened to
+  f32 at load, about 460 MB. There is no f16 CPU weight format
+  (`weight::Weight` has F32, Q8_0, Q4_0, Q5_0, Q4_K, Q6_K and their
+  repacked forms).
+- **Energy per second of audio** is not measured.
+- **Q5_0** is not scored with Whisper.
+
+### Steps
+
+| Step | Work | Check |
+| --- | --- | --- |
+| S0 | Energy: `crate::monitor::Monitor` around `aether speak` on the phone, **on battery** (`current_now` is the charging current when plugged in), screen state recorded. Three passages (about 4, 10 and 20 s of audio), 3 runs each, cores 2–7 and 6–7 | joules per second of audio, average W, temperature and caps per run, in the results; compare with LFM3's energy per token for scale |
+| S1 | Profile on the phone (`simpleperf`, cores 2–7, a 20 s passage): shares of the talker, the predictor (and inside it: matmuls, thread-pool wait, sampling), the codec | a table like `phase-gemma4.md`'s profile; it decides S2's order |
+| S2 | Speed, from S1's evidence. Likely candidates: run the predictor's 15 small steps on fewer threads (the pool's wait/wake was 16 % of Gemma's decode); overlap the codec of frame t with the talker of frame t+1 (they are independent once frame t's codes exist); fuse the predictor's per-step matmuls. One change per commit, each measured alternated with the previous build in the same session | greedy codes unchanged (the GGUF test and `generation_matches_qwen_tts` pass bit for bit, unless a change is meant to alter rounding, then Whisper intelligibility unchanged); speed per change recorded; target ≥ 1.25× real time on the 20 s passage under the same cap |
+| S3 | Codec memory. Measure SNR and Whisper intelligibility with the codec's matrices as Q8_0, which is already supported (keep convs' small kernels and codebooks in f32). If Q8_0 holds (SNR ≥ 35 dB against f32, intelligibility within G6's margins), make it the GGUF's codec format for Q4/Q8 models. Otherwise, consider an f16 weight path, a separate decision because it is new kernels | peak RSS on the phone before and after; SNR; Whisper scores |
+| S4 | Score Q5_0 with Whisper (24 clips), for the G6 table | numbers in the G6 section |
+
+**Done when** S0, S1 and S4 are recorded and S2 and S3 are each kept or
+dropped on their measurements. Update `docs/text-to-speech.md` (size, RSS,
+energy) and the G6 notes.
+
+---
+
+## T5. GPU decode overhead (Gemma 4 first)
+
+### Where it stands
+
+From `../Aether/results/phase-gemma4.md` and `phase-lfm3-devices.md`:
+
+- **Gemma 4 E2B Q4_0 on the Adreno 830:**
+  - decode 19.2 tok/s at depth 0 and **8.5 at depth 512**, with a p95 of
+    314 ms per token at depth 512;
+  - prompt 31–47 tok/s;
+  - the CPU does 36.4 and 30.0 decode, and 124–157 prompt.
+  - The Adreno is behind the CPU on every size.
+  - llama.cpp's OpenCL can't load Gemma 4, so there is no GPU reference.
+- **LFM3 on the GPU:** a decode step is about 34 ms, of which about
+  **32 ms is submit/fence overhead** (the B7 profile). The results file
+  names this "the next GPU optimization".
+- **Qwen2.5-0.5B Q4_0 GPU decode:** about 9–11 ms per token.
+- **Accuracy baselines** (must not move):
+  - Gemma 4 GPU Q4_0, 1 chunk: PPL 24.4536, KL 0.338552
+    (`vk_gemma MODEL KLBASE 1 decode`).
+  - Qwen2.5-0.5B GPU Q4_0, 4 chunks: 15.8560 / 15.8023 (`vk_ppl`).
+- **Code:** `kernels/vulkan.rs` (2456 lines), `model/gpu.rs`,
+  `model/gpu/gemma.rs`, and `shaders/*.comp`, which include
+  `attention_flash`, `attention_merge` and `attention_tile`.
+
+### Steps
+
+| Step | Work | Check |
+| --- | --- | --- |
+| P0 | Measure where a decode token goes, on the phone, for Gemma 4, LFM3 and Qwen2.5-0.5B: Vulkan timestamp queries around each dispatch, and the CPU time from record to fence. Split into shader time, submit and fence, and CPU recording | a table per model at depth 0 and 512; it names the biggest cost |
+| P1 | Cut the per-token CPU and submit cost: record the decode command buffer once and reuse it (position and lengths via a small uniform or push constants updated per token); one submit and at most one wait per token (the argmax or logits read); no per-dispatch fences | PPL and KL identical to the baselines to the digit (same shaders, same order); GPU decode logits against GPU batch logits as the existing GPU tests; per-token time recorded alternated with the old build |
+| P2 | Gemma 4's depth slowdown (19.2 → 8.5 at 512): check which attention shader its decode uses for head sizes 256 and 512, and its sliding and full layers; use the split / flash path (`attention_flash` + `attention_merge`) if it does not already | same accuracy checks; decode at depth 0, 512 and 2048 |
+| P3 | Re-measure all three models on the phone (cooled, same session, alternated with the CPU); write up why the GPU is still behind where it is | numbers with conditions in `phase-gemma4.md`'s follow-up and `plans/gemma4-close.md` |
+
+**Done when** P0–P3 are done and the results say, for each model, the GPU
+decode per-token time and what it is made of. Being faster than the CPU
+is **not** required; an explained number is a finished result.
+
+---
+
+## T6. `aether serve`: the three owed items
+
+### Where it stands
+
+From `plans/release-and-llamacpp-compat.md`, section 8:
+
+- P5 (`aether serve`) is merged and checked against `llama-server` with
+  the `openai` package on the PC and the phone.
+- Three items are owed:
+  1. **Open WebUI** pointed at it, by hand (section 4.4);
+  2. **a Docker image** (section 3.5: "for `aether serve` (Linux arm64 /
+     x86), so the server is one `docker run`");
+  3. **the time-to-first-token row** of section 7's table: "through the
+     servers, the same client script against `llama-server` and
+     `aether serve`".
+- Since then the server gained `/v1/audio/transcriptions`,
+  `/v1/audio/translations`, `/v1/audio/speech` and `/v1/decide`. After
+  T1, chat also takes images.
+- `docker` is installed on the PC (`/usr/bin/docker`).
+
+### Steps
+
+| Step | Work | Check |
+| --- | --- | --- |
+| W1 | Docker image: a multi-stage `Dockerfile` at the repo root. A Rust stage builds `aether` (CPU only; leave `vulkan` and `hexagon` out of the image), and a slim runtime stage with a non-root user. `EXPOSE 8080`; entrypoint `aether serve --host 0.0.0.0`; models mounted at `/models`. `.dockerignore` excludes `target/`, `hostdata/`, `testdata/`, `android/` and `graphify-out/`. Build `linux/amd64` locally; build `linux/arm64` with buildx if QEMU is available, else record that it is untested. A CI job builds the image (no push: the repo is private; publishing to GHCR waits for seshu's go) | `docker run -v …:/models -p 8080:8080 IMAGE -m /models/smollm2-360m-instruct-q8_0.gguf` (from `testdata/gguf/`), then `curl /v1/models` and a greedy chat through the `openai` package equal to the same request against the native binary; the image size recorded |
+| W2 | Open WebUI: run it in Docker (`ghcr.io/open-webui/open-webui`, pinned tag) with `OPENAI_API_BASE_URL` pointing at `aether serve` on the host. Go through a checklist: the model list; a streamed chat; stop mid-reply (the client disconnect must stop generation); regenerate; a system prompt; two chats at once (`-np 2`); title generation; with `--whisper` and `--tts`, Open WebUI's speech-to-text and text-to-speech set to the OpenAI engine at the same base URL; after T1, an image in a chat. If no one can click through it, drive it with the browser automation tools, or leave the checklist for seshu | the checklist's results in `docs/serve.md` ("Checked with Open WebUI vX.Y on DATE"); any failure is a bug filed in this section, fixed on this branch if small |
+| W3 | TTFT: `bench/ttft.py` (the `openai` package, `stream=True`): the time from request to the first content chunk, for prompts of 64, 256, 512 and 2048 tokens (from the same text as `llama-bench`'s `-p`), 5 runs each after one warm-up, `cache_prompt: false`. Same GGUF, `-np 1`, same threads, `llama-server` and `aether serve` alternated. On the PC, then on the phone (both servers run on the phone; the client on the PC over adb forward) | the section 7 row filled in `../Aether/results/release/` with conditions; median and spread per prompt length |
+
+**Done when** W1–W3 are recorded and `docs/serve.md` gains a Docker
+section and the Open WebUI line. Section 8 of
+`plans/release-and-llamacpp-compat.md` then marks the three items done.
+
+---
+
+## Status
+
+Update this table as tasks finish.
+
+| Task | State |
+| --- | --- |
+| T1 | not started |
+| T2 | not started |
+| T3 | not started (method in `plans/kv-cache.md`) |
+| T4 | not started |
+| T5 | not started |
+| T6 | not started |
