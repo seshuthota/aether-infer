@@ -55,7 +55,8 @@ relative (S / M / L), not days.
 | F-speed | done on the PC: base's encoder ~0.6 s and a whole 11 s transcription 0.71–0.79 s at 8 threads (was 6.2–6.6 s); decoder ~9.6 ms/token (3.3) |
 | F7 | done on the phone against whisper.cpp: encoder ~2× faster, decoder 1.8–2.8× slower per token; same text on the five clips (3.3) |
 | F6 | done for tiny (CPU, PC and phone) and small (CPU, PC): frontend, windowed encoder, adapter, RoPE decoder, greedy, streaming prefixes and the API (3.3); the stream re-encodes only a receptive-field window, though the decoder still re-runs per push |
-| G, H, I | planned |
+| G0 | done: Qwen3-TTS-12Hz-0.6B-CustomVoice fetched, the reference read (G0 below), greedy goldens for four cases |
+| G1–G6, H, I | planned |
 
 Part D's numbers, the files it touched and its findings are in section 1;
 the raw runs, tables and conditions are in the journal repository's
@@ -1026,6 +1027,111 @@ an 82M English voice matters more than avoiding a phonemizer.
 | G5 | API: `Model::speak(text, voice, options)` with a chunk callback, `Audio` out; C ABI; `aether speak … -o out.wav`; `POST /v1/audio/speech` (OpenAI's shape); `Aether.speak` → `AudioTrack` | the same waveform through each |
 | G6 (phone) | Real-time factor, first-audio latency, energy | phone |
 | **CHECKPOINT G** | | |
+
+### G0 as done (2026-11-12, branch `qwen3-tts`)
+
+`tools/fetch_models.sh qwen3tts`: `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice`
+(`85e237c1…`, Apache 2.0); config and tokenizer files in
+`testdata/models/`, the checkpoint (1.8 GB, BF16) and the codec
+(`speech_tokenizer/`, 682 MB, F32) host-only in `hostdata/`. CustomVoice
+first: its voices are nine preset speaker ids, so no reference audio and no
+speaker encoder; Base (voice cloning: an ECAPA-style speaker encoder on a
+128-mel spectrogram, plus the codec's *encoder* for in-context reference
+codes) is a later step. The 0.6B CustomVoice ignores `instruct` (the
+reference drops it for `0b6`).
+
+**The reference.** `qwen-tts` 0.1.1 (PyPI) pins transformers 4.57.3, so it
+has its own host-only venv, `hostdata/venv-qwen-tts` (commands in
+`tools/hf_dump_qwen3tts.py`); the `sox` binary it warns about is only used
+by the 25 Hz tokenizer, which this model does not load.
+
+**Text.** The BPE vocabulary is Qwen3-0.6B's exactly (`vocab.json` equals
+its `tokenizer.json` vocab); the added tokens differ only from 151669 on
+(`<|audio_start|>`, `<tts_pad>` 151671, `<tts_text_bos>` 151672,
+`<tts_text_eod>` 151673, …), none of which the prompt's text contains. The
+text is wrapped as `<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n`.
+
+**Talker** (Qwen3, 28 layers, hidden 1024, 16 heads × 128, 8 KV heads, QK
+RMS-norm, SwiGLU 3072, RoPE θ 1e6, eps 1e-6, no biases). Its "M-RoPE"
+(`mrope_section [24, 20, 20]`, interleaved) gets the same position in all
+three sections for TTS, so it is ordinary RoPE. Two embedding tables: text
+(151 936 × **2048**, followed by `text_projection`, Linear 2048→2048 + SiLU
++ Linear 2048→1024, both with bias) and codec (3072 × 1024). The codec
+vocabulary is 2048 audio codes plus control ids: pad 2148, bos 2149, eos
+2150, think 2154, nothink 2155, think_bos 2156, think_eos 2157, languages
+(english 2050, chinese 2055, …), speakers (ryan 3061, aiden 2861,
+vivian 3065, serena 3066, …; two speakers carry a dialect id that replaces
+the language for chinese / auto). The head is `codec_head`, 1024 → 3072,
+untied.
+
+**Prompt** (one input row = text projection + codec embedding, summed):
+
+| rows | text side | codec side |
+| --- | --- | --- |
+| 3 | `<|im_start|>assistant\n` | — (text only) |
+| 5 or 6 | `tts_pad` … then `tts_bos` on the last | `think, think_bos, lang, think_eos` (or `nothink, think_bos, think_eos` for auto), the speaker, `pad` |
+| non-streaming: text + 1 | each text token, then `tts_eos` | `pad` |
+| non-streaming: 1 | `tts_pad` | `bos` |
+| streaming instead: 1 | the first text token | `bos` |
+
+(`text` is the ids between `assistant\n` and the trailing
+`<|im_end|>\n<|im_start|>assistant\n`.) Prefill: 23 rows for the 12-token
+English case. Each generated frame's next input row is the sum of its 16
+codes' embeddings (code 0 through the talker's codec table, codes 1–15
+through the code predictor's 15 tables) plus a text row: `tts_pad` in
+non-streaming mode; in streaming mode the next remaining text token (then
+`tts_eos`, then `tts_pad`). CustomVoice's wrapper defaults to
+non-streaming; "streaming" here is text in, not audio out.
+
+**Code predictor** (5 Qwen3 layers, the same shapes as the talker's, RoPE
+θ 1e6; 15 input tables and 15 heads, 2048 codes each). Per frame it starts
+fresh (no cache across frames): prefill the talker's last hidden state
+(after its final norm) and code 0's embedding, then 14 single steps, step
+`j` feeding code `j`'s embedding from table `j−1` and reading head `j`.
+
+**Generation.** Talker: `min_new_tokens 2`, every id ≥ 2048 suppressed
+except eos, repetition penalty 1.05 over the first codes generated so far,
+then top-k 50 / temperature 0.9 sampling (the reference's defaults;
+`max_new_tokens` 8192). Code predictor: its own top-k 50 / temperature 0.9,
+no penalty. Greedy is `do_sample=False` on both.
+
+**Codec decoder** (12.5 Hz codes → 24 kHz, ×1920; F32): split RVQ (code 0
+through `rvq_first`, codes 1–15 through `rvq_rest`; codebook = 
+`embedding_sum / max(cluster_usage, 1e-5)`, 2048 × 256, summed, then a 1×1
+conv 256 → 512 each, the two added) → causal conv k3 512 → 1024 → an
+8-layer transformer (512 wide via `input_proj`/`output_proj`, 16 heads ×
+64, no QK norm, RoPE θ 1e4, sliding window 72, layer scales on both
+residuals) → two ×2 stages (causal transposed conv k2 s2, then a ConvNeXt
+block: causal depthwise conv k7, LayerNorm, Linear ×4, GELU, Linear, a
+gamma) → causal conv k7 1024 → 1536 → four blocks (SnakeBeta, causal
+transposed conv with kernel 2·rate and stride rate for rates 8, 5, 4, 3,
+halving the channels, then three residual units with dilations 1, 3, 9:
+SnakeBeta, conv k7, SnakeBeta, conv k1) → SnakeBeta → conv k7 96 → 1 →
+clamp to [−1, 1]. SnakeBeta is `x + sin²(eᵅ·x) / (eᵝ + 1e-9)`. "Causal" is
+left padding of `kernel − stride` (plus right padding to a whole number of
+strides); the transposed convs trim `kernel − stride` on the right. The
+reference decodes in chunks of 300 frames with 25 frames of left context.
+
+**Goldens** (`tools/hf_dump_qwen3tts.py`, 1 min 21 s on the PC;
+`hostdata/Qwen3-TTS-12Hz-0.6B-CustomVoice/ref.safetensors`, 321 MB, and
+`cases.json`): four cases, greedy, f32, forward hooks on the reference's
+own modules: the text ids, every input row the talker received, the codec
+head's logits per call, the talker's layer outputs (0–26, then the final
+norm's) for the prefill and 4 frames, the codes, the code predictor's inputs and 15 logit rows per frame,
+and the codec's stages (`q`, `pre_conv`, `pre_tf`, `up0/1`, `dec0`–`dec5`)
+with the waveform. The script asserts that its codec taps reproduce the
+reference's decode exactly.
+
+| case | speaker, language, mode | prefill | frames | audio | Whisper base on it |
+| --- | --- | --- | --- | --- | --- |
+| 0 | ryan, english | 23 | 50 | 4.00 s | "Hello, this is a quick test of the speech engine." |
+| 1 | aiden, auto | 16 | 25 | 2.00 s | "The weather is lovely today." |
+| 2 | vivian, chinese | 21 | 49 | 3.92 s | 今天天氣很好,我們去公園散步吧! |
+| 3 | serena, english, streaming text | 10 | 49 | 3.92 s | "1, 2, 3, 4, 5" |
+
+All four stop on eos by themselves. Next: G1, the talker on the Qwen3 path
+with the two embedding tables, `text_projection` and the prompt rows,
+checked against `embeds`, `layer*` and `logits`.
 
 ## 5. Part H — LFM3's audio and vision models — M each
 

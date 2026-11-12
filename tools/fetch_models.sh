@@ -3,7 +3,7 @@
 # GGUF files with llama.cpp's own tools (so both engines read the same bytes).
 # Files that already exist are skipped, so it is safe to re-run.
 #
-#   tools/fetch_models.sh [stories15m|smollm2-135m|smollm2-360m|smollm2-instruct|qwen2.5|lfm3|decision|llama32|qwen3|qwen35chat|gemma3|whisper|moonshine|gguf|wikitext|all]
+#   tools/fetch_models.sh [stories15m|smollm2-135m|smollm2-360m|smollm2-instruct|qwen2.5|lfm3|decision|llama32|qwen3|qwen35chat|gemma3|whisper|moonshine|qwen3tts|gguf|wikitext|all]
 #
 # Fetch only what the phase being worked on needs: the full set is ~14 GB.
 #
@@ -58,6 +58,11 @@
 #                  testdata/models/, small ~500 MB host-only). It is not a
 #                  log-mel model: the frontend is time-domain (50 Hz), then a
 #                  sliding-window encoder, an adapter and a RoPE decoder.
+#   qwen3tts       Qwen3-TTS-12Hz-0.6B-CustomVoice (plans/architectures-and-audio.md,
+#                  G0), Apache 2.0: its config and tokenizer files in
+#                  testdata/models/Qwen3-TTS-12Hz-0.6B-CustomVoice/, the whole
+#                  checkpoint with the 12 Hz speech tokenizer (codec) host-only
+#                  in hostdata/ (~2.5 GB)
 #   imatrix        hostdata/imatrix/ (host-only, ~1.3 GB; needs gguf and
 #                  wikitext): llama-imatrix importance matrices on the second
 #                  half of wiki.test.raw (perplexity scores the first chunks),
@@ -222,6 +227,20 @@ moonshine() {
       fetch "$HF/moonshine-ai/moonshine-streaming-$name/resolve/$rev/model.safetensors" "testdata/models/moonshine-streaming-$name/model.safetensors"
     fi
   done
+}
+QWEN3TTS_CV_REV=85e237c12c027371202489a0ec509ded67b5e4b5
+qwen3tts() {
+  local name=Qwen3-TTS-12Hz-0.6B-CustomVoice
+  local small=(README.md config.json generation_config.json preprocessor_config.json tokenizer_config.json vocab.json merges.txt
+    speech_tokenizer/config.json speech_tokenizer/configuration.json speech_tokenizer/preprocessor_config.json)
+  local f
+  for f in "${small[@]}"; do
+    fetch "$HF/Qwen/$name/resolve/$QWEN3TTS_CV_REV/$f" "testdata/models/$name/$f"
+    mkdir -p "$(dirname "hostdata/$name/$f")"
+    [ -f "hostdata/$name/$f" ] || cp "testdata/models/$name/$f" "hostdata/$name/$f"
+  done
+  fetch "$HF/Qwen/$name/resolve/$QWEN3TTS_CV_REV/model.safetensors" "hostdata/$name/model.safetensors"
+  fetch "$HF/Qwen/$name/resolve/$QWEN3TTS_CV_REV/speech_tokenizer/model.safetensors" "hostdata/$name/speech_tokenizer/model.safetensors"
 }
 whisper() {
   local small=(config.json generation_config.json preprocessor_config.json tokenizer.json tokenizer_config.json vocab.json merges.txt added_tokens.json special_tokens_map.json normalizer.json)
@@ -431,6 +450,7 @@ case "${1:-all}" in
   gemma3) gemma3 ;;
   whisper) whisper ;;
   moonshine) moonshine ;;
+  qwen3tts) qwen3tts ;;
   imatrix) imatrix ;;
   all) stories15m; smollm2_135m; smollm2_360m; smollm2_instruct; qwen25; lfm3; gguf; wikitext ;;
   *) sed -n 2,34p "$0"; exit 1 ;;
