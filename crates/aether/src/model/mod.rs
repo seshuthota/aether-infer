@@ -1,5 +1,6 @@
 //! Models: hyperparameters, weights, the forward pass, and sampling.
 
+pub mod codec12hz;
 pub mod config;
 #[cfg(feature = "hexagon")]
 pub mod dsp;

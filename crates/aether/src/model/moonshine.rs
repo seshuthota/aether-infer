@@ -729,7 +729,7 @@ fn conv(
 /// valid keys with `q − kv` in `0..left` or `−(right−1)..0`; a key list per
 /// query is handed to the engine's attention kernel.
 #[allow(clippy::too_many_arguments)]
-fn window_attention(
+pub(crate) fn window_attention(
     pool: Option<&ThreadPool>,
     out: &mut [f32],
     q: &[f32],
