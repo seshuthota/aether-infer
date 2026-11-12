@@ -924,7 +924,9 @@ changes when new frames arrive — so the stream's cost is now the decoder:
 on the PC, 66 s of jfk in 1 s pushes takes 43.6 s against 56.3 s for the
 prefix re-run, and one full transcribe is 1.04 s. A test with a 25 s clip
 also pins the position bound to the adapter's 4096 **encoder** frames, not
-the 4096 frontend ones (which would have panicked at 20.5 s).
+the 4096 frontend ones (which would have panicked at 20.5 s). The tiny
+model/prefixes/API tests pass with the windowed encoder on the phone
+(aarch64/NEON) too.
 
 **Owed.** The decoder still re-decodes the prefix on each push; a
 streaming decoder that continues its cache would return different partial
