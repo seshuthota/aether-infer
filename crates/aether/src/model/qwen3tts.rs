@@ -107,6 +107,11 @@ pub struct Qwen3Tts {
     fc2_b: AlignedBuf,
     /// The code predictor's input tables for codes 1–15, `[2048, dim]` each.
     cp_tables: Vec<Rows>,
+    /// The code predictor: 5 Qwen3 layers over a frame's 16 positions (its
+    /// token embedding is table 0, never read as such; it runs on rows).
+    cp: Transformer,
+    /// Its heads: head `j` reads position `j + 1` and predicts code `j + 1`.
+    cp_heads: Vec<Weight>,
     pub codec: CodecIds,
     pub text: TextIds,
     /// `tts_pad`'s projected row (every frame of a non-streaming prompt).
@@ -176,6 +181,25 @@ impl Qwen3Tts {
             })
             .collect::<io::Result<Vec<_>>>()?;
 
+        let cpc = tc.get("code_predictor_config").ok_or_else(|| bad("config.json: no code_predictor_config".into()))?;
+        // 2 prefill rows and 14 single steps: 16 positions per frame.
+        let cp_config = config_from_json(cpc, "qwen3", GROUPS)?;
+        if cp_config.dim != dim {
+            // The reference projects the talker's rows down when the widths
+            // differ (`small_to_mtp_projection`); the 0.6B has equal widths.
+            return Err(bad(format!("code predictor width {} differs from the talker's {dim}", cp_config.dim)));
+        }
+        let cp_names = Names {
+            layers: "talker.code_predictor.model.layers",
+            embed: "talker.code_predictor.model.codec_embedding.0.weight",
+            norm: "talker.code_predictor.model.norm.weight",
+            head: "talker.code_predictor.no_single_head",
+        };
+        let cp_weights = load_weights(&st, &cp_config, &cp_names)?;
+        let cp_heads = (0..GROUPS - 1)
+            .map(|i| tensor(&format!("talker.code_predictor.lm_head.{i}.weight"), &[cp_vocab, dim]).map(Weight::from))
+            .collect::<io::Result<Vec<_>>>()?;
+
         let id = |k: &str| num(tc, k);
         let map = |k: &str| -> io::Result<Vec<(String, usize)>> {
             let o = tc.get(k).and_then(Json::as_object).ok_or_else(|| bad(format!("config.json: no {k}")))?;
@@ -210,6 +234,8 @@ impl Qwen3Tts {
             fc2,
             fc2_b,
             cp_tables,
+            cp: Transformer::new(cp_config, cp_weights),
+            cp_heads,
             codec,
             text,
             pad_row: Vec::new(),
@@ -337,6 +363,38 @@ impl Qwen3Tts {
         k::add_inplace(out, text);
     }
 
+    /// Codes 1–15 of a frame whose first code is `codes[0]`, after the
+    /// talker step that chose it ([`Transformer::hidden`] is the code
+    /// predictor's first row). `pick(j, logits)` chooses code `j` (1–15)
+    /// from its 2048 logits: argmax for greedy decoding.
+    pub fn predict_codes(&mut self, codes: &mut [usize], pick: &mut dyn FnMut(usize, &[f32]) -> usize) {
+        self.predict_codes_traced(codes, &mut |j, logits| pick(j, logits), &mut |_, _| {});
+    }
+
+    /// [`Qwen3Tts::predict_codes`], showing `tap` each input row (position
+    /// 0: the talker's hidden state, 1: code 0's embedding, …).
+    pub fn predict_codes_traced(&mut self, codes: &mut [usize], pick: &mut dyn FnMut(usize, &[f32]) -> usize, tap: &mut dyn FnMut(usize, &[f32])) {
+        assert_eq!(codes.len(), GROUPS);
+        // The predictor borrows the talker's threads for the frame.
+        self.talker.swap_pool(&mut self.cp);
+        let d = self.dim;
+        let mut row = self.talker.hidden().to_vec();
+        let mut logits = vec![0f32; self.cp.config.vocab_size];
+        tap(0, &row);
+        self.cp.forward_embed_traced(&row, 0, &mut super::NoTrace, false);
+        self.talker.weights.token_embedding.row_f32(codes[0], &mut row[..d]);
+        for j in 1..GROUPS {
+            tap(j, &row);
+            self.cp.forward_embed_traced(&row, j, &mut super::NoTrace, false);
+            k::linear_on(self.cp.pool(), &mut logits, self.cp.hidden(), &self.cp_heads[j - 1]);
+            codes[j] = pick(j, &logits);
+            if j + 1 < GROUPS {
+                self.cp_tables[j - 1].row_f32(codes[j], &mut row);
+            }
+        }
+        self.talker.swap_pool(&mut self.cp);
+    }
+
     pub fn set_pool(&mut self, pool: ThreadPool) {
         self.talker.set_pool(pool);
     }
@@ -436,6 +494,68 @@ mod tests {
                 }
             }
             eprintln!("qwen3-tts case {i}: {prefill} prompt rows, {frames} frames, layers {:.2e}, logits {:.2e}", worst.0, worst.1);
+        }
+    }
+
+    fn argmax(v: &[f32]) -> usize {
+        v.iter().enumerate().fold(0, |b, (i, &x)| if x > v[b] { i } else { b })
+    }
+
+    /// G2: the code predictor's inputs and its 15 logit rows per frame,
+    /// teacher-forced on the reference's codes, and its greedy codes equal
+    /// to the reference's (the talker teacher-forced too).
+    #[test]
+    fn code_predictor_matches_qwen_tts() {
+        let Some(dir) = host_golden(DIR) else { return };
+        let Some(refp) = host_golden(&format!("{DIR}/ref.safetensors")) else { return };
+        let mut m = Qwen3Tts::load(&dir, 512).unwrap();
+        m.set_pool(pool());
+        let st = SafeTensors::open(refp).unwrap();
+        let d = m.dim;
+        for (i, (speaker, language, streaming)) in cases(&dir).into_iter().enumerate() {
+            let p = format!("c{i}");
+            let ids: Vec<usize> = get(&st, &format!("{p}.ids")).iter().map(|&v| v as usize).collect();
+            let codes: Vec<usize> = get(&st, &format!("{p}.codes")).iter().map(|&v| v as usize).collect();
+            let cp_in = get(&st, &format!("{p}.cp_in"));
+            let cp_logits = get(&st, &format!("{p}.cp_logits"));
+            let vocab = m.cp.config.vocab_size;
+            let frames = codes.len() / GROUPS;
+            let pr = m.prompt(&ids, Some(&speaker), &language, streaming).unwrap();
+            m.talker.forward_batch_embeds(&pr.rows, 0);
+            let prefill = pr.rows.len() / d;
+            let (mut worst_in, mut worst_logit) = (0f32, 0f32);
+            let mut row = vec![0f32; d];
+            for f in 0..frames {
+                let want = &codes[f * GROUPS..(f + 1) * GROUPS];
+                // Teacher-forced: each code the reference chose is fed on.
+                let mut got = want.to_vec();
+                let mut ins = Vec::new();
+                m.predict_codes_traced(
+                    &mut got,
+                    &mut |j, logits| {
+                        let at = (f * (GROUPS - 1) + j - 1) * vocab;
+                        let (_, rel) = max_errors(logits, &cp_logits[at..at + vocab]);
+                        worst_logit = worst_logit.max(rel);
+                        assert!(rel < 1e-3, "case {i} frame {f} code {j}: logits, relative error {rel:.2e}");
+                        assert_eq!(argmax(logits), want[j], "case {i} frame {f} code {j}: greedy");
+                        want[j]
+                    },
+                    &mut |j, r| {
+                        if j < 2 {
+                            ins.push(r.to_vec());
+                        }
+                    },
+                );
+                for (j, r) in ins.iter().enumerate() {
+                    let at = (f * 2 + j) * d;
+                    let (_, rel) = max_errors(r, &cp_in[at..at + d]);
+                    worst_in = worst_in.max(rel);
+                    assert!(rel < 1e-4, "case {i} frame {f}: predictor input {j}, relative error {rel:.2e}");
+                }
+                m.frame_row(want, f, &pr, &mut row);
+                m.talker.forward_embed(&row, prefill + f);
+            }
+            eprintln!("qwen3-tts case {i}: code predictor inputs {worst_in:.2e}, logits {worst_logit:.2e}, {frames} × 15 greedy codes equal");
         }
     }
 
