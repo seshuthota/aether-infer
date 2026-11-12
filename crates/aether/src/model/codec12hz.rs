@@ -438,15 +438,37 @@ impl Codec {
         wav
     }
 
+    /// A streaming decoder's state: frames are fed as they are generated
+    /// ([`Codec::decode_next`]) and the samples come out exactly as a
+    /// whole-clip decode's (for clips the reference decodes in one chunk,
+    /// up to [`CHUNK_FRAMES`]): every stage is causal, so each conv keeps
+    /// its last `(k − 1) · dilation` input rows and the transformer its last
+    /// `window − 1` keys and values, with positions running on.
+    pub fn stream(&self) -> CodecStream {
+        CodecStream::default()
+    }
+
+    /// The samples of the next frames `codes` (`[frames, 16]`) of `st`'s
+    /// clip, 1920 per frame.
+    pub fn decode_next(&self, pool: Option<&ThreadPool>, st: &mut CodecStream, codes: &[usize]) -> Vec<f32> {
+        self.run(pool, codes, Some(st), &mut |_, _| {})
+    }
+
     /// One chunk, decoded on its own (no context from earlier frames),
     /// showing `tap` each stage, time-major: `q`, `pre_conv`, `pre_tf`,
     /// `up{i}`, `dec{i}` (the decoder's input conv, each block, the final
     /// conv before the clamp).
     pub fn decode_chunk(&self, pool: Option<&ThreadPool>, codes: &[usize], tap: &mut dyn FnMut(&str, &[f32])) -> Vec<f32> {
+        self.run(pool, codes, None, tap)
+    }
+
+    fn run(&self, pool: Option<&ThreadPool>, codes: &[usize], st: Option<&mut CodecStream>, tap: &mut dyn FnMut(&str, &[f32])) -> Vec<f32> {
         let g = self.codebooks.len();
         assert!(!codes.is_empty() && codes.len().is_multiple_of(g), "codes are [frames, {g}]");
         let t = codes.len() / g;
         let half = self.cb_dim / 2;
+        let first_pos = st.as_ref().map_or(0, |s| s.frames);
+        let mut h = Hist { st, slot: 0 };
         // Split RVQ: the summed rows of each part, then its projection.
         let mut first = vec![0f32; t * half];
         let mut rest = vec![0f32; t * half];
@@ -463,52 +485,56 @@ impl Codec {
         k::linear_batch_on(pool, &mut r, &rest, &self.rest_out, t);
         k::add_inplace(&mut q, &r);
         tap("q", &q);
-        let x = self.pre_conv.run(pool, &q, t);
+        let x = h.conv(pool, &self.pre_conv, &q, t);
         tap("pre_conv", &x);
-        let x = self.transformer(pool, &x, t);
+        let x = self.transformer(pool, &x, t, first_pos, &mut h);
         tap("pre_tf", &x);
         let (mut x, mut n) = (x, t);
         for (i, (up, s, nx)) in self.upsample.iter().enumerate() {
-            x = up.run_transposed(pool, &x, n, *s);
+            x = h.transposed(pool, up, &x, n, *s);
             n *= s;
-            self.convnext(pool, nx, &mut x, n);
+            self.convnext(pool, nx, &mut x, n, &mut h);
             tap(&format!("up{i}"), &x);
         }
-        x = self.dec_in.run(pool, &x, n);
+        x = h.conv(pool, &self.dec_in, &x, n);
         tap("dec0", &x);
         for (i, b) in self.blocks.iter().enumerate() {
             b.snake.run(pool, &mut x);
-            x = b.up.run_transposed(pool, &x, n, b.rate);
+            x = h.transposed(pool, &b.up, &x, n, b.rate);
             n *= b.rate;
             for u in &b.units {
-                let mut h = x.clone();
-                u.act1.run(pool, &mut h);
-                let mut h = u.conv1.run(pool, &h, n);
-                u.act2.run(pool, &mut h);
-                let h = u.conv2.run(pool, &h, n);
-                k::add_inplace(&mut x, &h);
+                let mut y = x.clone();
+                u.act1.run(pool, &mut y);
+                let mut y = h.conv(pool, &u.conv1, &y, n);
+                u.act2.run(pool, &mut y);
+                let y = h.conv(pool, &u.conv2, &y, n);
+                k::add_inplace(&mut x, &y);
             }
             tap(&format!("dec{}", i + 1), &x);
         }
         self.out_snake.run(pool, &mut x);
-        let mut wav = self.out_conv.run(pool, &x, n);
+        let mut wav = h.conv(pool, &self.out_conv, &x, n);
         tap(&format!("dec{}", self.blocks.len() + 1), &wav);
         wav.iter_mut().for_each(|v| *v = v.clamp(-1.0, 1.0));
+        if let Some(s) = h.st {
+            s.frames += t;
+        }
         wav
     }
 
-    /// The pre-transformer over `x` (`[t, latent]`), positions 0..t.
-    fn transformer(&self, pool: Option<&ThreadPool>, x: &[f32], t: usize) -> Vec<f32> {
+    /// The pre-transformer over `x` (`[t, latent]`) at positions
+    /// `pos0 ..`, attending to the stream's cached keys and values too.
+    fn transformer(&self, pool: Option<&ThreadPool>, x: &[f32], t: usize, pos0: usize, hist: &mut Hist) -> Vec<f32> {
         let (d, hd, heads) = (self.in_proj_b.len(), self.head_dim, self.heads);
         let qd = heads * hd;
         let mut h = vec![0f32; t * d];
         k::linear_batch_on(pool, &mut h, x, &self.in_proj, t);
         par_chunks_mut(pool, &mut h, d, &|_, r| k::add_inplace(r, &self.in_proj_b));
-        let (mut xb, mut q, mut kk, mut v, mut att) = (vec![0f32; t * d], vec![0f32; t * qd], vec![0f32; t * qd], vec![0f32; t * qd], vec![0f32; t * qd]);
+        let (mut xb, mut q, mut kk, mut v) = (vec![0f32; t * d], vec![0f32; t * qd], vec![0f32; t * qd], vec![0f32; t * qd]);
         let inter = self.inter;
         let (mut g, mut u) = (vec![0f32; t * inter], vec![0f32; t * inter]);
-        let valid = vec![true; t];
-        for l in &self.layers {
+        let keep = self.window - 1;
+        for (li, l) in self.layers.iter().enumerate() {
             let hh = &h;
             par_chunks_mut(pool, &mut xb, d, &|i, o| k::rmsnorm(o, &hh[i * d..(i + 1) * d], &l.attn_norm, self.eps));
             k::linear_batch_on(pool, &mut q, &xb, &l.wq, t);
@@ -517,12 +543,20 @@ impl Codec {
             for buf in [&mut q, &mut kk] {
                 par_chunks_mut(pool, buf, qd, &|i, row| {
                     for head in row.chunks_exact_mut(hd) {
-                        k::rope_halves(head, i, hd, self.theta);
+                        k::rope_halves(head, pos0 + i, hd, self.theta);
                     }
                 });
             }
-            window_attention(pool, &mut att, &q, &kk, &v, t, heads, hd, (self.window, 1), &valid);
-            k::linear_batch_on(pool, &mut xb, &att, &l.wo, t);
+            // The cached rows go in front; their queries are not needed, but
+            // the window indexing is simplest over the joint rows.
+            let (ck, cv) = hist.kv(li, &kk, &v, qd, keep);
+            let c = ck.len() / qd - t;
+            let n = c + t;
+            let mut qa = vec![0f32; n * qd];
+            qa[c * qd..].copy_from_slice(&q);
+            let mut att = vec![0f32; n * qd];
+            window_attention(pool, &mut att, &qa, &ck, &cv, n, heads, hd, (self.window, 1), &vec![true; n]);
+            k::linear_batch_on(pool, &mut xb, &att[c * qd..], &l.wo, t);
             let xbr = &xb;
             par_chunks_mut(pool, &mut h, d, &|i, r| {
                 for ((r, &a), &s) in r.iter_mut().zip(&xbr[i * d..(i + 1) * d]).zip(&l.attn_scale) {
@@ -553,12 +587,17 @@ impl Codec {
 
     /// A ConvNeXt block in place on `x` (`[t, latent]`): causal depthwise
     /// conv k7, LayerNorm, Linear ×4, GELU, Linear, gamma, residual.
-    fn convnext(&self, pool: Option<&ThreadPool>, b: &ConvNeXt, x: &mut [f32], t: usize) {
+    fn convnext(&self, pool: Option<&ThreadPool>, b: &ConvNeXt, x: &mut [f32], t: usize, hist: &mut Hist) {
         let c = self.latent;
+        let (xin, e) = hist.feed(x, c, 6);
+        let xr: &[f32] = match &xin {
+            Some(v) => v,
+            None => x,
+        };
         let mut h = vec![0f32; t * c];
-        let xr = &*x;
         par_chunks_mut(pool, &mut h, c, &|n, o| {
             o.copy_from_slice(&b.dw_b);
+            let n = n + e;
             for j in 0..7 {
                 let back = 6 - j;
                 if n >= back {
@@ -586,6 +625,86 @@ impl Codec {
                 *r += gm * (v + bb);
             }
         });
+    }
+}
+
+/// See [`Codec::stream`].
+#[derive(Default)]
+pub struct CodecStream {
+    /// Frames decoded so far (the transformer's next position).
+    frames: usize,
+    /// Each causal stage's last input rows, in the order the stages run
+    /// (zeros before the first frame: the convs' own left padding).
+    hist: Vec<Vec<f32>>,
+    /// Each transformer layer's last `window − 1` keys and values (rotated).
+    kv: Vec<(Vec<f32>, Vec<f32>)>,
+}
+
+impl CodecStream {
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+}
+
+/// The stages' view of a stream's history during one decode (none for a
+/// whole-chunk decode).
+struct Hist<'a> {
+    st: Option<&'a mut CodecStream>,
+    slot: usize,
+}
+
+impl Hist<'_> {
+    /// `x` (`[t, c]`) with this stage's `rows` previous input rows in
+    /// front, and how many were added; the history becomes the last `rows`
+    /// of them. `None` (nothing added) without a stream.
+    fn feed(&mut self, x: &[f32], c: usize, rows: usize) -> (Option<Vec<f32>>, usize) {
+        let Some(st) = self.st.as_deref_mut() else { return (None, 0) };
+        if rows == 0 {
+            return (None, 0);
+        }
+        let slot = self.slot;
+        self.slot += 1;
+        if st.hist.len() == slot {
+            st.hist.push(vec![0f32; rows * c]);
+        }
+        let h = &mut st.hist[slot];
+        let mut joint = Vec::with_capacity(h.len() + x.len());
+        joint.extend_from_slice(h);
+        joint.extend_from_slice(x);
+        h.copy_from_slice(&joint[joint.len() - rows * c..]);
+        (Some(joint), rows)
+    }
+
+    fn conv(&mut self, pool: Option<&ThreadPool>, conv: &Conv, x: &[f32], t: usize) -> Vec<f32> {
+        match self.feed(x, conv.cin, (conv.k - 1) * conv.dilation) {
+            (Some(j), e) => conv.run(pool, &j, t + e)[e * conv.cout..].to_vec(),
+            (None, _) => conv.run(pool, x, t),
+        }
+    }
+
+    fn transposed(&mut self, pool: Option<&ThreadPool>, conv: &Conv, x: &[f32], t: usize, s: usize) -> Vec<f32> {
+        match self.feed(x, conv.cin, conv.k / s - 1) {
+            (Some(j), e) => conv.run_transposed(pool, &j, t + e, s)[e * s * conv.cout..].to_vec(),
+            (None, _) => conv.run_transposed(pool, x, t, s),
+        }
+    }
+
+    /// Layer `l`'s keys and values: the cached ones, then `k`/`v` (`[t,
+    /// width]`); the cache keeps the last `keep` rows.
+    fn kv(&mut self, l: usize, k: &[f32], v: &[f32], width: usize, keep: usize) -> (Vec<f32>, Vec<f32>) {
+        let Some(st) = self.st.as_deref_mut() else { return (k.to_vec(), v.to_vec()) };
+        if st.kv.len() == l {
+            st.kv.push((Vec::new(), Vec::new()));
+        }
+        let (ck, cv) = &mut st.kv[l];
+        let mut jk = std::mem::take(ck);
+        jk.extend_from_slice(k);
+        let mut jv = std::mem::take(cv);
+        jv.extend_from_slice(v);
+        let from = jk.len().saturating_sub(keep * width);
+        *ck = jk[from..].to_vec();
+        *cv = jv[from..].to_vec();
+        (jk, jv)
     }
 }
 

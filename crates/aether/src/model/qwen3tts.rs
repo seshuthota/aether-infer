@@ -40,6 +40,7 @@
 
 use super::config::Config;
 use super::hf::{Names, config_from_json, load_weights};
+use super::sampler::{Penalties, Sampler};
 use super::transformer::Transformer;
 use crate::aligned::AlignedBuf;
 use crate::format::json::Json;
@@ -85,6 +86,55 @@ pub struct TextIds {
     pub tts_eos: usize,
     pub tts_pad: usize,
 }
+
+/// How codes are chosen; the defaults are the reference's
+/// (`generation_config.json`): top-k 50 at temperature 0.9 for both
+/// models, a repetition penalty of 1.05 on the first codes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpeakOptions {
+    /// The talker's first code: temperature (0 is greedy), top-k (0 off),
+    /// top-p (0 or 1 off).
+    pub temperature: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+    /// transformers' repetition penalty over every first code chosen so far.
+    pub repetition_penalty: f32,
+    /// The code predictor's codes 1–15.
+    pub sub_temperature: f32,
+    pub sub_top_k: usize,
+    pub sub_top_p: f32,
+    pub seed: u64,
+    /// Frames at most (12.5 per second); the KV cache bounds it too.
+    pub max_frames: usize,
+}
+
+impl Default for SpeakOptions {
+    fn default() -> SpeakOptions {
+        SpeakOptions {
+            temperature: 0.9,
+            top_k: 50,
+            top_p: 1.0,
+            repetition_penalty: 1.05,
+            sub_temperature: 0.9,
+            sub_top_k: 50,
+            sub_top_p: 1.0,
+            seed: 0,
+            max_frames: 8192,
+        }
+    }
+}
+
+impl SpeakOptions {
+    /// Greedy for both models, the reference's penalty kept (its
+    /// `do_sample=False`).
+    pub fn greedy() -> SpeakOptions {
+        SpeakOptions { temperature: 0.0, sub_temperature: 0.0, ..SpeakOptions::default() }
+    }
+}
+
+/// The first code may not be eos before this many frames (the reference's
+/// `min_new_tokens`).
+const MIN_FRAMES: usize = 2;
 
 /// A prompt's talker input rows and the text rows the frames add.
 pub struct Prompt {
@@ -395,6 +445,59 @@ impl Qwen3Tts {
         self.talker.swap_pool(&mut self.cp);
     }
 
+    /// Generates the codes for `prompt`, frame by frame, until the talker
+    /// chooses eos (or `opts.max_frames`, or the KV cache, runs out).
+    /// `on_frame(codes)` sees each frame's 16 codes as it is made and may
+    /// stop the generation by returning false. Returns the codes,
+    /// `[frames, 16]`, eos excluded.
+    pub fn generate(&mut self, prompt: &Prompt, opts: &SpeakOptions, on_frame: &mut dyn FnMut(&[usize]) -> bool) -> Result<Vec<usize>, crate::api::Error> {
+        let mut talk = Sampler::new(opts.temperature, opts.top_p, opts.top_k, opts.seed)?;
+        // transformers' penalty: once per distinct code among all chosen.
+        talk.set_penalties(Penalties { last_n: usize::MAX, repeat: opts.repetition_penalty, frequency: 0.0, presence: 0.0 })?;
+        let mut sub = Sampler::new(opts.sub_temperature, opts.sub_top_p, opts.sub_top_k, opts.seed.wrapping_add(0x9E37_79B9_7F4A_7C15))?;
+        let d = self.dim;
+        let prefill = prompt.rows.len() / d;
+        let room = self.talker.config.seq_len.saturating_sub(prefill);
+        if room == 0 {
+            return Err(crate::api::Error::invalid(format!("the prompt's {prefill} rows fill the {}-position context", self.talker.config.seq_len)));
+        }
+        let max = opts.max_frames.min(room);
+        let audio = self.cp.config.vocab_size;
+        let eos = self.codec.eos;
+        let mut logits = self.talker.forward_batch_embeds(&prompt.rows, 0).to_vec();
+        let mut out = Vec::new();
+        let mut codes = [0usize; GROUPS];
+        let mut row = vec![0f32; d];
+        for f in 0..max {
+            // The reference's processors: no control id but eos, and no eos
+            // in the first frames.
+            for (id, l) in logits.iter_mut().enumerate().skip(audio) {
+                if id != eos || f < MIN_FRAMES {
+                    *l = f32::NEG_INFINITY;
+                }
+            }
+            codes[0] = talk.pick(&mut logits);
+            if codes[0] == eos {
+                break;
+            }
+            talk.accept(codes[0]);
+            self.predict_codes(&mut codes, &mut |_, l| {
+                let mut l = l.to_vec();
+                sub.pick(&mut l)
+            });
+            out.extend_from_slice(&codes);
+            if !on_frame(&codes) {
+                break;
+            }
+            if f + 1 == max {
+                break;
+            }
+            self.frame_row(&codes, f, prompt, &mut row);
+            logits.copy_from_slice(self.talker.forward_embed(&row, prefill + f));
+        }
+        Ok(out)
+    }
+
     pub fn set_pool(&mut self, pool: ThreadPool) {
         self.talker.set_pool(pool);
     }
@@ -557,6 +660,83 @@ mod tests {
             }
             eprintln!("qwen3-tts case {i}: code predictor inputs {worst_in:.2e}, logits {worst_logit:.2e}, {frames} × 15 greedy codes equal");
         }
+    }
+
+    /// G4: greedy generation from the text alone reproduces the
+    /// reference's codes and waveform (the penalty, the suppressed ids and
+    /// the minimum length included); audio streamed in chunks as frames
+    /// arrive stays close to the whole-clip decode; a sampled run is the
+    /// same for the same seed.
+    #[test]
+    fn generation_matches_qwen_tts() {
+        let Some(dir) = host_golden(DIR) else { return };
+        let Some(refp) = host_golden(&format!("{DIR}/ref.safetensors")) else { return };
+        let mut m = Qwen3Tts::load(&dir, 512).unwrap();
+        m.set_pool(pool());
+        let codec = super::super::codec12hz::Codec::load(dir.join("speech_tokenizer")).unwrap();
+        let st = SafeTensors::open(refp).unwrap();
+        for (i, (speaker, language, streaming)) in cases(&dir).into_iter().enumerate() {
+            let p = format!("c{i}");
+            let ids: Vec<usize> = get(&st, &format!("{p}.ids")).iter().map(|&v| v as usize).collect();
+            let want: Vec<usize> = get(&st, &format!("{p}.codes")).iter().map(|&v| v as usize).collect();
+            let pr = m.prompt(&ids, Some(&speaker), &language, streaming).unwrap();
+            let start = std::time::Instant::now();
+            let mut first = None;
+            let codes = m
+                .generate(&pr, &SpeakOptions::greedy(), &mut |_| {
+                    first.get_or_insert(start.elapsed());
+                    true
+                })
+                .unwrap();
+            let gen_ms = start.elapsed().as_secs_f64() * 1e3;
+            assert_eq!(codes.len(), want.len(), "case {i}: frames");
+            assert_eq!(codes, want, "case {i}: greedy codes");
+            let t = std::time::Instant::now();
+            let wav = codec.decode(m.talker.pool(), &codes);
+            let dec_ms = t.elapsed().as_secs_f64() * 1e3;
+            let (abs, _) = max_errors(&wav, &get(&st, &format!("{p}.wav")));
+            assert!(abs < 1e-4, "case {i}: waveform max error {abs:.2e}");
+
+            // Streamed: 1 frame (80 ms) first, then 4, then 8 at a time.
+            let frames = codes.len() / GROUPS;
+            let mut cs = codec.stream();
+            let mut streamed = Vec::new();
+            let mut at = 0;
+            while at < frames {
+                let to = (at + [1, 4, 8][at.min(2)]).min(frames);
+                streamed.extend(codec.decode_next(m.talker.pool(), &mut cs, &codes[at * GROUPS..to * GROUPS]));
+                at = to;
+            }
+            assert_eq!(streamed.len(), wav.len());
+            let sig: f64 = wav.iter().map(|&v| (v as f64).powi(2)).sum();
+            let err: f64 = streamed.iter().zip(&wav).map(|(&a, &b)| ((a - b) as f64).powi(2)).sum();
+            let snr = 10.0 * (sig / err.max(1e-30)).log10();
+            let (sabs, _) = max_errors(&streamed, &wav);
+            eprintln!(
+                "qwen3-tts case {i}: {frames} greedy frames equal to the reference; first frame {:.0} ms, all {gen_ms:.0} ms, decode {dec_ms:.0} ms ({:.2} s audio); streamed audio max {sabs:.2e}, SNR {snr:.1} dB",
+                first.unwrap().as_secs_f64() * 1e3,
+                wav.len() as f64 / 24000.0
+            );
+            assert!(sabs < 1e-4 && snr > 90.0, "case {i}: streamed audio max {sabs:.2e}, SNR {snr:.1} dB against the whole-clip decode");
+        }
+
+        // Sampling: the same seed, the same codes; it stops on eos.
+        let ids: Vec<usize> = get(&st, "c0.ids").iter().map(|&v| v as usize).collect();
+        let pr = m.prompt(&ids, Some("ryan"), "english", false).unwrap();
+        let opts = SpeakOptions { seed: 7, max_frames: 200, ..SpeakOptions::default() };
+        let a = m.generate(&pr, &opts, &mut |_| true).unwrap();
+        let b = m.generate(&pr, &opts, &mut |_| true).unwrap();
+        assert_eq!(a, b, "same seed, same codes");
+        assert!(a.len() / GROUPS < 200 && a.len() / GROUPS > 10, "{} sampled frames", a.len() / GROUPS);
+        let c = m.generate(&pr, &SpeakOptions { seed: 8, ..opts }, &mut |_| true).unwrap();
+        assert_ne!(a, c, "another seed, other codes");
+        // A callback can stop it.
+        let mut n = 0;
+        let d = m.generate(&pr, &opts, &mut |_| {
+            n += 1;
+            n < 3
+        });
+        assert_eq!(d.unwrap().len(), 3 * GROUPS);
     }
 
     #[test]
