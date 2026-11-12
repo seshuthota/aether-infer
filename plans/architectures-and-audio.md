@@ -57,8 +57,8 @@ relative (S / M / L), not days.
 | F6 | done for tiny (CPU, PC and phone) and small (CPU, PC): frontend, windowed encoder, adapter, RoPE decoder, greedy, streaming prefixes and the API (3.3); the stream re-encodes only a receptive-field window, though the decoder still re-runs per push |
 | G0 | done: Qwen3-TTS-12Hz-0.6B-CustomVoice fetched, the reference read (G0 below), greedy goldens for four cases |
 | G1–G4 | done on the CPU (PC): talker, code predictor, codec decoder and sampled, streamed generation, against `qwen_tts` (G1–G5 below) |
-| G5 | done: API (`Synthesizer`), CLI (`aether speak`), C ABI (`aether_speak`), server (`--tts`, `/v1/audio/speech`), AAR (`dev.aether.Synthesizer`). Owed: the AAR test on the phone (no phone connected 2026-11-12) |
-| G6 | Q8_0, Q5_0, Q4_0 and Q4_K_M (with an importance matrix) done and checked on the PC (G6 below); the phone's real-time factor, first-audio latency and energy owed (no phone 2026-11-12) |
+| G5 | done: API (`Synthesizer`), CLI (`aether speak`), C ABI (`aether_speak`), server (`--tts`, `/v1/audio/speech`), AAR (`dev.aether.Synthesizer`); the AAR's `SynthesizerTest` passes on the phone |
+| G6 | done: Q8_0, Q5_0, Q4_0 and Q4_K_M (with an importance matrix), shipped as one quantized GGUF; on the phone 1.14–1.32× real time, 137 ms to first audio, 1.4 s load (G6 below). Owed: energy per second of audio |
 | H, I | planned |
 
 Part D's numbers, the files it touched and its findings are in section 1;
@@ -1332,15 +1332,12 @@ the context's length; most likely the clocks dropping under sustained load
 (to check: log the cores' frequencies during a long run). Whisper small
 transcribes every phone clip correctly. Load time is mostly quantizing
 (Q4_K_M's search, Q4_0's imatrix search); worth caching the quantized
-weights. Owed: the clock trace, the AAR's `SynthesizerTest`, energy, and
-speed work so that long passages stay above real time (the code predictor
-is about two thirds of each frame on the PC).
-
-Next (needs the phone): `aether speak` f32, `-q q8_0`, `-q q4_0` and `-q
-q4_k_m --imatrix` on
-cores 0–7 and 2–7, the real-time factor and the first-audio latency, the
-SoC temperature noted; then the AAR's `SynthesizerTest`; then energy per
-second of audio.
+weights. Since then (the GGUF section above): the clock trace showed the
+governor capping the cores on battery, the shipped GGUF removed the load-time
+quantizing, and the AAR's `SynthesizerTest` passes. Owed: energy per second
+of audio, and speed work so that long passages keep a margin over real time
+under a capped clock (the code predictor is about two thirds of each frame
+on the PC).
 
 ## 5. Part H — LFM3's audio and vision models — M each
 
