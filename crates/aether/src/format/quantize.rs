@@ -44,7 +44,7 @@ impl Recipe {
             Recipe::Pure(Format::Q4_0) => 2,
             Recipe::Pure(Format::Q8_0) => 7,
             Recipe::Pure(Format::Q5_0) => 8,
-            Recipe::Q4KM => 15,
+            Recipe::Q4KM | Recipe::Pure(Format::Q4_K_M) => 15,
         }
     }
 }
@@ -191,6 +191,7 @@ pub fn quantize_with(input: &Path, output: &Path, recipe: Recipe, imatrix: Optio
                 Format::Q8_0 => GgmlType::Q8_0,
                 Format::Q4_0 => GgmlType::Q4_0,
                 Format::Q5_0 => GgmlType::Q5_0,
+                Format::Q4_K_M => return Err(bad("Q4_K_M is a mix: Recipe::Q4KM, not a pure format".into())),
             };
             let mut v = Vec::new();
             for &i in &order {

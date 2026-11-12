@@ -1,5 +1,6 @@
 //! Models: hyperparameters, weights, the forward pass, and sampling.
 
+pub mod codec12hz;
 pub mod config;
 #[cfg(feature = "hexagon")]
 pub mod dsp;
@@ -9,9 +10,11 @@ pub mod gpu;
 pub mod hf;
 pub mod llama2c;
 pub mod moonshine;
+pub mod qwen3tts;
 #[cfg(test)]
 pub(crate) mod reference;
 pub mod sampler;
+pub mod tensors;
 pub mod transformer;
 pub mod vision;
 pub mod whisper;

@@ -217,24 +217,7 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
     let dim = c.dim;
 
     let matrix = |name: &str, rows: usize, cols: usize| matrix(&g, name, rows, cols);
-    // A table read a row at a time, left in the mapped file.
-    let rows = |name: &str, rows: usize, cols: usize| -> io::Result<Rows> {
-        let t = g.tensor(name).ok_or_else(|| bad(format!("missing tensor {name}")))?;
-        if t.dims != [cols, rows] {
-            return Err(bad(format!("{name}: dims {:?}, expected [{cols}, {rows}]", t.dims)));
-        }
-        let (n, m) = (rows * cols, g.map.clone());
-        Ok(match t.ty {
-            GgmlType::Q4_0 => Rows::Q4_0(Mapped::new(m, t.offset, n / 32)?),
-            GgmlType::Q8_0 => Rows::Q8_0(Mapped::new(m, t.offset, n / 32)?),
-            GgmlType::Q4_K => Rows::Q4_K(Mapped::new(m, t.offset, n / 256)?),
-            GgmlType::Q5_K => Rows::Q5_K(Mapped::new(m, t.offset, n / 256)?),
-            GgmlType::Q6_K => Rows::Q6_K(Mapped::new(m, t.offset, n / 256)?),
-            GgmlType::BF16 => Rows::BF16(Mapped::new(m, t.offset, n)?),
-            GgmlType::F32 => Rows::F32(Mapped::new(m, t.offset, n)?),
-            other => return Err(bad(format!("{name}: {other:?} is not supported for a lookup table"))),
-        })
-    };
+    let rows = |name: &str, r: usize, cols: usize| rows(&g, name, r, cols);
     let vector = |name: &str, n: usize| vector(&g, name, n);
     let required = |name: &str, n: usize| vector(name, n)?.ok_or_else(|| bad(format!("missing tensor {name}")));
     let optional_matrix = |name: &str, rows: usize, cols: usize| -> io::Result<Option<Weight>> {
@@ -334,6 +317,25 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
         },
     };
     Ok((config, weights, g))
+}
+
+/// A table `[rows, cols]` read a row at a time, left in the mapped file.
+pub(crate) fn rows(g: &Gguf, name: &str, rows: usize, cols: usize) -> io::Result<Rows> {
+    let t = g.tensor(name).ok_or_else(|| bad(format!("missing tensor {name}")))?;
+    if t.dims != [cols, rows] {
+        return Err(bad(format!("{name}: dims {:?}, expected [{cols}, {rows}]", t.dims)));
+    }
+    let (n, m) = (rows * cols, g.map.clone());
+    Ok(match t.ty {
+        GgmlType::Q4_0 => Rows::Q4_0(Mapped::new(m, t.offset, n / 32)?),
+        GgmlType::Q8_0 => Rows::Q8_0(Mapped::new(m, t.offset, n / 32)?),
+        GgmlType::Q4_K => Rows::Q4_K(Mapped::new(m, t.offset, n / 256)?),
+        GgmlType::Q5_K => Rows::Q5_K(Mapped::new(m, t.offset, n / 256)?),
+        GgmlType::Q6_K => Rows::Q6_K(Mapped::new(m, t.offset, n / 256)?),
+        GgmlType::BF16 => Rows::BF16(Mapped::new(m, t.offset, n)?),
+        GgmlType::F32 => Rows::F32(Mapped::new(m, t.offset, n)?),
+        other => return Err(bad(format!("{name}: {other:?} is not supported for a lookup table"))),
+    })
 }
 
 /// A matrix `[rows, cols]` (GGUF dims [cols, rows]), in place if possible

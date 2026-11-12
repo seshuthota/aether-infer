@@ -109,7 +109,7 @@ pub enum Weight {
     Q8_0(Store<BlockQ8_0>),
     Q4_0(Store<BlockQ4_0>),
     Q5_0(Store<BlockQ5_0>),
-    /// K-quants (read from GGUF only): row `i` is blocks `i·cols/256 ..
+    /// K-quants (read from GGUF, or made by [`Weight::convert_k`]): row `i` is blocks `i·cols/256 ..
     /// (i+1)·cols/256`.
     #[allow(non_camel_case_types)] // ggml's names
     Q4_K(Store<BlockQ4_K>),
@@ -193,6 +193,9 @@ impl From<AlignedBuf> for Weight {
 /// cost far more than the plain ones, and a whole model goes through them
 /// at load time. Each row's bytes do not depend on how rows are split.
 fn by_rows<B: Send>(f: &[f32], cols: usize, out: &mut [B], q: impl Fn(&[f32], &mut [B]) + Sync) {
+    if f.is_empty() {
+        return;
+    }
     let per_row = out.len() / (f.len() / cols);
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let rows_each = (f.len() / cols).div_ceil(threads).max(1);
@@ -215,6 +218,11 @@ pub enum Format {
     Q8_0,
     Q4_0,
     Q5_0,
+    /// llama.cpp's Q4_K_M mix: Q4_K matrices, Q6_K for the classifier and
+    /// some layers' attn_v / ffn_down (`Weights::convert`). A single matrix
+    /// converted to it is Q4_K.
+    #[allow(non_camel_case_types)] // llama.cpp's name
+    Q4_K_M,
 }
 
 impl Format {
@@ -224,6 +232,7 @@ impl Format {
             "q8_0" => Some(Format::Q8_0),
             "q4_0" => Some(Format::Q4_0),
             "q5_0" => Some(Format::Q5_0),
+            "q4_k_m" => Some(Format::Q4_K_M),
             _ => None,
         }
     }
@@ -300,7 +309,7 @@ impl Weight {
         match format {
             Format::Q8_0 => {
                 let mut b = vec![BlockQ8_0 { d: 0, qs: [0; QK] }; f.len() / QK];
-                quant::quantize_q8_0(&f, &mut b);
+                by_rows(&f, cols, &mut b, quant::quantize_q8_0);
                 Weight::Q8_0(Store::Owned(b))
             }
             Format::Q4_0 => {
@@ -313,7 +322,32 @@ impl Weight {
                 by_rows(&f, cols, &mut b, |row, out| quant::quantize_q5_0_row(row, qw, out));
                 Weight::Q5_0(Store::Owned(b))
             }
+            Format::Q4_K_M => Weight::F32(f).convert_k(cols, false, qw),
             Format::F32 => unreachable!(),
+        }
+    }
+
+    /// An f32 matrix as a K-quant, Q6_K if `six` else Q4_K, with an
+    /// optional importance per column; rows that are not a whole number of
+    /// 256-weight blocks fall back as llama.cpp's do (Q6_K to Q8_0, Q4_K to
+    /// Q5_0), and rows that are not a whole number of 32 stay f32.
+    pub fn convert_k(self, cols: usize, six: bool, qw: Option<&[f32]>) -> Weight {
+        let Weight::F32(f) = self else { return self };
+        if !cols.is_multiple_of(QK_K) {
+            return Weight::F32(f).convert_weighted(cols, if six { Format::Q8_0 } else { Format::Q5_0 }, qw);
+        }
+        if let Some(qw) = qw {
+            assert_eq!(qw.len(), cols, "one importance per column");
+        }
+        let n = f.len() / QK_K;
+        if six {
+            let mut b = vec![BlockQ6_K { ql: [0; QK_K / 2], qh: [0; QK_K / 4], scales: [0; QK_K / 16], d: 0 }; n];
+            by_rows(&f, cols, &mut b, |row, out| quant::quantize_q6_k_row(row, qw, out));
+            Weight::Q6_K(Store::Owned(b))
+        } else {
+            let mut b = vec![BlockQ4_K { d: 0, dmin: 0, scales: [0; 12], qs: [0; QK_K / 2] }; n];
+            by_rows(&f, cols, &mut b, |row, out| quant::quantize_q4_k_row(row, qw, out));
+            Weight::Q4_K(Store::Owned(b))
         }
     }
 

@@ -236,6 +236,40 @@ int aether_transcribe(AetherTranscriber *t, const float *samples, size_t n, uint
 /* Frees a transcriber (NULL allowed). */
 void aether_transcriber_close(AetherTranscriber *t);
 
+/* Text to speech (Qwen3-TTS 12 Hz CustomVoice): preset voices, 24 kHz mono. */
+typedef struct AetherSynthesizer AetherSynthesizer;
+
+/* Receives n samples of 24 kHz mono PCM in [-1, 1], valid during the call.
+ * Return non-zero to go on, 0 to stop. */
+typedef int (*AetherAudioCallback)(const float *samples, size_t n, void *user);
+
+/* Loads a Qwen3-TTS model on the CPU: the GGUF made by aether quantize (what
+ * an app ships; format and imatrix NULL), or a checkpoint directory (with its
+ * speech_tokenizer/). cores as for aether_open (NULL or "" for every core).
+ * For a directory, format is the talker's and code predictor's weights,
+ * quantized at load time: "f32" (NULL or ""), "q8_0", "q5_0", "q4_0" or
+ * "q4_k_m"; imatrix (NULL or "" for none) an importance matrix to quantize
+ * them with (aether imatrix -m DIR). */
+int aether_synthesizer_open(const char *dir, const char *cores, const char *format, const char *imatrix, AetherSynthesizer **out);
+
+/* *json receives {"voices": [...], "languages": [...], "sample_rate":
+ * 24000}, owned by the handle and valid until the next call on it. */
+int aether_synthesizer_info(AetherSynthesizer *s, const char **json);
+
+/* Speaks text (UTF-8), streaming the audio through on_audio as it is made
+ * (the first chunk after 80 ms of speech, then 320 ms at a time). voice:
+ * one of the info's voices, or NULL / "" for the first; language: a name or
+ * ISO 639-1 code ("en"), or NULL / "" to let the model tell; temperature < 0
+ * is the model's default (0.9), 0 greedy; seed 0 takes one from the clock.
+ * The callback returning 0 stops it (still AETHER_OK). Empty text, an
+ * unknown voice or language is AETHER_ERR_ARGUMENT. One call at a time per
+ * handle. */
+int aether_speak(AetherSynthesizer *s, const char *text, const char *voice, const char *language, float temperature, uint64_t seed,
+                 AetherAudioCallback on_audio, void *user);
+
+/* Frees a synthesizer (NULL allowed). */
+void aether_synthesizer_close(AetherSynthesizer *s);
+
 /* Message for the last error on this thread; valid until the next call. */
 const char *aether_last_error(void);
 

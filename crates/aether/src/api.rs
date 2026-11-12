@@ -43,10 +43,14 @@ pub use crate::audio::Audio;
 use crate::chat::ThinkFilter;
 pub use crate::chat::{Message, Role};
 pub use crate::decision::{Answer, Decision, QuestionKind};
+use crate::format::gguf::Gguf;
+use crate::format::imatrix::Collector;
 pub use crate::image::Image;
 use crate::model::Transformer;
+use crate::model::codec12hz::Codec;
 use crate::model::config::Config;
 use crate::model::moonshine::Moonshine;
+use crate::model::qwen3tts::{self, Qwen3Tts};
 pub use crate::model::sampler::{Penalties, Sampler};
 use crate::model::transformer::Weights;
 use crate::model::vision::Vision;
@@ -524,6 +528,327 @@ impl Transcript {
         }
         o.push_str(&format!("], \"elapsed_ms\": {}}}", python_float(self.elapsed.as_secs_f64() * 1e3)));
         o
+    }
+}
+
+/// What [`Synthesizer::speak`] is asked for. `None` fields are the
+/// model's defaults (the reference's: top-k 50 at temperature 0.9, a
+/// repetition penalty of 1.05).
+#[derive(Debug, Clone, Default)]
+pub struct SpeakOptions {
+    /// One of [`Synthesizer::voices`] (case does not matter); `None` is the
+    /// first.
+    pub voice: Option<String>,
+    /// One of [`Synthesizer::languages`], or its ISO 639-1 code (`"en"`,
+    /// `"zh"`, …); `None` lets the model tell from the text.
+    pub language: Option<String>,
+    /// For the first code of each frame and for the other 15 alike; 0 is
+    /// greedy.
+    pub temperature: Option<f32>,
+    pub top_k: Option<usize>,
+    pub top_p: Option<f32>,
+    pub repetition_penalty: Option<f32>,
+    /// The sampler's seed; 0 takes one from the clock.
+    pub seed: u64,
+    /// The longest audio to make, in seconds; `None` is what the context
+    /// holds (about two and a half minutes, less a long text's prompt).
+    pub max_seconds: Option<f64>,
+    /// How much audio each callback gets after the first (which comes
+    /// after one 80 ms frame, for the shortest wait), in milliseconds;
+    /// `None` is 320.
+    pub chunk_ms: Option<u32>,
+}
+
+/// ISO 639-1 codes for the languages Qwen3-TTS names in full.
+const LANGUAGE_CODES: [(&str, &str); 10] = [
+    ("en", "english"),
+    ("zh", "chinese"),
+    ("de", "german"),
+    ("it", "italian"),
+    ("pt", "portuguese"),
+    ("es", "spanish"),
+    ("ja", "japanese"),
+    ("ko", "korean"),
+    ("fr", "french"),
+    ("ru", "russian"),
+];
+
+/// Positions the talker's KV cache holds: prompt rows plus frames (12.5 a
+/// second), about 2.7 minutes of audio; 470 MB of f32 cache.
+const SPEAK_CONTEXT: usize = 2048;
+
+/// A speech synthesizer: Qwen3-TTS 12 Hz (0.6B CustomVoice: nine preset
+/// voices, ten languages), from its checkpoint directory (`config.json`,
+/// `model.safetensors`, `vocab.json`, `merges.txt`,
+/// `tokenizer_config.json`, and the codec in `speech_tokenizer/`). The
+/// audio is 24 kHz mono.
+///
+/// Like [`Transcriber`] it is a cheap clone, `Send` and `Sync`; calls take
+/// turns on its threads.
+///
+/// ```no_run
+/// use aether::{Backend, SpeakOptions, Synthesizer};
+///
+/// # fn main() -> Result<(), aether::Error> {
+/// let tts = Synthesizer::load("Qwen3-TTS-12Hz-0.6B-CustomVoice", &Backend::Cpu { cores: None })?;
+/// let opts = SpeakOptions { voice: Some("ryan".into()), language: Some("en".into()), ..Default::default() };
+/// let audio = tts.speak("Hello there.", &opts, &mut |chunk| {
+///     // play `chunk` (24 kHz samples) as it arrives
+///     true
+/// })?;
+/// println!("{:.2} s of audio", audio.seconds());
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone)]
+pub struct Synthesizer {
+    inner: Arc<SynthesizerInner>,
+}
+
+/// How [`Synthesizer::load_with`] stores the model.
+#[derive(Debug, Clone)]
+pub struct SynthesizerOptions {
+    /// The talker's and the code predictor's matrices: `F32` (the
+    /// default), `Q8_0`, `Q5_0`, `Q4_0` (the output heads and the text
+    /// projection in Q8_0) or `Q4_K_M` (llama.cpp's mix, the heads in
+    /// Q6_K). The codec and the lookup tables stay f32. Quantized audio is
+    /// not the f32 model's: see docs/text-to-speech.md.
+    pub format: Format,
+    /// An importance matrix for the quantization, from
+    /// [`Synthesizer::collect_imatrix`] (ignored for `F32`).
+    pub imatrix: Option<PathBuf>,
+}
+
+impl Default for SynthesizerOptions {
+    fn default() -> SynthesizerOptions {
+        SynthesizerOptions { format: Format::F32, imatrix: None }
+    }
+}
+
+struct SynthesizerInner {
+    /// The talker and the code predictor (their KV caches are per call):
+    /// one call at a time.
+    model: Mutex<Qwen3Tts>,
+    codec: Codec,
+    tokenizer: ByteLevel,
+    voices: Vec<String>,
+    languages: Vec<String>,
+    /// Loaded from a checkpoint directory as f32, the one source an
+    /// importance matrix is collected from.
+    full_precision: bool,
+}
+
+impl Synthesizer {
+    /// Loads a Qwen3-TTS model: a GGUF file made by `aether quantize` (the
+    /// quantized model an app ships, read in place), or the checkpoint
+    /// directory (f32). The CPU runs it (the GPU and the DSP are
+    /// [`ErrorKind::Unsupported`] for now), on `cores` as for a [`Model`],
+    /// every core when `None`.
+    pub fn load(path: impl AsRef<Path>, backend: &Backend) -> Result<Synthesizer, Error> {
+        Synthesizer::load_as(path, backend, Format::F32)
+    }
+
+    /// [`Synthesizer::load`] with the talker's and the code predictor's
+    /// matrices stored as `format` ([`SynthesizerOptions::format`]).
+    pub fn load_as(path: impl AsRef<Path>, backend: &Backend, format: Format) -> Result<Synthesizer, Error> {
+        Synthesizer::load_with(path, backend, &SynthesizerOptions { format, imatrix: None })
+    }
+
+    /// [`Synthesizer::load`] as `opts` says; a format or an importance
+    /// matrix applies to a checkpoint directory, quantized at load time (for
+    /// experiments; an app ships a GGUF made once by `aether quantize`).
+    pub fn load_with(path: impl AsRef<Path>, backend: &Backend, opts: &SynthesizerOptions) -> Result<Synthesizer, Error> {
+        let path = path.as_ref();
+        let format = opts.format;
+        let imatrix = match (&opts.imatrix, format) {
+            (Some(p), f) if f != Format::F32 => Some(qwen3tts::TtsImatrix::open(p).map_err(|e| Error::load(p, e))?),
+            _ => None,
+        };
+        let Backend::Cpu { cores } = backend else { return Err(Error::unsupported("speech synthesis runs on the cpu backend for now")) };
+        let cores = match cores {
+            Some(c) if c.is_empty() => return Err(Error::invalid("an empty core list")),
+            Some(c) => c.clone(),
+            None => (0..std::thread::available_parallelism().map_or(1, |n| n.get())).collect(),
+        };
+        let (mut model, codec, tokenizer) = if path.is_file() {
+            if format != Format::F32 || opts.imatrix.is_some() {
+                return Err(Error::invalid(format!("{} is a GGUF, already in its formats: load it without a format or an importance matrix", path.display())));
+            }
+            let g = Gguf::open(path).map_err(|e| Error::load(path, e))?;
+            let text = |k| qwen3tts::meta(&g, k).map_err(|e| Error::load(path, e));
+            let tokenizer =
+                ByteLevel::from_vocab_merges_text(text(qwen3tts::META_VOCAB)?, text(qwen3tts::META_MERGES)?, text(qwen3tts::META_TOKENIZER_CONFIG)?)
+                    .map_err(|e| Error::load(path, e))?;
+            let model = Qwen3Tts::load_gguf(&g, SPEAK_CONTEXT).map_err(|e| Error::load(path, e))?;
+            (model, Codec::load_gguf(&g).map_err(|e| Error::load(path, e))?, tokenizer)
+        } else {
+            let model = Qwen3Tts::load_with(path, SPEAK_CONTEXT, format, imatrix.as_ref()).map_err(|e| Error::load(path, e))?;
+            let codec = Codec::load(path.join("speech_tokenizer")).map_err(|e| Error::load(path, e))?;
+            (model, codec, ByteLevel::from_vocab_merges(path).map_err(|e| Error::load(path, e))?)
+        };
+        if cores.len() > 1 {
+            model.set_pool(ThreadPool::new(&cores).map_err(|e| Error::load(path, e))?);
+        }
+        let (voices, languages) = (model.voices(), model.languages());
+        let full_precision = !path.is_file() && format == Format::F32;
+        Ok(Synthesizer { inner: Arc::new(SynthesizerInner { model: Mutex::new(model), codec, tokenizer, voices, languages, full_precision }) })
+    }
+
+    /// The preset voices [`SpeakOptions::voice`] takes, sorted.
+    pub fn voices(&self) -> Vec<String> {
+        self.inner.voices.clone()
+    }
+
+    /// The languages [`SpeakOptions::language`] takes, sorted (their ISO
+    /// 639-1 codes work too).
+    pub fn languages(&self) -> Vec<String> {
+        self.inner.languages.clone()
+    }
+
+    /// As JSON: `{"voices": […], "languages": […], "sample_rate": 24000}`
+    /// (the C ABI's form).
+    pub fn info_json(&self) -> String {
+        use crate::format::json::python_string;
+        let list = |o: &mut String, v: &[String]| {
+            for (i, n) in v.iter().enumerate() {
+                if i > 0 {
+                    o.push_str(", ");
+                }
+                python_string(o, n);
+            }
+        };
+        let mut o = String::from("{\"voices\": [");
+        list(&mut o, &self.inner.voices);
+        o.push_str("], \"languages\": [");
+        list(&mut o, &self.inner.languages);
+        o.push_str(&format!("], \"sample_rate\": {}}}", self.inner.codec.sample_rate));
+        o
+    }
+
+    /// The speech of `text`. `on_audio` gets the samples as they are made
+    /// (24 kHz; the first chunk after one frame, then about
+    /// [`SpeakOptions::chunk_ms`] at a time) and may stop early by
+    /// returning false. Returns all the audio made.
+    pub fn speak(&self, text: &str, opts: &SpeakOptions, on_audio: &mut dyn FnMut(&[f32]) -> bool) -> Result<Audio, Error> {
+        let inner = &self.inner;
+        let mut m = inner.model.lock().unwrap_or_else(|p| p.into_inner());
+        let (prompt, mo) = self.prepare(&m, text, opts)?;
+        let frame_ms = 1000 * inner.codec.upsample_rate as u32 / inner.codec.sample_rate as u32;
+        let chunk = (opts.chunk_ms.unwrap_or(320) / frame_ms.max(1)).max(1) as usize;
+        let mut cs = inner.codec.stream();
+        let (mut pending, mut all, mut stopped) = (Vec::new(), Vec::new(), false);
+        let g = qwen3tts::GROUPS;
+        let codes = m.generate(&prompt, &mo, &mut |codes, pool| {
+            pending.extend_from_slice(codes);
+            let want = if cs.frames() == 0 { 1 } else { chunk };
+            if pending.len() / g >= want {
+                let w = inner.codec.decode_next(pool, &mut cs, &pending);
+                pending.clear();
+                all.extend_from_slice(&w);
+                if !on_audio(&w) {
+                    stopped = true;
+                    return false;
+                }
+            }
+            true
+        })?;
+        if !pending.is_empty() && !stopped {
+            let w = inner.codec.decode_next(m.talker.pool(), &mut cs, &pending);
+            all.extend_from_slice(&w);
+            on_audio(&w);
+        }
+        drop(m);
+        debug_assert!(stopped || all.len() == codes.len() / g * inner.codec.upsample_rate);
+        Audio::new(inner.codec.sample_rate as u32, all).map_err(Error::invalid)
+    }
+
+    /// `text`'s prompt rows and the model's options for `opts`.
+    fn prepare(&self, m: &Qwen3Tts, text: &str, opts: &SpeakOptions) -> Result<(qwen3tts::Prompt, qwen3tts::SpeakOptions), Error> {
+        let inner = &self.inner;
+        if text.trim().is_empty() {
+            return Err(Error::invalid("no text to speak"));
+        }
+        let voice = match &opts.voice {
+            None => inner.voices.first().cloned().ok_or_else(|| Error::unsupported("this model has no preset voices"))?,
+            Some(v) => {
+                let v = v.to_lowercase();
+                if !inner.voices.contains(&v) {
+                    return Err(Error::invalid(format!("unknown voice {v:?} (one of {})", inner.voices.join(", "))));
+                }
+                v
+            }
+        };
+        let language = match &opts.language {
+            None => "auto".to_string(),
+            Some(l) => {
+                let l = l.to_lowercase();
+                let name = LANGUAGE_CODES.iter().find(|(c, _)| *c == l).map_or(l.clone(), |(_, n)| n.to_string());
+                if name != "auto" && !inner.languages.contains(&name) {
+                    return Err(Error::invalid(format!("unknown language {l:?} (auto, or one of {})", inner.languages.join(", "))));
+                }
+                name
+            }
+        };
+        let d = qwen3tts::SpeakOptions::default();
+        let seed = match opts.seed {
+            0 => SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1),
+            s => s,
+        };
+        let temperature = opts.temperature.unwrap_or(d.temperature);
+        let (top_k, top_p) = (opts.top_k.unwrap_or(d.top_k), opts.top_p.unwrap_or(d.top_p));
+        let max_frames = match opts.max_seconds {
+            None => usize::MAX,
+            Some(s) if s.is_finite() && s > 0.0 => (s * inner.codec.sample_rate as f64 / inner.codec.upsample_rate as f64).ceil() as usize,
+            Some(s) => return Err(Error::invalid(format!("max_seconds must be positive, not {s}"))),
+        };
+        let mo = qwen3tts::SpeakOptions {
+            temperature,
+            top_k,
+            top_p,
+            repetition_penalty: opts.repetition_penalty.unwrap_or(d.repetition_penalty),
+            sub_temperature: temperature,
+            sub_top_k: top_k,
+            sub_top_p: top_p,
+            seed,
+            max_frames,
+        };
+        let ids = inner.tokenizer.encode(&format!("<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n"));
+        let prompt = m.prompt(&ids, Some(&voice), &language, false).map_err(|e| Error::invalid(e.to_string()))?;
+        Ok((prompt, mo))
+    }
+
+    /// Collects an importance matrix for quantizing this model
+    /// ([`SynthesizerOptions::imatrix`]) and writes it to `path` (a
+    /// llama.cpp imatrix GGUF): each of `texts` spoken (the voices in
+    /// turn, the language left to the model, the default sampling with a
+    /// fixed seed), x² summed per input column of every layer matrix of
+    /// the talker and the code predictor. The model must be a checkpoint
+    /// directory loaded as f32 ([`Synthesizer::load`]), not a GGUF, and
+    /// have preset voices. Returns the frames spoken.
+    pub fn collect_imatrix(&self, texts: &[String], path: impl AsRef<Path>) -> Result<usize, Error> {
+        let path = path.as_ref();
+        if !self.inner.full_precision {
+            return Err(Error::invalid("an importance matrix is collected from the f32 checkpoint directory (Synthesizer::load), not a GGUF"));
+        }
+        if self.inner.voices.is_empty() {
+            return Err(Error::unsupported("this checkpoint has no preset voices to speak the calibration text with"));
+        }
+        let mut m = self.inner.model.lock().unwrap_or_else(|p| p.into_inner());
+        let (mut talker, mut cp) = (Collector::default(), Collector::default());
+        let (mut spoken, mut frames) = (0, 0);
+        for (i, text) in texts.iter().map(|t| t.trim()).filter(|t| !t.is_empty()).enumerate() {
+            let voice = self.inner.voices[i % self.inner.voices.len()].clone();
+            let opts = SpeakOptions { voice: Some(voice), seed: i as u64 + 1, max_seconds: Some(30.0), ..Default::default() };
+            let (prompt, mo) = self.prepare(&m, text, &opts)?;
+            frames += m.generate_observed(&prompt, &mo, &mut |_, _| true, &mut talker, &mut cp)?.len() / qwen3tts::GROUPS;
+            spoken += 1;
+        }
+        if spoken == 0 {
+            return Err(Error::invalid("no calibration text"));
+        }
+        let im = qwen3tts::TtsImatrix { talker: talker.finish(spoken, 0), code_predictor: cp.finish(frames as u64, qwen3tts::GROUPS as u64) };
+        im.write(path, Vec::new()).map_err(|e| Error::load(path, e))?;
+        Ok(frames)
     }
 }
 
@@ -1875,6 +2200,93 @@ mod tests {
         assert_eq!(t.stream(8000, TranscribeOptions::default()).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
         let translate = TranscribeOptions { translate: true, ..Default::default() };
         assert_eq!(t.stream(16000, translate).err().map(|e| e.kind()), Some(ErrorKind::Unsupported));
+    }
+
+    /// G5: the API on Qwen3-TTS (host-only checkpoint): greedy speech of
+    /// the reference's first case equals its waveform, streamed in chunks
+    /// that add up to the returned audio; a callback stops it; refusals.
+    #[test]
+    fn synthesizer_matches_the_reference() {
+        let (Some(dir), Some(refp)) = (host_golden("Qwen3-TTS-12Hz-0.6B-CustomVoice"), host_golden("Qwen3-TTS-12Hz-0.6B-CustomVoice/ref.safetensors")) else {
+            return;
+        };
+        let tts = Synthesizer::load(&dir, &Backend::Cpu { cores: None }).unwrap();
+        assert!(tts.voices().contains(&"ryan".to_string()) && tts.voices().len() == 9, "{:?}", tts.voices());
+        assert!(tts.languages().contains(&"english".to_string()) && !tts.languages().iter().any(|l| l.contains("dialect")));
+        let st = crate::format::safetensors::SafeTensors::open(refp).unwrap();
+        let v = st.get("c0.wav").unwrap();
+        let mut want = vec![0f32; v.numel()];
+        v.to_f32(&mut want);
+        let greedy = SpeakOptions { voice: Some("Ryan".into()), language: Some("en".into()), temperature: Some(0.0), ..Default::default() };
+        let mut chunks: Vec<Vec<f32>> = Vec::new();
+        let audio = tts
+            .speak("Hello! This is a quick test of the speech engine.", &greedy, &mut |c| {
+                chunks.push(c.to_vec());
+                true
+            })
+            .unwrap();
+        assert_eq!(audio.rate, 24000);
+        assert_eq!(audio.samples.len(), want.len());
+        let (abs, _) = max_errors(&audio.samples, &want);
+        assert!(abs < 1e-4, "waveform max error {abs:.2e}");
+        assert_eq!(chunks[0].len(), 1920, "the first chunk is one frame");
+        assert!(chunks[1..chunks.len() - 1].iter().all(|c| c.len() == 4 * 1920), "320 ms chunks");
+        assert_eq!(chunks.concat(), audio.samples);
+
+        // A callback that stops after the second chunk: what was made so far.
+        let mut n = 0;
+        let part = tts
+            .speak("Hello! This is a quick test of the speech engine.", &greedy, &mut |_| {
+                n += 1;
+                n < 2
+            })
+            .unwrap();
+        assert_eq!(part.samples, audio.samples[..5 * 1920]);
+        let short = tts.speak("Hello!", &SpeakOptions { max_seconds: Some(0.2), ..greedy.clone() }, &mut |_| true).unwrap();
+        assert_eq!(short.samples.len(), 3 * 1920, "0.2 s rounds up to three frames");
+
+        let refuse = |text: &str, o: SpeakOptions| tts.speak(text, &o, &mut |_| true).err().map(|e| e.kind());
+        assert_eq!(refuse("  ", greedy.clone()), Some(ErrorKind::InvalidInput));
+        assert_eq!(refuse("Hi.", SpeakOptions { voice: Some("nobody".into()), ..greedy.clone() }), Some(ErrorKind::InvalidInput));
+        assert_eq!(refuse("Hi.", SpeakOptions { language: Some("xx".into()), ..greedy.clone() }), Some(ErrorKind::InvalidInput));
+        assert_eq!(refuse("Hi.", SpeakOptions { temperature: Some(-1.0), ..greedy.clone() }), Some(ErrorKind::InvalidInput));
+        assert_eq!(refuse("Hi.", SpeakOptions { max_seconds: Some(0.0), ..greedy.clone() }), Some(ErrorKind::InvalidInput));
+        assert_eq!(Synthesizer::load(&dir, &Backend::Gpu).err().map(|e| e.kind()), Some(ErrorKind::Unsupported));
+    }
+
+    /// A GGUF from `aether quantize` (here in f32: the checkpoint's tensors
+    /// as stored) loads through the same call and speaks the reference's
+    /// first case; a format or an importance matrix for it is refused.
+    #[test]
+    fn synthesizer_loads_a_gguf() {
+        let (Some(dir), Some(refp)) = (host_golden("Qwen3-TTS-12Hz-0.6B-CustomVoice"), host_golden("Qwen3-TTS-12Hz-0.6B-CustomVoice/ref.safetensors")) else {
+            return;
+        };
+        let path = std::env::temp_dir().join(format!("aether-synth-{}.gguf", std::process::id()));
+        qwen3tts::write_gguf(&dir, &path, Format::F32, None, true).unwrap();
+        let cpu = Backend::Cpu { cores: None };
+        let tts = Synthesizer::load(&path, &cpu).unwrap();
+        assert_eq!(tts.voices().len(), 9);
+        let info = crate::format::json::Json::parse(&tts.info_json()).unwrap();
+        assert_eq!(info.get("voices").and_then(crate::format::json::Json::as_array).map(|v| v.len()), Some(9));
+        let st = crate::format::safetensors::SafeTensors::open(refp).unwrap();
+        let v = st.get("c0.wav").unwrap();
+        let mut want = vec![0f32; v.numel()];
+        v.to_f32(&mut want);
+        let greedy = SpeakOptions { voice: Some("ryan".into()), language: Some("en".into()), temperature: Some(0.0), ..Default::default() };
+        let audio = tts.speak("Hello! This is a quick test of the speech engine.", &greedy, &mut |_| true).unwrap();
+        assert_eq!(audio.samples.len(), want.len());
+        let (abs, _) = max_errors(&audio.samples, &want);
+        assert!(abs < 1e-4, "waveform max error {abs:.2e}");
+        // A GGUF's weights may be quantized: no importance matrix from it.
+        let im = path.with_extension("imatrix.gguf");
+        assert_eq!(tts.collect_imatrix(&["Hi.".to_string()], &im).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
+        assert!(!im.exists());
+        drop(tts);
+        for opts in [SynthesizerOptions { format: Format::Q4_K_M, imatrix: None }, SynthesizerOptions { format: Format::F32, imatrix: Some(path.clone()) }] {
+            assert_eq!(Synthesizer::load_with(&path, &cpu, &opts).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

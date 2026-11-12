@@ -115,7 +115,8 @@ Hugging Face checkpoint above as it is.
 | Whisper | tiny, base (small loads) | speech to text: log-mel front end, encoder-decoder, timestamps and long audio; HF checkpoint directories, CPU ([`docs/speech.md`](docs/speech.md)) |
 
 Formats: f32, f16, bf16, Q8_0, Q4_0 and Q5_0, plus the K-quants Q4_K and
-Q6_K read from GGUF files (Q4_K_M). GGUF (including Hugging Face's
+Q6_K (Q4_K_M), read from GGUF files or made at load time (`-q`) from a
+Hugging Face checkpoint. GGUF (including Hugging Face's
 `convert_hf_to_gguf.py` output), Hugging Face checkpoint directories
 (`config.json` + `tokenizer.json` + safetensors) and llama2.c `.bin`.
 

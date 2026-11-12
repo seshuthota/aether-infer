@@ -8,6 +8,7 @@
 //! - **Top-p** (nucleus): keep the smallest set of most likely tokens whose
 //!   probabilities add up to more than p, renormalise, sample. Unlike top-k
 //!   the set grows when the model is unsure and shrinks when it is confident.
+//!   With both, top-k runs first and top-p applies to the k renormalised.
 //!
 //! - **Min-p**: drop every token less likely than `min_p` times the most
 //!   likely one (on the raw logits: `logit < max + ln(min_p)`), as
@@ -270,13 +271,12 @@ impl Sampler {
         }
         softmax(logits);
         let coin = self.next_f32();
-        if self.top_k > 0 && self.top_k < logits.len() {
-            return self.sample_top_k(logits, coin);
-        }
-        if self.top_p <= 0.0 || self.top_p >= 1.0 {
+        if !self.truncates(logits.len()) {
             return sample_cdf(logits.iter().copied().enumerate().map(|(i, p)| (p, i)), 1.0, coin);
         }
-        self.sample_top_p(logits, coin)
+        self.keep(logits);
+        let mass: f32 = self.candidates.iter().map(|c| c.0).sum();
+        sample_cdf(self.candidates.iter().copied(), mass, coin)
     }
 
     /// Speculative sampling of a fixed draft token `draft` (prompt lookup:
@@ -299,28 +299,11 @@ impl Sampler {
         }
         softmax(logits);
         // The kept set, as `sample` keeps it, in self.candidates.
-        self.candidates.clear();
-        if self.top_k > 0 && self.top_k < logits.len() {
-            self.candidates.extend(logits.iter().copied().enumerate().map(|(i, p)| (p, i)));
-            let k = self.top_k;
-            self.candidates.select_nth_unstable_by(k - 1, |a, b| b.0.total_cmp(&a.0));
-            self.candidates.truncate(k);
-        } else if self.top_p <= 0.0 || self.top_p >= 1.0 {
-            self.candidates.extend(logits.iter().copied().enumerate().map(|(i, p)| (p, i)));
+        if self.truncates(logits.len()) {
+            self.keep(logits);
         } else {
-            let cutoff = (1.0 - self.top_p) / (logits.len() - 1) as f32;
-            self.candidates.extend(logits.iter().copied().enumerate().filter(|&(_, p)| p >= cutoff).map(|(i, p)| (p, i)));
-            self.candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let mut mass = 0.0f32;
-            let mut last = self.candidates.len() - 1;
-            for (i, c) in self.candidates.iter().enumerate() {
-                mass += c.0;
-                if mass > self.top_p {
-                    last = i;
-                    break;
-                }
-            }
-            self.candidates.truncate(last + 1);
+            self.candidates.clear();
+            self.candidates.extend(logits.iter().copied().enumerate().map(|(i, p)| (p, i)));
         }
         let mass: f32 = self.candidates.iter().map(|c| c.0).sum();
         let pd = self.candidates.iter().find(|c| c.1 == draft).map_or(0.0, |c| c.0);
@@ -331,39 +314,54 @@ impl Sampler {
         (sample_cdf(self.candidates.iter().copied().filter(|c| c.1 != draft), mass - pd, coin), false)
     }
 
-    fn sample_top_k(&mut self, probs: &[f32], coin: f32) -> usize {
-        self.candidates.clear();
-        self.candidates.extend(probs.iter().copied().enumerate().map(|(i, p)| (p, i)));
-        let k = self.top_k;
-        // Partition so the k largest come first, then order just those.
-        self.candidates.select_nth_unstable_by(k - 1, |a, b| b.0.total_cmp(&a.0));
-        self.candidates.truncate(k);
-        self.candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mass: f32 = self.candidates.iter().map(|c| c.0).sum();
-        sample_cdf(self.candidates.iter().copied(), mass, coin)
+    fn top_k_on(&self, n: usize) -> bool {
+        self.top_k > 0 && self.top_k < n
     }
 
+    fn top_p_on(&self) -> bool {
+        self.top_p > 0.0 && self.top_p < 1.0
+    }
+
+    /// Whether top-k or top-p drops any of `n` tokens.
+    fn truncates(&self, n: usize) -> bool {
+        self.top_k_on(n) || self.top_p_on()
+    }
+
+    /// Fills `self.candidates` with the tokens top-k and top-p keep, most
+    /// likely first: top-k, then top-p over the k renormalised (as
+    /// transformers' and llama.cpp's samplers chain them); top-p alone is
     /// llama2.c's `sample_topp`.
-    fn sample_top_p(&mut self, probs: &[f32], coin: f32) -> usize {
+    fn keep(&mut self, probs: &[f32]) {
         let n = probs.len();
-        // Tokens below this probability cannot be in the nucleus (if they
-        // were, the n-1 others would hold less than p), so they are dropped
-        // before sorting: a 32000-token sort becomes a few-hundred-token one.
-        let cutoff = (1.0 - self.top_p) / (n - 1) as f32;
         self.candidates.clear();
-        self.candidates.extend(probs.iter().copied().enumerate().filter(|&(_, p)| p >= cutoff).map(|(i, p)| (p, i)));
-        self.candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
-        // Shortest prefix whose mass exceeds top_p.
-        let mut mass = 0.0f32;
-        let mut last = self.candidates.len() - 1;
-        for (i, c) in self.candidates.iter().enumerate() {
-            mass += c.0;
-            if mass > self.top_p {
-                last = i;
-                break;
-            }
+        if self.top_k_on(n) {
+            self.candidates.extend(probs.iter().copied().enumerate().map(|(i, p)| (p, i)));
+            let k = self.top_k;
+            // Partition so the k largest come first, then order just those.
+            self.candidates.select_nth_unstable_by(k - 1, |a, b| b.0.total_cmp(&a.0));
+            self.candidates.truncate(k);
+        } else {
+            // Tokens below this probability cannot be in the nucleus (if they
+            // were, the n-1 others would hold less than p), so they are dropped
+            // before sorting: a 32000-token sort becomes a few-hundred-token one.
+            let cutoff = (1.0 - self.top_p) / (n - 1) as f32;
+            self.candidates.extend(probs.iter().copied().enumerate().filter(|&(_, p)| p >= cutoff).map(|(i, p)| (p, i)));
         }
-        sample_cdf(self.candidates[..=last].iter().copied(), mass, coin)
+        self.candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if self.top_p_on() {
+            // Shortest prefix whose share of the kept mass exceeds top_p.
+            let limit = self.top_p * if self.top_k_on(n) { self.candidates.iter().map(|c| c.0).sum() } else { 1.0 };
+            let mut mass = 0.0f32;
+            let mut last = self.candidates.len() - 1;
+            for (i, c) in self.candidates.iter().enumerate() {
+                mass += c.0;
+                if mass > limit {
+                    last = i;
+                    break;
+                }
+            }
+            self.candidates.truncate(last + 1);
+        }
     }
 }
 
@@ -510,14 +508,26 @@ mod tests {
     /// Speculative sampling of a draft token yields the sampler's own
     /// distribution: for logits ln(1), ln(2), ln(3), ln(4) at temperature 1
     /// the probabilities are exactly 0.1, 0.2, 0.3, 0.4, and with top-k = 3
-    /// 2/9, 3/9, 4/9 over the top three; 200,000 draws with draft token 1
-    /// (and, separately, 3) must match within 0.005.
+    /// 2/9, 3/9, 4/9 over the top three; with top-k = 3 and then top-p =
+    /// 0.5, 3/7 and 4/7 (4/9 alone is short of half the three's mass).
+    /// 200,000 draws with draft token 1 (and, separately, 3) must match
+    /// within 0.005, and so must plain sampling.
     #[test]
     fn draft_sampling_keeps_the_distribution() {
         let logits = [1.0f32, 2.0, 3.0, 4.0].map(f32::ln);
-        for (top_k, want) in [(0, [0.1, 0.2, 0.3, 0.4]), (3, [0.0, 2.0 / 9.0, 3.0 / 9.0, 4.0 / 9.0])] {
+        let cases = [(0, 0.0, [0.1, 0.2, 0.3, 0.4]), (3, 0.0, [0.0, 2.0 / 9.0, 3.0 / 9.0, 4.0 / 9.0]), (3, 0.5, [0.0, 0.0, 3.0 / 7.0, 4.0 / 7.0])];
+        for (top_k, top_p, want) in cases {
+            let mut s = Sampler::unchecked(1.0, top_p, top_k, 5);
+            let mut count = [0usize; 4];
+            let n = 200_000;
+            for _ in 0..n {
+                count[s.pick(&mut logits.clone())] += 1;
+            }
+            for (c, w) in count.iter().zip(want) {
+                assert!((*c as f64 / n as f64 - w).abs() < 0.005, "top_k {top_k} top_p {top_p}: {count:?} vs {want:?}");
+            }
             for draft in [1, 3] {
-                let mut s = Sampler::unchecked(1.0, 0.0, top_k, 11);
+                let mut s = Sampler::unchecked(1.0, top_p, top_k, 11);
                 let mut count = [0usize; 4];
                 let n = 200_000;
                 for _ in 0..n {
@@ -527,7 +537,7 @@ mod tests {
                 }
                 for (c, w) in count.iter().zip(want) {
                     let f = *c as f64 / n as f64;
-                    assert!((f - w).abs() < 0.005, "top_k {top_k} draft {draft}: {count:?} vs {want:?}");
+                    assert!((f - w).abs() < 0.005, "top_k {top_k} top_p {top_p} draft {draft}: {count:?} vs {want:?}");
                 }
             }
         }
