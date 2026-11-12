@@ -583,6 +583,28 @@ mismatches, both from Open WebUI's choices, not engine bugs:
    open. Text to speech works (Aether returns a WAV; Open WebUI transcodes
    it to MP3 for the browser).
 
+**W3 on the PC (2026-11-13).** `bench/ttft.py` (the `openai` package,
+`stream=True`, greedy, `max_tokens 16`, `cache_prompt: false`), the same
+SmolLM2-360M Q8_0, both servers `-c 4096 -t 8 -np 1`, one warm-up and 5
+measured runs per cell, the engine order alternating by run. Prompt: the
+first N tokens of `testdata/wikitext/wikitext-2-raw/wiki.test.raw`, built
+with the server's tokenizer and checked to be N on both. Median (min–max)
+TTFT, ms:
+
+| tokens | aether | llama-server |
+| ---: | ---: | ---: |
+| 64 | 990.74 (976.41–1007.77) | 170.40 (156.93–358.02) |
+| 256 | 4033.23 (3989.04–4072.81) | 655.64 (638.61–703.32) |
+| 512 | 8416.38 (8275.62–8428.46) | 1322.96 (1300.12–1366.55) |
+| 2048 | 36197.73 (35756.38–36401.28) | 6276.30 (6197.03–6376.65) |
+
+Aether's 6× gap is the x86 scalar path (plan section 2, item 1), not the
+server: on the phone's NEON path P5 measured 660–778 prompt tok/s against
+llama.cpp's 815–958. The same script and GGUF on the phone are owed.
+Files: `../Aether/results/release/README-ttft.md`, `ttft-pc.json`,
+`ttft-pc.md`.
+
+
 
 **Done when** W1–W3 are recorded and `docs/serve.md` gains a Docker
 section and the Open WebUI line. Section 8 of
@@ -601,4 +623,4 @@ Update this table as tasks finish.
 | T3 | not started (method in `plans/kv-cache.md`) |
 | T4 | not started |
 | T5 | not started |
-| T6 | not started |
+| T6 | W1, W2 done; W3 PC done, phone owed |
