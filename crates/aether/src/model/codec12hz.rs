@@ -287,6 +287,7 @@ impl Codec {
             }
             let mut out = vec![0f32; v.numel()];
             v.to_f32(&mut out);
+            st.release(&name);
             Ok(out)
         };
         let mat = |name: &str, shape: &[usize]| -> io::Result<Weight> {

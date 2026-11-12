@@ -39,10 +39,11 @@
 //! rest of the text, then `tts_eos`, then `tts_pad`).
 
 use super::config::Config;
-use super::hf::{Names, config_from_json, load_weights};
+use super::hf::{Names, config_from_json, load_weights_with};
 use super::sampler::{Penalties, Sampler};
-use super::transformer::{Transformer, Weights};
+use super::transformer::{Observer, Transformer, q4_k_m_six};
 use crate::aligned::AlignedBuf;
+use crate::format::imatrix::Imatrix;
 use crate::format::json::Json;
 use crate::format::safetensors::SafeTensors;
 use crate::kernels as k;
@@ -180,6 +181,13 @@ impl Qwen3Tts {
     /// matrices (layers, heads, the text projection) stored as `format`;
     /// the embedding tables, which are only looked up, stay as they are.
     pub fn load_as(dir: impl AsRef<Path>, max_seq: usize, format: Format) -> io::Result<Qwen3Tts> {
+        Qwen3Tts::load_with(dir, max_seq, format, None)
+    }
+
+    /// [`Qwen3Tts::load_as`], the layers' matrices quantized with
+    /// importance matrices (the talker's, the code predictor's), as
+    /// `llama-quantize --imatrix` does.
+    pub fn load_with(dir: impl AsRef<Path>, max_seq: usize, format: Format, imatrix: Option<&TtsImatrix>) -> io::Result<Qwen3Tts> {
         let dir = dir.as_ref();
         let text = std::fs::read_to_string(dir.join("config.json"))?;
         let j = Json::parse(&text).map_err(|e| bad(format!("config.json: {e}")))?;
@@ -202,7 +210,7 @@ impl Qwen3Tts {
             norm: "talker.model.norm.weight",
             head: "talker.codec_head.weight",
         };
-        let weights = quantize(load_weights(&st, &config, &names)?, &config, format);
+        let weights = load_weights_with(&st, &config, &names, &converter(format, config.n_layers, imatrix.map(|m| &m.talker)))?;
         let dim = config.dim;
         let text_dim = num(tc, "text_hidden_size")?;
         let tensor = |name: &str, shape: &[usize]| -> io::Result<AlignedBuf> {
@@ -212,6 +220,7 @@ impl Qwen3Tts {
             }
             let mut buf = AlignedBuf::zeros(v.numel());
             v.to_f32(&mut buf);
+            st[0].release(name);
             Ok(buf)
         };
         let text_vocab = num(tc, "text_vocab_size")?;
@@ -252,7 +261,7 @@ impl Qwen3Tts {
             norm: "talker.code_predictor.model.norm.weight",
             head: "talker.code_predictor.no_single_head",
         };
-        let cp_weights = quantize(load_weights(&st, &cp_config, &cp_names)?, &cp_config, format);
+        let cp_weights = load_weights_with(&st, &cp_config, &cp_names, &converter(format, cp_config.n_layers, imatrix.map(|m| &m.code_predictor)))?;
         let cp_heads = (0..GROUPS - 1)
             .map(|i| tensor(&format!("talker.code_predictor.lm_head.{i}.weight"), &[cp_vocab, dim]).map(|w| head(w, dim, format)))
             .collect::<io::Result<Vec<_>>>()?;
@@ -446,6 +455,18 @@ impl Qwen3Tts {
     /// [`Qwen3Tts::predict_codes`], showing `tap` each input row (position
     /// 0: the talker's hidden state, 1: code 0's embedding, …).
     pub fn predict_codes_traced(&mut self, codes: &mut [usize], pick: &mut dyn FnMut(usize, &[f32]) -> usize, tap: &mut dyn FnMut(usize, &[f32])) {
+        self.predict_codes_observed(codes, pick, tap, &mut super::NoTrace);
+    }
+
+    /// [`Qwen3Tts::predict_codes_traced`], the predictor's passes reported
+    /// to `obs`.
+    fn predict_codes_observed<O: Observer>(
+        &mut self,
+        codes: &mut [usize],
+        pick: &mut dyn FnMut(usize, &[f32]) -> usize,
+        tap: &mut dyn FnMut(usize, &[f32]),
+        obs: &mut O,
+    ) {
         assert_eq!(codes.len(), GROUPS);
         // The predictor borrows the talker's threads for the frame.
         self.talker.swap_pool(&mut self.cp);
@@ -453,11 +474,11 @@ impl Qwen3Tts {
         let mut row = self.talker.hidden().to_vec();
         let mut logits = vec![0f32; self.cp.config.vocab_size];
         tap(0, &row);
-        self.cp.forward_embed_traced(&row, 0, &mut super::NoTrace, false);
+        self.cp.forward_embed_traced(&row, 0, obs, false);
         self.talker.weights.token_embedding.row_f32(codes[0], &mut row[..d]);
         for j in 1..GROUPS {
             tap(j, &row);
-            self.cp.forward_embed_traced(&row, j, &mut super::NoTrace, false);
+            self.cp.forward_embed_traced(&row, j, obs, false);
             k::linear_on(self.cp.pool(), &mut logits, self.cp.hidden(), &self.cp_heads[j - 1]);
             codes[j] = pick(j, &logits);
             if j + 1 < GROUPS {
@@ -479,6 +500,19 @@ impl Qwen3Tts {
         opts: &SpeakOptions,
         on_frame: &mut dyn FnMut(&[usize], Option<&ThreadPool>) -> bool,
     ) -> Result<Vec<usize>, crate::api::Error> {
+        self.generate_observed(prompt, opts, on_frame, &mut super::NoTrace, &mut super::NoTrace)
+    }
+
+    /// [`Qwen3Tts::generate`], the talker's passes reported to `talker` and
+    /// the code predictor's to `cp` (to collect importance matrices).
+    pub fn generate_observed<T: Observer, C: Observer>(
+        &mut self,
+        prompt: &Prompt,
+        opts: &SpeakOptions,
+        on_frame: &mut dyn FnMut(&[usize], Option<&ThreadPool>) -> bool,
+        talker: &mut T,
+        cp: &mut C,
+    ) -> Result<Vec<usize>, crate::api::Error> {
         let mut talk = Sampler::new(opts.temperature, opts.top_p, opts.top_k, opts.seed)?;
         // transformers' penalty: once per distinct code among all chosen.
         talk.set_penalties(Penalties { last_n: usize::MAX, repeat: opts.repetition_penalty, frequency: 0.0, presence: 0.0 })?;
@@ -492,7 +526,7 @@ impl Qwen3Tts {
         let max = opts.max_frames.min(room);
         let audio = self.cp.config.vocab_size;
         let eos = self.codec.eos;
-        let mut logits = self.talker.forward_batch_embeds(&prompt.rows, 0).to_vec();
+        let mut logits = self.talker.forward_batch_embeds_traced(&prompt.rows, 0, talker).to_vec();
         let mut out = Vec::new();
         let mut codes = [0usize; GROUPS];
         let mut row = vec![0f32; d];
@@ -509,10 +543,15 @@ impl Qwen3Tts {
                 break;
             }
             talk.accept(codes[0]);
-            self.predict_codes(&mut codes, &mut |_, l| {
-                let mut l = l.to_vec();
-                sub.pick(&mut l)
-            });
+            self.predict_codes_observed(
+                &mut codes,
+                &mut |_, l| {
+                    let mut l = l.to_vec();
+                    sub.pick(&mut l)
+                },
+                &mut |_, _| {},
+                cp,
+            );
             out.extend_from_slice(&codes);
             if !on_frame(&codes, self.talker.pool()) {
                 break;
@@ -521,7 +560,7 @@ impl Qwen3Tts {
                 break;
             }
             self.frame_row(&codes, f, prompt, &mut row);
-            logits.copy_from_slice(self.talker.forward_embed(&row, prefill + f));
+            logits.copy_from_slice(self.talker.forward_embed_traced(&row, prefill + f, talker, true));
         }
         Ok(out)
     }
@@ -531,39 +570,74 @@ impl Qwen3Tts {
     }
 }
 
-/// The format of the output heads (the talker's codec head, the code
-/// predictor's 15 heads) and the text projection for layers in `format`:
-/// Q8_0 under Q4_0 / Q5_0, as llama.cpp keeps a Q4_0 model's classifier
-/// wider. Measured (G6): with 4-bit heads the talker's greedy first code is
-/// the reference's 84% of the time, with Q8_0 heads 90%.
-fn head_format(format: Format) -> Format {
+/// An output head (the talker's codec head, the code predictor's 15
+/// heads) or a text-projection matrix of `cols` columns for layers in
+/// `format`: wider than the layers, as llama.cpp keeps a model's
+/// classifier: Q8_0 under Q4_0 / Q5_0, Q6_K under Q4_K_M. Measured (G6):
+/// with 4-bit heads the talker's greedy first code is the reference's 84%
+/// of the time, with Q8_0 heads 90%.
+fn head_convert(w: Weight, cols: usize, format: Format) -> Weight {
     match format {
-        Format::Q4_0 | Format::Q5_0 => Format::Q8_0,
-        f => f,
+        Format::Q4_K_M => w.convert_k(cols, true, None),
+        Format::Q4_0 | Format::Q5_0 => w.convert(cols, Format::Q8_0),
+        f => w.convert(cols, f),
     }
 }
 
-/// A matrix of `cols` columns outside the transformers, as
-/// [`head_format`], repacked where the `smmla` kernels run (as
+/// [`head_convert`], repacked where the `smmla` kernels run (as
 /// [`Transformer::new`] does the layers').
 fn head(w: AlignedBuf, cols: usize, format: Format) -> Weight {
-    let w = Weight::from(w).convert(cols, head_format(format));
+    let w = head_convert(Weight::from(w), cols, format);
     if k::repack_weights() { w.repack(cols) } else { w }
 }
 
-/// `w`'s matrices as `format`, the classifier as [`head_format`], the token
-/// embedding (a lookup table here) kept as it is.
-fn quantize(w: Weights, c: &Config, format: Format) -> Weights {
-    if format == Format::F32 {
-        return w;
+/// How each matrix of a stack of `n` layers is stored, as
+/// [`load_weights_with`] reads it: the layers' as `format` (Q4_K_M: llama.cpp's
+/// mix), the classifier as [`head_convert`], the token embedding (a lookup
+/// table here) kept as it is.
+fn converter(format: Format, n: usize, imatrix: Option<&Imatrix>) -> impl Fn(Weight, usize, &str) -> Weight {
+    let six = (format == Format::Q4_K_M).then(|| q4_k_m_six(n, &(0..n).collect::<Vec<_>>(), false));
+    move |w, cols, name| {
+        let qw = imatrix.and_then(|im| im.get(name)).filter(|qw| qw.len() == cols);
+        match name {
+            _ if format == Format::F32 => w,
+            "token_embd.weight" => w,
+            "output.weight" => head_convert(w, cols, format),
+            _ => match &six {
+                Some(six) => w.convert_k(cols, six.contains(name), qw),
+                None => w.convert_weighted(cols, format, qw),
+            },
+        }
     }
-    let mut w = w;
-    let embed = std::mem::replace(&mut w.token_embedding, Weight::from(AlignedBuf::zeros(0)));
-    let head = w.classifier.take().map(|h| h.convert(c.dim, head_format(format)));
-    let mut q = w.convert(c, format, None).expect("no importance matrix, no length to get wrong");
-    q.token_embedding = embed;
-    q.classifier = head;
-    q
+}
+
+/// Importance matrices for Qwen3-TTS: the talker's and the code
+/// predictor's, each by llama.cpp tensor name (`blk.3.ffn_down.weight`),
+/// collected from the f32 model's own speech (`Synthesizer::collect_imatrix`).
+pub struct TtsImatrix {
+    pub talker: Imatrix,
+    pub code_predictor: Imatrix,
+}
+
+impl TtsImatrix {
+    const TALKER: &str = "talker.";
+    const CODE_PREDICTOR: &str = "code_predictor.";
+
+    /// Reads both from one imatrix GGUF (llama.cpp's format, the entry
+    /// names prefixed `talker.` and `code_predictor.`), as
+    /// [`TtsImatrix::write`] saves it.
+    pub fn open(path: impl AsRef<Path>) -> io::Result<TtsImatrix> {
+        let all = Imatrix::open(path)?;
+        let m = TtsImatrix { talker: all.part(Self::TALKER), code_predictor: all.part(Self::CODE_PREDICTOR) };
+        if m.talker.is_empty() || m.code_predictor.is_empty() {
+            return Err(bad("not a Qwen3-TTS importance matrix (no talker.* or code_predictor.* entries)".into()));
+        }
+        Ok(m)
+    }
+
+    pub fn write(&self, path: impl AsRef<Path>, datasets: Vec<String>) -> io::Result<()> {
+        Imatrix::join(&[(Self::TALKER, &self.talker), (Self::CODE_PREDICTOR, &self.code_predictor)], datasets).write(path)
+    }
 }
 
 #[cfg(test)]
@@ -805,7 +879,7 @@ mod tests {
     /// G6: Q8_0 talker and code predictor against the f32 reference.
     #[test]
     fn q8_0_drift_against_qwen_tts() {
-        drift(Format::Q8_0, 90, 90);
+        drift(Format::Q8_0, None, 90, 90);
     }
 
     /// G6: Q4_0 layers (Q8_0 heads) against the f32 reference. The code
@@ -814,7 +888,30 @@ mod tests {
     /// (docs/text-to-speech.md).
     #[test]
     fn q4_0_drift_against_qwen_tts() {
-        drift(Format::Q4_0, 85, 38);
+        drift(Format::Q4_0, None, 85, 38);
+    }
+
+    /// G6: Q5_0 layers (Q8_0 heads) against the f32 reference.
+    #[test]
+    fn q5_0_drift_against_qwen_tts() {
+        drift(Format::Q5_0, None, 85, 50);
+    }
+
+    /// G6: llama.cpp's Q4_K_M mix (Q6_K heads) against the f32 reference.
+    #[test]
+    fn q4_k_m_drift_against_qwen_tts() {
+        drift(Format::Q4_K_M, None, 80, 50);
+    }
+
+    /// G6: Q4_0 and Q4_K_M quantized with the importance matrix collected
+    /// from the f32 model's speech on tools/tts_calibration.txt (`aether
+    /// imatrix -m DIR -f tools/tts_calibration.txt -o DIR/imatrix.gguf`).
+    #[test]
+    fn q4_imatrix_drift_against_qwen_tts() {
+        let Some(p) = host_golden(&format!("{DIR}/imatrix.gguf")) else { return };
+        let im = TtsImatrix::open(p).unwrap();
+        drift(Format::Q4_0, Some(&im), 85, 38);
+        drift(Format::Q4_K_M, Some(&im), 80, 50);
     }
 
     /// `format`'s talker and code predictor against the f32 reference,
@@ -822,10 +919,10 @@ mod tests {
     /// how often greedy picks the reference's code (at least `talker_pct`
     /// percent of the first codes, `cp_pct` of the predictor's); then free-running greedy, the frames before
     /// the first different code.
-    fn drift(format: Format, talker_pct: usize, cp_pct: usize) {
+    fn drift(format: Format, imatrix: Option<&TtsImatrix>, talker_pct: usize, cp_pct: usize) {
         let Some(dir) = host_golden(DIR) else { return };
         let Some(refp) = host_golden(&format!("{DIR}/ref.safetensors")) else { return };
-        let mut m = Qwen3Tts::load_as(&dir, 512, format).unwrap();
+        let mut m = Qwen3Tts::load_with(&dir, 512, format, imatrix).unwrap();
         m.set_pool(pool());
         let st = SafeTensors::open(refp).unwrap();
         let d = m.dim;
@@ -883,7 +980,10 @@ mod tests {
             t_talk * 1e3 / total as f64,
             t_cp * 1e3 / total as f64
         );
-        eprintln!("qwen3-tts {format:?}: teacher-forced greedy agrees on {agree}/{total} first codes and {cp_agree}/{cp_total} predictor codes");
+        eprintln!(
+            "qwen3-tts {format:?} (imatrix {}): teacher-forced greedy agrees on {agree}/{total} first codes and {cp_agree}/{cp_total} predictor codes",
+            imatrix.is_some()
+        );
         assert!(agree * 100 >= total * talker_pct && cp_agree * 100 >= cp_total * cp_pct);
     }
 

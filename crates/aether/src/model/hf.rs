@@ -186,6 +186,13 @@ impl Names<'_> {
 /// The weights of the stack `config` describes, from the tensors `names`
 /// gives.
 pub fn load_weights(st: &[SafeTensors], config: &Config, names: &Names) -> io::Result<Weights> {
+    load_weights_with(st, config, names, &|w, _, _| w)
+}
+
+/// [`load_weights`], each matrix passed through `conv(matrix, columns,
+/// llama.cpp tensor name)` as soon as it is read (to quantize it), so the
+/// whole stack is never in memory as f32 at once.
+pub fn load_weights_with(st: &[SafeTensors], config: &Config, names: &Names, conv: &dyn Fn(Weight, usize, &str) -> Weight) -> io::Result<Weights> {
     let c = config;
     let dim = c.dim;
 
@@ -197,10 +204,11 @@ pub fn load_weights(st: &[SafeTensors], config: &Config, names: &Names) -> io::R
         }
         let mut buf = AlignedBuf::zeros(v.numel());
         v.to_f32(&mut buf);
+        st.iter().for_each(|s| s.release(name));
         Ok(buf)
     };
 
-    let mat = |name: &str, shape: &[usize]| tensor(name, shape).map(Weight::from);
+    let mat = |name: &str, shape: &[usize], llama: &str| tensor(name, shape).map(|b| conv(Weight::from(b), shape[1], llama));
     // A bias vector if the checkpoint has one (Qwen2's q/k/v), else None.
     let has = |name: &str| st.iter().any(|s| s.info(name).is_some());
     let bias = |name: &str, n: usize| -> io::Result<Option<AlignedBuf>> { if has(name) { tensor(name, &[n]).map(Some) } else { Ok(None) } };
@@ -211,10 +219,10 @@ pub fn load_weights(st: &[SafeTensors], config: &Config, names: &Names) -> io::R
             Ok(LayerWeights {
                 attn_norm: tensor(&format!("{p}.input_layernorm.weight"), &[dim])?,
                 mixer: Mixer::Attention(AttentionWeights {
-                    wq: mat(&format!("{p}.self_attn.q_proj.weight"), &[qd, dim])?,
-                    wk: Some(mat(&format!("{p}.self_attn.k_proj.weight"), &[kv_dim, dim])?),
-                    wv: Some(mat(&format!("{p}.self_attn.v_proj.weight"), &[kv_dim, dim])?),
-                    wo: mat(&format!("{p}.self_attn.o_proj.weight"), &[dim, qd])?,
+                    wq: mat(&format!("{p}.self_attn.q_proj.weight"), &[qd, dim], &format!("blk.{l}.attn_q.weight"))?,
+                    wk: Some(mat(&format!("{p}.self_attn.k_proj.weight"), &[kv_dim, dim], &format!("blk.{l}.attn_k.weight"))?),
+                    wv: Some(mat(&format!("{p}.self_attn.v_proj.weight"), &[kv_dim, dim], &format!("blk.{l}.attn_v.weight"))?),
+                    wo: mat(&format!("{p}.self_attn.o_proj.weight"), &[dim, qd], &format!("blk.{l}.attn_output.weight"))?,
                     bq: bias(&format!("{p}.self_attn.q_proj.bias"), qd)?,
                     bk: bias(&format!("{p}.self_attn.k_proj.bias"), kv_dim)?,
                     bv: bias(&format!("{p}.self_attn.v_proj.bias"), kv_dim)?,
@@ -226,16 +234,22 @@ pub fn load_weights(st: &[SafeTensors], config: &Config, names: &Names) -> io::R
                 post_attn_norm: None,
                 ffn_norm: tensor(&format!("{p}.post_attention_layernorm.weight"), &[dim])?,
                 post_ffn_norm: None,
-                w_gate: mat(&format!("{p}.mlp.gate_proj.weight"), &[hidden, dim])?,
-                w_up: mat(&format!("{p}.mlp.up_proj.weight"), &[hidden, dim])?,
-                w_down: mat(&format!("{p}.mlp.down_proj.weight"), &[dim, hidden])?,
+                w_gate: mat(&format!("{p}.mlp.gate_proj.weight"), &[hidden, dim], &format!("blk.{l}.ffn_gate.weight"))?,
+                w_up: mat(&format!("{p}.mlp.up_proj.weight"), &[hidden, dim], &format!("blk.{l}.ffn_up.weight"))?,
+                w_down: mat(&format!("{p}.mlp.down_proj.weight"), &[dim, hidden], &format!("blk.{l}.ffn_down.weight"))?,
                 ple: None,
                 out_scale: None,
             })
         })
         .collect::<io::Result<Vec<_>>>()?;
-    let classifier = if has(names.head) { Some(mat(names.head, &[c.vocab_size, dim])?) } else { None };
-    Ok(Weights { token_embedding: mat(names.embed, &[c.vocab_size, dim])?, layers, final_norm: tensor(names.norm, &[dim])?, classifier, ple: None })
+    let classifier = if has(names.head) { Some(mat(names.head, &[c.vocab_size, dim], "output.weight")?) } else { None };
+    Ok(Weights {
+        token_embedding: mat(names.embed, &[c.vocab_size, dim], "token_embd.weight")?,
+        layers,
+        final_norm: tensor(names.norm, &[dim])?,
+        classifier,
+        ple: None,
+    })
 }
 
 #[cfg(test)]

@@ -188,6 +188,26 @@ pub struct Weights {
     pub ple: Option<PleTable>,
 }
 
+/// The matrices llama.cpp's Q4_K_M keeps in Q6_K, by llama.cpp tensor
+/// name, for `n` layers of which `with_v` have an attn_v
+/// (`llama_tensor_get_type`'s `use_more_bits`: attn_v counted over the
+/// layers that have one, ffn_down over all of them), and the classifier
+/// (the embedding when `tied`).
+pub fn q4_k_m_six(n: usize, with_v: &[usize], tied: bool) -> std::collections::HashSet<String> {
+    let more_bits = |i: usize, n: usize| i < n / 8 || i >= 7 * n / 8 || (i as isize - (n / 8) as isize).rem_euclid(3) == 2;
+    let mut six = std::collections::HashSet::new();
+    six.insert(if tied { "token_embd.weight" } else { "output.weight" }.to_string());
+    for (k, &i) in with_v.iter().enumerate() {
+        if more_bits(k, with_v.len()) {
+            six.insert(format!("blk.{i}.attn_v.weight"));
+        }
+    }
+    for i in (0..n).filter(|&i| more_bits(i, n)) {
+        six.insert(format!("blk.{i}.ffn_down.weight"));
+    }
+    six
+}
+
 impl Weights {
     /// The per-layer blocks' F32 matrices (Q4_K_M's `inp_gate` / `proj`) in
     /// Q8_0, as the GPU loads them: its shaders read no F32 matrix, and Q8_0
@@ -214,7 +234,15 @@ impl Weights {
     /// quantized with that entry (`--pure --imatrix`); llama-imatrix records
     /// none for the embedding, which is then quantized without one. An
     /// entry of the wrong length is an error, as in `llama-quantize`.
+    ///
+    /// [`Format::Q4_K_M`] is llama.cpp's mix rather than one format (as
+    /// `llama-quantize` without `--pure`, [`crate::format::quantize::q4_k_m_types`]):
+    /// Q4_K, except Q6_K for the classifier (the embedding when tied) and
+    /// for attn_v and ffn_down in the first and last eighth of the layers
+    /// and every third one between; rows that are not a multiple of 256
+    /// fall back to Q5_0 / Q8_0.
     pub fn convert(self, c: &Config, format: Format, imatrix: Option<&Imatrix>) -> io::Result<Weights> {
+        let six = if format == Format::Q4_K_M { Some(self.q4_k_m_six()?) } else { None };
         let wrong = std::cell::RefCell::new(None);
         let w = self.map_matrices(c, |w, cols, name| {
             let qw = imatrix.and_then(|im| im.get(name)).filter(|qw| {
@@ -224,12 +252,25 @@ impl Weights {
                 }
                 ok
             });
-            w.convert_weighted(cols, format, qw)
+            match &six {
+                Some(six) => w.convert_k(cols, six.contains(name), qw),
+                None => w.convert_weighted(cols, format, qw),
+            }
         });
         match wrong.into_inner() {
             Some(msg) => Err(io::Error::new(io::ErrorKind::InvalidData, msg)),
             None => Ok(w),
         }
+    }
+
+    /// The matrices Q4_K_M keeps in Q6_K ([`q4_k_m_six`]).
+    fn q4_k_m_six(&self) -> io::Result<std::collections::HashSet<String>> {
+        if self.layers.iter().any(|l| matches!(l.mixer, Mixer::DeltaNet(_))) {
+            // llama.cpp gives the fused attn_qkv Q5_K, which is not made here.
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "Q4_K_M of a model with fused attn_qkv (DeltaNet) is not supported"));
+        }
+        let with_v: Vec<usize> = (0..self.layers.len()).filter(|&i| self.layers[i].attention().is_some_and(|a| a.wv.is_some())).collect();
+        Ok(q4_k_m_six(self.layers.len(), &with_v, self.classifier.is_none()))
     }
 
     /// Repacks every quantized matrix four rows at a time for the `smmla`

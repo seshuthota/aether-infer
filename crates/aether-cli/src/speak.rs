@@ -5,7 +5,7 @@
 //!   aether speak -m DIR -f story.txt --voice vivian -l zh -o story.wav
 
 use crate::args::{Args, Device, Kind};
-use aether::{Format, SpeakOptions, Synthesizer};
+use aether::{Format, SpeakOptions, Synthesizer, SynthesizerOptions};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -27,7 +27,8 @@ Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice, with its speech_tokenizer/), and writes
   --repeat-penalty F      on the first code of each frame (default 1.05)
   -s, --seed N            random seed (default: from the clock)
   --max-seconds F         stop after this much audio
-  -q FORMAT               the talker's and code predictor's weights: f32 (default), q8_0 or q4_0
+  -q FORMAT               the talker's and code predictor's weights: f32 (default), q8_0, q5_0, q4_0 or q4_k_m
+  --imatrix FILE          quantize -q with this importance matrix (aether imatrix -m MODEL_DIR)
   --list-voices           print the voices and languages, then exit
   -t, --threads N         CPU threads, one per core
   -C, --cpu-mask M        the cores, as a hex mask
@@ -40,7 +41,7 @@ pub fn main(items: Vec<String>) {
     let mut dev = Device::default();
     let (mut model, mut text, mut file, mut out, mut list) = (None::<PathBuf>, None::<String>, None::<PathBuf>, PathBuf::from("output.wav"), false);
     let mut opts = SpeakOptions::default();
-    let mut format = Format::F32;
+    let mut load = SynthesizerOptions::default();
     while let Some(flag) = args.next() {
         if dev.take(&flag, &mut args) {
             continue;
@@ -60,14 +61,15 @@ pub fn main(items: Vec<String>) {
             "--top-k" => opts.top_k = Some(args.parse(&flag)),
             "-q" => {
                 let v = args.value(&flag);
-                format = match Format::parse(&v) {
-                    Some(f @ (Format::F32 | Format::Q8_0 | Format::Q4_0)) => f,
-                    _ => args.fail(&format!("-q {v}: f32, q8_0 or q4_0")),
+                load.format = match Format::parse(&v) {
+                    Some(f) => f,
+                    _ => args.fail(&format!("-q {v}: f32, q8_0, q5_0, q4_0 or q4_k_m")),
                 }
             }
             "--top-p" => opts.top_p = Some(args.parse(&flag)),
             "--repeat-penalty" => opts.repetition_penalty = Some(args.parse(&flag)),
             "-s" | "--seed" => opts.seed = args.parse(&flag),
+            "--imatrix" => load.imatrix = Some(args.value(&flag).into()),
             "--max-seconds" => opts.max_seconds = Some(args.parse(&flag)),
             "--list-voices" => list = true,
             _ => args.unknown(&flag),
@@ -78,7 +80,7 @@ pub fn main(items: Vec<String>) {
     }
     let model = model.unwrap_or_else(|| args.fail("-m MODEL_DIR is required"));
     let start = Instant::now();
-    let tts = Synthesizer::load_as(&model, &dev.backend(), format).unwrap_or_else(|e| crate::die(e));
+    let tts = Synthesizer::load_with(&model, &dev.backend(), &load).unwrap_or_else(|e| crate::die(e));
     if list {
         println!("voices: {}", tts.voices().join(", "));
         println!("languages: auto, {}", tts.languages().join(", "));

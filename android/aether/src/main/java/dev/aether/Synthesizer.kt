@@ -47,12 +47,13 @@ class Synthesizer private constructor(private var handle: Long) : AutoCloseable 
 
         /**
          * Loads a Qwen3-TTS checkpoint directory; [cores] like "2-7", or "" for every core;
-         * [format] the talker's and code predictor's weights, "f32", "q8_0" or "q4_0".
+         * [format] the talker's and code predictor's weights: "f32", "q8_0", "q5_0", "q4_0" or "q4_k_m";
+         * [imatrix] an importance matrix file to quantize them with ("" for none).
          */
-        fun open(dir: String, cores: String = "", format: String = "f32") =
-            Synthesizer(nativeOpen(dir.toByteArray(), cores.toByteArray(), format.toByteArray()))
+        fun open(dir: String, cores: String = "", format: String = "f32", imatrix: String = "") =
+            Synthesizer(nativeOpen(dir.toByteArray(), cores.toByteArray(), format.toByteArray(), imatrix.toByteArray()))
 
-        @JvmStatic private external fun nativeOpen(dir: ByteArray, cores: ByteArray, format: ByteArray): Long
+        @JvmStatic private external fun nativeOpen(dir: ByteArray, cores: ByteArray, format: ByteArray, imatrix: ByteArray): Long
 
         @JvmStatic private external fun nativeInfo(handle: Long): ByteArray
 

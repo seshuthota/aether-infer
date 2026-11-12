@@ -32,11 +32,12 @@
 //!   -i TEXT   prompt
 //!   -c LIST   cores to run on, one thread each, e.g. 7 or 0-7 (default:
 //!             one unpinned thread)
-//!   -q FMT    store the matrices as f32 (default), q8_0, q4_0 or q5_0
-//!             (GGUF files keep the formats they were saved in)
-//!   --imatrix FILE  quantize -q q4_0 / q5_0 with llama.cpp's importance
-//!             matrix (a GGUF from llama-imatrix), as llama-quantize
-//!             --pure --imatrix does
+//!   -q FMT    store the matrices as f32 (default), q8_0, q4_0, q5_0 or
+//!             q4_k_m (llama.cpp's mix; GGUF files keep the formats they
+//!             were saved in)
+//!   --imatrix FILE  quantize -q q4_0 / q5_0 / q4_k_m with llama.cpp's
+//!             importance matrix (a GGUF from llama-imatrix), as
+//!             llama-quantize (--pure) --imatrix does
 //!   --chat    wrap the prompt in the chat template: Qwen/SmolLM2 ChatML,
 //!             LFM3's ChatML with a starting <think> (reasoning on), or
 //!             Gemma 4's turns (reasoning off)
@@ -435,7 +436,7 @@ fn score_vs_base(model_path: &Path, tok_path: &Path, file: &Path, format: Format
 
 fn usage() -> ! {
     eprintln!(
-        "usage: aether run|bench|perplexity|quantize|imatrix ... (llama.cpp's flags; aether --help)\n   or: aether (MODEL.bin | HF_MODEL_DIR) [-z tokenizer.bin] [-t temp] [-p top_p] [-k top_k] [-s seed] [-n steps] [-i prompt] [-c cores] [-q f32|q8_0|q4_0|q5_0] [--imatrix FILE]"
+        "usage: aether run|bench|perplexity|quantize|imatrix ... (llama.cpp's flags; aether --help)\n   or: aether (MODEL.bin | HF_MODEL_DIR) [-z tokenizer.bin] [-t temp] [-p top_p] [-k top_k] [-s seed] [-n steps] [-i prompt] [-c cores] [-q f32|q8_0|q4_0|q5_0|q4_k_m] [--imatrix FILE]"
     );
     std::process::exit(2)
 }

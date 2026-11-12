@@ -107,6 +107,32 @@ impl Imatrix {
         w.write(&mut out, |i| Ok(data[i].iter().flat_map(|v| v.to_le_bytes()).collect()))
     }
 
+    /// The entries whose names start with `prefix`, the prefix removed (one
+    /// model's part of a file holding several, such as Qwen3-TTS's talker
+    /// and code predictor).
+    pub fn part(&self, prefix: &str) -> Imatrix {
+        let strip = |k: &String| k.strip_prefix(prefix).map(String::from);
+        Imatrix {
+            entries: self.entries.iter().filter_map(|(k, v)| Some((strip(k)?, v.clone()))).collect(),
+            sums: self.sums.iter().filter_map(|(k, v)| Some((strip(k)?, v.clone()))).collect(),
+            chunks: self.chunks,
+            chunk_size: self.chunk_size,
+            datasets: self.datasets.clone(),
+        }
+    }
+
+    /// `parts` in one importance matrix, each part's entry names prefixed
+    /// with its own prefix ([`Imatrix::part`] takes one back out).
+    pub fn join(parts: &[(&str, &Imatrix)], datasets: Vec<String>) -> Imatrix {
+        let mut out = Imatrix { entries: HashMap::new(), sums: BTreeMap::new(), chunks: 0, chunk_size: 0, datasets };
+        for (prefix, im) in parts {
+            out.entries.extend(im.entries.iter().map(|(k, v)| (format!("{prefix}{k}"), v.clone())));
+            out.sums.extend(im.sums.iter().map(|(k, v)| (format!("{prefix}{k}"), v.clone())));
+            out.chunks += im.chunks;
+        }
+        out
+    }
+
     /// The importance of each input column of matrix `name` (a llama.cpp
     /// tensor name such as `blk.3.ffn_down.weight`), if it was recorded.
     pub fn get(&self, name: &str) -> Option<&[f32]> {
@@ -136,6 +162,15 @@ impl Imatrix {
             }
             model.forward_batch_traced(&chunk, 0, &mut c);
         }
+        c.finish(chunks as u64, n_ctx as u64)
+    }
+}
+
+impl Collector {
+    /// The importance matrix of everything observed so far, recorded as
+    /// `chunks` chunks of `chunk_size` tokens.
+    pub fn finish(self, chunks: u64, chunk_size: u64) -> Imatrix {
+        let c = self;
         let (mut entries, mut all) = (HashMap::new(), BTreeMap::new());
         for ((tap, l), (sums, n)) in c.sums {
             let e: Vec<f32> = sums.iter().map(|&s| (s / n as f64) as f32).collect();
@@ -153,14 +188,15 @@ impl Imatrix {
                 all.insert(format!("blk.{l}.{m}.weight"), (raw.clone(), vec![n as f32]));
             }
         }
-        Imatrix { entries, sums: all, chunks: chunks as u64, chunk_size: n_ctx as u64, datasets: Vec::new() }
+        Imatrix { entries, sums: all, chunks, chunk_size, datasets: Vec::new() }
     }
 }
 
 /// Sums of x² per column (f64) and the number of vectors, per (tap, layer),
-/// for the taps that are a matrix's input.
+/// for the taps that are a matrix's input: an [`Observer`] for any forward
+/// pass, turned into an [`Imatrix`] by [`Collector::finish`].
 #[derive(Default)]
-struct Collector {
+pub struct Collector {
     sums: HashMap<(&'static str, usize), (Vec<f64>, u64)>,
 }
 
@@ -210,6 +246,8 @@ mod tests {
             Weight::Q8_0(s) => b(s),
             Weight::Q4_0(s) => b(s),
             Weight::Q5_0(s) => b(s),
+            Weight::Q4_K(s) => b(s),
+            Weight::Q6_K(s) => b(s),
             other => panic!("unexpected {}", other.format_name()),
         }
     }
@@ -258,6 +296,34 @@ mod tests {
                 // Every layer matrix; the embedding has no entry.
                 assert_eq!(changed, 7 * c.n_layers, "{m} {q}");
             }
+        }
+    }
+
+    /// `-q q4_k_m` (in memory, [`Weights::convert`]) gives exactly
+    /// llama-quantize's Q4_K_M for every matrix: the format llama.cpp chose
+    /// for it and its bytes, with the imatrix and (SmolLM2, whose file is in
+    /// testdata) without.
+    #[test]
+    fn q4_k_m_conversion_matches_llama_quantize() {
+        let check = |f32: &std::path::Path, want: &std::path::Path, im: Option<&Imatrix>, what: &str| {
+            let (c, w, _) = crate::model::gguf::load(f32, 64).unwrap();
+            let ours = w.convert(&c, Format::Q4_K_M, im).unwrap();
+            let theirs = crate::model::gguf::load(want, 64).unwrap().1;
+            let mut kinds = std::collections::BTreeMap::<&str, usize>::new();
+            for ((name, a), (_, b)) in matrices(&ours).into_iter().zip(matrices(&theirs)) {
+                assert_eq!(a.format_name(), b.format_name(), "{what} {name}");
+                assert!(bytes_of(a) == bytes_of(b), "{what} {name}");
+                *kinds.entry(a.format_name()).or_default() += 1;
+            }
+            eprintln!("{what}: {kinds:?}");
+            assert!(kinds.contains_key("q6_k") || kinds.contains_key("q8_0"), "{what}");
+        };
+        for m in MODELS {
+            let Some((f32, im, want)) = files(m, "q4_k_m") else { return };
+            check(&f32, &want, Some(&im), &format!("{m} imatrix"));
+        }
+        if let (Some(f32), Some(want)) = (host_golden("gguf/smollm2-135m-f32.gguf"), crate::testutil::golden("gguf/smollm2-135m-q4_k_m.gguf")) {
+            check(&f32, &want, None, "smollm2-135m");
         }
     }
 

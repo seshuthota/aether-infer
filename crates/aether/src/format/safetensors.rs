@@ -173,6 +173,15 @@ impl SafeTensors {
         Some(View { dtype: info.dtype, shape: &info.shape, bytes: &self.map.as_bytes()[info.bytes.clone()] })
     }
 
+    /// Drops `name`'s pages from memory once its values have been copied
+    /// (widened or quantized) elsewhere, so a load does not hold the file
+    /// and the copy at once; they are read from the file again if touched.
+    pub fn release(&self, name: &str) {
+        if let Some(info) = self.info(name) {
+            self.map.release(info.bytes.start, info.bytes.len());
+        }
+    }
+
     /// A 2-D tensor read one row at a time ([`crate::weight::Rows`]): it
     /// stays in the mapping, so only the rows looked up are paged in
     /// (Qwen3-TTS's text embedding, 151 936 × 2048 in bf16).

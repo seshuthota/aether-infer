@@ -75,7 +75,11 @@ llama.cpp's flags (llama-imatrix):
   -o, --output FILE    where to write the matrix, in llama-imatrix's GGUF format (default imatrix.gguf)
   -c, --ctx-size N     chunk length (default 512)
   --chunks N           use only the first N chunks (default: all)
-  -t, --threads N / -C, --cpu-mask M / --cores LIST   the CPU threads";
+  -t, --threads N / -C, --cpu-mask M / --cores LIST   the CPU threads
+
+With a Qwen3-TTS checkpoint directory as the model, each non-empty line of
+the text is spoken (the voices in turn) and the matrix covers the talker and
+the code predictor: aether speak -q q4_0 --imatrix OUT.gguf uses it.";
 
 pub fn imatrix(items: Vec<String>) {
     let mut args = Args::new("imatrix", items);
@@ -107,6 +111,15 @@ pub fn imatrix(items: Vec<String>) {
     }
     let model = model.unwrap_or_else(|| args.fail("-m MODEL is required"));
     let file = file.unwrap_or_else(|| args.fail("-f TEXT is required"));
+    if model.join("speech_tokenizer").is_dir() {
+        let text = std::fs::read_to_string(&file).unwrap_or_else(|e| crate::fail(&file, e));
+        let lines: Vec<String> = text.lines().map(String::from).collect();
+        let tts = aether::Synthesizer::load(&model, &dev.backend()).unwrap_or_else(|e| crate::die(e));
+        let t = Instant::now();
+        let frames = tts.collect_imatrix(&lines, &out).unwrap_or_else(|e| crate::die(e));
+        eprintln!("{}: {frames} frames of speech in {:.1} s", out.display(), t.elapsed().as_secs_f64());
+        return;
+    }
     let cores = dev.cpu_cores();
     let mut s = Session::open(&model, None, ctx, Format::F32, Some(&cores)).unwrap_or_else(|e| crate::fail(&model, e));
     let tokens = s.text.encode(&std::fs::read_to_string(&file).unwrap_or_else(|e| crate::fail(&file, e)));

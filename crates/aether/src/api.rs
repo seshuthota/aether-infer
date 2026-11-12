@@ -43,6 +43,7 @@ pub use crate::audio::Audio;
 use crate::chat::ThinkFilter;
 pub use crate::chat::{Message, Role};
 pub use crate::decision::{Answer, Decision, QuestionKind};
+use crate::format::imatrix::Collector;
 pub use crate::image::Image;
 use crate::model::Transformer;
 use crate::model::codec12hz::Codec;
@@ -603,6 +604,26 @@ pub struct Synthesizer {
     inner: Arc<SynthesizerInner>,
 }
 
+/// How [`Synthesizer::load_with`] stores the model.
+#[derive(Debug, Clone)]
+pub struct SynthesizerOptions {
+    /// The talker's and the code predictor's matrices: `F32` (the
+    /// default), `Q8_0`, `Q5_0`, `Q4_0` (the output heads and the text
+    /// projection in Q8_0) or `Q4_K_M` (llama.cpp's mix, the heads in
+    /// Q6_K). The codec and the lookup tables stay f32. Quantized audio is
+    /// not the f32 model's: see docs/text-to-speech.md.
+    pub format: Format,
+    /// An importance matrix for the quantization, from
+    /// [`Synthesizer::collect_imatrix`] (ignored for `F32`).
+    pub imatrix: Option<PathBuf>,
+}
+
+impl Default for SynthesizerOptions {
+    fn default() -> SynthesizerOptions {
+        SynthesizerOptions { format: Format::F32, imatrix: None }
+    }
+}
+
 struct SynthesizerInner {
     /// The talker and the code predictor (their KV caches are per call):
     /// one call at a time.
@@ -611,6 +632,7 @@ struct SynthesizerInner {
     tokenizer: ByteLevel,
     voices: Vec<String>,
     languages: Vec<String>,
+    format: Format,
 }
 
 impl Synthesizer {
@@ -622,26 +644,33 @@ impl Synthesizer {
     }
 
     /// [`Synthesizer::load`] with the talker's and the code predictor's
-    /// matrices stored as `format` (`Q8_0`: a quarter of f32's memory
-    /// traffic per frame; `Q4_0`: an eighth, with the output heads and the
-    /// text projection in Q8_0; the codec and the lookup tables stay f32).
-    /// Its audio is not the f32 model's: see docs/text-to-speech.md.
+    /// matrices stored as `format` ([`SynthesizerOptions::format`]).
     pub fn load_as(path: impl AsRef<Path>, backend: &Backend, format: Format) -> Result<Synthesizer, Error> {
+        Synthesizer::load_with(path, backend, &SynthesizerOptions { format, imatrix: None })
+    }
+
+    /// [`Synthesizer::load`] as `opts` says.
+    pub fn load_with(path: impl AsRef<Path>, backend: &Backend, opts: &SynthesizerOptions) -> Result<Synthesizer, Error> {
         let path = path.as_ref();
+        let format = opts.format;
+        let imatrix = match (&opts.imatrix, format) {
+            (Some(p), f) if f != Format::F32 => Some(qwen3tts::TtsImatrix::open(p).map_err(|e| Error::load(p, e))?),
+            _ => None,
+        };
         let Backend::Cpu { cores } = backend else { return Err(Error::unsupported("speech synthesis runs on the cpu backend for now")) };
         let cores = match cores {
             Some(c) if c.is_empty() => return Err(Error::invalid("an empty core list")),
             Some(c) => c.clone(),
             None => (0..std::thread::available_parallelism().map_or(1, |n| n.get())).collect(),
         };
-        let mut model = Qwen3Tts::load_as(path, SPEAK_CONTEXT, format).map_err(|e| Error::load(path, e))?;
+        let mut model = Qwen3Tts::load_with(path, SPEAK_CONTEXT, format, imatrix.as_ref()).map_err(|e| Error::load(path, e))?;
         let codec = Codec::load(path.join("speech_tokenizer")).map_err(|e| Error::load(path, e))?;
         let tokenizer = ByteLevel::from_vocab_merges(path).map_err(|e| Error::load(path, e))?;
         if cores.len() > 1 {
             model.set_pool(ThreadPool::new(&cores).map_err(|e| Error::load(path, e))?);
         }
         let (voices, languages) = (model.voices(), model.languages());
-        Ok(Synthesizer { inner: Arc::new(SynthesizerInner { model: Mutex::new(model), codec, tokenizer, voices, languages }) })
+        Ok(Synthesizer { inner: Arc::new(SynthesizerInner { model: Mutex::new(model), codec, tokenizer, voices, languages, format }) })
     }
 
     /// The preset voices [`SpeakOptions::voice`] takes, sorted.
@@ -660,6 +689,40 @@ impl Synthesizer {
     /// [`SpeakOptions::chunk_ms`] at a time) and may stop early by
     /// returning false. Returns all the audio made.
     pub fn speak(&self, text: &str, opts: &SpeakOptions, on_audio: &mut dyn FnMut(&[f32]) -> bool) -> Result<Audio, Error> {
+        let inner = &self.inner;
+        let mut m = inner.model.lock().unwrap_or_else(|p| p.into_inner());
+        let (prompt, mo) = self.prepare(&m, text, opts)?;
+        let frame_ms = 1000 * inner.codec.upsample_rate as u32 / inner.codec.sample_rate as u32;
+        let chunk = (opts.chunk_ms.unwrap_or(320) / frame_ms.max(1)).max(1) as usize;
+        let mut cs = inner.codec.stream();
+        let (mut pending, mut all, mut stopped) = (Vec::new(), Vec::new(), false);
+        let g = qwen3tts::GROUPS;
+        let codes = m.generate(&prompt, &mo, &mut |codes, pool| {
+            pending.extend_from_slice(codes);
+            let want = if cs.frames() == 0 { 1 } else { chunk };
+            if pending.len() / g >= want {
+                let w = inner.codec.decode_next(pool, &mut cs, &pending);
+                pending.clear();
+                all.extend_from_slice(&w);
+                if !on_audio(&w) {
+                    stopped = true;
+                    return false;
+                }
+            }
+            true
+        })?;
+        if !pending.is_empty() && !stopped {
+            let w = inner.codec.decode_next(m.talker.pool(), &mut cs, &pending);
+            all.extend_from_slice(&w);
+            on_audio(&w);
+        }
+        drop(m);
+        debug_assert!(stopped || all.len() == codes.len() / g * inner.codec.upsample_rate);
+        Audio::new(inner.codec.sample_rate as u32, all).map_err(Error::invalid)
+    }
+
+    /// `text`'s prompt rows and the model's options for `opts`.
+    fn prepare(&self, m: &Qwen3Tts, text: &str, opts: &SpeakOptions) -> Result<(qwen3tts::Prompt, qwen3tts::SpeakOptions), Error> {
         let inner = &self.inner;
         if text.trim().is_empty() {
             return Err(Error::invalid("no text to speak"));
@@ -708,37 +771,39 @@ impl Synthesizer {
             seed,
             max_frames,
         };
-        let frame_ms = 1000 * inner.codec.upsample_rate as u32 / inner.codec.sample_rate as u32;
-        let chunk = (opts.chunk_ms.unwrap_or(320) / frame_ms.max(1)).max(1) as usize;
-
         let ids = inner.tokenizer.encode(&format!("<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n"));
-        let mut m = inner.model.lock().unwrap_or_else(|p| p.into_inner());
         let prompt = m.prompt(&ids, Some(&voice), &language, false).map_err(|e| Error::invalid(e.to_string()))?;
-        let mut cs = inner.codec.stream();
-        let (mut pending, mut all, mut stopped) = (Vec::new(), Vec::new(), false);
-        let g = qwen3tts::GROUPS;
-        let codes = m.generate(&prompt, &mo, &mut |codes, pool| {
-            pending.extend_from_slice(codes);
-            let want = if cs.frames() == 0 { 1 } else { chunk };
-            if pending.len() / g >= want {
-                let w = inner.codec.decode_next(pool, &mut cs, &pending);
-                pending.clear();
-                all.extend_from_slice(&w);
-                if !on_audio(&w) {
-                    stopped = true;
-                    return false;
-                }
-            }
-            true
-        })?;
-        if !pending.is_empty() && !stopped {
-            let w = inner.codec.decode_next(m.talker.pool(), &mut cs, &pending);
-            all.extend_from_slice(&w);
-            on_audio(&w);
+        Ok((prompt, mo))
+    }
+
+    /// Collects an importance matrix for quantizing this model
+    /// ([`SynthesizerOptions::imatrix`]) and writes it to `path` (a
+    /// llama.cpp imatrix GGUF): each of `texts` spoken (the voices in
+    /// turn, the language left to the model, the default sampling with a
+    /// fixed seed), x² summed per input column of every layer matrix of
+    /// the talker and the code predictor. The model must be f32
+    /// ([`Synthesizer::load`]). Returns the frames spoken.
+    pub fn collect_imatrix(&self, texts: &[String], path: impl AsRef<Path>) -> Result<usize, Error> {
+        let path = path.as_ref();
+        if self.inner.format != Format::F32 {
+            return Err(Error::invalid("an importance matrix is collected from the f32 model (Synthesizer::load)"));
         }
-        drop(m);
-        debug_assert!(stopped || all.len() == codes.len() / g * inner.codec.upsample_rate);
-        Audio::new(inner.codec.sample_rate as u32, all).map_err(Error::invalid)
+        let mut m = self.inner.model.lock().unwrap_or_else(|p| p.into_inner());
+        let (mut talker, mut cp) = (Collector::default(), Collector::default());
+        let (mut spoken, mut frames) = (0, 0);
+        for (i, text) in texts.iter().map(|t| t.trim()).filter(|t| !t.is_empty()).enumerate() {
+            let voice = self.inner.voices[i % self.inner.voices.len()].clone();
+            let opts = SpeakOptions { voice: Some(voice), seed: i as u64 + 1, max_seconds: Some(30.0), ..Default::default() };
+            let (prompt, mo) = self.prepare(&m, text, &opts)?;
+            frames += m.generate_observed(&prompt, &mo, &mut |_, _| true, &mut talker, &mut cp)?.len() / qwen3tts::GROUPS;
+            spoken += 1;
+        }
+        if spoken == 0 {
+            return Err(Error::invalid("no calibration text"));
+        }
+        let im = qwen3tts::TtsImatrix { talker: talker.finish(spoken, 0), code_predictor: cp.finish(frames as u64, qwen3tts::GROUPS as u64) };
+        im.write(path, Vec::new()).map_err(|e| Error::load(path, e))?;
+        Ok(frames)
     }
 }
 

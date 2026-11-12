@@ -245,8 +245,10 @@ typedef int (*AetherAudioCallback)(const float *samples, size_t n, void *user);
 
 /* Loads a Qwen3-TTS checkpoint directory (with its speech_tokenizer/) on the
  * CPU. cores as for aether_open (NULL or "" for every core); format the
- * talker's and code predictor's weights: "f32" (NULL or ""), "q8_0" or "q4_0". */
-int aether_synthesizer_open(const char *dir, const char *cores, const char *format, AetherSynthesizer **out);
+ * talker's and code predictor's weights: "f32" (NULL or ""), "q8_0", "q5_0",
+ * "q4_0" or "q4_k_m"; imatrix (NULL or "" for none) an importance matrix to
+ * quantize them with (aether imatrix -m DIR). */
+int aether_synthesizer_open(const char *dir, const char *cores, const char *format, const char *imatrix, AetherSynthesizer **out);
 
 /* *json receives {"voices": [...], "languages": [...], "sample_rate":
  * 24000}, owned by the handle and valid until the next call on it. */

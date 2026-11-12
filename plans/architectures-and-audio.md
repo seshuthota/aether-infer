@@ -58,7 +58,7 @@ relative (S / M / L), not days.
 | G0 | done: Qwen3-TTS-12Hz-0.6B-CustomVoice fetched, the reference read (G0 below), greedy goldens for four cases |
 | G1–G4 | done on the CPU (PC): talker, code predictor, codec decoder and sampled, streamed generation, against `qwen_tts` (G1–G5 below) |
 | G5 | done: API (`Synthesizer`), CLI (`aether speak`), C ABI (`aether_speak`), server (`--tts`, `/v1/audio/speech`), AAR (`dev.aether.Synthesizer`). Owed: the AAR test on the phone (no phone connected 2026-11-12) |
-| G6 | Q8_0 and Q4_0 talker and predictor done and checked on the PC (G6 below); the phone's real-time factor, first-audio latency and energy owed (no phone 2026-11-12) |
+| G6 | Q8_0, Q5_0, Q4_0 and Q4_K_M (with an importance matrix) done and checked on the PC (G6 below); the phone's real-time factor, first-audio latency and energy owed (no phone 2026-11-12) |
 | H, I | planned |
 
 Part D's numbers, the files it touched and its findings are in section 1;
@@ -1236,15 +1236,48 @@ an empty matrix (it divided by zero on the embedding's placeholder).
   main", the tongue twister. Understandable, a little less clean than f32
   and Q8_0; keeping the predictor wide did not measurably help, so it is
   not offered.
-- **Memory**: loading widens the checkpoint to f32 before quantizing it, so
-  the load peaks at 4.7 / 3.1 / 2.9 GB (f32 / Q8_0 / Q4_0). Loading tensor by
-  tensor would bring Q4_0 under 1 GB; worth doing for the phone.
-- Possible quality step if Q4_0 is the format of choice: an importance
-  matrix from the f32 model's own activations on calibration speech (the
-  quantizers already take one; `Imatrix::collect` handles a text model
-  only).
+**Q4_K_M, Q5_0 and importance matrices** (all formats are accepted now;
+Q4 is the focus, as it is what a phone will run):
 
-Next (needs the phone): `aether speak` f32, `-q q8_0` and `-q q4_0` on
+- `Format::Q4_K_M`: llama.cpp's mix made at load time (`Weights::convert`,
+  `Weight::convert_k`), for any Hugging Face checkpoint (`aether run -q
+  q4_k_m` too). `q4_k_m_conversion_matches_llama_quantize`: SmolLM2-135M and
+  Qwen2.5-0.5B, every matrix the format llama-quantize chose and its bytes,
+  with and without llama.cpp's imatrix. Under Q4_K_M the TTS heads are Q6_K.
+- Importance matrices for the TTS: `aether imatrix -m TTS_DIR -f
+  tools/tts_calibration.txt` speaks each line with the f32 model
+  (`Synthesizer::collect_imatrix`, `Qwen3Tts::generate_observed`), one
+  llama.cpp-format GGUF with `talker.` / `code_predictor.` prefixes; 1988
+  frames in 30 min on 8 PC cores. Used by `--imatrix` (speak),
+  `--tts-imatrix` (serve), `SynthesizerOptions::imatrix`, the C ABI's and
+  Kotlin's `imatrix`. The calibration lines are not the scored sentences.
+- Drift (teacher-forced greedy, first code / other codes): Q5_0 159/173,
+  1618/2595 (62%); Q4_K_M 147/173, 1418 (55%); Q4_0 + imatrix 150/173, 1243
+  (48%); Q4_K_M + imatrix 151/173, 1522 (59%), and its greedy case 0 now
+  stops (64 frames).
+- Intelligibility, the same 24 clips (English letter errors / Chinese CER /
+  total errors): Q4_0 1.57% / 0% / 17; Q4_0 + imatrix 0.46% / 2.2% / 7;
+  Q4_K_M 1.29% / 0% / 14; **Q4_K_M + imatrix 0.28% / 0% / 3**, the
+  reference's own score (its errors on the tongue twister, as the
+  reference's). Q5_0 not scored (dropped to focus on Q4).
+- **Memory**: loading quantizes each matrix as it is read
+  (`hf::load_weights_with`) and releases each tensor's file pages after
+  reading it (`SafeTensors::release`; also the codec): peaks 3.2 / 1.6 /
+  1.36 GB (f32 / Q8_0 / Q4_0), from 4.7 / 3.1 / 2.9. Q8_0 now quantizes on
+  every core (`by_rows`). Q4_K_M loads in 14 s on the PC (2.5 s Q4_0): its
+  quantizer searches; on the phone, consider caching the quantized weights.
+
+**Later: mixed precision.** Rare checkpoints carry per-tensor precisions
+(a GGUF made by `llama-quantize --tensor-type`, safetensors with some
+tensors in f16/f32 and others quantized), and users may want to pick a
+format per tensor (llama.cpp's `--tensor-type PATTERN=TYPE`). The pieces
+exist (per-matrix conversion by llama.cpp name in `Weights::convert` and
+`load_weights_with`; GGUF loading keeps each tensor's own format); what is
+missing is a per-tensor override list in `LoadOptions` /
+`SynthesizerOptions` and the CLI flag. Not now.
+
+Next (needs the phone): `aether speak` f32, `-q q8_0`, `-q q4_0` and `-q
+q4_k_m --imatrix` on
 cores 0–7 and 2–7, the real-time factor and the first-audio latency, the
 SoC temperature noted; then the AAR's `SynthesizerTest`; then energy per
 second of audio.

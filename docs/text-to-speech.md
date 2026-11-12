@@ -29,10 +29,46 @@ $ aether speak -m DIR --list-voices
 `chinese`, … or `en`, `zh`, …; default `auto`, the model's own guess),
 sampling (`--temp`, `--top-k`, `--top-p`, `--repeat-penalty`, `-s`; the
 reference's defaults: temperature 0.9, top-k 50, repetition penalty 1.05),
-`--max-seconds`, `-q` (`f32`, the default, `q8_0` or `q4_0`: the talker
-and the code predictor quantized, see below; under `q4_0` the output heads
-and the text projection are Q8_0), and the thread flags of the other
-subcommands.
+`--max-seconds`, `-q` and `--imatrix` (the talker and the code predictor
+quantized, below), and the thread flags of the other subcommands.
+
+## Quantized: Q4_K_M with an importance matrix
+
+On a phone, use **`-q q4_k_m` with an importance matrix**: it measures as
+intelligible as the f32 reference (the table under "How it is checked"),
+and the talker and code predictor read about a seventh of f32's bytes per
+frame.
+
+```
+$ aether imatrix -m DIR -f tools/tts_calibration.txt -o DIR/imatrix.gguf   # once, from the f32 model
+$ aether speak -m DIR -q q4_k_m --imatrix DIR/imatrix.gguf -p "Hello there." -o hello.wav
+```
+
+`aether imatrix` with a Qwen3-TTS directory speaks each line of the text
+(the voices in turn) with the f32 model and records, for every layer matrix
+of the talker and of the code predictor, the mean x² of each input column:
+llama.cpp's importance matrix, in its GGUF format (entry names prefixed
+`talker.` and `code_predictor.`). The quantizers then spend their accuracy
+on the columns the model leans on, as `llama-quantize --imatrix` does.
+`tools/tts_calibration.txt` (34 lines, English and Chinese and a line in
+each other language, none of them the sentences scored below) took 30
+minutes on 8 PC cores. Quantizing happens at load time, so the same file
+serves every format.
+
+The formats (`-q`; `--tts-format` for the server, `format` in C and
+Kotlin, `SynthesizerOptions::format` in Rust):
+
+| `-q` | The layers' matrices | The output heads and the text projection |
+| --- | --- | --- |
+| `f32` (default) | f32 | f32 |
+| `q8_0` | Q8_0 | Q8_0 |
+| `q5_0` | Q5_0 | Q8_0 |
+| `q4_0` | Q4_0 | Q8_0 |
+| `q4_k_m` | llama.cpp's Q4_K_M mix: Q4_K, with Q6_K for attn_v and ffn_down in the first and last eighth of the layers and every third one between | Q6_K |
+
+The embedding tables (only looked up) and the codec stay as they are. The
+heads stay wider than the layers, as llama.cpp keeps a model's classifier
+wider: with 4-bit heads the talker drifted further from the reference.
 
 ## The library
 
@@ -40,6 +76,8 @@ subcommands.
 use aether::{Backend, SpeakOptions, Synthesizer};
 
 let tts = Synthesizer::load("Qwen3-TTS-12Hz-0.6B-CustomVoice", &Backend::Cpu { cores: None })?;
+// or quantized: Synthesizer::load_with(dir, &backend, &SynthesizerOptions {
+//     format: Format::Q4_K_M, imatrix: Some("…/imatrix.gguf".into()) })
 let opts = SpeakOptions { voice: Some("ryan".into()), language: Some("en".into()), ..Default::default() };
 let audio = tts.speak("Hello there.", &opts, &mut |chunk| {
     // play `chunk` (24 kHz f32 samples) as it arrives; false stops
@@ -76,7 +114,7 @@ extra_body={"language": "en"})`, and `with_streaming_response` for `pcm`).
 On Android, the AAR's `dev.aether.Synthesizer` wraps the C calls:
 
 ```kotlin
-Synthesizer.open(dir, cores = "2-7").use { tts ->
+Synthesizer.open(dir, cores = "2-7", format = "q4_k_m", imatrix = "$dir/imatrix.gguf").use { tts ->
     tts.speak("Hello there.", voice = "ryan", language = "en") { samples ->   // FloatArray, 24 kHz
         track.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING)
         true
@@ -112,23 +150,41 @@ transcribed by Whisper small (transformers):
 | Aether f32 | 0.83% | 0% | 120 s |
 | Aether Q8_0 (`-q q8_0`) | 0% | 0% | 129 s |
 | Aether Q4_0 (`-q q4_0`) | 1.57% | 0% | 135 s |
+| Aether Q4_0, importance matrix | 0.46% | 2.2% | 128 s |
+| Aether Q4_K_M (`-q q4_k_m`) | 1.29% | 0% | 140 s |
+| **Aether Q4_K_M, importance matrix** | **0.28%** | **0%** | 128 s |
 
-The few errors are Whisper's on a tongue twister ("she sells sea shells …"),
-in both the reference's and ours. Q8_0 changes the codes themselves: fed
-the reference's codes, greedy Q8_0 picks the same first code 94% of the
-time and the same other codes 91%, so greedy Q8_0 output is a different
-(still intelligible) take, not the reference's. Q4_0 drifts further: the
-same first code 90% of the time, the same other codes 43%. Its speech is
-still understood (Whisper's errors: "ten left" for "turn left" after a
-short hiss at the start of one clip, "a main" for "the main"), but it is
-the least clean of the three. Keeping the code predictor in Q8_0 under a
-Q4_0 talker measured about the same (1.2%), so it is not offered; with
-4-bit output heads the talker drifts further (84%), so they stay Q8_0.
+The errors left at f32, Q8_0 and Q4_K_M with the importance matrix are
+Whisper's on a tongue twister ("she sells sea shells …"), in the
+reference's audio too. Without the importance matrix the 4-bit formats make
+mistakes of their own: a short hiss before one clip, a filler "heh", a
+repeated word, "ten left" for "turn left". Q4_0 with the importance matrix
+garbled the end of one Chinese clip.
+
+Quantizing changes the codes themselves. Fed the reference's codes
+(teacher-forced, `*_drift_against_qwen_tts`), greedy decoding picks the
+reference's code this often:
+
+| Format | First code (talker) | Other 15 codes (code predictor) |
+| --- | --- | --- |
+| Q8_0 | 94% | 91% |
+| Q5_0 | 92% | 62% |
+| Q4_0 | 90% | 43% |
+| Q4_0, importance matrix | 87% | 48% |
+| Q4_K_M | 85% | 55% |
+| Q4_K_M, importance matrix | 87% | 59% |
+
+So quantized greedy output is a different take, not the reference's; the
+first-code column moves by a few points from noise alone (173 frames). The
+importance matrix shows most in the code predictor and in the listening
+test.
 
 Speed is not tuned yet: on the PC (f32), a frame takes about 190 ms, so
 speech comes out at about 0.4x real time; the first audio comes after about
 0.23 s (the PC has no SIMD kernels for Q8_0 or Q4_0, so they are no
-faster there). Loading widens the checkpoint to f32 before quantizing it,
-so loading peaks at 4.7 GB (f32), 3.1 GB (Q8_0) or 2.9 GB (Q4_0) of memory.
+faster there). Loading quantizes each matrix as it is read and lets go of
+the file's pages, so loading peaks at 3.2 GB (f32), 1.6 GB (Q8_0) or 1.4 GB
+(Q4_0, Q4_K_M) of memory; Q4_K_M takes longer to load (14 s on the PC
+against 2.5 s for Q4_0: its quantizer searches each block's scales).
 The phone's numbers are the plan's next step
 (`plans/architectures-and-audio.md`, G6).
