@@ -55,4 +55,22 @@ class TranscriberTest {
             assertEquals(1, j.getJSONArray("segments").length())
         }
     }
+
+    /** Moonshine Streaming picks the model up through `Transcriber` too. */
+    @Test
+    fun transcribesJfkWithMoonshineLikeTheCli() {
+        val dir = File(root, "testdata/models/moonshine-streaming-tiny")
+        assumeTrue("$dir missing; run cargo test --target aarch64-linux-android first", dir.isDirectory)
+        val samples = wav(File(root, "testdata/audio/jfk.wav"))
+
+        Transcriber.open(dir.path, "0-5").use {
+            val j = JSONObject(it.transcribe(samples, 16000, "en", false))
+            assertEquals("en", j.getString("language"))
+            assertEquals(
+                "And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country.",
+                j.getString("text").trim(),
+            )
+            assertEquals(1, j.getJSONArray("segments").length())
+        }
+    }
 }

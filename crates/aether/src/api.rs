@@ -1698,7 +1698,7 @@ fn detokenize(text: &Text, tokens: &[u32]) -> Result<Vec<u8>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{golden, max_errors, optional_golden};
+    use crate::testutil::{golden, host_golden, max_errors, optional_golden};
 
     /// F5: the API on Whisper tiny: the reference's English transcript of
     /// each speech clip, and its refusals.
@@ -1758,18 +1758,10 @@ mod tests {
         assert_eq!(j.get("elapsed_ms").and_then(crate::format::json::Json::as_f64), Some(250.0));
     }
 
-    /// F6: the API on Moonshine Streaming tiny, through the same
-    /// `Transcriber`, and its streaming handle on the 4 s and 8 s prefixes.
-    #[test]
-    fn moonshine_transcriber_matches_the_reference() {
-        let (Some(dir), Some(refp), Some(tj)) = (
-            golden("models/moonshine-streaming-tiny"),
-            golden("moonshine-streaming-tiny/ref.safetensors"),
-            golden("moonshine-streaming-tiny/transcripts.json"),
-        ) else {
-            return;
-        };
-        let t = Transcriber::load(&dir, &Backend::Cpu { cores: Some(vec![0, 1]) }).unwrap();
+    /// F6: the API on a Moonshine Streaming model, and its streaming handle
+    /// on the 4 s and 8 s prefixes.
+    fn check_moonshine_transcriber(name: &str, dir: &Path, refp: &Path, tj: &Path) {
+        let t = Transcriber::load(dir, &Backend::Cpu { cores: Some(vec![0, 1]) }).unwrap();
         assert_eq!(t.languages(), vec!["en"]);
         let st = crate::format::safetensors::SafeTensors::open(refp).unwrap();
         let clips = crate::format::json::Json::parse(&std::fs::read_to_string(tj).unwrap()).unwrap();
@@ -1780,7 +1772,7 @@ mod tests {
             v.to_f32(&mut samples);
             let want = clip.get("text").and_then(crate::format::json::Json::as_str).unwrap();
             let got = t.transcribe(&Audio::new(16000, samples.clone()).unwrap(), &TranscribeOptions::default()).unwrap();
-            assert_eq!(got.text, want.trim_start(), "clip {i}");
+            assert_eq!(got.text, want.trim_start(), "{name} clip {i}");
             assert_eq!(got.language, "en");
             assert_eq!(got.segments.len(), 1);
             assert!((got.segments[0].end - samples.len() as f64 / 16000.0).abs() < 1e-9);
@@ -1795,7 +1787,11 @@ mod tests {
                     for c in 0..secs {
                         let tr = stream.push(&samples[c * 16000..(c + 1) * 16000]).unwrap();
                         if c + 1 == secs {
-                            assert_eq!(tr.text, p.get("text").and_then(crate::format::json::Json::as_str).unwrap().trim_start(), "clip {i} stream {secs}s");
+                            assert_eq!(
+                                tr.text,
+                                p.get("text").and_then(crate::format::json::Json::as_str).unwrap().trim_start(),
+                                "{name} clip {i} stream {secs}s"
+                            );
                         }
                     }
                 }
@@ -1819,6 +1815,31 @@ mod tests {
         assert_eq!(stream.push(&[0.0, f32::NAN]).unwrap_err().kind(), ErrorKind::InvalidInput);
         assert!(stream.samples().is_empty());
         assert_eq!(t.stream(0, TranscribeOptions::default()).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
+    }
+
+    #[test]
+    fn moonshine_transcriber_matches_the_reference() {
+        let (Some(dir), Some(refp), Some(tj)) = (
+            golden("models/moonshine-streaming-tiny"),
+            golden("moonshine-streaming-tiny/ref.safetensors"),
+            golden("moonshine-streaming-tiny/transcripts.json"),
+        ) else {
+            return;
+        };
+        check_moonshine_transcriber("tiny", &dir, &refp, &tj);
+    }
+
+    /// Small's checkpoint and dump are host-only, so the phone skips this.
+    #[test]
+    fn moonshine_small_transcriber_matches_the_reference() {
+        let (Some(dir), Some(refp), Some(tj)) = (
+            host_golden("moonshine-streaming-small"),
+            host_golden("moonshine-streaming-small/ref.safetensors"),
+            host_golden("moonshine-streaming-small/transcripts.json"),
+        ) else {
+            return;
+        };
+        check_moonshine_transcriber("small", &dir, &refp, &tj);
     }
 
     fn stories() -> Option<PathBuf> {

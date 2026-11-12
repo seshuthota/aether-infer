@@ -20,10 +20,10 @@ too (`f82857f` and the small commit after it), and step 2 (the phone) is
 done: the suite, the AAR's `Transcriber` and the tiny/base/small timings;
 so is step 3 (F7 against whisper.cpp: encoder ~2× faster, decoder slower
 per token). Step 4 (small) was done earlier, and step 5 merged the branch
-into `main` (PR #3, `de73cd3`). F6 is done for Moonshine Streaming tiny on
-`moonshine-streaming` (3.3): frontend, encoder, adapter, decoder, greedy
-decoding, streaming prefixes and the API; small and a true incremental
-encoder are owed. Part G has not started.
+into `main` (PR #3, `de73cd3`). F6 is done for Moonshine Streaming tiny
+and small (3.3): frontend, encoder, adapter, decoder, greedy decoding,
+streaming prefixes and the API; a true incremental encoder is owed. Part G
+has not started.
 
 Updated 2026-11-11: the phone rows for D5 and E3 are measured (the whole
 phone suite passes after three test fixes, `503ec46`; perplexity / KL and
@@ -54,7 +54,7 @@ relative (S / M / L), not days.
 | F5 | done: API (`Transcriber`), CLI (`aether transcribe`), C ABI (`aether_transcribe`), server (`--whisper`, `/v1/audio/*`), AAR (`dev.aether.Transcriber`). Owed: the AAR and the phone suite run on the phone (no phone connected 2026-11-11) |
 | F-speed | done on the PC: base's encoder ~0.6 s and a whole 11 s transcription 0.71–0.79 s at 8 threads (was 6.2–6.6 s); decoder ~9.6 ms/token (3.3) |
 | F7 | done on the phone against whisper.cpp: encoder ~2× faster, decoder 1.8–2.8× slower per token; same text on the five clips (3.3) |
-| F6 | done for tiny on the CPU, PC and phone: frontend, windowed encoder, adapter, RoPE decoder, greedy, streaming prefixes and the API (3.3); small fetched but not checked; a true incremental encoder is owed |
+| F6 | done for tiny (CPU, PC and phone) and small (CPU, PC): frontend, windowed encoder, adapter, RoPE decoder, greedy, streaming prefixes and the API (3.3); a true incremental encoder is owed |
 | G, H, I | planned |
 
 Part D's numbers, the files it touched and its findings are in section 1;
@@ -829,7 +829,7 @@ transformer.
 Next: a reference dump chunk by chunk (frontend frames, encoder taps,
 adapter output, logits and tokens) and then the implementation.
 
-### F6 as done (tiny, 2026-11-11, branch `moonshine-streaming`)
+### F6 as done (tiny and small, 2026-11-11/12, branches `moonshine-streaming`, `moonshine-small`)
 
 **What changed, by file.**
 
@@ -867,6 +867,7 @@ adapter output, logits and tokens) and then the implementation.
 | Prefixes at 1, 2, 4 and 8 s, and `Stream` pushing 1 s chunks | identical tokens | |
 | API text and one segment; the streaming handle at 4 s and 8 s | identical to the prefixes | |
 | Refusals: 8 kHz, `translate`, `language: "de"` | `InvalidInput` / `Unsupported` | |
+| **Small** (host-only 10/10 layers, encoder 620, decoder 512, adapter projection): encoder/adapter, logits, tokens and prefixes | ≤ **4.84e-6** / ≤ **1.40e-6**, identical tokens | 1e-3 |
 
 The frontend is checked before the encoder: it is not log-mel, and a wrong
 frame or mask would show up as a frontend error first. Two dump bugs were
@@ -874,7 +875,19 @@ found and fixed on the way: the decoder adds its position embedding to the
 encoder output **in place**, so `enc_out`/`enc5` must be copied before the
 decoder call.
 
-**On the phone (2026-11-11).** The three Moonshine tests (model, prefixes,
+**Small (2026-11-12).** The same reduced dump (66 MB, 104 tensors) and
+checks in `hostdata/moonshine-streaming-small/`, host-only like its
+weights, so the phone skips them. Its encoder's attention width is
+`8 × 64 = 512` over a 620-wide hidden; the first version sized the q/k/v
+buffers to the hidden width, which only tiny (320 = 8 × 40) hid. The
+decoder is 512 wide, so the adapter's projection is exercised too.
+
+**C ABI and AAR (2026-11-12).** A `c_abi_moonshine_transcribe` test now
+calls the C ABI on jfk and checks the transcript and the 8 kHz refusal (host
+and phone); the AAR's instrumented suite is two tests, Whisper and
+Moonshine, and both pass on the phone (2 tests, 0 skipped, 3.4 s).
+
+**On the phone (2026-11-11).** The tiny Moonshine tests (model, prefixes,
 API) pass on the aarch64 build (NEON), in 11.3 s including the 1 s pushes.
 `aether transcribe` picks the model up through `Transcriber`: jfk at 6
 threads (cores 0–5) takes 0.22 s (49.7× real time), one segment, the
@@ -896,11 +909,11 @@ longer than the adapter's positions cover (81.9 s) instead of panicking;
 refuses a non-finite chunk without keeping it; `from_hf_json` also reads
 the `["a", "b"]` merge form.
 
-**Owed.** Small (10 / 10 layers, encoder 620, decoder 512, a projection
-between them) — fetched but not dumped or checked. The stream re-runs the
-encoder and decoder over the accumulated prefix after every push, so a long
-session costs O(n²); the model's encoder is windowed, so an incremental
-version can replace it behind the same handle.
+**Owed.** The stream re-runs the encoder and decoder over the accumulated
+prefix after every push, so a long session costs O(n²); the model's encoder
+is windowed, so an incremental version can replace it behind the same
+handle. Small has no phone run (its weights and dump are host-only), which
+is by design.
 
 ### 3.4 Next, in order (written 2026-11-11)
 
@@ -950,7 +963,7 @@ steps 1 and 2.
    when absent. One Python job at a time; never beside a Gemma test.
 5. **Merge `whisper-stt` into `main`** (a PR; the user pushes or approves
    the push) once steps 1–2 pass, so F6 starts from main.
-6. **F6, Moonshine streaming — M/L — DONE for tiny 2026-11-11; small and a
+6. **F6, Moonshine streaming — M/L — DONE for tiny and small 2026-11-12; a
    true incremental encoder owed.** As in 3.2: fetch step reads its
    `config.json`, license (English model, MIT) and the transformers class;
    then preprocessor, sliding-window encoder, adapter, decoder, streaming

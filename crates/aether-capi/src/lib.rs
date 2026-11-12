@@ -1194,6 +1194,35 @@ mod tests {
         }
     }
 
+    /// The same through Moonshine Streaming tiny, which the C ABI picks up
+    /// through `Transcriber` (one segment, en, no translation).
+    #[test]
+    fn c_abi_moonshine_transcribe() {
+        let (Some(dir), Some(wav)) = (golden("models/moonshine-streaming-tiny"), golden("audio/jfk.wav")) else { return };
+        let bytes = std::fs::read(wav).unwrap();
+        let at = bytes.windows(4).position(|w| w == b"data").unwrap();
+        let len = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+        let pcm: Vec<f32> = bytes[at + 8..at + 8 + len].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+        let want = Transcriber::load(&dir, &Backend::Cpu { cores: Some(vec![0, 1]) })
+            .unwrap()
+            .transcribe(&Audio::new(16000, pcm.clone()).unwrap(), &TranscribeOptions { language: Some("en".into()), ..Default::default() })
+            .unwrap();
+        let (cdir, cores, en) = (CString::new(dir.to_str().unwrap()).unwrap(), CString::new("0-1").unwrap(), c"en");
+        let mut t = std::ptr::null_mut();
+        let mut json: *const c_char = std::ptr::null();
+        // SAFETY: valid strings and pointers; the handle is closed once.
+        unsafe {
+            assert_eq!(aether_transcriber_open(cdir.as_ptr(), cores.as_ptr(), &mut t), AETHER_OK);
+            assert_eq!(aether_transcribe(t, pcm.as_ptr(), pcm.len(), 16000, en.as_ptr(), 0, &mut json), AETHER_OK);
+            let got = CStr::from_ptr(json).to_str().unwrap();
+            let text_of = |j: &str| j.split("\"language\"").next().unwrap().to_string();
+            assert_eq!(text_of(got), text_of(&want.to_json()), "{got}");
+            assert!(got.contains("\"language\": \"en\"") && got.contains("\"segments\": [{\"start\": 0.0, \"end\": "), "{got}");
+            assert_eq!(aether_transcribe(t, pcm.as_ptr(), pcm.len(), 8000, en.as_ptr(), 0, &mut json), AETHER_ERR_ARGUMENT);
+            aether_transcriber_close(t);
+        }
+    }
+
     extern "C" fn collect(bytes: *const u8, len: usize, user: *mut c_void) -> c_int {
         // SAFETY: `user` is the &mut Vec<u8> passed below; bytes/len valid.
         let out = unsafe { &mut *(user as *mut Vec<u8>) };

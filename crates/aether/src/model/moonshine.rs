@@ -329,10 +329,13 @@ impl Moonshine {
         let (n1, h1, m1) = conv(pool, &x, frames, &valid, &self.conv1, &self.conv1_b, enc_dim, true);
         let (n, h, m2) = conv(pool, &h1, n1, &m1, &self.conv2, &self.conv2_b, 2 * enc_dim, false);
         tap("embed", &h);
-        let mut q = vec![0f32; n * enc_dim];
-        let mut kk = vec![0f32; n * enc_dim];
-        let mut v = vec![0f32; n * enc_dim];
-        let mut att = vec![0f32; n * enc_dim];
+        // The encoder's attention width is heads · head_dim, which need not
+        // equal its hidden width (small: 8 × 64 = 512 over 620).
+        let qdim = self.enc_heads * self.enc_hd;
+        let mut q = vec![0f32; n * qdim];
+        let mut kk = vec![0f32; n * qdim];
+        let mut v = vec![0f32; n * qdim];
+        let mut att = vec![0f32; n * qdim];
         let mut up = vec![0f32; n * self.encoder.first().map_or(0, |l| l.mlp.fc1_b.len())];
         let mut buf = vec![0f32; n * enc_dim];
         let mut x = h;
@@ -679,7 +682,7 @@ fn window_attention(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{golden, max_errors};
+    use crate::testutil::{golden, host_golden, max_errors};
 
     fn get(st: &SafeTensors, name: &str) -> Option<(Vec<usize>, Vec<f32>)> {
         let v = st.get(name)?;
@@ -692,15 +695,24 @@ mod tests {
         ThreadPool::new(&(0..std::thread::available_parallelism().map_or(4, |n| n.get()).min(8)).collect::<Vec<_>>()).unwrap()
     }
 
-    fn model() -> Option<(Moonshine, SafeTensors, std::path::PathBuf)> {
-        let dir = golden("models/moonshine-streaming-tiny")?;
-        let refp = golden("moonshine-streaming-tiny/ref.safetensors")?;
+    /// The checkpoint and its reduced dump: tiny in `testdata/`, small
+    /// host-only (the phone skips it).
+    fn model_dir(name: &str) -> Option<std::path::PathBuf> {
+        if name == "tiny" { golden("models/moonshine-streaming-tiny") } else { host_golden("moonshine-streaming-small") }
+    }
+
+    fn reference(name: &str, file: &str) -> Option<std::path::PathBuf> {
+        if name == "tiny" { golden(&format!("moonshine-streaming-tiny/{file}")) } else { host_golden(&format!("moonshine-streaming-small/{file}")) }
+    }
+
+    fn model(name: &str) -> Option<(Moonshine, SafeTensors, std::path::PathBuf)> {
+        let dir = model_dir(name)?;
+        let refp = reference(name, "ref.safetensors")?;
         Some((Moonshine::load(&dir).unwrap(), SafeTensors::open(refp).unwrap(), dir))
     }
 
-    #[test]
-    fn moonshine_tiny_matches_transformers() {
-        let Some((m, st, _)) = model() else { return };
+    fn check_model(name: &str) {
+        let Some((m, st, _)) = model(name) else { return };
         let pool = pool();
         let mut speech = 0;
         for i in 0.. {
@@ -737,18 +749,27 @@ mod tests {
             }
             let got = m.transcribe(&samples, 64, Some(&pool));
             assert_eq!(got, ids, "clip {i}: greedy tokens");
-            eprintln!("moonshine clip {i}: {} tokens, encoder {worst_enc:.2e}, logits {worst_logit:.2e}", ids.len());
+            eprintln!("moonshine-{name} clip {i}: {} tokens, encoder {worst_enc:.2e}, logits {worst_logit:.2e}", ids.len());
             speech += 1;
         }
         assert!(speech > 0);
     }
 
+    #[test]
+    fn moonshine_tiny_matches_transformers() {
+        check_model("tiny");
+    }
+
+    #[test]
+    fn moonshine_small_matches_transformers() {
+        check_model("small");
+    }
+
     /// The 1/2/4/8 s prefixes, and the same through [`Stream`] in one-second
     /// pushes: each prefix is the model run on exactly that much audio.
-    #[test]
-    fn moonshine_prefixes_match_transformers() {
-        let Some((m, st, _)) = model() else { return };
-        let Some(tj) = golden("moonshine-streaming-tiny/transcripts.json") else { return };
+    fn check_prefixes(name: &str) {
+        let Some((m, st, _)) = model(name) else { return };
+        let Some(tj) = reference(name, "transcripts.json") else { return };
         let j = Json::parse(&std::fs::read_to_string(tj).unwrap()).unwrap();
         let pool = pool();
         let mut n = 0;
@@ -789,5 +810,15 @@ mod tests {
             }
         }
         assert!(n > 0);
+    }
+
+    #[test]
+    fn moonshine_tiny_prefixes_match_transformers() {
+        check_prefixes("tiny");
+    }
+
+    #[test]
+    fn moonshine_small_prefixes_match_transformers() {
+        check_prefixes("small");
     }
 }
