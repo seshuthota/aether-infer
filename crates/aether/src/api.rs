@@ -633,7 +633,9 @@ struct SynthesizerInner {
     tokenizer: ByteLevel,
     voices: Vec<String>,
     languages: Vec<String>,
-    format: Format,
+    /// Loaded from a checkpoint directory as f32, the one source an
+    /// importance matrix is collected from.
+    full_precision: bool,
 }
 
 impl Synthesizer {
@@ -688,7 +690,8 @@ impl Synthesizer {
             model.set_pool(ThreadPool::new(&cores).map_err(|e| Error::load(path, e))?);
         }
         let (voices, languages) = (model.voices(), model.languages());
-        Ok(Synthesizer { inner: Arc::new(SynthesizerInner { model: Mutex::new(model), codec, tokenizer, voices, languages, format }) })
+        let full_precision = !path.is_file() && format == Format::F32;
+        Ok(Synthesizer { inner: Arc::new(SynthesizerInner { model: Mutex::new(model), codec, tokenizer, voices, languages, full_precision }) })
     }
 
     /// The preset voices [`SpeakOptions::voice`] takes, sorted.
@@ -700,6 +703,26 @@ impl Synthesizer {
     /// 639-1 codes work too).
     pub fn languages(&self) -> Vec<String> {
         self.inner.languages.clone()
+    }
+
+    /// As JSON: `{"voices": […], "languages": […], "sample_rate": 24000}`
+    /// (the C ABI's form).
+    pub fn info_json(&self) -> String {
+        use crate::format::json::python_string;
+        let list = |o: &mut String, v: &[String]| {
+            for (i, n) in v.iter().enumerate() {
+                if i > 0 {
+                    o.push_str(", ");
+                }
+                python_string(o, n);
+            }
+        };
+        let mut o = String::from("{\"voices\": [");
+        list(&mut o, &self.inner.voices);
+        o.push_str("], \"languages\": [");
+        list(&mut o, &self.inner.languages);
+        o.push_str(&format!("], \"sample_rate\": {}}}", self.inner.codec.sample_rate));
+        o
     }
 
     /// The speech of `text`. `on_audio` gets the samples as they are made
@@ -799,12 +822,16 @@ impl Synthesizer {
     /// llama.cpp imatrix GGUF): each of `texts` spoken (the voices in
     /// turn, the language left to the model, the default sampling with a
     /// fixed seed), x² summed per input column of every layer matrix of
-    /// the talker and the code predictor. The model must be f32
-    /// ([`Synthesizer::load`]). Returns the frames spoken.
+    /// the talker and the code predictor. The model must be a checkpoint
+    /// directory loaded as f32 ([`Synthesizer::load`]), not a GGUF, and
+    /// have preset voices. Returns the frames spoken.
     pub fn collect_imatrix(&self, texts: &[String], path: impl AsRef<Path>) -> Result<usize, Error> {
         let path = path.as_ref();
-        if self.inner.format != Format::F32 {
-            return Err(Error::invalid("an importance matrix is collected from the f32 model (Synthesizer::load)"));
+        if !self.inner.full_precision {
+            return Err(Error::invalid("an importance matrix is collected from the f32 checkpoint directory (Synthesizer::load), not a GGUF"));
+        }
+        if self.inner.voices.is_empty() {
+            return Err(Error::unsupported("this checkpoint has no preset voices to speak the calibration text with"));
         }
         let mut m = self.inner.model.lock().unwrap_or_else(|p| p.into_inner());
         let (mut talker, mut cp) = (Collector::default(), Collector::default());
@@ -2240,6 +2267,8 @@ mod tests {
         let cpu = Backend::Cpu { cores: None };
         let tts = Synthesizer::load(&path, &cpu).unwrap();
         assert_eq!(tts.voices().len(), 9);
+        let info = crate::format::json::Json::parse(&tts.info_json()).unwrap();
+        assert_eq!(info.get("voices").and_then(crate::format::json::Json::as_array).map(|v| v.len()), Some(9));
         let st = crate::format::safetensors::SafeTensors::open(refp).unwrap();
         let v = st.get("c0.wav").unwrap();
         let mut want = vec![0f32; v.numel()];
@@ -2249,6 +2278,10 @@ mod tests {
         assert_eq!(audio.samples.len(), want.len());
         let (abs, _) = max_errors(&audio.samples, &want);
         assert!(abs < 1e-4, "waveform max error {abs:.2e}");
+        // A GGUF's weights may be quantized: no importance matrix from it.
+        let im = path.with_extension("imatrix.gguf");
+        assert_eq!(tts.collect_imatrix(&["Hi.".to_string()], &im).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
+        assert!(!im.exists());
         drop(tts);
         for opts in [SynthesizerOptions { format: Format::Q4_K_M, imatrix: None }, SynthesizerOptions { format: Format::F32, imatrix: Some(path.clone()) }] {
             assert_eq!(Synthesizer::load_with(&path, &cpu, &opts).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));

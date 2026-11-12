@@ -296,18 +296,8 @@ impl Codec {
         let float = |k: &str, d: f64| dc.get(k).and_then(Json::as_f64).unwrap_or(d) as f32;
 
         let get = |name: &str, shape: &[usize]| -> io::Result<Vec<f32>> { Ok(src.floats(&format!("decoder.{name}"), shape)?.to_vec()) };
-        let mat = |name: &str, shape: &[usize]| -> io::Result<Weight> {
-            let v = get(name, shape)?;
-            let mut b = AlignedBuf::zeros(v.len());
-            b.copy_from_slice(&v);
-            Ok(Weight::from(b))
-        };
-        let buf = |name: &str, n: usize| -> io::Result<AlignedBuf> {
-            let v = get(name, &[n])?;
-            let mut b = AlignedBuf::zeros(n);
-            b.copy_from_slice(&v);
-            Ok(b)
-        };
+        let mat = |name: &str, shape: &[usize]| -> io::Result<Weight> { Ok(Weight::from(src.floats(&format!("decoder.{name}"), shape)?)) };
+        let buf = |name: &str, n: usize| -> io::Result<AlignedBuf> { src.floats(&format!("decoder.{name}"), &[n]) };
         let conv = |name: &str, cout: usize, cin: usize, k: usize, dil: usize| -> io::Result<Conv> {
             Ok(Conv::from_conv1d(&get(&format!("{name}.weight"), &[cout, cin, k])?, get(&format!("{name}.bias"), &[cout])?, cout, cin, k, dil))
         };

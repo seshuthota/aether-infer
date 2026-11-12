@@ -34,7 +34,7 @@ use aether::{
 use serde_json::{Map, Value, json};
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -104,6 +104,39 @@ struct App {
     whisper: Option<Transcriber>,
     /// `--tts`: the speech synthesizer of `/v1/audio/speech`.
     tts: Option<Synthesizer>,
+    /// `--queue`: the requests that may wait for the speech recognizer and
+    /// for the synthesizer (each runs one request at a time), and the
+    /// requests each has now, running or waiting.
+    queue: usize,
+    in_whisper: AtomicUsize,
+    in_tts: AtomicUsize,
+}
+
+/// A request's place with a one-at-a-time audio model: `None` (503) when
+/// one is running and `queue` are already waiting; given back on drop.
+struct Place<'a>(&'a AtomicUsize);
+
+impl<'a> Place<'a> {
+    fn take(count: &'a AtomicUsize, queue: usize) -> Option<Place<'a>> {
+        let mut n = count.load(Ordering::Acquire);
+        while n <= queue {
+            match count.compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Place(count)),
+                Err(now) => n = now,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn queue_full() -> ApiError {
+    ApiError { status: 503, kind: "unavailable_error", message: "the model is busy and the queue is full".into() }
 }
 
 pub fn main(items: Vec<String>) {
@@ -201,7 +234,8 @@ pub fn main(items: Vec<String>) {
         eprintln!("tts: {} ({} voices)", dir.display(), t.voices().len());
         t
     });
-    let app = Arc::new(App { model, alias, keys, defaults, n_predict, created: now(), slots, whisper, tts });
+    let (in_whisper, in_tts) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let app = Arc::new(App { model, alias, keys, defaults, n_predict, created: now(), slots, whisper, tts, queue, in_whisper, in_tts });
 
     let server = Server::http((host.as_str(), port)).unwrap_or_else(|e| {
         eprintln!("aether serve: cannot listen on {host}:{port}: {e}");
@@ -660,6 +694,7 @@ fn audio(app: &App, mut request: Request, translate: bool) {
         Err(e) => return fail(request, ApiError::bad(e)),
     };
     let language = if translate { None } else { field("language").filter(|l| !l.is_empty()) };
+    let Some(_place) = Place::take(&app.in_whisper, app.queue) else { return fail(request, queue_full()) };
     let t = match whisper.transcribe(&audio, &TranscribeOptions { language, translate }) {
         Ok(t) => t,
         Err(e) => return fail(request, ApiError::from(e)),
@@ -685,7 +720,8 @@ fn audio(app: &App, mut request: Request, translate: bool) {
 /// (`wav`, the default here, or `pcm`: raw 24 kHz 16-bit little-endian mono,
 /// streamed as it is made with chunked encoding) and `model` (ignored).
 /// `speed` other than 1 and `instructions` are refused. Aether's own fields:
-/// `language` (a name or an ISO code; default the model's guess), `seed`,
+/// `language` (a name or an ISO code; default the model's guess), `seed`
+/// (as the completions': -1 or none is random, 0 a fixed seed),
 /// `temperature`, `top_k`, `top_p`, `repetition_penalty`, `max_seconds`.
 /// If the client goes away, the stream's write fails and synthesis stops.
 fn speech(app: &App, mut request: Request) {
@@ -706,6 +742,7 @@ fn speech(app: &App, mut request: Request) {
     if !matches!(format.as_str(), "wav" | "pcm") {
         return fail(request, ApiError::bad(format!("response_format {format:?}: wav or pcm (24 kHz 16-bit mono)")));
     }
+    let Some(_place) = Place::take(&app.in_tts, app.queue) else { return fail(request, queue_full()) };
     if format == "wav" {
         let audio = match tts.speak(&input, &opts, &mut |_| true) {
             Ok(a) => a,
@@ -795,7 +832,10 @@ fn speak_options(b: &Map<String, Value>) -> Result<SpeakOptions, ApiError> {
         top_k: uint("top_k")?.map(|k| k as usize),
         top_p: num("top_p")?.map(|p| p as f32),
         repetition_penalty: num("repetition_penalty")?.map(|p| p as f32),
-        seed: uint("seed")?.unwrap_or(0),
+        seed: match b.get("seed") {
+            None | Some(Value::Null) => seed(-1),
+            Some(v) => seed(v.as_i64().ok_or_else(|| ApiError::bad("\"seed\" must be an integer"))?),
+        },
         max_seconds: num("max_seconds")?,
         chunk_ms: None,
     })
@@ -1298,6 +1338,27 @@ mod tests {
         assert_eq!(subtitles(&t, true), "WEBVTT\n\n00:00:00.000 --> 00:00:01.500\nHi.\n\n00:01:01.250 --> 01:02:03.500\nThere.\n\n");
         let v = verbose(&t, &Audio::new(16000, vec![0.0; 32000]).unwrap(), false);
         assert_eq!((v["task"].as_str(), v["duration"].as_f64(), v["segments"][1]["text"].as_str()), (Some("transcribe"), Some(2.0), Some("There.")));
+    }
+
+    #[test]
+    fn audio_places() {
+        let count = AtomicUsize::new(0);
+        let (a, b) = (Place::take(&count, 1), Place::take(&count, 1));
+        assert!(a.is_some() && b.is_some());
+        assert!(Place::take(&count, 1).is_none());
+        drop(a);
+        assert!(Place::take(&count, 1).is_some());
+        drop(b);
+        assert_eq!(count.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn speech_seed() {
+        let opts = |v: Value| speak_options(v.as_object().unwrap()).map_err(|e| e.message);
+        assert_eq!(opts(json!({"seed": 42})).unwrap().seed, 42);
+        assert_eq!(opts(json!({"seed": -1})).unwrap().seed, 0);
+        assert_ne!(opts(json!({"seed": 0})).unwrap().seed, 0);
+        assert!(opts(json!({"seed": "x"})).is_err());
     }
 
     #[test]

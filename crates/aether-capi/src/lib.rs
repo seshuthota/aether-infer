@@ -1224,9 +1224,7 @@ pub unsafe extern "C" fn aether_synthesizer_info(s: *mut AetherSynthesizer, json
         }
         // SAFETY: a live handle, used by this thread only (caller's contract).
         let s = unsafe { &mut *s };
-        let list = |v: Vec<String>| v.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
-        let text = format!("{{\"voices\": [{}], \"languages\": [{}], \"sample_rate\": 24000}}", list(s.synthesizer.voices()), list(s.synthesizer.languages()));
-        s.json = CString::new(text).unwrap_or_default();
+        s.json = CString::new(s.synthesizer.info_json()).unwrap_or_default();
         // SAFETY: non-null and writable (caller's contract).
         unsafe { *json = s.json.as_ptr() };
         AETHER_OK

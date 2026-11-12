@@ -31,7 +31,7 @@ print(r.choices[0].message.content)
 | `POST /v1/decide` | a decision request (decision models only; [decision.md](decision.md)); the answer's JSON. With `--mmproj`, its `"images"` are data URLs |
 | `POST /v1/audio/transcriptions` | with `--whisper DIR`: OpenAI's multipart form, `file` (a 16 kHz WAV), `language`, `response_format` (`json`, `text`, `verbose_json`, `srt`, `vtt`); [speech.md](speech.md) |
 | `POST /v1/audio/translations` | the same, translated into English |
-| `POST /v1/audio/speech` | with `--tts MODEL` (the GGUF `aether quantize` makes, or a checkpoint directory): OpenAI's JSON, `input`, `voice` (the model's: `ryan`, `serena`, …), `response_format` (`wav`, or `pcm`: 24 kHz 16-bit mono, streamed as it is made); Aether's `language`, `seed`, `temperature`, `top_k`, `top_p`, `repetition_penalty`, `max_seconds`; [text-to-speech.md](text-to-speech.md) |
+| `POST /v1/audio/speech` | with `--tts MODEL` (the GGUF `aether quantize` makes, or a checkpoint directory): OpenAI's JSON, `input`, `voice` (the model's: `ryan`, `serena`, …), `response_format` (`wav`, or `pcm`: 24 kHz 16-bit mono, streamed as it is made); Aether's `language`, `seed` (-1 or none: random), `temperature`, `top_k`, `top_p`, `repetition_penalty`, `max_seconds`; one request at a time, `--queue` more may wait (then 503); [text-to-speech.md](text-to-speech.md) |
 
 The `/v1` prefix is optional, as in `llama-server`. Responses carry
 `usage` (with `prompt_tokens_details.cached_tokens`: the prompt tokens the

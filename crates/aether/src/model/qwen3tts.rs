@@ -244,7 +244,9 @@ impl Qwen3Tts {
             .collect::<io::Result<Vec<_>>>()?;
         let cp_names = Names {
             layers: "talker.code_predictor.model.layers",
-            embed: "talker.code_predictor.model.codec_embedding.0.weight",
+            // Its inputs are cp_tables' rows and the talker's state, and it
+            // runs without logits (its heads are cp_heads): no embedding.
+            embed: "",
             norm: "talker.code_predictor.model.norm.weight",
             head: "talker.code_predictor.no_single_head",
         };
@@ -618,8 +620,8 @@ fn bytes_of<B: Copy>(b: &[B]) -> Vec<u8> {
 }
 
 /// A converted (not repacked) matrix's GGUF type and bytes.
-fn stored(w: &Weight) -> (GgmlType, Vec<u8>) {
-    match w {
+fn converted(w: &Weight) -> (GgmlType, Pending) {
+    let (ty, b) = match w {
         Weight::F32(f) => (GgmlType::F32, bytes_of(&f[..])),
         Weight::Q8_0(b) => (GgmlType::Q8_0, bytes_of(&b[..])),
         Weight::Q4_0(b) => (GgmlType::Q4_0, bytes_of(&b[..])),
@@ -627,18 +629,26 @@ fn stored(w: &Weight) -> (GgmlType, Vec<u8>) {
         Weight::Q4_K(b) => (GgmlType::Q4_K, bytes_of(&b[..])),
         Weight::Q6_K(b) => (GgmlType::Q6_K, bytes_of(&b[..])),
         other => unreachable!("conversion made {}", other.format_name()),
-    }
+    };
+    (ty, Pending::Converted(b))
 }
 
-/// A safetensors tensor as stored (its dtype, its bytes).
-fn raw(st: &SafeTensors, name: &str) -> (GgmlType, Vec<u8>) {
-    let v = st.get(name).expect("listed");
-    let ty = match v.dtype {
+/// A safetensors tensor's GGUF type as stored.
+fn raw_type(st: &SafeTensors, name: &str) -> GgmlType {
+    match st.get(name).expect("listed").dtype {
         Dtype::F32 => GgmlType::F32,
         Dtype::F16 => GgmlType::F16,
         Dtype::BF16 => GgmlType::BF16,
-    };
-    (ty, v.bytes.to_vec())
+    }
+}
+
+/// A GGUF tensor's bytes for [`write_gguf`]: converted already, or copied
+/// as stored from the checkpoint (`codec`: the speech tokenizer's file)
+/// only when the writer reaches it, so the stored tensors are not all in
+/// memory at once.
+enum Pending {
+    Converted(Vec<u8>),
+    Stored { codec: bool, name: String },
 }
 
 /// Writes the Qwen3-TTS checkpoint at `dir` as one GGUF that
@@ -688,16 +698,16 @@ pub fn write_gguf(dir: &Path, out: &Path, format: Format, imatrix: Option<&TtsIm
         };
         let cols = shape.last().copied().unwrap_or(0);
         let (ty, bytes) = match kind(name, &shape) {
-            _ if format == Format::F32 => raw(&st, name),
-            Kind::Layer(false, llama) => stored(&talker(widened(), cols, &llama)),
-            Kind::Layer(true, llama) => stored(&cp(widened(), cols, &llama)),
-            Kind::Head => stored(&head_convert(widened(), cols, format)),
-            Kind::Table if quantize_table => stored(&match format {
+            _ if format == Format::F32 => (raw_type(&st, name), Pending::Stored { codec: false, name: name.clone() }),
+            Kind::Layer(false, llama) => converted(&talker(widened(), cols, &llama)),
+            Kind::Layer(true, llama) => converted(&cp(widened(), cols, &llama)),
+            Kind::Head => converted(&head_convert(widened(), cols, format)),
+            Kind::Table if quantize_table => converted(&match format {
                 Format::Q4_K_M => widened().convert_k(cols, false, None),
                 Format::Q4_0 => widened().convert(cols, Format::Q4_0),
                 _ => widened().convert(cols, Format::Q8_0),
             }),
-            Kind::Table | Kind::Raw => raw(&st, name),
+            Kind::Table | Kind::Raw => (raw_type(&st, name), Pending::Stored { codec: false, name: name.clone() }),
         };
         st.release(name);
         w.add_tensor(name, &shape.iter().rev().copied().collect::<Vec<_>>(), ty);
@@ -711,18 +721,28 @@ pub fn write_gguf(dir: &Path, out: &Path, format: Format, imatrix: Option<&TtsIm
         let v = cst.get(name).expect("listed");
         let wide = format == Format::F32 || v.shape.len() < 2 || name.contains("_codebook") || v.dtype != Dtype::F32;
         let (ty, bytes) = if wide {
-            raw(&cst, name)
+            (raw_type(&cst, name), Pending::Stored { codec: true, name: name.clone() })
         } else {
             let mut f = vec![0f32; v.numel()];
             v.to_f32(&mut f);
-            (GgmlType::F16, f.iter().flat_map(|&x| crate::quant::f32_to_f16(x).to_le_bytes()).collect())
+            cst.release(name);
+            (GgmlType::F16, Pending::Converted(f.iter().flat_map(|&x| crate::quant::f32_to_f16(x).to_le_bytes()).collect()))
         };
         w.add_tensor(&format!("{CODEC_PREFIX}{name}"), &v.shape.iter().rev().copied().collect::<Vec<_>>(), ty);
         data.push(bytes);
-        cst.release(name);
     }
     let mut f = io::BufWriter::new(std::fs::File::create(out)?);
-    w.write(&mut f, |i| Ok(std::mem::take(&mut data[i])))?;
+    w.write(&mut f, |i| {
+        Ok(match std::mem::replace(&mut data[i], Pending::Converted(Vec::new())) {
+            Pending::Converted(b) => b,
+            Pending::Stored { codec, name } => {
+                let src = if codec { &cst } else { &st };
+                let b = src.get(&name).expect("listed").bytes.to_vec();
+                src.release(&name);
+                b
+            }
+        })
+    })?;
     io::Write::flush(&mut f)
 }
 

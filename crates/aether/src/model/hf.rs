@@ -170,6 +170,8 @@ pub fn load(dir: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weight
 pub struct Names<'a> {
     /// The prefix of `{layers}.{l}.self_attn…`.
     pub layers: &'a str,
+    /// The token embedding; empty when the model is only run on embeddings
+    /// the caller makes and without logits (an empty table is left).
     pub embed: &'a str,
     pub norm: &'a str,
     /// The classifier, if the checkpoint has one under this name (else the
@@ -232,7 +234,11 @@ pub(crate) fn load_weights_from(src: &Tensors, config: &Config, names: &Names) -
         .collect::<io::Result<Vec<_>>>()?;
     let classifier = if has(names.head) { Some(mat(names.head, &[c.vocab_size, dim], "output.weight")?) } else { None };
     Ok(Weights {
-        token_embedding: mat(names.embed, &[c.vocab_size, dim], "token_embd.weight")?,
+        token_embedding: if names.embed.is_empty() {
+            crate::weight::Weight::from(AlignedBuf::zeros(0))
+        } else {
+            mat(names.embed, &[c.vocab_size, dim], "token_embd.weight")?
+        },
         layers,
         final_norm: tensor(names.norm, &[dim])?,
         classifier,
