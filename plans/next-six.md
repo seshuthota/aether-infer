@@ -568,6 +568,22 @@ From `plans/release-and-llamacpp-compat.md`, section 8:
 | W2 | Open WebUI: run it in Docker (`ghcr.io/open-webui/open-webui`, pinned tag) with `OPENAI_API_BASE_URL` pointing at `aether serve` on the host. Go through a checklist: the model list; a streamed chat; stop mid-reply (the client disconnect must stop generation); regenerate; a system prompt; two chats at once (`-np 2`); title generation; with `--whisper` and `--tts`, Open WebUI's speech-to-text and text-to-speech set to the OpenAI engine at the same base URL; after T1, an image in a chat. If no one can click through it, drive it with the browser automation tools, or leave the checklist for seshu | the checklist's results in `docs/serve.md` ("Checked with Open WebUI vX.Y on DATE"); any failure is a bug filed in this section, fixed on this branch if small |
 | W3 | TTFT: `bench/ttft.py` (the `openai` package, `stream=True`): the time from request to the first content chunk, for prompts of 64, 256, 512 and 2048 tokens (from the same text as `llama-bench`'s `-p`), 5 runs each after one warm-up, `cache_prompt: false`. Same GGUF, `-np 1`, same threads, `llama-server` and `aether serve` alternated. On the PC, then on the phone (both servers run on the phone; the client on the PC over adb forward) | the section 7 row filled in `../Aether/results/release/` with conditions; median and spread per prompt length |
 
+**W2 findings (2026-11-13, Open WebUI v0.13.3).** The checklist is in
+`../Aether/results/next-six/t6-serve-owed/README.md`. Two format
+mismatches, both from Open WebUI's choices, not engine bugs:
+
+1. Open WebUI sends its built-in `tools` in every chat request, and
+   `aether serve` answers 400 for `tools` by design. Chat works after the
+   model's **Builtin Tools** are turned off in Admin Panel > Settings >
+   Models. `docs/serve.md` says so.
+2. Open WebUI converts an uploaded WAV to MP3 before calling
+   `/v1/audio/transcriptions`; Aether accepts a 16 kHz WAV only, so Open
+   WebUI's speech-to-text does not work with `--whisper` yet. Accepting
+   MP3 needs a decoder (a new dependency and a new decision), so it is
+   open. Text to speech works (Aether returns a WAV; Open WebUI transcodes
+   it to MP3 for the browser).
+
+
 **Done when** W1–W3 are recorded and `docs/serve.md` gains a Docker
 section and the Open WebUI line. Section 8 of
 `plans/release-and-llamacpp-compat.md` then marks the three items done.

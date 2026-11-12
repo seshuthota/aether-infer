@@ -187,3 +187,36 @@ On the phone (iQOO 13, 2026-11-06) the check passed on the CPU with four
 slots, on the Adreno and on the DSP, against `llama-server` running on the
 phone; the logs are in the journal repository
 (`results/release/p5-serve/`).
+
+## Checked with Open WebUI v0.13.3 on 2026-11-13
+
+Open WebUI (`ghcr.io/open-webui/open-webui:v0.13.3`) in Docker, its
+OpenAI connection pointed at `aether serve` (Qwen2.5-0.5B Q4_0, `-np 2
+-t 8`, with `--whisper` and `--tts`). Two settings are needed:
+
+- **Turn the model's built-in tools off** (Admin Panel > Settings > Models
+  > the model > Builtin Tools, all categories off). v0.13.3 sends a
+  `tools` array for them in every chat request, and Aether answers 400 for
+  `tools` by design (an unsupported field is named, never silently
+  dropped). With them off, chat works.
+- Nothing else: the model list, the system prompt and the audio endpoints
+  are taken from the OpenAI connection.
+
+| Check | Result |
+| --- | --- |
+| Model list | `qwen2.5-0.5b-q4_0.gguf` listed |
+| Streamed chat | first text after 2.7 s; the reply arrived in deltas over the websocket, the server at 7.96 cores |
+| Stop mid-reply | stopped after 65 characters; the text did not grow afterwards and `aether serve` dropped to idle (a direct client disconnect tested separately drops to 0.0 cores within 2 s) |
+| Regenerate | the message's ↻ opens a menu; **Try Again** runs the prompt again and the reply changes |
+| System prompt | "You are a pirate …" reached the model (`params.system` in the chat; it answered "Hello, mate!") |
+| Two chats at once (`-np 2`) | both answered; 401 and 104 characters |
+| Title generation | titles generated ("Hello", "COLORS", …) |
+| Text to speech | `/v1/audio/speech` through Open WebUI: 200, 18,668 bytes of MP3 (it transcodes Aether's 24 kHz WAV before playing) |
+| Speech to text | **fails**: Open WebUI converts the uploaded WAV to MP3 before calling `/v1/audio/transcriptions`, and Aether accepts a 16 kHz WAV only (`Error transcribing chunk: not a WAV file`). See the open item below |
+| An image in a chat | after T1 |
+
+Open item from this check: Open WebUI's speech-to-text cannot use
+`aether serve --whisper` until Aether decodes MP3 (or Open WebUI keeps the
+original WAV). Aether's endpoint documents WAV only; an MP3 decoder is a
+new dependency and a new decision, not made here.
+
