@@ -288,14 +288,24 @@ impl Moonshine {
     /// `[frames][dim]`, what the decoder cross-attends to, and `valid` the
     /// number of leading frames not masked as padding.
     pub fn encode(&self, samples: &[f32], pool: Option<&ThreadPool>) -> (Vec<f32>, usize) {
-        self.encode_traced(samples, pool, &mut |_, _| {})
+        self.encode_from(samples, 0, pool, &mut |_, _| {})
     }
 
     /// [`Moonshine::encode`], showing `tap` the frontend's output (`embed`),
     /// each encoder layer (`enc{l}`), the encoder's final norm (`enc_out`)
     /// and the adapter's output (`adapter`).
     pub fn encode_traced(&self, samples: &[f32], pool: Option<&ThreadPool>, tap: &mut dyn FnMut(&str, &[f32])) -> (Vec<f32>, usize) {
+        self.encode_from(samples, 0, pool, tap)
+    }
+
+    /// [`Moonshine::encode`] for a slice that starts at encoder frame
+    /// `first_pos` of the clip: the adapter's learned positions are the
+    /// global ones, so the slice can be the receptive field of a streaming
+    /// window rather than the whole prefix.
+    pub fn encode_from(&self, samples: &[f32], first_pos: usize, pool: Option<&ThreadPool>, tap: &mut dyn FnMut(&str, &[f32])) -> (Vec<f32>, usize) {
         assert!(samples.len() <= self.max_samples(), "{} samples: the adapter's positions hold {}", samples.len(), self.max_samples());
+        let nframes = self.encoder_frames(samples.len());
+        assert!(first_pos + nframes <= self.max_pos, "frames {first_pos}..{}: the adapter's positions hold {}", first_pos + nframes, self.max_pos);
         let (enc_dim, fl) = (self.enc_dim, self.frame_len);
         let frames = samples.len().div_ceil(fl);
         let nfull = samples.len() / fl;
@@ -360,7 +370,7 @@ impl Moonshine {
         tap("enc_out", &buf);
         // Adapter: learned positions, then a projection if the widths differ.
         let mut pos = vec![0f32; n * enc_dim];
-        par_chunks_mut(pool, &mut pos, enc_dim, &|i, row| self.pos_emb.row_f32(i, row));
+        par_chunks_mut(pool, &mut pos, enc_dim, &|i, row| self.pos_emb.row_f32(first_pos + i, row));
         let mut a = vec![0f32; n * enc_dim];
         par_chunks_mut(pool, &mut a, enc_dim, &|i, row| {
             row.copy_from_slice(&buf[i * enc_dim..(i + 1) * enc_dim]);
@@ -479,7 +489,13 @@ impl Moonshine {
     /// Greedy decoding of up to `max_new` tokens after the start token.
     pub fn transcribe(&self, samples: &[f32], max_new: usize, pool: Option<&ThreadPool>) -> Vec<usize> {
         let (adapter, valid) = self.encode(samples, pool);
-        let mut s = self.decoder(&adapter, valid, pool);
+        self.transcribe_adapter(&adapter, valid, max_new, pool)
+    }
+
+    /// [`Moonshine::transcribe`] from an adapter that is already encoded
+    /// (the streaming window keeps one).
+    pub fn transcribe_adapter(&self, adapter: &[f32], valid: usize, max_new: usize, pool: Option<&ThreadPool>) -> Vec<usize> {
+        let mut s = self.decoder(adapter, valid, pool);
         let mut ids = vec![self.bos];
         let mut logits = self.step(&mut s, self.bos, pool);
         while ids.len() <= max_new {
@@ -493,6 +509,21 @@ impl Moonshine {
         ids
     }
 
+    /// Encoder frames for `samples`: one per four 80-sample frontend frames.
+    pub fn encoder_frames(&self, samples: usize) -> usize {
+        samples.div_ceil(4 * self.frame_len)
+    }
+
+    /// The encoder frames a window needs on each side: the layers' left
+    /// windows add up, as do their right windows; the conv stem adds a few
+    /// frames on the left. A frame further than `left` from a window's start
+    /// and `right` from its end is computed exactly as in the whole prefix.
+    fn window_context(&self) -> (usize, usize) {
+        let left = self.windows.iter().map(|&(l, _)| l.saturating_sub(1)).sum::<usize>() + 8;
+        let right = self.windows.iter().map(|&(_, r)| r.saturating_sub(1)).sum::<usize>();
+        (left, right)
+    }
+
     /// The default token limit for a clip, from the model card:
     /// `int(samples · 6.5 / sample_rate)`.
     pub fn max_new_tokens(&self, samples: usize) -> usize {
@@ -500,15 +531,21 @@ impl Moonshine {
     }
 }
 
-/// Streaming state: audio pushed in chunks, the tokens of the prefix so far.
+/// Streaming state: audio pushed in chunks, the adapter of the prefix so far.
 ///
-/// This first implementation keeps the samples and re-runs the encoder and
-/// decoder on the whole prefix after each push; the model's encoder is
-/// windowed, so an incremental encoder can replace that without changing the
-/// decoder or the API.
+/// Each push re-encodes only a window: the new audio plus the receptive field
+/// on its left and right (about 2 s for these models), and keeps the adapter
+/// rows before it. The window's left margin is dropped (it lacks the audio
+/// before the window), so every kept row is the whole prefix's row. The
+/// decoder still runs on the whole adapter after each push, because its
+/// cross-attention for earlier tokens changes when new frames arrive; that is
+/// what the reference's prefix transcript does.
 #[derive(Default)]
 pub struct Stream {
     samples: Vec<f32>,
+    adapter: Vec<f32>,
+    frames: usize,
+    valid: usize,
 }
 
 impl Stream {
@@ -520,7 +557,40 @@ impl Stream {
     /// far (`max_new` caps the generated tokens, start token included).
     pub fn push(&mut self, chunk: &[f32], model: &Moonshine, max_new: usize, pool: Option<&ThreadPool>) -> Vec<usize> {
         self.samples.extend_from_slice(chunk);
-        model.transcribe(&self.samples, max_new, pool)
+        self.advance(model, pool);
+        if self.valid == 0 {
+            return Vec::new();
+        }
+        model.transcribe_adapter(&self.adapter, self.valid, max_new, pool)
+    }
+
+    fn advance(&mut self, model: &Moonshine, pool: Option<&ThreadPool>) {
+        let total = model.encoder_frames(self.samples.len());
+        if total == 0 {
+            return;
+        }
+        let (left, right) = model.window_context();
+        // Frames from `need_from` on change when audio is added (their right
+        // window was truncated or touched a padding frame); the window starts
+        // `left` frames earlier so the kept rows have their full left context.
+        // The previous prefix's *valid* frames are the stable ones: a frame
+        // whose window reached a partial frame changes when that frame fills.
+        // Two more frames: the conv masks keep a frame whose window includes
+        // a trailing partial input frame, but its value changes when that
+        // frame fills, so it is not final yet.
+        let need_from = self.valid.saturating_sub(right + 2);
+        let start = need_from.saturating_sub(left);
+        let start_sample = start * 4 * model.frame_len;
+        let (win, win_valid) = model.encode_from(&self.samples[start_sample..], start, pool, &mut |_, _| {});
+        let dim = model.dim;
+        let win_frames = win.len() / dim;
+        assert_eq!(start + win_frames, total, "window frames");
+        let discard = if start == 0 { 0 } else { left.min(win_frames) };
+        let from = start + discard;
+        self.adapter.resize(total * dim, 0.0);
+        self.adapter[from * dim..].copy_from_slice(&win[discard * dim..]);
+        self.frames = total;
+        self.valid = start + win_valid;
     }
 
     /// Everything pushed so far.
@@ -528,9 +598,25 @@ impl Stream {
         &self.samples
     }
 
+    /// The adapter of the prefix, `[frames][dim]`.
+    pub fn adapter(&self) -> &[f32] {
+        &self.adapter
+    }
+
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+
+    pub fn valid(&self) -> usize {
+        self.valid
+    }
+
     /// Drops the audio, for a new utterance.
     pub fn reset(&mut self) {
         self.samples.clear();
+        self.adapter.clear();
+        self.frames = 0;
+        self.valid = 0;
     }
 }
 
@@ -791,6 +877,12 @@ mod tests {
                     }
                     at += 1;
                 }
+                // The windowed encoder keeps exactly the full prefix's
+                // adapter (up to the kernels' rounding).
+                let (full, full_valid) = m.encode(&samples[..secs * m.sample_rate], Some(&pool));
+                assert_eq!((stream.frames(), stream.valid()), (full.len() / m.dim, full_valid), "clip {i} stream {secs}s shape");
+                let (_, rel) = max_errors(stream.adapter(), &full);
+                assert!(rel < 1e-6, "clip {i} stream {secs}s adapter: relative error {rel:.2e}");
                 n += 1;
             }
             // A length that is not a whole number of frames, pushed in
@@ -806,10 +898,24 @@ mod tests {
                     got = stream.push(c, &m, 64, Some(&pool));
                 }
                 assert_eq!(got, want, "clip {i} odd length, streamed");
+                let (full, _) = m.encode(&samples[..len], Some(&pool));
+                let (_, rel) = max_errors(stream.adapter(), &full);
+                assert!(rel < 1e-6, "clip {i} odd length adapter: relative error {rel:.2e}");
                 n += 1;
             }
         }
         assert!(n > 0);
+    }
+
+    /// More than 4096 frontend frames but fewer than the adapter's 4096
+    /// encoder frames: the bound is on encoder frames, not frontend ones.
+    #[test]
+    fn moonshine_accepts_a_clip_over_20_seconds() {
+        let Some((m, _, _)) = model("tiny") else { return };
+        let samples = vec![0f32; 25 * 16000];
+        let (adapter, valid) = m.encode(&samples, None);
+        assert_eq!(adapter.len() / m.dim, m.encoder_frames(samples.len()));
+        assert!(valid > 0);
     }
 
     #[test]

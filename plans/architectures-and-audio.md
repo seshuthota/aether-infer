@@ -22,8 +22,8 @@ so is step 3 (F7 against whisper.cpp: encoder ~2× faster, decoder slower
 per token). Step 4 (small) was done earlier, and step 5 merged the branch
 into `main` (PR #3, `de73cd3`). F6 is done for Moonshine Streaming tiny
 and small (3.3): frontend, encoder, adapter, decoder, greedy decoding,
-streaming prefixes and the API; a true incremental encoder is owed. Part G
-has not started.
+streaming prefixes and the API, with a windowed incremental encoder; the
+decoder still re-runs the prefix per push. Part G has not started.
 
 Updated 2026-11-11: the phone rows for D5 and E3 are measured (the whole
 phone suite passes after three test fixes, `503ec46`; perplexity / KL and
@@ -54,7 +54,7 @@ relative (S / M / L), not days.
 | F5 | done: API (`Transcriber`), CLI (`aether transcribe`), C ABI (`aether_transcribe`), server (`--whisper`, `/v1/audio/*`), AAR (`dev.aether.Transcriber`). Owed: the AAR and the phone suite run on the phone (no phone connected 2026-11-11) |
 | F-speed | done on the PC: base's encoder ~0.6 s and a whole 11 s transcription 0.71–0.79 s at 8 threads (was 6.2–6.6 s); decoder ~9.6 ms/token (3.3) |
 | F7 | done on the phone against whisper.cpp: encoder ~2× faster, decoder 1.8–2.8× slower per token; same text on the five clips (3.3) |
-| F6 | done for tiny (CPU, PC and phone) and small (CPU, PC): frontend, windowed encoder, adapter, RoPE decoder, greedy, streaming prefixes and the API (3.3); a true incremental encoder is owed |
+| F6 | done for tiny (CPU, PC and phone) and small (CPU, PC): frontend, windowed encoder, adapter, RoPE decoder, greedy, streaming prefixes and the API (3.3); the stream re-encodes only a receptive-field window, though the decoder still re-runs per push |
 | G, H, I | planned |
 
 Part D's numbers, the files it touched and its findings are in section 1;
@@ -909,11 +909,28 @@ longer than the adapter's positions cover (81.9 s) instead of panicking;
 refuses a non-finite chunk without keeping it; `from_hf_json` also reads
 the `["a", "b"]` merge form.
 
-**Owed.** The stream re-runs the encoder and decoder over the accumulated
-prefix after every push, so a long session costs O(n²); the model's encoder
-is windowed, so an incremental version can replace it behind the same
-handle. Small has no phone run (its weights and dump are host-only), which
-is by design.
+**Incremental encoder (2026-11-12).** `Stream` no longer re-encodes the
+prefix: each push encodes only the new audio plus the layers' receptive
+field (98 encoder frames on the left and 12 on the right for tiny; the
+window is built from `sum(left−1) + 8` and `sum(right−1)`), keeps the
+adapter rows before it, and drops the window's left margin where the audio
+before the slice is missing. The stability test uses the previous prefix's
+**valid** frames plus two, because a trailing partial 80-sample frame
+changes the last conv frames while the conv masks still mark them valid.
+The kept adapter is exactly the whole prefix's (1/2/4/8 s and the odd
+lengths: relative error < 1e-6; tokens identical). The decoder still runs
+on the prefix after each push — its cross-attention for earlier tokens
+changes when new frames arrive — so the stream's cost is now the decoder:
+on the PC, 66 s of jfk in 1 s pushes takes 43.6 s against 56.3 s for the
+prefix re-run, and one full transcribe is 1.04 s. A test with a 25 s clip
+also pins the position bound to the adapter's 4096 **encoder** frames, not
+the 4096 frontend ones (which would have panicked at 20.5 s).
+
+**Owed.** The decoder still re-decodes the prefix on each push; a
+streaming decoder that continues its cache would return different partial
+text (the reference's prefix re-attends to all frames), so that is a
+separate API decision. Small has no phone run (its weights and dump are
+host-only), which is by design.
 
 ### 3.4 Next, in order (written 2026-11-11)
 
@@ -963,8 +980,8 @@ steps 1 and 2.
    when absent. One Python job at a time; never beside a Gemma test.
 5. **Merge `whisper-stt` into `main`** (a PR; the user pushes or approves
    the push) once steps 1–2 pass, so F6 starts from main.
-6. **F6, Moonshine streaming — M/L — DONE for tiny and small 2026-11-12; a
-   true incremental encoder owed.** As in 3.2: fetch step reads its
+6. **F6, Moonshine streaming — M/L — DONE for tiny and small 2026-11-12;
+   the stream's encoder is now windowed.** As in 3.2: fetch step reads its
    `config.json`, license (English model, MIT) and the transformers class;
    then preprocessor, sliding-window encoder, adapter, decoder, streaming
    state, each against transformers chunk by chunk. API: a streaming variant
