@@ -20,7 +20,7 @@ reference itself computes. Per case `c{i}`, into MODEL/ref.safetensors:
 - `c{i}.ids`: the text tokens of `<|im_start|>assistant\\n{text}<|im_end|>\\n<|im_start|>assistant\\n`;
 - `c{i}.embeds`: every input row the talker's transformer received, prefill
   then one per generated frame, [rows, 1024]; `c{i}.prefill` is the prefill's
-  row count (an i32 scalar in a [1] tensor);
+  row count (a [1] tensor);
 - `c{i}.logits`: the codec head's logits at each of those calls' last row,
   [frames + 1, 3072] (the last one is where EOS was chosen);
 - `c{i}.layer{l}`: the talker's layer outputs for the prefill rows and the
@@ -28,7 +28,7 @@ reference itself computes. Per case `c{i}`, into MODEL/ref.safetensors:
   final norm's output (what `codec_head` reads; transformers 4.57 records
   each layer's input and then the normed output, so layer 27's own output
   is not kept);
-- `c{i}.codes`: the codes, [frames, 16] (i32), EOS excluded;
+- `c{i}.codes`: the codes, [frames, 16], EOS excluded;
 - `c{i}.cp_logits`: the code predictor's logits for codes 1..15 of every
   frame, [frames, 15, 2048], and `c{i}.cp_in`: its two prefill rows
   (the talker's last hidden state and the first code's embedding) per frame,
@@ -41,7 +41,9 @@ reference itself computes. Per case `c{i}`, into MODEL/ref.safetensors:
   the clamp), and `c{i}.wav` (24 kHz, the reference's output).
 
 `cases.json` holds the text, speaker, language, `non_streaming_mode`, the
-codec prefill ids the reference chose, and the frame count.
+codec prefill ids the reference chose, and the frame count. Integers (ids,
+codes, the prefill count) are stored as f32, which holds them exactly, as
+the engine's safetensors reader takes float tensors only.
 """
 
 import json
@@ -131,13 +133,13 @@ def main():
         assert n == frames, (n, frames)
         cp_logits = np.stack(rec["cp_logits"]).reshape(frames, 15, -1)
         p = f"c{i}"
-        tensors[f"{p}.ids"] = ids.numpy().astype(np.int32)
+        tensors[f"{p}.ids"] = ids.numpy().astype(np.float32)
         tensors[f"{p}.embeds"] = embeds
-        tensors[f"{p}.prefill"] = np.array([prefill], dtype=np.int32)
+        tensors[f"{p}.prefill"] = np.array([prefill], dtype=np.float32)
         tensors[f"{p}.logits"] = np.stack(rec["logits"])
         for l in range(len(rec["layers"][0])):
             tensors[f"{p}.layer{l}"] = np.concatenate([step[l] for step in rec["layers"]], axis=0)
-        tensors[f"{p}.codes"] = codes.astype(np.int32)
+        tensors[f"{p}.codes"] = codes.astype(np.float32)
         tensors[f"{p}.cp_logits"] = cp_logits
         tensors[f"{p}.cp_in"] = np.stack(rec["cp_in"])
         taps = codec_taps(codec, torch.from_numpy(codes.astype(np.int64)))

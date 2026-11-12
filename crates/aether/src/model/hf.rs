@@ -46,6 +46,11 @@ fn bad(msg: String) -> io::Error {
 fn rope_freqs(j: &Json, theta: f32, head_dim: usize) -> io::Result<Vec<f32>> {
     let Some(s) = j.get("rope_scaling").filter(|v| !matches!(v, Json::Null)) else { return Ok(Vec::new()) };
     let kind = s.get("rope_type").or_else(|| s.get("type")).and_then(Json::as_str).unwrap_or("?");
+    if kind == "default" {
+        // No scaling (Qwen3-TTS states it, with M-RoPE sections that its
+        // text-only positions make plain RoPE).
+        return Ok(Vec::new());
+    }
     if kind != "llama3" {
         return Err(bad(format!("rope_scaling {kind:?} is not supported (llama3)")));
     }
@@ -78,12 +83,18 @@ fn rope_freqs(j: &Json, theta: f32, head_dim: usize) -> io::Result<Vec<f32>> {
 pub fn load_config(dir: &Path, max_seq: usize) -> io::Result<Config> {
     let text = std::fs::read_to_string(dir.join("config.json"))?;
     let j = Json::parse(&text).map_err(|e| bad(format!("config.json: {e}")))?;
+    let model_type = j.get("model_type").and_then(Json::as_str).unwrap_or("?");
+    config_from_json(&j, model_type, max_seq)
+}
+
+/// A [`Config`] from a `config.json` object (or a nested one, such as
+/// Qwen3-TTS's `talker_config`) read as the [`Arch`] named `arch`.
+pub fn config_from_json(j: &Json, arch: &str, max_seq: usize) -> io::Result<Config> {
     let num = |k: &str| j.get(k).and_then(Json::as_usize).ok_or_else(|| bad(format!("config.json: missing {k}")));
     let float = |k: &str, default: f64| j.get(k).and_then(Json::as_f64).unwrap_or(default) as f32;
-    let model_type = j.get("model_type").and_then(Json::as_str).unwrap_or("?");
-    let a = Arch::get(model_type).filter(|a| a.hf).ok_or_else(|| {
+    let a = Arch::get(arch).filter(|a| a.hf).ok_or_else(|| {
         let known: Vec<&str> = Arch::all().filter(|a| a.hf).map(|a| a.name).collect();
-        bad(format!("model_type {model_type:?} is not supported ({})", known.join(", ")))
+        bad(format!("model_type {arch:?} is not supported ({})", known.join(", ")))
     })?;
     let n_heads = num("num_attention_heads")?;
     let dim = num("hidden_size")?;
@@ -151,7 +162,31 @@ pub fn load(dir: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weight
     let dir = dir.as_ref();
     let config = load_config(dir, max_seq)?;
     let st = shards(dir)?;
-    let c = &config;
+    let weights = load_weights(&st, &config, &Names::CAUSAL_LM)?;
+    Ok((config, weights))
+}
+
+/// Where a Llama-style stack's tensors are in a checkpoint.
+pub struct Names<'a> {
+    /// The prefix of `{layers}.{l}.self_attn…`.
+    pub layers: &'a str,
+    pub embed: &'a str,
+    pub norm: &'a str,
+    /// The classifier, if the checkpoint has one under this name (else the
+    /// embedding is tied).
+    pub head: &'a str,
+}
+
+impl Names<'_> {
+    /// transformers' `…ForCausalLM`.
+    pub const CAUSAL_LM: Names<'static> =
+        Names { layers: "model.layers", embed: "model.embed_tokens.weight", norm: "model.norm.weight", head: "lm_head.weight" };
+}
+
+/// The weights of the stack `config` describes, from the tensors `names`
+/// gives.
+pub fn load_weights(st: &[SafeTensors], config: &Config, names: &Names) -> io::Result<Weights> {
+    let c = config;
     let dim = c.dim;
 
     // One tensor, checked against the shape the config implies, widened to f32.
@@ -171,7 +206,7 @@ pub fn load(dir: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weight
     let bias = |name: &str, n: usize| -> io::Result<Option<AlignedBuf>> { if has(name) { tensor(name, &[n]).map(Some) } else { Ok(None) } };
     let layers = (0..c.n_layers)
         .map(|l| {
-            let p = format!("model.layers.{l}");
+            let p = format!("{}.{l}", names.layers);
             let (hs, qd, kv_dim, hidden) = (c.head_dim_of(l), c.q_dim(l), c.kv_dim_of(l), c.hidden_of(l));
             Ok(LayerWeights {
                 attn_norm: tensor(&format!("{p}.input_layernorm.weight"), &[dim])?,
@@ -199,15 +234,8 @@ pub fn load(dir: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weight
             })
         })
         .collect::<io::Result<Vec<_>>>()?;
-    let classifier = if has("lm_head.weight") { Some(mat("lm_head.weight", &[c.vocab_size, dim])?) } else { None };
-    let weights = Weights {
-        token_embedding: mat("model.embed_tokens.weight", &[c.vocab_size, dim])?,
-        layers,
-        final_norm: tensor("model.norm.weight", &[dim])?,
-        classifier,
-        ple: None,
-    };
-    Ok((config, weights))
+    let classifier = if has(names.head) { Some(mat(names.head, &[c.vocab_size, dim])?) } else { None };
+    Ok(Weights { token_embedding: mat(names.embed, &[c.vocab_size, dim])?, layers, final_norm: tensor(names.norm, &[dim])?, classifier, ple: None })
 }
 
 #[cfg(test)]

@@ -17,6 +17,7 @@ use super::mmap::Mmap;
 use std::io;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dtype {
@@ -115,7 +116,7 @@ pub fn f16_to_f32(h: u16) -> f32 {
 }
 
 pub struct SafeTensors {
-    map: Mmap,
+    map: Arc<Mmap>,
     tensors: Vec<(String, Info)>,
 }
 
@@ -156,7 +157,7 @@ impl SafeTensors {
             }
             tensors.push((name.clone(), Info { dtype, shape, bytes }));
         }
-        Ok(SafeTensors { map, tensors })
+        Ok(SafeTensors { map: Arc::new(map), tensors })
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
@@ -170,6 +171,24 @@ impl SafeTensors {
     pub fn get(&self, name: &str) -> Option<View<'_>> {
         let info = self.info(name)?;
         Some(View { dtype: info.dtype, shape: &info.shape, bytes: &self.map.as_bytes()[info.bytes.clone()] })
+    }
+
+    /// A 2-D tensor read one row at a time ([`crate::weight::Rows`]): it
+    /// stays in the mapping, so only the rows looked up are paged in
+    /// (Qwen3-TTS's text embedding, 151 936 × 2048 in bf16).
+    pub fn rows(&self, name: &str) -> io::Result<crate::weight::Rows> {
+        use crate::weight::{Mapped, Rows};
+        let info = self.info(name).ok_or_else(|| bad(format!("missing tensor {name}")))?;
+        if info.shape.len() != 2 {
+            return Err(bad(format!("{name}: shape {:?} is not a table", info.shape)));
+        }
+        let n = info.shape[0] * info.shape[1];
+        let at = info.bytes.start;
+        match info.dtype {
+            Dtype::BF16 => Ok(Rows::BF16(Mapped::new(Arc::clone(&self.map), at, n)?)),
+            Dtype::F32 => Ok(Rows::F32(Mapped::new(Arc::clone(&self.map), at, n)?)),
+            Dtype::F16 => Err(bad(format!("{name}: an f16 table is not supported"))),
+        }
     }
 }
 

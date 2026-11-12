@@ -1,0 +1,453 @@
+//! Qwen3-TTS (12 Hz, 0.6B; plans/architectures-and-audio.md, Part G):
+//! text to 24 kHz speech in three networks.
+//!
+//! - The **talker**, a Qwen3 stack (28 layers, 1024 wide) whose every input
+//!   row is a sum: a text row (the 151 936 × 2048 text table through
+//!   `text_projection`, Linear + SiLU + Linear) plus a codec row (the
+//!   3072-entry codec table: 2048 audio codes and control ids). Its head
+//!   (`codec_head`) predicts the first of a frame's 16 codes.
+//! - The **code predictor**, 5 more Qwen3 layers run afresh per frame on the
+//!   talker's last hidden state and the first code, predicting codes 1–15
+//!   one after another with a table and a head per code.
+//! - The **codec decoder** turns the 16 codes of each 80 ms frame into 1920
+//!   samples.
+//!
+//! The talker's "M-RoPE" gets the same position in all three sections for
+//! speech, which is plain RoPE, so it runs as an ordinary
+//! [`Transformer`] fed embedding rows ([`Transformer::forward_embed`]).
+//!
+//! The prompt (`qwen_tts`' `generate` for a preset speaker), with `text`
+//! the ids of `<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n`
+//! between its first 3 and its last 5:
+//!
+//! ```text
+//! rows                text side                     codec side
+//! 3                   <|im_start|> assistant \n     —
+//! k − 1               tts_pad …, tts_bos (last)     the tags, the speaker
+//!                                                    (k = tags + speaker + [pad, bos])
+//! non-streaming:
+//!   |text| + 1        text…, tts_eos                pad
+//!   1                 tts_pad                       bos
+//! streaming:
+//!   1                 text[0]                       bos
+//! ```
+//!
+//! where the tags are `think, think_bos, language, think_eos`, or
+//! `nothink, think_bos, think_eos` when the language is left to the model.
+//! Frame `f`'s input row is the sum of its 16 codes' embeddings plus the
+//! text row `trailing[f]` (non-streaming: always `tts_pad`; streaming: the
+//! rest of the text, then `tts_eos`, then `tts_pad`).
+
+use super::config::Config;
+use super::hf::{Names, config_from_json, load_weights};
+use super::transformer::Transformer;
+use crate::aligned::AlignedBuf;
+use crate::format::json::Json;
+use crate::format::safetensors::SafeTensors;
+use crate::kernels as k;
+use crate::pool::ThreadPool;
+use crate::weight::{Rows, Weight};
+use std::io;
+use std::path::Path;
+
+fn bad(msg: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+fn invalid(msg: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg)
+}
+
+/// Codes per frame.
+pub const GROUPS: usize = 16;
+
+/// The codec vocabulary's control ids (`talker_config`).
+#[derive(Debug, Clone)]
+pub struct CodecIds {
+    pub pad: usize,
+    pub bos: usize,
+    pub eos: usize,
+    pub think: usize,
+    pub nothink: usize,
+    pub think_bos: usize,
+    pub think_eos: usize,
+    /// Language name (lower case) → id.
+    pub languages: Vec<(String, usize)>,
+    /// Speaker name (lower case) → id, and the dialect that replaces the
+    /// language for `chinese` / `auto`, if any.
+    pub speakers: Vec<(String, usize, Option<String>)>,
+}
+
+/// The text side's special tokens (top-level `config.json`).
+#[derive(Debug, Clone, Copy)]
+pub struct TextIds {
+    pub tts_bos: usize,
+    pub tts_eos: usize,
+    pub tts_pad: usize,
+}
+
+/// A prompt's talker input rows and the text rows the frames add.
+pub struct Prompt {
+    /// `[rows, dim]`, the prefill.
+    pub rows: Vec<f32>,
+    /// `[n, dim]`: frame `f` adds row `f`, or `tts_pad` past the end.
+    pub trailing: Vec<f32>,
+}
+
+pub struct Qwen3Tts {
+    /// The talker: the codec table is its token embedding, `codec_head`
+    /// its classifier.
+    pub talker: Transformer,
+    /// `[151 936, 2048]`, bf16, read a row at a time from the mapping.
+    text_embedding: Rows,
+    text_dim: usize,
+    fc1: Weight,
+    fc1_b: AlignedBuf,
+    fc2: Weight,
+    fc2_b: AlignedBuf,
+    /// The code predictor's input tables for codes 1–15, `[2048, dim]` each.
+    cp_tables: Vec<Rows>,
+    pub codec: CodecIds,
+    pub text: TextIds,
+    /// `tts_pad`'s projected row (every frame of a non-streaming prompt).
+    pad_row: Vec<f32>,
+    pub dim: usize,
+}
+
+impl Qwen3Tts {
+    /// Loads the talker from a checkpoint directory, its KV cache sized
+    /// for `max_seq` positions (prompt rows plus frames).
+    pub fn load(dir: impl AsRef<Path>, max_seq: usize) -> io::Result<Qwen3Tts> {
+        let dir = dir.as_ref();
+        let text = std::fs::read_to_string(dir.join("config.json"))?;
+        let j = Json::parse(&text).map_err(|e| bad(format!("config.json: {e}")))?;
+        if j.get("model_type").and_then(Json::as_str) != Some("qwen3_tts") {
+            return Err(bad("config.json: model_type is not qwen3_tts".into()));
+        }
+        if j.get("tokenizer_type").and_then(Json::as_str) != Some("qwen3_tts_tokenizer_12hz") {
+            return Err(bad("config.json: only the 12 Hz speech tokenizer is supported".into()));
+        }
+        let tc = j.get("talker_config").ok_or_else(|| bad("config.json: no talker_config".into()))?;
+        let num = |o: &Json, k: &str| o.get(k).and_then(Json::as_usize).ok_or_else(|| bad(format!("config.json: missing {k}")));
+        if num(tc, "num_code_groups")? != GROUPS {
+            return Err(bad(format!("config.json: {} code groups, expected {GROUPS}", num(tc, "num_code_groups")?)));
+        }
+        let config: Config = config_from_json(tc, "qwen3", max_seq)?;
+        let st = [SafeTensors::open(dir.join("model.safetensors"))?];
+        let names = Names {
+            layers: "talker.model.layers",
+            embed: "talker.model.codec_embedding.weight",
+            norm: "talker.model.norm.weight",
+            head: "talker.codec_head.weight",
+        };
+        let weights = load_weights(&st, &config, &names)?;
+        let dim = config.dim;
+        let text_dim = num(tc, "text_hidden_size")?;
+        let tensor = |name: &str, shape: &[usize]| -> io::Result<AlignedBuf> {
+            let v = st[0].get(name).ok_or_else(|| bad(format!("missing tensor {name}")))?;
+            if v.shape != shape {
+                return Err(bad(format!("{name}: shape {:?}, expected {shape:?}", v.shape)));
+            }
+            let mut buf = AlignedBuf::zeros(v.numel());
+            v.to_f32(&mut buf);
+            Ok(buf)
+        };
+        let text_vocab = num(tc, "text_vocab_size")?;
+        let shape_of = |name: &str| st[0].info(name).map(|i| i.shape.clone());
+        if shape_of("talker.model.text_embedding.weight") != Some(vec![text_vocab, text_dim]) {
+            return Err(bad(format!("talker.model.text_embedding.weight: expected [{text_vocab}, {text_dim}]")));
+        }
+        let text_embedding = st[0].rows("talker.model.text_embedding.weight")?;
+        let fc1 = Weight::from(tensor("talker.text_projection.linear_fc1.weight", &[text_dim, text_dim])?);
+        let fc1_b = tensor("talker.text_projection.linear_fc1.bias", &[text_dim])?;
+        let fc2 = Weight::from(tensor("talker.text_projection.linear_fc2.weight", &[dim, text_dim])?);
+        let fc2_b = tensor("talker.text_projection.linear_fc2.bias", &[dim])?;
+        if tc.get("hidden_act").and_then(Json::as_str) != Some("silu") {
+            return Err(bad("config.json: text_projection's activation is not silu".into()));
+        }
+        let cp_vocab = tc.get("code_predictor_config").map(|c| num(c, "vocab_size")).transpose()?.unwrap_or(0);
+        let cp_tables = (0..GROUPS - 1)
+            .map(|i| {
+                let name = format!("talker.code_predictor.model.codec_embedding.{i}.weight");
+                if shape_of(&name) != Some(vec![cp_vocab, dim]) {
+                    return Err(bad(format!("{name}: expected [{cp_vocab}, {dim}]")));
+                }
+                st[0].rows(&name)
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+
+        let id = |k: &str| num(tc, k);
+        let map = |k: &str| -> io::Result<Vec<(String, usize)>> {
+            let o = tc.get(k).and_then(Json::as_object).ok_or_else(|| bad(format!("config.json: no {k}")))?;
+            o.iter().map(|(n, v)| v.as_usize().map(|v| (n.to_lowercase(), v)).ok_or_else(|| bad(format!("config.json: {k}.{n}")))).collect()
+        };
+        let dialects = tc.get("spk_is_dialect").and_then(Json::as_object).unwrap_or(&[]);
+        let speakers = map("spk_id")?
+            .into_iter()
+            .map(|(n, v)| {
+                let d = dialects.iter().find(|(m, _)| m.to_lowercase() == n).and_then(|(_, d)| d.as_str()).map(str::to_lowercase);
+                (n, v, d)
+            })
+            .collect();
+        let codec = CodecIds {
+            pad: id("codec_pad_id")?,
+            bos: id("codec_bos_id")?,
+            eos: id("codec_eos_token_id")?,
+            think: id("codec_think_id")?,
+            nothink: id("codec_nothink_id")?,
+            think_bos: id("codec_think_bos_id")?,
+            think_eos: id("codec_think_eos_id")?,
+            languages: map("codec_language_id")?,
+            speakers,
+        };
+        let text = TextIds { tts_bos: num(&j, "tts_bos_token_id")?, tts_eos: num(&j, "tts_eos_token_id")?, tts_pad: num(&j, "tts_pad_token_id")? };
+        let mut tts = Qwen3Tts {
+            talker: Transformer::new(config, weights),
+            text_embedding,
+            text_dim,
+            fc1,
+            fc1_b,
+            fc2,
+            fc2_b,
+            cp_tables,
+            codec,
+            text,
+            pad_row: Vec::new(),
+            dim,
+        };
+        tts.pad_row = tts.text_row(tts.text.tts_pad);
+        Ok(tts)
+    }
+
+    /// A text token's talker row: its 2048-wide embedding through
+    /// `text_projection`.
+    pub fn text_row(&self, id: usize) -> Vec<f32> {
+        let pool = self.talker.pool();
+        let mut e = vec![0f32; self.text_dim];
+        self.text_embedding.row_f32(id, &mut e);
+        let mut h = vec![0f32; self.text_dim];
+        k::linear_on(pool, &mut h, &e, &self.fc1);
+        k::add_inplace(&mut h, &self.fc1_b);
+        k::silu_inplace(&mut h);
+        let mut out = vec![0f32; self.dim];
+        k::linear_on(pool, &mut out, &h, &self.fc2);
+        k::add_inplace(&mut out, &self.fc2_b);
+        out
+    }
+
+    /// A codec id's talker row (the codec table's).
+    pub fn codec_row(&self, id: usize) -> Vec<f32> {
+        let mut out = vec![0f32; self.dim];
+        self.talker.weights.token_embedding.row_f32(id, &mut out);
+        out
+    }
+
+    /// The codec tags for `speaker` and `language` (`"auto"` lets the model
+    /// choose; names are case-insensitive): what follows the role rows.
+    pub fn codec_tags(&self, speaker: Option<&str>, language: &str) -> io::Result<Vec<usize>> {
+        let c = &self.codec;
+        let lang = language.to_lowercase();
+        let mut lang_id = if lang == "auto" {
+            None
+        } else {
+            Some(c.languages.iter().find(|(n, _)| *n == lang).map(|&(_, v)| v).ok_or_else(|| invalid(format!("unknown language {language:?}")))?)
+        };
+        let spk = match speaker {
+            None => None,
+            Some(s) => {
+                let s = s.to_lowercase();
+                Some(c.speakers.iter().find(|(n, ..)| *n == s).ok_or_else(|| invalid(format!("unknown speaker {s:?}")))?)
+            }
+        };
+        // A dialect speaker speaks its dialect when the language is Chinese
+        // or left to the model.
+        if let Some((_, _, Some(d))) = spk
+            && (lang == "chinese" || lang == "auto")
+        {
+            lang_id = Some(c.languages.iter().find(|(n, _)| n == d).map(|&(_, v)| v).ok_or_else(|| bad(format!("dialect {d:?} has no language id")))?);
+        }
+        let mut tags = match lang_id {
+            Some(l) => vec![c.think, c.think_bos, l, c.think_eos],
+            None => vec![c.nothink, c.think_bos, c.think_eos],
+        };
+        if let Some(&(_, id, _)) = spk {
+            tags.push(id);
+        }
+        tags.extend([c.pad, c.bos]);
+        Ok(tags)
+    }
+
+    /// The talker's prompt for the text ids `ids` (the chat-wrapped text,
+    /// see the module docs), a preset `speaker` and `language`; `streaming`
+    /// feeds the text one token per frame instead of all in the prompt.
+    pub fn prompt(&self, ids: &[usize], speaker: Option<&str>, language: &str, streaming: bool) -> io::Result<Prompt> {
+        if ids.len() < 9 {
+            return Err(invalid(format!("{} ids: the wrapped text needs at least one token", ids.len())));
+        }
+        let text = &ids[3..ids.len() - 5];
+        let tags = self.codec_tags(speaker, language)?;
+        let d = self.dim;
+        let mut rows = Vec::with_capacity((3 + tags.len() + text.len() + 2) * d);
+        for &id in &ids[..3] {
+            rows.extend(self.text_row(id));
+        }
+        let bos_row = self.text_row(self.text.tts_bos);
+        for (j, &tag) in tags[..tags.len() - 1].iter().enumerate() {
+            let mut r = if j + 2 == tags.len() { bos_row.clone() } else { self.pad_row.clone() };
+            k::add_inplace(&mut r, &self.codec_row(tag));
+            rows.extend(r);
+        }
+        let eos_row = self.text_row(self.text.tts_eos);
+        let mut trailing = Vec::new();
+        if streaming {
+            let mut r = self.text_row(text[0]);
+            k::add_inplace(&mut r, &self.codec_row(self.codec.bos));
+            rows.extend(r);
+            for &id in &text[1..] {
+                trailing.extend(self.text_row(id));
+            }
+            trailing.extend(&eos_row);
+        } else {
+            let pad = self.codec_row(self.codec.pad);
+            for r in text.iter().map(|&id| self.text_row(id)).chain([eos_row]) {
+                let mut r = r;
+                k::add_inplace(&mut r, &pad);
+                rows.extend(r);
+            }
+            let mut r = self.pad_row.clone();
+            k::add_inplace(&mut r, &self.codec_row(self.codec.bos));
+            rows.extend(r);
+        }
+        Ok(Prompt { rows, trailing })
+    }
+
+    /// Frame `f`'s talker input: the sum of its 16 codes' embeddings (code
+    /// 0 from the codec table, code `i` from the code predictor's table
+    /// `i − 1`) plus the prompt's text row for that frame.
+    pub fn frame_row(&self, codes: &[usize], f: usize, p: &Prompt, out: &mut [f32]) {
+        assert_eq!(codes.len(), GROUPS);
+        let d = self.dim;
+        self.talker.weights.token_embedding.row_f32(codes[0], out);
+        let mut r = vec![0f32; d];
+        for (t, &c) in self.cp_tables.iter().zip(&codes[1..]) {
+            t.row_f32(c, &mut r);
+            k::add_inplace(out, &r);
+        }
+        let text = if (f + 1) * d <= p.trailing.len() { &p.trailing[f * d..(f + 1) * d] } else { &self.pad_row[..] };
+        k::add_inplace(out, text);
+    }
+
+    pub fn set_pool(&mut self, pool: ThreadPool) {
+        self.talker.set_pool(pool);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::transformer::Observer;
+    use crate::testutil::{host_golden, max_errors};
+
+    const DIR: &str = "Qwen3-TTS-12Hz-0.6B-CustomVoice";
+
+    fn get(st: &SafeTensors, name: &str) -> Vec<f32> {
+        let v = st.get(name).unwrap_or_else(|| panic!("reference has no {name}"));
+        let mut out = vec![0f32; v.numel()];
+        v.to_f32(&mut out);
+        out
+    }
+
+    fn pool() -> ThreadPool {
+        ThreadPool::new(&(0..std::thread::available_parallelism().map_or(4, |n| n.get()).min(8)).collect::<Vec<_>>()).unwrap()
+    }
+
+    /// The reference's cases: (speaker, language, streaming).
+    fn cases(dir: &Path) -> Vec<(String, String, bool)> {
+        let j = Json::parse(&std::fs::read_to_string(dir.join("cases.json")).unwrap()).unwrap();
+        j.as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                let s = |k: &str| c.get(k).and_then(Json::as_str).unwrap().to_string();
+                (s("speaker"), s("language"), matches!(c.get("non_streaming_mode"), Some(Json::Bool(false))))
+            })
+            .collect()
+    }
+
+    /// Records each layer's output (`layer_out`) per position.
+    struct Layers(Vec<(usize, usize, Vec<f32>)>);
+    impl Observer for Layers {
+        fn tap(&mut self, name: &str, layer: Option<usize>, pos: usize, data: &[f32]) {
+            if name == "layer_out" {
+                self.0.push((layer.unwrap(), pos, data.to_vec()));
+            }
+        }
+    }
+
+    /// G1: the prompt rows, the talker's layer outputs and its logits,
+    /// teacher-forced on the reference's codes, for every case.
+    #[test]
+    fn talker_matches_qwen_tts() {
+        let Some(dir) = host_golden(DIR) else { return };
+        let Some(refp) = host_golden(&format!("{DIR}/ref.safetensors")) else { return };
+        let mut m = Qwen3Tts::load(&dir, 512).unwrap();
+        m.set_pool(pool());
+        let st = SafeTensors::open(refp).unwrap();
+        let d = m.dim;
+        let vocab = m.talker.config.vocab_size;
+        for (i, (speaker, language, streaming)) in cases(&dir).into_iter().enumerate() {
+            let p = format!("c{i}");
+            let ids: Vec<usize> = get(&st, &format!("{p}.ids")).iter().map(|&v| v as usize).collect();
+            let prefill = get(&st, &format!("{p}.prefill"))[0] as usize;
+            let embeds = get(&st, &format!("{p}.embeds"));
+            let logits = get(&st, &format!("{p}.logits"));
+            let codes: Vec<usize> = get(&st, &format!("{p}.codes")).iter().map(|&v| v as usize).collect();
+            let frames = codes.len() / GROUPS;
+            let layers: Vec<Vec<f32>> = (0..m.talker.config.n_layers - 1).map(|l| get(&st, &format!("{p}.layer{l}"))).collect();
+            let tapped = layers[0].len() / d;
+
+            let pr = m.prompt(&ids, Some(&speaker), &language, streaming).unwrap();
+            assert_eq!(pr.rows.len(), prefill * d, "case {i}: prompt rows");
+            let (_, rel) = max_errors(&pr.rows, &embeds[..prefill * d]);
+            assert!(rel < 1e-5, "case {i}: prompt rows, relative error {rel:.2e}");
+
+            let mut obs = Layers(Vec::new());
+            let got = m.talker.forward_batch_embeds_traced(&pr.rows, 0, &mut obs).to_vec();
+            let mut worst = (0f32, 0f32);
+            let (_, rel) = max_errors(&got, &logits[..vocab]);
+            worst.1 = worst.1.max(rel);
+            assert!(rel < 1e-3, "case {i}: prefill logits, relative error {rel:.2e}");
+            let mut row = vec![0f32; d];
+            for f in 0..frames {
+                m.frame_row(&codes[f * GROUPS..(f + 1) * GROUPS], f, &pr, &mut row);
+                let at = (prefill + f) * d;
+                let (_, rel) = max_errors(&row, &embeds[at..at + d]);
+                assert!(rel < 1e-5, "case {i} frame {f}: input row, relative error {rel:.2e}");
+                let got = m.talker.forward_embed_traced(&row, prefill + f, &mut obs, true).to_vec();
+                let (_, rel) = max_errors(&got, &logits[(f + 1) * vocab..(f + 2) * vocab]);
+                worst.1 = worst.1.max(rel);
+                assert!(rel < 1e-3, "case {i} frame {f}: logits, relative error {rel:.2e}");
+            }
+            for (l, pos, ours) in &obs.0 {
+                if *pos < tapped && *l < layers.len() {
+                    let (_, rel) = max_errors(ours, &layers[*l][pos * d..(pos + 1) * d]);
+                    worst.0 = worst.0.max(rel);
+                    assert!(rel < 1e-3, "case {i} layer {l} pos {pos}: relative error {rel:.2e}");
+                }
+            }
+            eprintln!("qwen3-tts case {i}: {prefill} prompt rows, {frames} frames, layers {:.2e}, logits {:.2e}", worst.0, worst.1);
+        }
+    }
+
+    #[test]
+    fn unknown_speaker_and_language_are_refused() {
+        let Some(dir) = host_golden(DIR) else { return };
+        let m = Qwen3Tts::load(&dir, 64).unwrap();
+        assert_eq!(m.codec_tags(Some("nobody"), "english").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(m.codec_tags(Some("ryan"), "klingon").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        // Dylan's dialect replaces auto; with English it does not.
+        let beijing = m.codec.languages.iter().find(|(n, _)| n == "beijing_dialect").unwrap().1;
+        assert!(m.codec_tags(Some("dylan"), "auto").unwrap().contains(&beijing));
+        assert!(!m.codec_tags(Some("dylan"), "english").unwrap().contains(&beijing));
+    }
+}

@@ -727,7 +727,9 @@ fn bias_rope(c: &Config, layer: usize, v: &mut [f32], bias: Option<&AlignedBuf>,
 /// A prompt's image tokens for a batched pass ([`Transformer::forward_batch_rows_mm`]).
 pub struct Multimodal<'a> {
     /// Each token's (t, h, w) position: `(p, p, p)` for text, the image's
-    /// start plus the patch row and column for an image token.
+    /// start plus the patch row and column for an image token. Empty: plain
+    /// RoPE at each token's own position (inputs given as embeddings only,
+    /// [`Transformer::forward_batch_embeds`]).
     pub pos: &'a [[usize; 3]],
     /// Runs of tokens whose embeddings are given: the first token and the
     /// rows, `[n, dim]`.
@@ -747,8 +749,8 @@ impl Multimodal<'_> {
 /// with multimodal sections when the pass has image positions.
 fn rope_at(c: &Config, layer: usize, v: &mut [f32], i: usize, mm: Option<&Multimodal>) {
     match mm {
-        None => bias_rope(c, layer, v, None, i),
-        Some(m) => rope_mm(c, layer, v, m.pos[i]),
+        Some(m) if !m.pos.is_empty() => rope_mm(c, layer, v, m.pos[i]),
+        _ => bias_rope(c, layer, v, None, i),
     }
 }
 
@@ -828,6 +830,12 @@ pub trait Observer {
     /// `layer` is `None` outside the layer stack (embedding, final norm,
     /// logits).
     fn tap(&mut self, name: &str, layer: Option<usize>, pos: usize, data: &[f32]);
+}
+
+/// One step's input: a token, or its embedding row given directly.
+enum Input<'a> {
+    Token(usize),
+    Embed(&'a [f32]),
 }
 
 /// The observer that ignores everything.
@@ -1124,27 +1132,63 @@ impl Transformer {
 
     /// [`Transformer::forward`] that reports every intermediate to `obs`.
     pub fn forward_traced<O: Observer>(&mut self, token: usize, pos: usize, obs: &mut O) -> &[f32] {
+        self.step(Input::Token(token), pos, obs, true)
+    }
+
+    /// Runs one input given as its embedding row (`[dim]`, used as it is:
+    /// no embedding scale) at position `pos`, and returns the logits. A
+    /// model whose inputs are sums of several tables (Qwen3-TTS's talker)
+    /// feeds them this way.
+    pub fn forward_embed(&mut self, x: &[f32], pos: usize) -> &[f32] {
+        self.step(Input::Embed(x), pos, &mut NoTrace, true)
+    }
+
+    /// [`Transformer::forward_embed`] reporting to `obs`; with `logits`
+    /// false the classifier is skipped and the result is empty (the caller
+    /// reads [`Transformer::hidden`] and applies heads of its own).
+    pub fn forward_embed_traced<O: Observer>(&mut self, x: &[f32], pos: usize, obs: &mut O, logits: bool) -> &[f32] {
+        self.step(Input::Embed(x), pos, obs, logits)
+    }
+
+    /// The last position's hidden state after the final norm (what the
+    /// classifier reads), after a single step or a batch whose logits were
+    /// only wanted for its last row.
+    pub fn hidden(&self) -> &[f32] {
+        &self.state.x
+    }
+
+    fn step<O: Observer>(&mut self, input: Input, pos: usize, obs: &mut O, logits: bool) -> &[f32] {
         let c = &self.config;
         let w = &self.weights;
         let s = &mut self.state;
         let pool = self.pool.as_ref();
         let dim = c.dim;
         assert!(pos < c.seq_len, "position {pos} beyond seq_len {}", c.seq_len);
-        assert!(token < c.vocab_size, "token {token} beyond vocab {}", c.vocab_size);
 
         if pos == 0 {
             s.conv_state.fill(0.0);
             s.delta_state.fill(0.0);
             s.delta_conv.fill(0.0);
         }
-        w.token_embedding.row_f32(token, &mut s.x);
-        if c.embed_scale != 1.0 {
-            k::scale_inplace(&mut s.x, c.embed_scale);
-        }
-        obs.tap("embed", None, pos, &s.x);
-        if let Some(p) = &w.ple {
-            ple_inputs(pool, c, p, token, &s.x, &mut s.ple_in);
-            obs.tap("ple", None, pos, &s.ple_in);
+        match input {
+            Input::Token(token) => {
+                assert!(token < c.vocab_size, "token {token} beyond vocab {}", c.vocab_size);
+                w.token_embedding.row_f32(token, &mut s.x);
+                if c.embed_scale != 1.0 {
+                    k::scale_inplace(&mut s.x, c.embed_scale);
+                }
+                obs.tap("embed", None, pos, &s.x);
+                if let Some(p) = &w.ple {
+                    ple_inputs(pool, c, p, token, &s.x, &mut s.ple_in);
+                    obs.tap("ple", None, pos, &s.ple_in);
+                }
+            }
+            Input::Embed(x) => {
+                assert_eq!(x.len(), dim, "an embedding row is [dim]");
+                assert!(w.ple.is_none(), "per-layer embeddings need the token");
+                s.x.copy_from_slice(x);
+                obs.tap("embed", None, pos, &s.x);
+            }
         }
 
         for (l, lw) in w.layers.iter().enumerate() {
@@ -1291,6 +1335,9 @@ impl Transformer {
 
         k::rmsnorm_inplace(&mut s.x, &w.final_norm, c.norm_eps);
         obs.tap("final_norm", None, pos, &s.x);
+        if !logits {
+            return &[];
+        }
         let cls = w.classifier.as_ref().unwrap_or(&w.token_embedding);
         k::linear_on(pool, &mut s.logits, &s.x, cls);
         if let Some(cap) = c.logit_softcap {
@@ -1372,6 +1419,27 @@ impl Transformer {
             assert!(e.len() % self.config.dim == 0 && first + e.len() / self.config.dim <= tokens.len(), "embeddings beyond the tokens");
         }
         self.rows_impl(tokens, 0, rows, Some(mm))
+    }
+
+    /// Runs the rows of `x` (`[n, dim]`, used as they are) at positions
+    /// `start .. start + n` in one pass and returns the logits after the
+    /// last one: [`Transformer::forward_embed`] for a whole prompt.
+    pub fn forward_batch_embeds(&mut self, x: &[f32], start: usize) -> &[f32] {
+        self.forward_batch_embeds_traced(x, start, &mut NoTrace)
+    }
+
+    /// [`Transformer::forward_batch_embeds`] reporting to `obs`.
+    pub fn forward_batch_embeds_traced<O: Observer>(&mut self, x: &[f32], start: usize, obs: &mut O) -> &[f32] {
+        let dim = self.config.dim;
+        assert!(!x.is_empty() && x.len() % dim == 0, "embedding rows are [n, dim]");
+        assert!(self.weights.ple.is_none(), "per-layer embeddings need the tokens");
+        let c = &self.config;
+        assert!(!(c.has_recurrent() || c.has_window()), "embedding prefill of a windowed or recurrent model is not chunked yet");
+        let t = x.len() / dim;
+        let tokens = vec![0; t];
+        let embeds = [(start, x)];
+        let mm = Multimodal { pos: &[], embeds: &embeds };
+        self.batch_run(&tokens, start, Rows::From(t - 1), Some(&mm), obs)
     }
 
     fn rows_impl(&mut self, tokens: &[usize], start: usize, rows: &[usize], mm: Option<&Multimodal>) -> &[f32] {

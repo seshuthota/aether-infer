@@ -9,6 +9,7 @@ pub mod gpu;
 pub mod hf;
 pub mod llama2c;
 pub mod moonshine;
+pub mod qwen3tts;
 #[cfg(test)]
 pub(crate) mod reference;
 pub mod sampler;
