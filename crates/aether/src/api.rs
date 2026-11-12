@@ -651,17 +651,16 @@ impl Transcriber {
         })
     }
 
-    fn transcribe_moonshine(&self, m: &Moonshine, tok: &SpmBpe, audio: &Audio, opts: &TranscribeOptions) -> Result<Transcript, Error> {
-        if audio.rate as usize != m.sample_rate {
-            return Err(Error::invalid(format!("audio at {} Hz: Moonshine takes {} Hz (resample it first)", audio.rate, m.sample_rate)));
+    /// Moonshine's refusals for `len` samples at `rate` (all but the
+    /// shortest-clip one, which a stream may still grow out of).
+    fn check_moonshine(m: &Moonshine, rate: u32, len: usize, opts: &TranscribeOptions) -> Result<(), Error> {
+        if rate as usize != m.sample_rate {
+            return Err(Error::invalid(format!("audio at {rate} Hz: Moonshine takes {} Hz (resample it first)", m.sample_rate)));
         }
-        if audio.samples.len() < m.min_samples() {
-            return Err(Error::invalid(format!("{} samples: Moonshine needs at least one {}-sample frame", audio.samples.len(), m.min_samples())));
-        }
-        if audio.samples.len() > m.max_samples() {
+        if len > m.max_samples() {
             return Err(Error::invalid(format!(
                 "{:.1} s of audio: Moonshine's positions cover {:.1} s (split it, or stream it in utterances)",
-                audio.seconds(),
+                len as f64 / rate as f64,
                 m.max_samples() as f64 / m.sample_rate as f64
             )));
         }
@@ -673,56 +672,105 @@ impl Transcriber {
         {
             return Err(Error::invalid(format!("Moonshine Streaming only knows en, not {code:?}")));
         }
-        let start = Instant::now();
-        let pool = self.inner.pool.lock().unwrap_or_else(|p| p.into_inner());
-        let max_new = m.max_new_tokens(audio.samples.len());
-        let ids = m.transcribe(&audio.samples, max_new, pool.as_ref());
-        drop(pool);
+        Ok(())
+    }
+
+    fn check_moonshine_min(m: &Moonshine, len: usize) -> Result<(), Error> {
+        if len < m.min_samples() {
+            return Err(Error::invalid(format!("{len} samples: Moonshine needs at least one {}-sample frame", m.min_samples())));
+        }
+        Ok(())
+    }
+
+    /// The one-segment transcript of Moonshine's tokens for `seconds` of audio.
+    fn moonshine_transcript(tok: &SpmBpe, ids: &[usize], seconds: f64, start: Instant) -> Transcript {
         // `<unk>`, `<s>` and `</s>` are 0, 1 and 2; the reference decodes
         // with skip_special_tokens, then strips the normalizer's leading ▁.
         let words: Vec<usize> = ids.iter().copied().filter(|&id| id > 2).collect();
         let text = tok.decode(&words);
         let text = text.strip_prefix(' ').unwrap_or(&text).to_string();
-        let end = audio.seconds();
-        Ok(Transcript { text: text.clone(), language: "en".to_string(), segments: vec![TranscriptSegment { start: 0.0, end, text }], elapsed: start.elapsed() })
+        Transcript {
+            text: text.clone(),
+            language: "en".to_string(),
+            segments: vec![TranscriptSegment { start: 0.0, end: seconds, text }],
+            elapsed: start.elapsed(),
+        }
+    }
+
+    fn transcribe_moonshine(&self, m: &Moonshine, tok: &SpmBpe, audio: &Audio, opts: &TranscribeOptions) -> Result<Transcript, Error> {
+        Self::check_moonshine(m, audio.rate, audio.samples.len(), opts)?;
+        Self::check_moonshine_min(m, audio.samples.len())?;
+        let start = Instant::now();
+        let pool = self.inner.pool.lock().unwrap_or_else(|p| p.into_inner());
+        let max_new = m.max_new_tokens(audio.samples.len());
+        let ids = m.transcribe(&audio.samples, max_new, pool.as_ref());
+        drop(pool);
+        Ok(Self::moonshine_transcript(tok, &ids, audio.seconds(), start))
     }
 
     /// A streaming transcription: push PCM chunks, get the transcript of
-    /// everything pushed so far. The first implementation re-runs the model
-    /// on the prefix after each push; a true incremental encoder can replace
-    /// that behind the same handle.
+    /// everything pushed so far. Moonshine encodes only the new audio and its
+    /// receptive field on each push (the decoder re-runs on the prefix);
+    /// Whisper re-runs the model on the prefix.
     pub fn stream(&self, rate: u32, opts: TranscribeOptions) -> Result<TranscribeStream, Error> {
         let audio = Audio::new(rate, Vec::new()).map_err(Error::invalid)?;
-        Ok(TranscribeStream { transcriber: self.clone(), audio, opts })
+        let moonshine = match &self.inner.speech {
+            Speech::Moonshine(m, _) => {
+                Self::check_moonshine(m, rate, 0, &opts)?;
+                Some(crate::model::moonshine::Stream::new())
+            }
+            Speech::Whisper(..) => None,
+        };
+        Ok(TranscribeStream { transcriber: self.clone(), audio, opts, moonshine })
     }
 }
 
 /// The handle [`Transcriber::stream`] returns.
 pub struct TranscribeStream {
     transcriber: Transcriber,
+    /// The rate, and for Whisper the samples (Moonshine's stream keeps its own).
     audio: Audio,
     opts: TranscribeOptions,
+    moonshine: Option<crate::model::moonshine::Stream>,
 }
 
 impl TranscribeStream {
     /// Adds samples and transcribes the prefix so far. A chunk with a
-    /// non-finite sample is refused and not kept.
+    /// non-finite sample, or one that takes Moonshine past its positions, is
+    /// refused and not kept.
     pub fn push(&mut self, samples: &[f32]) -> Result<Transcript, Error> {
         if let Some(i) = samples.iter().position(|s| !s.is_finite()) {
             return Err(Error::invalid(format!("sample {i} of the chunk is not finite")));
         }
-        self.audio.samples.extend_from_slice(samples);
-        self.transcriber.transcribe(&self.audio, &self.opts)
+        let Some(stream) = &mut self.moonshine else {
+            self.audio.samples.extend_from_slice(samples);
+            return self.transcriber.transcribe(&self.audio, &self.opts);
+        };
+        let Speech::Moonshine(m, tok) = &self.transcriber.inner.speech else { unreachable!("a Moonshine stream on another model") };
+        let len = stream.samples().len() + samples.len();
+        Transcriber::check_moonshine(m, self.audio.rate, len, &self.opts)?;
+        let start = Instant::now();
+        let pool = self.transcriber.inner.pool.lock().unwrap_or_else(|p| p.into_inner());
+        let ids = stream.push(samples, m, m.max_new_tokens(len), pool.as_ref());
+        drop(pool);
+        Transcriber::check_moonshine_min(m, len)?;
+        Ok(Transcriber::moonshine_transcript(tok, &ids, len as f64 / self.audio.rate as f64, start))
     }
 
     /// Everything pushed so far.
     pub fn samples(&self) -> &[f32] {
-        &self.audio.samples
+        match &self.moonshine {
+            Some(s) => s.samples(),
+            None => &self.audio.samples,
+        }
     }
 
     /// Drops the audio, for a new utterance.
     pub fn reset(&mut self) {
         self.audio.samples.clear();
+        if let Some(s) = &mut self.moonshine {
+            s.reset();
+        }
     }
 }
 
@@ -1814,7 +1862,19 @@ mod tests {
         let mut stream = t.stream(16000, TranscribeOptions::default()).unwrap();
         assert_eq!(stream.push(&[0.0, f32::NAN]).unwrap_err().kind(), ErrorKind::InvalidInput);
         assert!(stream.samples().is_empty());
+        // Less than a frame is refused but kept (the next chunk completes it);
+        // a chunk that takes the stream past the positions is refused and not
+        // kept, before anything runs.
+        assert_eq!(stream.push(&[0.0; 40]).unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert_eq!(stream.samples().len(), 40);
+        assert_eq!(stream.push(&vec![0.0; 4096 * 4 * 80]).unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert_eq!(stream.samples().len(), 40);
+        stream.reset();
+        assert!(stream.samples().is_empty());
         assert_eq!(t.stream(0, TranscribeOptions::default()).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
+        assert_eq!(t.stream(8000, TranscribeOptions::default()).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
+        let translate = TranscribeOptions { translate: true, ..Default::default() };
+        assert_eq!(t.stream(16000, translate).err().map(|e| e.kind()), Some(ErrorKind::Unsupported));
     }
 
     #[test]
