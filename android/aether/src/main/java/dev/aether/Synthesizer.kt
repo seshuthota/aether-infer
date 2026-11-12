@@ -47,7 +47,7 @@ class Synthesizer private constructor(private var handle: Long) : AutoCloseable 
 
         /**
          * Loads a Qwen3-TTS checkpoint directory; [cores] like "2-7", or "" for every core;
-         * [format] the talker's and code predictor's weights, "f32" or "q8_0".
+         * [format] the talker's and code predictor's weights, "f32", "q8_0" or "q4_0".
          */
         fun open(dir: String, cores: String = "", format: String = "f32") =
             Synthesizer(nativeOpen(dir.toByteArray(), cores.toByteArray(), format.toByteArray()))

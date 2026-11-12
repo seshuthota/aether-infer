@@ -58,7 +58,7 @@ relative (S / M / L), not days.
 | G0 | done: Qwen3-TTS-12Hz-0.6B-CustomVoice fetched, the reference read (G0 below), greedy goldens for four cases |
 | G1–G4 | done on the CPU (PC): talker, code predictor, codec decoder and sampled, streamed generation, against `qwen_tts` (G1–G5 below) |
 | G5 | done: API (`Synthesizer`), CLI (`aether speak`), C ABI (`aether_speak`), server (`--tts`, `/v1/audio/speech`), AAR (`dev.aether.Synthesizer`). Owed: the AAR test on the phone (no phone connected 2026-11-12) |
-| G6 | Q8_0 talker and predictor done and checked on the PC (G6 below); the phone's real-time factor, first-audio latency and energy owed (no phone 2026-11-12) |
+| G6 | Q8_0 and Q4_0 talker and predictor done and checked on the PC (G6 below); the phone's real-time factor, first-audio latency and energy owed (no phone 2026-11-12) |
 | H, I | planned |
 
 Part D's numbers, the files it touched and its findings are in section 1;
@@ -1220,9 +1220,34 @@ stay as they are.
   predictor's 15 sequential 5-layer steps read about 2.7× the talker's bytes
   per frame, so on the phone it is the part to watch.
 
-Next (needs the phone): `aether speak` f32 and `-q q8_0` on cores 0–7 and
-2–7, the real-time factor and the first-audio latency, the SoC temperature
-noted; then the AAR's `SynthesizerTest`; then energy per second of audio.
+**Q4_0** (`-q q4_0`, same surfaces): the layers' matrices as Q4_0, the
+heads (codec head, the predictor's 15) and the text projection as Q8_0. The
+predictor's heads and the text projection are now also repacked for `smmla`
+where the layers are (they were not, at Q8_0 either); `by_rows` returns on
+an empty matrix (it divided by zero on the embedding's placeholder).
+
+- **Drift** (`q4_0_drift_against_qwen_tts`): talker logits within
+  1.9–2.5e-1 relative; greedy first code 156/173 (90%), other codes
+  1115/2595 (43%). With 4-bit heads too: 146/173 (84%), 1093/2595, and case
+  0 never stopped; so the heads stay Q8_0.
+- **Intelligibility**, same 24 clips: Q4_0 1.57% / 0% (135 s of audio);
+  Q4_0 with the predictor kept Q8_0 1.20% / 0% (140 s). The errors: a short
+  hiss before one clip ("Tss. Tss. Tss. Ten left"), "a main" for "the
+  main", the tongue twister. Understandable, a little less clean than f32
+  and Q8_0; keeping the predictor wide did not measurably help, so it is
+  not offered.
+- **Memory**: loading widens the checkpoint to f32 before quantizing it, so
+  the load peaks at 4.7 / 3.1 / 2.9 GB (f32 / Q8_0 / Q4_0). Loading tensor by
+  tensor would bring Q4_0 under 1 GB; worth doing for the phone.
+- Possible quality step if Q4_0 is the format of choice: an importance
+  matrix from the f32 model's own activations on calibration speech (the
+  quantizers already take one; `Imatrix::collect` handles a text model
+  only).
+
+Next (needs the phone): `aether speak` f32, `-q q8_0` and `-q q4_0` on
+cores 0–7 and 2–7, the real-time factor and the first-audio latency, the
+SoC temperature noted; then the AAR's `SynthesizerTest`; then energy per
+second of audio.
 
 ## 5. Part H — LFM3's audio and vision models — M each
 

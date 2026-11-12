@@ -79,7 +79,7 @@ Aether's own:
   --tts DIR                 a Qwen3-TTS checkpoint directory for /v1/audio/speech (JSON: input,
                             voice, response_format wav or pcm (24 kHz 16-bit mono, streamed),
                             and Aether's language, seed, temperature). Same cores as the slots
-  --tts-format F            the synthesizer's talker and code predictor: f32 (default) or q8_0
+  --tts-format F            the synthesizer's talker and code predictor: f32 (default), q8_0 or q4_0
   --cores LIST              the cores as a list (2-7)
   --cpu-prompt              with the GPU: the prompt on the CPU, decode on the GPU
   --queue N                 requests that may wait for a slot (default 64; more get 503)
@@ -142,8 +142,8 @@ pub fn main(items: Vec<String>) {
             "--tts-format" => {
                 let v = args.value(&flag);
                 tts_format = match Format::parse(&v) {
-                    Some(f @ (Format::F32 | Format::Q8_0)) => f,
-                    _ => args.fail(&format!("{flag} {v}: f32 or q8_0")),
+                    Some(f @ (Format::F32 | Format::Q8_0 | Format::Q4_0)) => f,
+                    _ => args.fail(&format!("{flag} {v}: f32, q8_0 or q4_0")),
                 }
             }
             "-n" | "--n-predict" | "--predict" => n_predict = args.parse(&flag),

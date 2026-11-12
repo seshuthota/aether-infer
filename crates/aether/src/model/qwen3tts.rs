@@ -220,9 +220,9 @@ impl Qwen3Tts {
             return Err(bad(format!("talker.model.text_embedding.weight: expected [{text_vocab}, {text_dim}]")));
         }
         let text_embedding = st[0].rows("talker.model.text_embedding.weight")?;
-        let fc1 = Weight::from(tensor("talker.text_projection.linear_fc1.weight", &[text_dim, text_dim])?).convert(text_dim, format);
+        let fc1 = head(tensor("talker.text_projection.linear_fc1.weight", &[text_dim, text_dim])?, text_dim, format);
         let fc1_b = tensor("talker.text_projection.linear_fc1.bias", &[text_dim])?;
-        let fc2 = Weight::from(tensor("talker.text_projection.linear_fc2.weight", &[dim, text_dim])?).convert(text_dim, format);
+        let fc2 = head(tensor("talker.text_projection.linear_fc2.weight", &[dim, text_dim])?, text_dim, format);
         let fc2_b = tensor("talker.text_projection.linear_fc2.bias", &[dim])?;
         if tc.get("hidden_act").and_then(Json::as_str) != Some("silu") {
             return Err(bad("config.json: text_projection's activation is not silu".into()));
@@ -254,7 +254,7 @@ impl Qwen3Tts {
         };
         let cp_weights = quantize(load_weights(&st, &cp_config, &cp_names)?, &cp_config, format);
         let cp_heads = (0..GROUPS - 1)
-            .map(|i| tensor(&format!("talker.code_predictor.lm_head.{i}.weight"), &[cp_vocab, dim]).map(|w| Weight::from(w).convert(dim, format)))
+            .map(|i| tensor(&format!("talker.code_predictor.lm_head.{i}.weight"), &[cp_vocab, dim]).map(|w| head(w, dim, format)))
             .collect::<io::Result<Vec<_>>>()?;
 
         let id = |k: &str| num(tc, k);
@@ -531,16 +531,38 @@ impl Qwen3Tts {
     }
 }
 
-/// `w`'s matrices as `format`, the token embedding (a lookup table here)
-/// kept as it is.
+/// The format of the output heads (the talker's codec head, the code
+/// predictor's 15 heads) and the text projection for layers in `format`:
+/// Q8_0 under Q4_0 / Q5_0, as llama.cpp keeps a Q4_0 model's classifier
+/// wider. Measured (G6): with 4-bit heads the talker's greedy first code is
+/// the reference's 84% of the time, with Q8_0 heads 90%.
+fn head_format(format: Format) -> Format {
+    match format {
+        Format::Q4_0 | Format::Q5_0 => Format::Q8_0,
+        f => f,
+    }
+}
+
+/// A matrix of `cols` columns outside the transformers, as
+/// [`head_format`], repacked where the `smmla` kernels run (as
+/// [`Transformer::new`] does the layers').
+fn head(w: AlignedBuf, cols: usize, format: Format) -> Weight {
+    let w = Weight::from(w).convert(cols, head_format(format));
+    if k::repack_weights() { w.repack(cols) } else { w }
+}
+
+/// `w`'s matrices as `format`, the classifier as [`head_format`], the token
+/// embedding (a lookup table here) kept as it is.
 fn quantize(w: Weights, c: &Config, format: Format) -> Weights {
     if format == Format::F32 {
         return w;
     }
     let mut w = w;
     let embed = std::mem::replace(&mut w.token_embedding, Weight::from(AlignedBuf::zeros(0)));
+    let head = w.classifier.take().map(|h| h.convert(c.dim, head_format(format)));
     let mut q = w.convert(c, format, None).expect("no importance matrix, no length to get wrong");
     q.token_embedding = embed;
+    q.classifier = head;
     q
 }
 
@@ -780,15 +802,30 @@ mod tests {
         assert_eq!(d.unwrap().len(), 3 * GROUPS);
     }
 
-    /// G6: Q8_0 talker and code predictor against the f32 reference,
-    /// teacher-forced on the reference's codes: the talker's logits, and
-    /// how often greedy picks the reference's code (talker and predictor);
-    /// then free-running greedy, the frames before the first different code.
+    /// G6: Q8_0 talker and code predictor against the f32 reference.
     #[test]
     fn q8_0_drift_against_qwen_tts() {
+        drift(Format::Q8_0, 90, 90);
+    }
+
+    /// G6: Q4_0 layers (Q8_0 heads) against the f32 reference. The code
+    /// predictor's greedy codes leave the reference's far more often than
+    /// at Q8_0 (43%, not 91%); the speech stays intelligible
+    /// (docs/text-to-speech.md).
+    #[test]
+    fn q4_0_drift_against_qwen_tts() {
+        drift(Format::Q4_0, 85, 38);
+    }
+
+    /// `format`'s talker and code predictor against the f32 reference,
+    /// teacher-forced on the reference's codes: the talker's logits, and
+    /// how often greedy picks the reference's code (at least `talker_pct`
+    /// percent of the first codes, `cp_pct` of the predictor's); then free-running greedy, the frames before
+    /// the first different code.
+    fn drift(format: Format, talker_pct: usize, cp_pct: usize) {
         let Some(dir) = host_golden(DIR) else { return };
         let Some(refp) = host_golden(&format!("{DIR}/ref.safetensors")) else { return };
-        let mut m = Qwen3Tts::load_as(&dir, 512, Format::Q8_0).unwrap();
+        let mut m = Qwen3Tts::load_as(&dir, 512, format).unwrap();
         m.set_pool(pool());
         let st = SafeTensors::open(refp).unwrap();
         let d = m.dim;
@@ -837,13 +874,17 @@ mod tests {
             let ms = start.elapsed().as_secs_f64() * 1e3 / (free.len() / GROUPS) as f64;
             let same = free.chunks(GROUPS).zip(codes.chunks(GROUPS)).take_while(|(a, b)| a == b).count();
             eprintln!(
-                "qwen3-tts q8_0 case {i}: talker logits worst relative {worst:.2e}; free-running greedy: {same} of {frames} frames equal, {} frames made, {ms:.0} ms/frame",
+                "qwen3-tts {format:?} case {i}: talker logits worst relative {worst:.2e}; free-running greedy: {same} of {frames} frames equal, {} frames made, {ms:.0} ms/frame",
                 free.len() / GROUPS
             );
         }
-        eprintln!("qwen3-tts q8_0: teacher-forced per frame: talker {:.1} ms, predictor {:.1} ms", t_talk * 1e3 / total as f64, t_cp * 1e3 / total as f64);
-        eprintln!("qwen3-tts q8_0: teacher-forced greedy agrees on {agree}/{total} first codes and {cp_agree}/{cp_total} predictor codes");
-        assert!(agree * 100 >= total * 90 && cp_agree * 100 >= cp_total * 90);
+        eprintln!(
+            "qwen3-tts {format:?}: teacher-forced per frame: talker {:.1} ms, predictor {:.1} ms",
+            t_talk * 1e3 / total as f64,
+            t_cp * 1e3 / total as f64
+        );
+        eprintln!("qwen3-tts {format:?}: teacher-forced greedy agrees on {agree}/{total} first codes and {cp_agree}/{cp_total} predictor codes");
+        assert!(agree * 100 >= total * talker_pct && cp_agree * 100 >= cp_total * cp_pct);
     }
 
     /// The tokenizer (vocab.json + merges.txt) against the reference's

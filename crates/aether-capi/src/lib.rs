@@ -1143,7 +1143,7 @@ pub type AetherAudioCallback = extern "C" fn(samples: *const f32, n: usize, user
 
 /// Loads a Qwen3-TTS checkpoint directory (with its `speech_tokenizer/`)
 /// on the CPU. `cores` as for [`aether_open`]; `format` the talker's and
-/// the code predictor's weights: `"f32"` (NULL or "") or `"q8_0"`. On
+/// the code predictor's weights: `"f32"` (NULL or ""), `"q8_0"` or `"q4_0"`. On
 /// success stores the handle in `*out`.
 ///
 /// # Safety
@@ -1164,9 +1164,9 @@ pub unsafe extern "C" fn aether_synthesizer_open(dir: *const c_char, cores: *con
             match unsafe { str_arg(format, "format") } {
                 Ok("") => Format::F32,
                 Ok(f) => match Format::parse(f) {
-                    Some(f @ (Format::F32 | Format::Q8_0)) => f,
+                    Some(f @ (Format::F32 | Format::Q8_0 | Format::Q4_0)) => f,
                     _ => {
-                        set_error(format!("format {f:?}: f32 or q8_0"));
+                        set_error(format!("format {f:?}: f32, q8_0 or q4_0"));
                         return AETHER_ERR_ARGUMENT;
                     }
                 },

@@ -29,8 +29,9 @@ $ aether speak -m DIR --list-voices
 `chinese`, … or `en`, `zh`, …; default `auto`, the model's own guess),
 sampling (`--temp`, `--top-k`, `--top-p`, `--repeat-penalty`, `-s`; the
 reference's defaults: temperature 0.9, top-k 50, repetition penalty 1.05),
-`--max-seconds`, `-q` (`f32`, the default, or `q8_0`: the talker and the
-code predictor quantized, see below), and the thread flags of the other
+`--max-seconds`, `-q` (`f32`, the default, `q8_0` or `q4_0`: the talker
+and the code predictor quantized, see below; under `q4_0` the output heads
+and the text projection are Q8_0), and the thread flags of the other
 subcommands.
 
 ## The library
@@ -110,15 +111,24 @@ transcribed by Whisper small (transformers):
 | `qwen_tts` (f32, its default sampling) | 0.28% | 0% | 124 s |
 | Aether f32 | 0.83% | 0% | 120 s |
 | Aether Q8_0 (`-q q8_0`) | 0% | 0% | 129 s |
+| Aether Q4_0 (`-q q4_0`) | 1.57% | 0% | 135 s |
 
 The few errors are Whisper's on a tongue twister ("she sells sea shells …"),
 in both the reference's and ours. Q8_0 changes the codes themselves: fed
 the reference's codes, greedy Q8_0 picks the same first code 94% of the
 time and the same other codes 91%, so greedy Q8_0 output is a different
-(still intelligible) take, not the reference's.
+(still intelligible) take, not the reference's. Q4_0 drifts further: the
+same first code 90% of the time, the same other codes 43%. Its speech is
+still understood (Whisper's errors: "ten left" for "turn left" after a
+short hiss at the start of one clip, "a main" for "the main"), but it is
+the least clean of the three. Keeping the code predictor in Q8_0 under a
+Q4_0 talker measured about the same (1.2%), so it is not offered; with
+4-bit output heads the talker drifts further (84%), so they stay Q8_0.
 
 Speed is not tuned yet: on the PC (f32), a frame takes about 190 ms, so
 speech comes out at about 0.4x real time; the first audio comes after about
-0.23 s (the PC has no SIMD kernels for Q8_0, so Q8_0 is no faster there).
+0.23 s (the PC has no SIMD kernels for Q8_0 or Q4_0, so they are no
+faster there). Loading widens the checkpoint to f32 before quantizing it,
+so loading peaks at 4.7 GB (f32), 3.1 GB (Q8_0) or 2.9 GB (Q4_0) of memory.
 The phone's numbers are the plan's next step
 (`plans/architectures-and-audio.md`, G6).

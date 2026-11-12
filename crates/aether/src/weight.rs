@@ -193,6 +193,9 @@ impl From<AlignedBuf> for Weight {
 /// cost far more than the plain ones, and a whole model goes through them
 /// at load time. Each row's bytes do not depend on how rows are split.
 fn by_rows<B: Send>(f: &[f32], cols: usize, out: &mut [B], q: impl Fn(&[f32], &mut [B]) + Sync) {
+    if f.is_empty() {
+        return;
+    }
     let per_row = out.len() / (f.len() / cols);
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let rows_each = (f.len() / cols).div_ceil(threads).max(1);

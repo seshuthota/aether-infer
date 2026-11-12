@@ -27,7 +27,7 @@ Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice, with its speech_tokenizer/), and writes
   --repeat-penalty F      on the first code of each frame (default 1.05)
   -s, --seed N            random seed (default: from the clock)
   --max-seconds F         stop after this much audio
-  -q FORMAT               the talker's and code predictor's weights: f32 (default) or q8_0
+  -q FORMAT               the talker's and code predictor's weights: f32 (default), q8_0 or q4_0
   --list-voices           print the voices and languages, then exit
   -t, --threads N         CPU threads, one per core
   -C, --cpu-mask M        the cores, as a hex mask
@@ -61,8 +61,8 @@ pub fn main(items: Vec<String>) {
             "-q" => {
                 let v = args.value(&flag);
                 format = match Format::parse(&v) {
-                    Some(f @ (Format::F32 | Format::Q8_0)) => f,
-                    _ => args.fail(&format!("-q {v}: f32 or q8_0")),
+                    Some(f @ (Format::F32 | Format::Q8_0 | Format::Q4_0)) => f,
+                    _ => args.fail(&format!("-q {v}: f32, q8_0 or q4_0")),
                 }
             }
             "--top-p" => opts.top_p = Some(args.parse(&flag)),

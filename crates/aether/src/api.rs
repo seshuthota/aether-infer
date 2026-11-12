@@ -623,8 +623,9 @@ impl Synthesizer {
 
     /// [`Synthesizer::load`] with the talker's and the code predictor's
     /// matrices stored as `format` (`Q8_0`: a quarter of f32's memory
-    /// traffic per frame; the codec and the lookup tables stay f32). Its
-    /// audio is not the f32 model's: see docs/text-to-speech.md.
+    /// traffic per frame; `Q4_0`: an eighth, with the output heads and the
+    /// text projection in Q8_0; the codec and the lookup tables stay f32).
+    /// Its audio is not the f32 model's: see docs/text-to-speech.md.
     pub fn load_as(path: impl AsRef<Path>, backend: &Backend, format: Format) -> Result<Synthesizer, Error> {
         let path = path.as_ref();
         let Backend::Cpu { cores } = backend else { return Err(Error::unsupported("speech synthesis runs on the cpu backend for now")) };
