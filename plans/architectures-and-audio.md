@@ -1276,6 +1276,30 @@ exist (per-matrix conversion by llama.cpp name in `Weights::convert` and
 missing is a per-tensor override list in `LoadOptions` /
 `SynthesizerOptions` and the CLI flag. Not now.
 
+**First phone run** (iQOO 13, 2026-11-12 20:53–20:56, wireless adb, `aether
+speak`, the same 13-word English sentence, voice aiden, seed 2; SoC 41 °C at
+the start, 60–69 °C after):
+
+| Format, cores | Audio | Took | Real time | First audio | Loaded in |
+| --- | --- | --- | --- | --- | --- |
+| Q4_K_M + imatrix, 2–7 | 5.04 s | 4.21 s | 1.20x | 146 ms | 15.5 s |
+| Q4_K_M + imatrix, 0–7 | 5.04 s | 4.17 s | 1.21x | 136 ms | 16.6 s |
+| Q4_0 + imatrix, 2–7 | 5.28 s | 4.24 s | 1.25x | 110 ms | 8.5 s |
+| Q8_0, 2–7 | 4.40 s | 4.41 s | 1.00x | 119 ms | 2.7 s |
+| f32, 2–7 | 4.00 s | 8.53 s | 0.47x | 279 ms | 2.3 s |
+
+Longer text with Q4_K_M + imatrix on 2–7: 8.96 s of audio at 1.06x (178
+ms to first audio), 17.6 s at 0.74x (292 ms); the 5 s sentence right after
+was 1.21x again. On the PC the talker, the predictor and the codec each
+take the same time per frame from frame 0 to 300, so the slowdown is not
+the context's length; most likely the clocks dropping under sustained load
+(to check: log the cores' frequencies during a long run). Whisper small
+transcribes every phone clip correctly. Load time is mostly quantizing
+(Q4_K_M's search, Q4_0's imatrix search); worth caching the quantized
+weights. Owed: the clock trace, the AAR's `SynthesizerTest`, energy, and
+speed work so that long passages stay above real time (the code predictor
+is about two thirds of each frame on the PC).
+
 Next (needs the phone): `aether speak` f32, `-q q8_0`, `-q q4_0` and `-q
 q4_k_m --imatrix` on
 cores 0–7 and 2–7, the real-time factor and the first-audio latency, the

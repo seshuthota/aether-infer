@@ -186,5 +186,9 @@ faster there). Loading quantizes each matrix as it is read and lets go of
 the file's pages, so loading peaks at 3.2 GB (f32), 1.6 GB (Q8_0) or 1.4 GB
 (Q4_0, Q4_K_M) of memory; Q4_K_M takes longer to load (14 s on the PC
 against 2.5 s for Q4_0: its quantizer searches each block's scales).
-The phone's numbers are the plan's next step
-(`plans/architectures-and-audio.md`, G6).
+On the phone (iQOO 13, cores 2–7, a 5 s sentence): Q4_K_M with the
+importance matrix speaks at 1.20x real time, the first audio after 146 ms;
+Q4_0 1.25x (110 ms), Q8_0 1.00x, f32 0.47x. A 17.6 s passage ran at 0.74x
+on a phone that had warmed up (the clocks drop under sustained load), so
+speed work is still owed; `plans/architectures-and-audio.md`, G6, has the
+details.
