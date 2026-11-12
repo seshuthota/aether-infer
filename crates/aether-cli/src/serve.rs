@@ -9,7 +9,9 @@
 //! with `stream`, server-sent events ending in `data: [DONE]`),
 //! `GET /v1/models`, `GET /health`, `POST /tokenize`, `POST /detokenize`,
 //! and with `--whisper` OpenAI's `POST /v1/audio/transcriptions` and
-//! `/v1/audio/translations` (multipart uploads of a 16 kHz WAV);
+//! `/v1/audio/translations` (multipart uploads of a 16 kHz WAV), and with
+//! `--tts` OpenAI's `POST /v1/audio/speech` (a WAV, or raw PCM streamed as
+//! it is made);
 //! the `/v1` prefix is optional, as in `llama-server`. The JSON is shaped
 //! as `llama-server`'s (`usage`, `timings`, the chunks of a stream).
 //!
@@ -25,7 +27,10 @@
 //! out of the engine (the library has no dependency on either).
 
 use crate::args::{Args, Device, Kind};
-use aether::{Audio, Backend, Error, ErrorKind, Finish, GenerateOptions, LoadOptions, Message, Model, Role, Stats, TranscribeOptions, Transcriber, Transcript};
+use aether::{
+    Audio, Backend, Error, ErrorKind, Finish, GenerateOptions, LoadOptions, Message, Model, Role, SpeakOptions, Stats, Synthesizer, TranscribeOptions,
+    Transcriber, Transcript,
+};
 use serde_json::{Map, Value, json};
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -41,6 +46,8 @@ An OpenAI-compatible server (llama-server's flags and endpoints):
   GET /health, POST /tokenize, POST /detokenize
 and with --whisper, OpenAI's speech endpoints:
   POST /v1/audio/transcriptions, POST /v1/audio/translations
+and with --tts, OpenAI's speech synthesis:
+  POST /v1/audio/speech
 
 llama-server's flags:
   -m, --model PATH          GGUF file, Hugging Face directory or llama2.c .bin
@@ -69,6 +76,9 @@ Aether's own:
   --whisper DIR             a Whisper checkpoint directory for the audio endpoints (a 16 kHz
                             WAV in the multipart `file` field; response_format json, text,
                             verbose_json, srt or vtt). It runs on the same cores as the slots
+  --tts DIR                 a Qwen3-TTS checkpoint directory for /v1/audio/speech (JSON: input,
+                            voice, response_format wav or pcm (24 kHz 16-bit mono, streamed),
+                            and Aether's language, seed, temperature). Same cores as the slots
   --cores LIST              the cores as a list (2-7)
   --cpu-prompt              with the GPU: the prompt on the CPU, decode on the GPU
   --queue N                 requests that may wait for a slot (default 64; more get 503)
@@ -90,6 +100,8 @@ struct App {
     slots: Slots,
     /// `--whisper`: the speech model of the audio endpoints.
     whisper: Option<Transcriber>,
+    /// `--tts`: the speech synthesizer of `/v1/audio/speech`.
+    tts: Option<Synthesizer>,
 }
 
 pub fn main(items: Vec<String>) {
@@ -99,6 +111,7 @@ pub fn main(items: Vec<String>) {
     let (mut alias, mut host, mut port) = (None::<String>, "127.0.0.1".to_string(), 8080u16);
     let (mut keys, mut parallel, mut ctx, mut n_predict, mut queue) = (Vec::<String>::new(), 1usize, 4096usize, -1i64, 64usize);
     let (mut mmproj, mut image_max_tokens, mut whisper) = (None::<PathBuf>, 256usize, None::<PathBuf>);
+    let mut tts = None::<PathBuf>;
     let mut defaults = GenerateOptions::default();
     while let Some(flag) = args.next() {
         if dev.take(&flag, &mut args) || args.ignored(&flag) || ignored(&flag, &mut args) {
@@ -124,6 +137,7 @@ pub fn main(items: Vec<String>) {
             "--mmproj" => mmproj = Some(args.value(&flag).into()),
             "--image-max-tokens" => image_max_tokens = args.parse(&flag),
             "--whisper" => whisper = Some(args.value(&flag).into()),
+            "--tts" => tts = Some(args.value(&flag).into()),
             "-n" | "--n-predict" | "--predict" => n_predict = args.parse(&flag),
             "--queue" => queue = args.parse(&flag),
             "--temp" => defaults.temperature = Some(args.parse(&flag)),
@@ -172,7 +186,12 @@ pub fn main(items: Vec<String>) {
         eprintln!("whisper: {} ({} languages)", dir.display(), t.languages().len());
         t
     });
-    let app = Arc::new(App { model, alias, keys, defaults, n_predict, created: now(), slots, whisper });
+    let tts = tts.map(|dir| {
+        let t = Synthesizer::load(&dir, &Backend::Cpu { cores: Some(cores.clone()) }).unwrap_or_else(|e| crate::die(e));
+        eprintln!("tts: {} ({} voices)", dir.display(), t.voices().len());
+        t
+    });
+    let app = Arc::new(App { model, alias, keys, defaults, n_predict, created: now(), slots, whisper, tts });
 
     let server = Server::http((host.as_str(), port)).unwrap_or_else(|e| {
         eprintln!("aether serve: cannot listen on {host}:{port}: {e}");
@@ -516,6 +535,7 @@ fn handle(app: &App, mut request: Request) {
         (Method::Post, "/v1/decide" | "/decide") => return decide(app, request),
         (Method::Post, "/v1/audio/transcriptions" | "/audio/transcriptions") => return audio(app, request, false),
         (Method::Post, "/v1/audio/translations" | "/audio/translations") => return audio(app, request, true),
+        (Method::Post, "/v1/audio/speech" | "/audio/speech") => return speech(app, request),
         _ => Err(ApiError { status: 404, kind: "not_found_error", message: "File Not Found".into() }),
     };
     match result {
@@ -647,6 +667,128 @@ fn audio(app: &App, mut request: Request, translate: bool) {
     }
     response.add_header(header("Content-Type", &format!("{kind}; charset=utf-8")));
     let _ = request.respond(response);
+}
+
+/// `POST /v1/audio/speech`, OpenAI's shape: a JSON body with `input` (the
+/// text), `voice` (one of the model's: `ryan`, `serena`, …; OpenAI's names
+/// are not ours, so they are refused with the list), `response_format`
+/// (`wav`, the default here, or `pcm`: raw 24 kHz 16-bit little-endian mono,
+/// streamed as it is made with chunked encoding) and `model` (ignored).
+/// `speed` other than 1 and `instructions` are refused. Aether's own fields:
+/// `language` (a name or an ISO code; default the model's guess), `seed`,
+/// `temperature`, `top_k`, `top_p`, `repetition_penalty`, `max_seconds`.
+/// If the client goes away, the stream's write fails and synthesis stops.
+fn speech(app: &App, mut request: Request) {
+    let fail = |request: Request, e: ApiError| respond_json(request, e.status, &e.body());
+    let Some(tts) = &app.tts else {
+        return fail(request, ApiError { status: 404, kind: "not_found_error", message: "no speech synthesizer: start the server with --tts DIR".into() });
+    };
+    let b = match body(&mut request) {
+        Ok(b) => b,
+        Err(e) => return fail(request, e),
+    };
+    let opts = match speak_options(&b) {
+        Ok(o) => o,
+        Err(e) => return fail(request, e),
+    };
+    let Some(input) = b.get("input").and_then(Value::as_str).map(str::to_string) else { return fail(request, ApiError::bad("\"input\" must be a string")) };
+    let format = b.get("response_format").and_then(Value::as_str).unwrap_or("wav").to_string();
+    if !matches!(format.as_str(), "wav" | "pcm") {
+        return fail(request, ApiError::bad(format!("response_format {format:?}: wav or pcm (24 kHz 16-bit mono)")));
+    }
+    if format == "wav" {
+        let audio = match tts.speak(&input, &opts, &mut |_| true) {
+            Ok(a) => a,
+            Err(e) => return fail(request, ApiError::from(e)),
+        };
+        let mut response = Response::from_data(crate::wav::write(audio.rate, &audio.samples)).with_status_code(200);
+        for h in common_headers() {
+            response.add_header(h);
+        }
+        response.add_header(header("Content-Type", "audio/wav"));
+        let _ = request.respond(response);
+        return;
+    }
+    // pcm: the head goes out with the first chunk, so that an error before
+    // any audio (a bad voice, say) is still a 400.
+    let mut request = Some(request);
+    let mut writer = None::<Box<dyn Write + Send>>;
+    let result = tts.speak(&input, &opts, &mut |chunk| {
+        if let Some(r) = request.take() {
+            let mut w = r.into_writer();
+            let mut head = String::from("HTTP/1.1 200 OK\r\n");
+            for h in common_headers() {
+                head += &format!("{}: {}\r\n", h.field, h.value);
+            }
+            head += "Content-Type: audio/pcm\r\nX-Sample-Rate: 24000\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n";
+            if w.write_all(head.as_bytes()).is_err() {
+                return false;
+            }
+            writer = Some(w);
+        }
+        let Some(w) = writer.as_mut() else { return false };
+        let mut bytes = format!("{:x}\r\n", chunk.len() * 2).into_bytes();
+        bytes.extend(chunk.iter().flat_map(|&s| ((s.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes()));
+        bytes.extend(b"\r\n");
+        w.write_all(&bytes).and_then(|_| w.flush()).is_ok()
+    });
+    match (request, writer) {
+        (Some(r), _) => {
+            let e = match result {
+                Err(e) => ApiError::from(e),
+                Ok(_) => ApiError { status: 500, kind: "server_error", message: "no audio was made".into() },
+            };
+            fail(r, e)
+        }
+        (None, Some(mut w)) => {
+            // An error after the 200 can only end the stream early.
+            let _ = w.write_all(b"0\r\n\r\n").and_then(|_| w.flush());
+        }
+        (None, None) => {}
+    }
+}
+
+/// A speech request's options; OpenAI's fields we cannot honour are refused.
+fn speak_options(b: &Map<String, Value>) -> Result<SpeakOptions, ApiError> {
+    if b.get("speed").is_some_and(|s| s.as_f64() != Some(1.0)) {
+        return Err(ApiError::bad("only `speed` 1 is supported"));
+    }
+    if b.get("instructions").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+        return Err(ApiError::bad("`instructions` is not supported by this model (0.6B CustomVoice)"));
+    }
+    if b.get("stream_format").and_then(Value::as_str).is_some_and(|s| s != "audio") {
+        return Err(ApiError::bad("only `stream_format` audio is supported (response_format pcm streams)"));
+    }
+    let text = |k: &str| -> Result<Option<String>, ApiError> {
+        match b.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            _ => Err(ApiError::bad(format!("\"{k}\" must be a string"))),
+        }
+    };
+    let num = |k: &str| -> Result<Option<f64>, ApiError> {
+        match b.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v.as_f64().map(Some).ok_or_else(|| ApiError::bad(format!("\"{k}\" must be a number"))),
+        }
+    };
+    let uint = |k: &str| -> Result<Option<u64>, ApiError> {
+        match b.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v.as_u64().map(Some).ok_or_else(|| ApiError::bad(format!("\"{k}\" must be a non-negative integer"))),
+        }
+    };
+    Ok(SpeakOptions {
+        voice: text("voice")?,
+        language: text("language")?,
+        temperature: num("temperature")?.map(|t| t as f32),
+        top_k: uint("top_k")?.map(|k| k as usize),
+        top_p: num("top_p")?.map(|p| p as f32),
+        repetition_penalty: num("repetition_penalty")?.map(|p| p as f32),
+        seed: uint("seed")?.unwrap_or(0),
+        max_seconds: num("max_seconds")?,
+        chunk_ms: None,
+    })
 }
 
 /// OpenAI's `verbose_json`: the task, the language (its code here, where

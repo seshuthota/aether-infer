@@ -31,6 +31,7 @@ print(r.choices[0].message.content)
 | `POST /v1/decide` | a decision request (decision models only; [decision.md](decision.md)); the answer's JSON. With `--mmproj`, its `"images"` are data URLs |
 | `POST /v1/audio/transcriptions` | with `--whisper DIR`: OpenAI's multipart form, `file` (a 16 kHz WAV), `language`, `response_format` (`json`, `text`, `verbose_json`, `srt`, `vtt`); [speech.md](speech.md) |
 | `POST /v1/audio/translations` | the same, translated into English |
+| `POST /v1/audio/speech` | with `--tts DIR`: OpenAI's JSON, `input`, `voice` (the model's: `ryan`, `serena`, …), `response_format` (`wav`, or `pcm`: 24 kHz 16-bit mono, streamed as it is made); Aether's `language`, `seed`, `temperature`, `top_k`, `top_p`, `repetition_penalty`, `max_seconds`; [text-to-speech.md](text-to-speech.md) |
 
 The `/v1` prefix is optional, as in `llama-server`. Responses carry
 `usage` (with `prompt_tokens_details.cached_tokens`: the prompt tokens the
@@ -124,6 +125,11 @@ slot (`-np 1`).
   `timestamp_granularities` (segments only; no word times), and
   `verbose_json`'s language as a name (it is the code, `en`). The speech
   model runs on the slots' cores, one transcription at a time.
+- Speech in formats other than `wav` and `pcm` (OpenAI's default is mp3),
+  OpenAI's voice names (`alloy`, …: a 400 naming ours), `speed` other than
+  1 and `instructions` (both a 400), and server-sent events
+  (`stream_format: "sse"`). The synthesizer runs on the slots' cores, one
+  request at a time.
 
 ## Checking it against llama-server
 

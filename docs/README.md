@@ -5,6 +5,7 @@
 - [`aether serve`](serve.md): the OpenAI-compatible server (`llama-server`'s endpoints and flags), its slots and what it does not do yet.
 - [Decision models](decision.md): typed answers (choice, score, yes/no) with calibrated probabilities from one forward pass: `aether decide`, `POST /v1/decide`, `Session::decide`, `aether_decide`.
 - [Speech to text](speech.md): Whisper (tiny, base, small): `aether transcribe`, `Transcriber`, long audio with timestamps.
+- [Text to speech](text-to-speech.md): Qwen3-TTS (nine voices, ten languages, streamed audio): `aether speak`, `Synthesizer`, `POST /v1/audio/speech`.
 - [Backends](backends.md): CPU, Adreno GPU (Vulkan), Hexagon DSP; what each needs and which phones they run on.
 - [Architecture](architecture.md): how a request goes from `Model::load` to a kernel, and where each part lives.
 - [C API](c-api.md): `libaether.so` and `aether.h`, for apps and bindings.

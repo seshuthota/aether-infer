@@ -132,7 +132,7 @@ pub fn config_from_json(j: &Json, arch: &str, max_seq: usize) -> io::Result<Conf
         activation: a.activation,
         ple_dim: 0,
     };
-    config.all_attention(theta, RopeLayout::Halves, rope_freqs(&j, theta, head_dim)?);
+    config.all_attention(theta, RopeLayout::Halves, rope_freqs(j, theta, head_dim)?);
     Ok(config)
 }
 

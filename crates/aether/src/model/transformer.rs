@@ -1431,7 +1431,7 @@ impl Transformer {
     /// [`Transformer::forward_batch_embeds`] reporting to `obs`.
     pub fn forward_batch_embeds_traced<O: Observer>(&mut self, x: &[f32], start: usize, obs: &mut O) -> &[f32] {
         let dim = self.config.dim;
-        assert!(!x.is_empty() && x.len() % dim == 0, "embedding rows are [n, dim]");
+        assert!(!x.is_empty() && x.len().is_multiple_of(dim), "embedding rows are [n, dim]");
         assert!(self.weights.ple.is_none(), "per-layer embeddings need the tokens");
         let c = &self.config;
         assert!(!(c.has_recurrent() || c.has_window()), "embedding prefill of a windowed or recurrent model is not chunked yet");

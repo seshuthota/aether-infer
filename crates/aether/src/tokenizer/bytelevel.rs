@@ -417,6 +417,51 @@ impl Tokenizer {
         Ok(Tokenizer::assemble(id_to_token, vocab, merges, added, pre, nfc, ignore_merges, bos))
     }
 
+    /// A Qwen2 tokenizer saved in the older layout, without
+    /// `tokenizer.json` (Qwen3-TTS): `vocab.json` (token → id),
+    /// `merges.txt` (one `a b` merge per line after a `#version` header) and
+    /// `tokenizer_config.json`'s `added_tokens_decoder` (matched verbatim).
+    /// transformers builds the same fast tokenizer from them: the Qwen2
+    /// pre-tokenizer after NFC.
+    pub fn from_vocab_merges(dir: impl AsRef<Path>) -> io::Result<Tokenizer> {
+        let dir = dir.as_ref();
+        let j = Json::parse(&std::fs::read_to_string(dir.join("vocab.json"))?).map_err(|e| bad(format!("vocab.json: {e}")))?;
+        let obj = j.as_object().ok_or_else(|| bad("vocab.json is not an object".into()))?;
+        let mut vocab = HashMap::with_capacity(obj.len());
+        let mut id_to_token = vec![String::new(); obj.len()];
+        for (tok, id) in obj {
+            let id = id.as_usize().ok_or_else(|| bad(format!("vocab.json: bad id for {tok:?}")))?;
+            if id >= id_to_token.len() {
+                id_to_token.resize(id + 1, String::new());
+            }
+            id_to_token[id] = tok.clone();
+            vocab.insert(tok.clone(), id);
+        }
+        let merges_text = std::fs::read_to_string(dir.join("merges.txt"))?;
+        let merge_list: Vec<(String, String)> = merges_text
+            .lines()
+            .filter(|l| !l.starts_with("#version") && !l.is_empty())
+            .map(|l| l.split_once(' ').map(|(a, b)| (a.to_string(), b.to_string())).ok_or_else(|| bad(format!("merges.txt: bad line {l:?}"))))
+            .collect::<io::Result<_>>()?;
+        let merges = merge_ranks(&vocab, &merge_list)?;
+        let cfg = Json::parse(&std::fs::read_to_string(dir.join("tokenizer_config.json"))?).map_err(|e| bad(format!("tokenizer_config.json: {e}")))?;
+        if cfg.get("tokenizer_class").and_then(Json::as_str) != Some("Qwen2Tokenizer") {
+            return Err(bad("tokenizer_config.json: only Qwen2Tokenizer is supported without tokenizer.json".into()));
+        }
+        let mut added = Vec::new();
+        for (id, a) in cfg.get("added_tokens_decoder").and_then(Json::as_object).unwrap_or(&[]) {
+            let id: usize = id.parse().map_err(|_| bad(format!("tokenizer_config.json: bad id {id:?}")))?;
+            let content = a.get("content").and_then(Json::as_str).ok_or_else(|| bad(format!("tokenizer_config.json: token {id} has no content")))?;
+            if id >= id_to_token.len() {
+                id_to_token.resize(id + 1, String::new());
+            }
+            id_to_token[id] = content.to_string();
+            added.push((content.to_string(), id));
+        }
+        added.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
+        Ok(Tokenizer::assemble(id_to_token, vocab, merges, added, PreTokenizer::Qwen2, true, false, None))
+    }
+
     /// The tokenizer embedded in a GGUF file (`tokenizer.ggml.*` keys), so a
     /// `.gguf` is self-contained as it is for llama.cpp. The pre-tokenizer
     /// comes from `tokenizer.ggml.pre`: `smollm` (digits split, GPT-2 regex),

@@ -14,7 +14,7 @@ android {
         minSdk = 31
         ndk { abiFilters += "arm64-v8a" }
         consumerProguardFiles("consumer-rules.pro")
-        // src/androidTest: the AAR's Transcriber on the phone.
+        // src/androidTest: the AAR's Transcriber and Synthesizer on the phone.
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

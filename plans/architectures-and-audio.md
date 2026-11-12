@@ -56,7 +56,9 @@ relative (S / M / L), not days.
 | F7 | done on the phone against whisper.cpp: encoder ~2× faster, decoder 1.8–2.8× slower per token; same text on the five clips (3.3) |
 | F6 | done for tiny (CPU, PC and phone) and small (CPU, PC): frontend, windowed encoder, adapter, RoPE decoder, greedy, streaming prefixes and the API (3.3); the stream re-encodes only a receptive-field window, though the decoder still re-runs per push |
 | G0 | done: Qwen3-TTS-12Hz-0.6B-CustomVoice fetched, the reference read (G0 below), greedy goldens for four cases |
-| G1–G6, H, I | planned |
+| G1–G4 | done on the CPU (PC): talker, code predictor, codec decoder and sampled, streamed generation, against `qwen_tts` (G1–G5 below) |
+| G5 | done: API (`Synthesizer`), CLI (`aether speak`), C ABI (`aether_speak`), server (`--tts`, `/v1/audio/speech`), AAR (`dev.aether.Synthesizer`). Owed: the AAR test on the phone (no phone connected 2026-11-12) |
+| G6, H, I | planned |
 
 Part D's numbers, the files it touched and its findings are in section 1;
 the raw runs, tables and conditions are in the journal repository's
@@ -1132,6 +1134,64 @@ reference's decode exactly.
 All four stop on eos by themselves. Next: G1, the talker on the Qwen3 path
 with the two embedding tables, `text_projection` and the prompt rows,
 checked against `embeds`, `layer*` and `logits`.
+
+### G1–G5 as done (2026-11-12, branch `qwen3-tts`)
+
+All on the CPU, f32, against the goldens above (`crates/aether/src/model/qwen3tts.rs`,
+`codec12hz.rs`; the API test in `api.rs`):
+
+| Step | Test | Measured |
+| --- | --- | --- |
+| G1 talker | `talker_matches_qwen_tts`: the prompt rows, every layer, the logits of every frame, 4 cases | rows exact, layers ≤ 6.4e-6, logits ≤ 1.6e-6 |
+| G2 code predictor | `code_predictor_matches_qwen_tts`: its two prefill rows and the 15 logit rows per frame | ≤ 2.4e-6, ≤ 5e-6; greedy codes equal |
+| G3 codec | `codec_matches_qwen_tts`: every stage and the waveform for the reference's codes | stages ≤ 4.3e-5, waveform ≤ 5.6e-6, SNR 110–118 dB |
+| G4 generation | `generation_matches_qwen_tts`: greedy codes and waveform, 4 cases; a seed reproduces; the callback stops | codes identical; streamed audio ≤ 9e-7 from the whole decode, SNR ≥ 126 dB |
+| G5 surfaces | `synthesizer_matches_the_reference` (API: c0's waveform, chunking, stop, `max_seconds`, refusals), `c_abi_speak`, `tokenizer_matches_qwen_tts` (the six `tokens.json` texts), `written_files_read_back` (WAV); the server and the `openai` package by hand | identical |
+
+What was new:
+
+- **The talker is the Qwen3 path** (D5) with embedding rows in, not ids:
+  `Transformer::forward_embed` / `forward_batch_embeds` (empty positions =
+  plain RoPE; the reference's M-RoPE sections collapse to plain RoPE when all
+  three position streams are equal, which they are for TTS). `hf.rs` gained
+  `config_from_json` and `Names`, so another checkpoint's prefix (`talker.`)
+  loads through the same code.
+- **The code predictor** is a second, 5-layer Qwen3 with 15 heads and 15
+  embedding tables; it runs per frame on two prefill rows and 14 steps, on
+  the talker's thread pool.
+- **The codec** is new code: convolutions as stacked taps through the GEMM
+  (`linear_batch_on`), transposed convolutions the same way, SnakeBeta,
+  ConvNeXt, and a pre-transformer that reuses Moonshine's windowed
+  attention.
+- **Streaming the codec exactly.** Re-decoding each chunk with 25 frames of
+  left context, as the reference's chunked decode does, differs from the
+  whole decode by 24–32 dB SNR (audible seams are unlikely, but it is not
+  the same audio). Instead `CodecStream` keeps each causal stage's input
+  history (the conv's last `kernel − stride` rows, the transposed conv's
+  overlap, the pre-transformer's 72-row window of K/V with running
+  positions), so feeding frames one at a time gives the whole decode's
+  samples to f32 rounding (≥ 126 dB). The first chunk goes out after one
+  frame.
+- **Sampling** follows the reference: top-k 50, temperature 0.9 for both
+  the first code and the 15 others (a separate sampler for the predictor,
+  seeded from the same seed), repetition penalty 1.05 over all earlier first
+  codes, the codec's control ids suppressed except eos, and no eos before
+  frame 2. Sampled audio cannot equal the reference's (a different RNG);
+  greedy equals it.
+- **The tokenizer** is Qwen2's byte-level BPE from `vocab.json` and
+  `merges.txt` (this checkpoint has no `tokenizer.json`); like the
+  reference, a special token's spelling inside the user's text becomes that
+  token.
+- **The server** streams `response_format: "pcm"` with chunked encoding,
+  writing the 200 only with the first audio, so a bad voice is still a 400;
+  `wav` is buffered. OpenAI's voice names are refused with the list of ours.
+
+Speed (PC, 8 threads, f32): about 190 ms per 80 ms frame, 0.37–0.4x real
+time; first audio after 0.2–0.23 s. The talker and the predictor are
+memory-bound in f32 (the talker once and the predictor 15 times per frame), so G6 starts with a Q8_0
+talker and predictor (`Weights::convert`) checked for drift against the
+f32 codes, then the phone's real-time factor, first-audio latency and
+energy.
 
 ## 5. Part H — LFM3's audio and vision models — M each
 

@@ -61,7 +61,7 @@ struct Conv {
 
 impl Conv {
     /// `Conv1d` weight `[cout, cin, k]`.
-    fn conv(w: &[f32], b: Vec<f32>, cout: usize, cin: usize, k: usize, dilation: usize) -> Conv {
+    fn from_conv1d(w: &[f32], b: Vec<f32>, cout: usize, cin: usize, k: usize, dilation: usize) -> Conv {
         let mut s = AlignedBuf::zeros(k * cout * cin);
         for o in 0..cout {
             for i in 0..cin {
@@ -302,7 +302,7 @@ impl Codec {
             Ok(b)
         };
         let conv = |name: &str, cout: usize, cin: usize, k: usize, dil: usize| -> io::Result<Conv> {
-            Ok(Conv::conv(&get(&format!("{name}.weight"), &[cout, cin, k])?, get(&format!("{name}.bias"), &[cout])?, cout, cin, k, dil))
+            Ok(Conv::from_conv1d(&get(&format!("{name}.weight"), &[cout, cin, k])?, get(&format!("{name}.bias"), &[cout])?, cout, cin, k, dil))
         };
         let snake = |name: &str, c: usize| -> io::Result<Snake> { Ok(Snake::new(&get(&format!("{name}.alpha"), &[c])?, &get(&format!("{name}.beta"), &[c])?)) };
 

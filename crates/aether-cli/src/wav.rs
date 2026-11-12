@@ -1,4 +1,5 @@
-//! WAV files for `aether transcribe`: RIFF / WAVE with PCM samples of 8,
+//! WAV files for `aether transcribe` (read) and `aether speak` (written as
+//! 16-bit PCM, mono): RIFF / WAVE with PCM samples of 8,
 //! 16, 24 or 32 bits or 32-bit floats (`WAVE_FORMAT_PCM`,
 //! `WAVE_FORMAT_IEEE_FLOAT`, or either inside `WAVE_FORMAT_EXTENSIBLE`),
 //! any number of channels, averaged to mono. Integers are scaled to [-1, 1)
@@ -64,9 +65,41 @@ pub fn read(bytes: &[u8]) -> Result<Wav, String> {
     Ok(Wav { rate, samples })
 }
 
+/// A mono 16-bit PCM WAV of `samples` (clamped to [-1, 1], scaled by
+/// 32767 and rounded).
+pub fn write(rate: u32, samples: &[f32]) -> Vec<u8> {
+    let data = (samples.len() * 2) as u32;
+    let mut b = Vec::with_capacity(44 + data as usize);
+    b.extend(b"RIFF");
+    b.extend((36 + data).to_le_bytes());
+    b.extend(b"WAVEfmt ");
+    b.extend(16u32.to_le_bytes());
+    b.extend(1u16.to_le_bytes()); // PCM
+    b.extend(1u16.to_le_bytes()); // mono
+    b.extend(rate.to_le_bytes());
+    b.extend((rate * 2).to_le_bytes()); // bytes per second
+    b.extend(2u16.to_le_bytes()); // bytes per frame
+    b.extend(16u16.to_le_bytes());
+    b.extend(b"data");
+    b.extend(data.to_le_bytes());
+    for &s in samples {
+        b.extend(((s.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes());
+    }
+    b
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn written_files_read_back() {
+        let samples = [0.0, 0.5, -0.5, 1.0, -1.0, 2.0];
+        let w = read(&write(24000, &samples)).unwrap();
+        assert_eq!(w.rate, 24000);
+        let want = [0.0, 16384.0 / 32768.0, -16384.0 / 32768.0, 32767.0 / 32768.0, -32767.0 / 32768.0, 32767.0 / 32768.0];
+        assert_eq!(w.samples, want);
+    }
     use std::path::PathBuf;
 
     fn header(format: u16, channels: u16, rate: u32, bits: u16, data: &[u8]) -> Vec<u8> {

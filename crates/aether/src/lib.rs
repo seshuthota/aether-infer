@@ -134,7 +134,7 @@ pub(crate) mod weight;
 // The public entry points: `use aether::Model`.
 pub use api::{
     Answer, Audio, Backend, Decision, Error, ErrorKind, Finish, GenerateOptions, Image, LoadOptions, Message, Model, Penalties, QuestionKind, Role, Sampler,
-    Session, Speculative, Stats, TranscribeOptions, Transcriber, Transcript, TranscriptSegment,
+    Session, SpeakOptions, Speculative, Stats, Synthesizer, TranscribeOptions, Transcriber, Transcript, TranscriptSegment,
 };
 pub use sys::affinity::parse_cpu_list;
 pub use weight::Format;

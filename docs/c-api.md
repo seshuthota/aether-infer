@@ -50,6 +50,10 @@ cc -O2 -Icrates/aether-capi/include app.c -Ltarget/release -laether
 | `aether_transcriber_open(dir, cores, &t)` | load a Whisper checkpoint directory for speech to text ([speech.md](speech.md)) |
 | `aether_transcribe(t, samples, n, rate, language, translate, &json)` | 16 kHz mono f32 samples to a transcript: text, language and timed segments as JSON |
 | `aether_transcriber_close(t)` | free the transcriber |
+| `aether_synthesizer_open(dir, cores, &s)` | load a Qwen3-TTS checkpoint directory for text to speech ([text-to-speech.md](text-to-speech.md)) |
+| `aether_synthesizer_info(s, &json)` | the voices, the languages and the sample rate (24000) as JSON |
+| `aether_speak(s, text, voice, language, temperature, seed, on_audio, user)` | text to 24 kHz mono f32 audio, streamed through `on_audio` (returning 0 stops) |
+| `aether_synthesizer_close(s)` | free the synthesizer |
 | `aether_last_error()` | the last error's message on this thread |
 | `aether_close(s)` | free the session |
 

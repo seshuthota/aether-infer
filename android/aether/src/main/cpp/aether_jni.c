@@ -371,3 +371,77 @@ Java_dev_aether_Transcriber_nativeClose(JNIEnv *env, jclass cls, jlong handle) {
     (void)cls;
     aether_transcriber_close((AetherTranscriber *)(intptr_t)handle);
 }
+
+/* Qwen3-TTS: dev.aether.Synthesizer. */
+
+JNIEXPORT jlong JNICALL
+Java_dev_aether_Synthesizer_nativeOpen(JNIEnv *env, jclass cls, jbyteArray dir, jbyteArray cores) {
+    (void)cls;
+    char *d = cstr(env, dir), *c = cstr(env, cores);
+    AetherSynthesizer *s = NULL;
+    int code = aether_synthesizer_open(d, c, &s);
+    free(d);
+    free(c);
+    if (code != AETHER_OK) {
+        throw_error(env);
+        return 0;
+    }
+    return (jlong)(intptr_t)s;
+}
+
+/* aether_synthesizer_info's JSON as UTF-8 bytes. */
+JNIEXPORT jbyteArray JNICALL
+Java_dev_aether_Synthesizer_nativeInfo(JNIEnv *env, jclass cls, jlong handle) {
+    (void)cls;
+    const char *json = NULL;
+    if (aether_synthesizer_info((AetherSynthesizer *)(intptr_t)handle, &json) != AETHER_OK) {
+        throw_error(env);
+        return NULL;
+    }
+    jsize len = (jsize)strlen(json);
+    jbyteArray out = (*env)->NewByteArray(env, len);
+    if (out) (*env)->SetByteArrayRegion(env, out, 0, len, (const jbyte *)json);
+    return out;
+}
+
+/* What on_audio needs to call back into Kotlin; called on the thread that
+ * called aether_speak. */
+struct audio_callback {
+    JNIEnv *env;
+    jobject target;
+    jmethodID on_audio;
+};
+
+static int on_audio(const float *samples, size_t n, void *user) {
+    struct audio_callback *cb = user;
+    JNIEnv *env = cb->env;
+    if (n == 0) return 1;
+    jfloatArray a = (*env)->NewFloatArray(env, (jsize)n);
+    if (!a) return 0;
+    (*env)->SetFloatArrayRegion(env, a, 0, (jsize)n, samples);
+    jboolean go = (*env)->CallBooleanMethod(env, cb->target, cb->on_audio, a);
+    (*env)->DeleteLocalRef(env, a);
+    /* A Kotlin exception stops synthesis; it is rethrown on return. */
+    return !(*env)->ExceptionCheck(env) && go;
+}
+
+JNIEXPORT void JNICALL
+Java_dev_aether_Synthesizer_nativeSpeak(JNIEnv *env, jclass cls, jlong handle, jbyteArray text, jbyteArray voice, jbyteArray language, jfloat temperature,
+                                        jlong seed, jobject target) {
+    (void)cls;
+    char *t = cstr(env, text), *v = cstr(env, voice), *l = cstr(env, language);
+    jclass tc = (*env)->GetObjectClass(env, target);
+    struct audio_callback cb = {env, target, (*env)->GetMethodID(env, tc, "onAudio", "([F)Z")};
+    int code = aether_speak((AetherSynthesizer *)(intptr_t)handle, t, v, l, temperature, (uint64_t)seed, on_audio, &cb);
+    free(t);
+    free(v);
+    free(l);
+    if (code != AETHER_OK && !(*env)->ExceptionCheck(env)) throw_error(env);
+}
+
+JNIEXPORT void JNICALL
+Java_dev_aether_Synthesizer_nativeClose(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    aether_synthesizer_close((AetherSynthesizer *)(intptr_t)handle);
+}

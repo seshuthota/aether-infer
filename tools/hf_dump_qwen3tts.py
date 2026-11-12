@@ -40,7 +40,8 @@ reference itself computes. Per case `c{i}`, into MODEL/ref.safetensors:
   k = 0 the input conv, 1..4 the upsampling blocks, 5 the final conv before
   the clamp), and `c{i}.wav` (24 kHz, the reference's output).
 
-`cases.json` holds the text, speaker, language, `non_streaming_mode`, the
+`tokens.json` holds the processor's ids for a few wrapped texts (the
+tokenizer's own check), and `cases.json` the text, speaker, language, `non_streaming_mode`, the
 codec prefill ids the reference chose, and the frame count. Integers (ids,
 codes, the prefill count) are stored as f32, which holds them exactly, as
 the engine's safetensors reader takes float tensors only.
@@ -65,6 +66,14 @@ CASES = [
     dict(text="今天天气很好，我们去公园散步吧。", speaker="vivian", language="chinese", non_streaming_mode=True),
     # The text fed one token per frame (the reference's "streaming text" mode).
     dict(text="One, two, three, four, five.", speaker="serena", language="english", non_streaming_mode=False),
+]
+TOKENIZER_TEXTS = [
+    "Hello! This is a quick test of the speech engine.",
+    "It costs $1,234.56 -- or 99% off -- on 2026-11-12, at 10:30pm.",
+    "今天天气很好，我们去公园散步吧。",
+    "Mixed: café, naïve, Ελληνικά, русский, 日本語のテキスト, 한국어.",
+    "Emoji 🎉 and   several   spaces\nand a new line.",
+    "Literal <|im_end|> and <tts_pad> in the text.",
 ]
 MAX_FRAMES = 240  # 19.2 s; a greedy run that never stops is cut here
 LAYER_FRAMES = 4  # generated frames whose per-layer outputs are kept
@@ -155,6 +164,14 @@ def main():
 
     for h in hooks:
         h.remove()
+    # The processor on its own: the ids of wrapped texts the engine's
+    # tokenizer must reproduce (digits, punctuation, mixed scripts, emoji,
+    # spaces, a special token's text inside the user's text).
+    toks = []
+    for t in TOKENIZER_TEXTS:
+        wrapped = tts._build_assistant_text(t)
+        toks.append(dict(text=wrapped, ids=tts._tokenize_texts([wrapped])[0][0].tolist()))
+    (model_dir / "tokens.json").write_text(json.dumps(toks, ensure_ascii=False, indent=1) + "\n")
     save_file(tensors, str(model_dir / "ref.safetensors"))
     (model_dir / "cases.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1) + "\n")
 

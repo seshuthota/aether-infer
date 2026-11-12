@@ -295,6 +295,21 @@ impl Qwen3Tts {
         Ok(tts)
     }
 
+    /// The preset voices, sorted.
+    pub fn voices(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.codec.speakers.iter().map(|(n, ..)| n.clone()).collect();
+        v.sort();
+        v
+    }
+
+    /// The languages a prompt may name (besides `auto`), sorted; the
+    /// dialects are reached through their speakers, as in the reference.
+    pub fn languages(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.codec.languages.iter().map(|(n, _)| n.clone()).filter(|n| !n.contains("dialect")).collect();
+        v.sort();
+        v
+    }
+
     /// A text token's talker row: its 2048-wide embedding through
     /// `text_projection`.
     pub fn text_row(&self, id: usize) -> Vec<f32> {
@@ -447,10 +462,16 @@ impl Qwen3Tts {
 
     /// Generates the codes for `prompt`, frame by frame, until the talker
     /// chooses eos (or `opts.max_frames`, or the KV cache, runs out).
-    /// `on_frame(codes)` sees each frame's 16 codes as it is made and may
-    /// stop the generation by returning false. Returns the codes,
-    /// `[frames, 16]`, eos excluded.
-    pub fn generate(&mut self, prompt: &Prompt, opts: &SpeakOptions, on_frame: &mut dyn FnMut(&[usize]) -> bool) -> Result<Vec<usize>, crate::api::Error> {
+    /// `on_frame(codes, pool)` sees each frame's 16 codes as it is made,
+    /// with the talker's threads to decode them on, and may stop the
+    /// generation by returning false. Returns the codes, `[frames, 16]`,
+    /// eos excluded.
+    pub fn generate(
+        &mut self,
+        prompt: &Prompt,
+        opts: &SpeakOptions,
+        on_frame: &mut dyn FnMut(&[usize], Option<&ThreadPool>) -> bool,
+    ) -> Result<Vec<usize>, crate::api::Error> {
         let mut talk = Sampler::new(opts.temperature, opts.top_p, opts.top_k, opts.seed)?;
         // transformers' penalty: once per distinct code among all chosen.
         talk.set_penalties(Penalties { last_n: usize::MAX, repeat: opts.repetition_penalty, frequency: 0.0, presence: 0.0 })?;
@@ -486,7 +507,7 @@ impl Qwen3Tts {
                 sub.pick(&mut l)
             });
             out.extend_from_slice(&codes);
-            if !on_frame(&codes) {
+            if !on_frame(&codes, self.talker.pool()) {
                 break;
             }
             if f + 1 == max {
@@ -683,7 +704,7 @@ mod tests {
             let start = std::time::Instant::now();
             let mut first = None;
             let codes = m
-                .generate(&pr, &SpeakOptions::greedy(), &mut |_| {
+                .generate(&pr, &SpeakOptions::greedy(), &mut |_, _| {
                     first.get_or_insert(start.elapsed());
                     true
                 })
@@ -724,19 +745,34 @@ mod tests {
         let ids: Vec<usize> = get(&st, "c0.ids").iter().map(|&v| v as usize).collect();
         let pr = m.prompt(&ids, Some("ryan"), "english", false).unwrap();
         let opts = SpeakOptions { seed: 7, max_frames: 200, ..SpeakOptions::default() };
-        let a = m.generate(&pr, &opts, &mut |_| true).unwrap();
-        let b = m.generate(&pr, &opts, &mut |_| true).unwrap();
+        let a = m.generate(&pr, &opts, &mut |_, _| true).unwrap();
+        let b = m.generate(&pr, &opts, &mut |_, _| true).unwrap();
         assert_eq!(a, b, "same seed, same codes");
         assert!(a.len() / GROUPS < 200 && a.len() / GROUPS > 10, "{} sampled frames", a.len() / GROUPS);
-        let c = m.generate(&pr, &SpeakOptions { seed: 8, ..opts }, &mut |_| true).unwrap();
+        let c = m.generate(&pr, &SpeakOptions { seed: 8, ..opts }, &mut |_, _| true).unwrap();
         assert_ne!(a, c, "another seed, other codes");
         // A callback can stop it.
         let mut n = 0;
-        let d = m.generate(&pr, &opts, &mut |_| {
+        let d = m.generate(&pr, &opts, &mut |_, _| {
             n += 1;
             n < 3
         });
         assert_eq!(d.unwrap().len(), 3 * GROUPS);
+    }
+
+    /// The tokenizer (vocab.json + merges.txt) against the reference's
+    /// processor on wrapped texts.
+    #[test]
+    fn tokenizer_matches_qwen_tts() {
+        let Some(dir) = host_golden(DIR) else { return };
+        let Some(tp) = host_golden(&format!("{DIR}/tokens.json")) else { return };
+        let tok = crate::tokenizer::bytelevel::Tokenizer::from_vocab_merges(&dir).unwrap();
+        let j = Json::parse(&std::fs::read_to_string(tp).unwrap()).unwrap();
+        for c in j.as_array().unwrap() {
+            let text = c.get("text").and_then(Json::as_str).unwrap();
+            let want: Vec<usize> = c.get("ids").and_then(Json::as_array).unwrap().iter().map(|v| v.as_usize().unwrap()).collect();
+            assert_eq!(tok.encode(text), want, "{text:?}");
+        }
     }
 
     #[test]

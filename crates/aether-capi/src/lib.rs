@@ -14,7 +14,8 @@
 //!   and are only read during the call.
 
 use aether::{
-    Audio, Backend, Error, ErrorKind, Finish, GenerateOptions, LoadOptions, Message, Model, Penalties, Role, Session, Stats, TranscribeOptions, Transcriber,
+    Audio, Backend, Error, ErrorKind, Finish, GenerateOptions, LoadOptions, Message, Model, Penalties, Role, Session, SpeakOptions, Stats, Synthesizer,
+    TranscribeOptions, Transcriber,
 };
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -1129,6 +1130,151 @@ pub unsafe extern "C" fn aether_transcriber_close(t: *mut AetherTranscriber) {
     });
 }
 
+/// A speech synthesizer (Qwen3-TTS) for C: the Rust API's [`Synthesizer`]
+/// and the JSON of its voices.
+pub struct AetherSynthesizer {
+    synthesizer: Synthesizer,
+    json: CString,
+}
+
+/// Receives audio from [`aether_speak`]: `n` samples of 24 kHz mono PCM in
+/// [-1, 1], valid during the call. Return non-zero to go on, 0 to stop.
+pub type AetherAudioCallback = extern "C" fn(samples: *const f32, n: usize, user: *mut c_void) -> c_int;
+
+/// Loads a Qwen3-TTS checkpoint directory (with its `speech_tokenizer/`)
+/// on the CPU. `cores` as for [`aether_open`]. On success stores the
+/// handle in `*out`.
+///
+/// # Safety
+/// `dir` and `cores` (if non-null) must be NUL-terminated strings; `out`
+/// must point to writable memory for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_synthesizer_open(dir: *const c_char, cores: *const c_char, out: *mut *mut AetherSynthesizer) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let (dir, cores) = match unsafe { (str_arg(dir, "dir"), cores_arg(cores)) } {
+            (Ok(d), Ok(c)) => (d, c),
+            (Err(code), _) | (_, Err(code)) => return code,
+        };
+        if out.is_null() {
+            set_error("out is null");
+            return AETHER_ERR_ARGUMENT;
+        }
+        match Synthesizer::load(dir, &Backend::Cpu { cores }) {
+            Ok(synthesizer) => {
+                // SAFETY: non-null and writable (caller's contract).
+                unsafe { *out = Box::into_raw(Box::new(AetherSynthesizer { synthesizer, json: CString::default() })) };
+                AETHER_OK
+            }
+            Err(e) => error_code(&e),
+        }
+    })
+}
+
+/// `*json` receives `{"voices": [...], "languages": [...], "sample_rate":
+/// 24000}`, owned by the handle and valid until the next call on it.
+///
+/// # Safety
+/// `s` must come from `aether_synthesizer_open` and not be closed; `json`
+/// writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_synthesizer_info(s: *mut AetherSynthesizer, json: *mut *const c_char) -> c_int {
+    guard(|| {
+        if s.is_null() || json.is_null() {
+            set_error("synthesizer or json is null");
+            return AETHER_ERR_ARGUMENT;
+        }
+        // SAFETY: a live handle, used by this thread only (caller's contract).
+        let s = unsafe { &mut *s };
+        let list = |v: Vec<String>| v.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
+        let text = format!("{{\"voices\": [{}], \"languages\": [{}], \"sample_rate\": 24000}}", list(s.synthesizer.voices()), list(s.synthesizer.languages()));
+        s.json = CString::new(text).unwrap_or_default();
+        // SAFETY: non-null and writable (caller's contract).
+        unsafe { *json = s.json.as_ptr() };
+        AETHER_OK
+    })
+}
+
+/// Speaks `text` (UTF-8), streaming the audio through `on_audio` as it is
+/// made (the first chunk after 80 ms of speech, then 320 ms at a time).
+/// `voice`: one of the info's voices, or null / "" for the first;
+/// `language`: a name or ISO 639-1 code, or null / "" to let the model
+/// tell; `temperature` < 0 is the model's default (0.9), 0 greedy; `seed`
+/// 0 takes one from the clock. The callback returning 0 stops it (still
+/// `AETHER_OK`). Empty text, an unknown voice or language is
+/// `AETHER_ERR_ARGUMENT`.
+///
+/// # Safety
+/// `s` must come from `aether_synthesizer_open`, not be closed, and not be
+/// in use on another thread; the strings null (where allowed) or
+/// NUL-terminated; `on_audio` a valid function.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_speak(
+    s: *mut AetherSynthesizer,
+    text: *const c_char,
+    voice: *const c_char,
+    language: *const c_char,
+    temperature: f32,
+    seed: u64,
+    on_audio: Option<AetherAudioCallback>,
+    user: *mut c_void,
+) -> c_int {
+    guard(|| {
+        let Some(on_audio) = on_audio else {
+            set_error("on_audio is null");
+            return AETHER_ERR_ARGUMENT;
+        };
+        if s.is_null() {
+            set_error("synthesizer is null");
+            return AETHER_ERR_ARGUMENT;
+        }
+        // SAFETY: a live handle, used by this thread only (caller's contract).
+        let s = unsafe { &mut *s };
+        // SAFETY: caller's contract.
+        let text = match unsafe { str_arg(text, "text") } {
+            Ok(t) => t,
+            Err(code) => return code,
+        };
+        let opt = |p: *const c_char, name: &str| -> Result<Option<String>, c_int> {
+            if p.is_null() {
+                return Ok(None);
+            }
+            // SAFETY: non-null and NUL-terminated (caller's contract).
+            match unsafe { str_arg(p, name) } {
+                Ok("") => Ok(None),
+                Ok(v) => Ok(Some(v.to_string())),
+                Err(code) => Err(code),
+            }
+        };
+        let (voice, language) = match (opt(voice, "voice"), opt(language, "language")) {
+            (Ok(v), Ok(l)) => (v, l),
+            (Err(code), _) | (_, Err(code)) => return code,
+        };
+        let temperature = if temperature < 0.0 { None } else { Some(temperature) };
+        let opts = SpeakOptions { voice, language, temperature, seed, ..Default::default() };
+        let r = s.synthesizer.speak(text, &opts, &mut |chunk| on_audio(chunk.as_ptr(), chunk.len(), user) != 0);
+        match r {
+            Ok(_) => AETHER_OK,
+            Err(e) => error_code(&e),
+        }
+    })
+}
+
+/// Frees a synthesizer. Null is allowed (does nothing).
+///
+/// # Safety
+/// `s` must come from `aether_synthesizer_open` and not have been closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_synthesizer_close(s: *mut AetherSynthesizer) {
+    let _ = guard(|| {
+        if !s.is_null() {
+            // SAFETY: created by Box::into_raw in `aether_synthesizer_open`, freed once.
+            drop(unsafe { Box::from_raw(s) });
+        }
+        AETHER_OK
+    });
+}
+
 /// Frees a session. Null is allowed (does nothing).
 ///
 /// # Safety
@@ -1154,7 +1300,7 @@ mod testutil;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::golden;
+    use crate::testutil::{golden, host_golden};
 
     /// F5 through C: the same transcript as the Rust API, and the
     /// refusals as error codes.
@@ -1220,6 +1366,53 @@ mod tests {
             assert!(got.contains("\"language\": \"en\"") && got.contains("\"segments\": [{\"start\": 0.0, \"end\": "), "{got}");
             assert_eq!(aether_transcribe(t, pcm.as_ptr(), pcm.len(), 8000, en.as_ptr(), 0, &mut json), AETHER_ERR_ARGUMENT);
             aether_transcriber_close(t);
+        }
+    }
+
+    extern "C" fn collect_audio(samples: *const f32, n: usize, user: *mut c_void) -> c_int {
+        // SAFETY: `user` is the &mut Vec<f32> passed below; samples/n valid.
+        let out = unsafe { &mut *(user as *mut Vec<f32>) };
+        out.extend_from_slice(unsafe { std::slice::from_raw_parts(samples, n) });
+        1
+    }
+
+    extern "C" fn first_chunk_only(_: *const f32, _: usize, _: *mut c_void) -> c_int {
+        0
+    }
+
+    /// G5 through C: the same audio as the Rust API (greedy), the info
+    /// JSON, a callback that stops, and refusals.
+    #[test]
+    fn c_abi_speak() {
+        let Some(dir) = host_golden("Qwen3-TTS-12Hz-0.6B-CustomVoice") else { return };
+        let text = "Hello! This is a quick test of the speech engine.";
+        let opts = SpeakOptions { voice: Some("ryan".into()), language: Some("en".into()), temperature: Some(0.0), ..Default::default() };
+        let want = Synthesizer::load(&dir, &Backend::Cpu { cores: None }).unwrap().speak(text, &opts, &mut |_| true).unwrap();
+        let cdir = CString::new(dir.to_str().unwrap()).unwrap();
+        let (ctext, ryan, en) = (CString::new(text).unwrap(), c"ryan", c"en");
+        let mut s = std::ptr::null_mut();
+        let mut got: Vec<f32> = Vec::new();
+        let mut json: *const c_char = std::ptr::null();
+        // SAFETY: valid strings and pointers; the handle is closed once.
+        unsafe {
+            assert_eq!(aether_synthesizer_open(cdir.as_ptr(), std::ptr::null(), &mut s), AETHER_OK);
+            assert_eq!(aether_synthesizer_info(s, &mut json), AETHER_OK);
+            let info = CStr::from_ptr(json).to_str().unwrap();
+            assert!(info.contains("\"ryan\"") && info.contains("\"english\"") && info.ends_with("\"sample_rate\": 24000}"), "{info}");
+            let user = &mut got as *mut Vec<f32> as *mut c_void;
+            assert_eq!(aether_speak(s, ctext.as_ptr(), ryan.as_ptr(), en.as_ptr(), 0.0, 1, Some(collect_audio), user), AETHER_OK);
+            assert_eq!(got, want.samples);
+            assert_eq!(aether_speak(s, ctext.as_ptr(), ryan.as_ptr(), en.as_ptr(), 0.0, 1, Some(first_chunk_only), std::ptr::null_mut()), AETHER_OK);
+            let nobody = c"nobody";
+            assert_eq!(aether_speak(s, ctext.as_ptr(), nobody.as_ptr(), en.as_ptr(), 0.0, 1, Some(collect_audio), user), AETHER_ERR_ARGUMENT);
+            assert_eq!(aether_speak(s, c"".as_ptr(), std::ptr::null(), std::ptr::null(), -1.0, 0, Some(collect_audio), user), AETHER_ERR_ARGUMENT);
+            assert_eq!(aether_speak(s, ctext.as_ptr(), std::ptr::null(), std::ptr::null(), -1.0, 0, None, user), AETHER_ERR_ARGUMENT);
+            assert_eq!(
+                aether_speak(std::ptr::null_mut(), ctext.as_ptr(), std::ptr::null(), std::ptr::null(), -1.0, 0, Some(collect_audio), user),
+                AETHER_ERR_ARGUMENT
+            );
+            aether_synthesizer_close(s);
+            aether_synthesizer_close(std::ptr::null_mut());
         }
     }
 
