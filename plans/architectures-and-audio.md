@@ -58,7 +58,8 @@ relative (S / M / L), not days.
 | G0 | done: Qwen3-TTS-12Hz-0.6B-CustomVoice fetched, the reference read (G0 below), greedy goldens for four cases |
 | G1–G4 | done on the CPU (PC): talker, code predictor, codec decoder and sampled, streamed generation, against `qwen_tts` (G1–G5 below) |
 | G5 | done: API (`Synthesizer`), CLI (`aether speak`), C ABI (`aether_speak`), server (`--tts`, `/v1/audio/speech`), AAR (`dev.aether.Synthesizer`). Owed: the AAR test on the phone (no phone connected 2026-11-12) |
-| G6, H, I | planned |
+| G6 | Q8_0 talker and predictor done and checked on the PC (G6 below); the phone's real-time factor, first-audio latency and energy owed (no phone 2026-11-12) |
+| H, I | planned |
 
 Part D's numbers, the files it touched and its findings are in section 1;
 the raw runs, tables and conditions are in the journal repository's
@@ -1192,6 +1193,36 @@ memory-bound in f32 (the talker once and the predictor 15 times per frame), so G
 talker and predictor (`Weights::convert`) checked for drift against the
 f32 codes, then the phone's real-time factor, first-audio latency and
 energy.
+
+### G6 on the PC as done (2026-11-12, branch `qwen3-tts`)
+
+`Qwen3Tts::load_as(dir, max_seq, Format::Q8_0)` (API `Synthesizer::load_as`,
+`aether speak -q q8_0`, `aether serve --tts-format q8_0`, the C ABI's and
+Kotlin's `format`): the talker's and the predictor's matrices, heads and the
+text projection as Q8_0; the embedding tables (only looked up) and the codec
+stay as they are.
+
+- **Drift** (`q8_0_drift_against_qwen_tts`, teacher-forced on the
+  reference's codes, 4 cases): talker logits within 2.2–3.0e-2 relative;
+  greedy picks the reference's first code in 163/173 frames (94%) and its
+  other codes in 2362/2595 (91%). Free-running greedy diverges within the
+  first frames, and case 0's greedy run never chose eos (489 frames, cut by
+  the test's 512-position cache); sampled runs, the default, stop normally.
+- **Intelligibility** (`tools/tts_quality.py`, the external check for
+  sampled audio): 24 clips per source, Whisper small (transformers) on each.
+  English letter error rate (spaces removed, digits as words) / Chinese CER:
+  `qwen_tts` 0.28% / 0%, Aether f32 0.83% / 0%, Aether Q8_0 0% / 0%; total
+  audio 124 / 120 / 129 s. The errors are Whisper's on the tongue twister,
+  for the reference too. Q8_0 is as intelligible as f32.
+- **Speed on the PC means nothing for Q8_0**: the x86 host has AVX2 kernels
+  for f32 only, so Q8_0 runs scalar (~155 ms/frame, the talker ~38 ms and
+  the predictor ~109 ms; first audio ~0.97 s with the scalar prefill). The
+  predictor's 15 sequential 5-layer steps read about 2.7× the talker's bytes
+  per frame, so on the phone it is the part to watch.
+
+Next (needs the phone): `aether speak` f32 and `-q q8_0` on cores 0–7 and
+2–7, the real-time factor and the first-audio latency, the SoC temperature
+noted; then the AAR's `SynthesizerTest`; then energy per second of audio.
 
 ## 5. Part H — LFM3's audio and vision models — M each
 

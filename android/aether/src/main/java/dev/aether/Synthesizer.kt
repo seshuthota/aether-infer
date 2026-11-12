@@ -45,10 +45,14 @@ class Synthesizer private constructor(private var handle: Long) : AutoCloseable 
         /** The sample rate of the audio [speak] makes. */
         const val SAMPLE_RATE = 24000
 
-        /** Loads a Qwen3-TTS checkpoint directory; [cores] like "2-7", or "" for every core. */
-        fun open(dir: String, cores: String = "") = Synthesizer(nativeOpen(dir.toByteArray(), cores.toByteArray()))
+        /**
+         * Loads a Qwen3-TTS checkpoint directory; [cores] like "2-7", or "" for every core;
+         * [format] the talker's and code predictor's weights, "f32" or "q8_0".
+         */
+        fun open(dir: String, cores: String = "", format: String = "f32") =
+            Synthesizer(nativeOpen(dir.toByteArray(), cores.toByteArray(), format.toByteArray()))
 
-        @JvmStatic private external fun nativeOpen(dir: ByteArray, cores: ByteArray): Long
+        @JvmStatic private external fun nativeOpen(dir: ByteArray, cores: ByteArray, format: ByteArray): Long
 
         @JvmStatic private external fun nativeInfo(handle: Long): ByteArray
 

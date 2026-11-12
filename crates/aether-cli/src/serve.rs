@@ -28,7 +28,7 @@
 
 use crate::args::{Args, Device, Kind};
 use aether::{
-    Audio, Backend, Error, ErrorKind, Finish, GenerateOptions, LoadOptions, Message, Model, Role, SpeakOptions, Stats, Synthesizer, TranscribeOptions,
+    Audio, Backend, Error, ErrorKind, Finish, Format, GenerateOptions, LoadOptions, Message, Model, Role, SpeakOptions, Stats, Synthesizer, TranscribeOptions,
     Transcriber, Transcript,
 };
 use serde_json::{Map, Value, json};
@@ -79,6 +79,7 @@ Aether's own:
   --tts DIR                 a Qwen3-TTS checkpoint directory for /v1/audio/speech (JSON: input,
                             voice, response_format wav or pcm (24 kHz 16-bit mono, streamed),
                             and Aether's language, seed, temperature). Same cores as the slots
+  --tts-format F            the synthesizer's talker and code predictor: f32 (default) or q8_0
   --cores LIST              the cores as a list (2-7)
   --cpu-prompt              with the GPU: the prompt on the CPU, decode on the GPU
   --queue N                 requests that may wait for a slot (default 64; more get 503)
@@ -111,7 +112,7 @@ pub fn main(items: Vec<String>) {
     let (mut alias, mut host, mut port) = (None::<String>, "127.0.0.1".to_string(), 8080u16);
     let (mut keys, mut parallel, mut ctx, mut n_predict, mut queue) = (Vec::<String>::new(), 1usize, 4096usize, -1i64, 64usize);
     let (mut mmproj, mut image_max_tokens, mut whisper) = (None::<PathBuf>, 256usize, None::<PathBuf>);
-    let mut tts = None::<PathBuf>;
+    let (mut tts, mut tts_format) = (None::<PathBuf>, Format::F32);
     let mut defaults = GenerateOptions::default();
     while let Some(flag) = args.next() {
         if dev.take(&flag, &mut args) || args.ignored(&flag) || ignored(&flag, &mut args) {
@@ -138,6 +139,13 @@ pub fn main(items: Vec<String>) {
             "--image-max-tokens" => image_max_tokens = args.parse(&flag),
             "--whisper" => whisper = Some(args.value(&flag).into()),
             "--tts" => tts = Some(args.value(&flag).into()),
+            "--tts-format" => {
+                let v = args.value(&flag);
+                tts_format = match Format::parse(&v) {
+                    Some(f @ (Format::F32 | Format::Q8_0)) => f,
+                    _ => args.fail(&format!("{flag} {v}: f32 or q8_0")),
+                }
+            }
             "-n" | "--n-predict" | "--predict" => n_predict = args.parse(&flag),
             "--queue" => queue = args.parse(&flag),
             "--temp" => defaults.temperature = Some(args.parse(&flag)),
@@ -187,7 +195,7 @@ pub fn main(items: Vec<String>) {
         t
     });
     let tts = tts.map(|dir| {
-        let t = Synthesizer::load(&dir, &Backend::Cpu { cores: Some(cores.clone()) }).unwrap_or_else(|e| crate::die(e));
+        let t = Synthesizer::load_as(&dir, &Backend::Cpu { cores: Some(cores.clone()) }, tts_format).unwrap_or_else(|e| crate::die(e));
         eprintln!("tts: {} ({} voices)", dir.display(), t.voices().len());
         t
     });

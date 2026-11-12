@@ -244,8 +244,9 @@ typedef struct AetherSynthesizer AetherSynthesizer;
 typedef int (*AetherAudioCallback)(const float *samples, size_t n, void *user);
 
 /* Loads a Qwen3-TTS checkpoint directory (with its speech_tokenizer/) on the
- * CPU. cores as for aether_open (NULL or "" for every core). */
-int aether_synthesizer_open(const char *dir, const char *cores, AetherSynthesizer **out);
+ * CPU. cores as for aether_open (NULL or "" for every core); format the
+ * talker's and code predictor's weights: "f32" (NULL or "") or "q8_0". */
+int aether_synthesizer_open(const char *dir, const char *cores, const char *format, AetherSynthesizer **out);
 
 /* *json receives {"voices": [...], "languages": [...], "sample_rate":
  * 24000}, owned by the handle and valid until the next call on it. */

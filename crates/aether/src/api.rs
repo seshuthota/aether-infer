@@ -618,6 +618,14 @@ impl Synthesizer {
     /// the DSP are [`ErrorKind::Unsupported`] for now), on `cores` as for a
     /// [`Model`], every core when `None`.
     pub fn load(path: impl AsRef<Path>, backend: &Backend) -> Result<Synthesizer, Error> {
+        Synthesizer::load_as(path, backend, Format::F32)
+    }
+
+    /// [`Synthesizer::load`] with the talker's and the code predictor's
+    /// matrices stored as `format` (`Q8_0`: a quarter of f32's memory
+    /// traffic per frame; the codec and the lookup tables stay f32). Its
+    /// audio is not the f32 model's: see docs/text-to-speech.md.
+    pub fn load_as(path: impl AsRef<Path>, backend: &Backend, format: Format) -> Result<Synthesizer, Error> {
         let path = path.as_ref();
         let Backend::Cpu { cores } = backend else { return Err(Error::unsupported("speech synthesis runs on the cpu backend for now")) };
         let cores = match cores {
@@ -625,7 +633,7 @@ impl Synthesizer {
             Some(c) => c.clone(),
             None => (0..std::thread::available_parallelism().map_or(1, |n| n.get())).collect(),
         };
-        let mut model = Qwen3Tts::load(path, SPEAK_CONTEXT).map_err(|e| Error::load(path, e))?;
+        let mut model = Qwen3Tts::load_as(path, SPEAK_CONTEXT, format).map_err(|e| Error::load(path, e))?;
         let codec = Codec::load(path.join("speech_tokenizer")).map_err(|e| Error::load(path, e))?;
         let tokenizer = ByteLevel::from_vocab_merges(path).map_err(|e| Error::load(path, e))?;
         if cores.len() > 1 {

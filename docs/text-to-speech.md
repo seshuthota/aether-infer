@@ -29,7 +29,9 @@ $ aether speak -m DIR --list-voices
 `chinese`, … or `en`, `zh`, …; default `auto`, the model's own guess),
 sampling (`--temp`, `--top-k`, `--top-p`, `--repeat-penalty`, `-s`; the
 reference's defaults: temperature 0.9, top-k 50, repetition penalty 1.05),
-`--max-seconds`, and the thread flags of the other subcommands.
+`--max-seconds`, `-q` (`f32`, the default, or `q8_0`: the talker and the
+code predictor quantized, see below), and the thread flags of the other
+subcommands.
 
 ## The library
 
@@ -97,7 +99,26 @@ prompt.
 | Streaming decoder | frame by frame against the whole-clip decode | ≤ 9e-7, SNR ≥ 126 dB |
 | Greedy generation | the codes of every frame and the waveform, all four cases | identical codes |
 
+Sampled speech cannot equal the reference's sample for sample (another
+random generator), so it is checked the way TTS papers check it
+(`tools/tts_quality.py`): 24 clips (six English and two Chinese sentences,
+three seeds each, five voices) from the reference and from the engine, all
+transcribed by Whisper small (transformers):
+
+| Audio from | English letter errors | Chinese character errors | Total audio |
+| --- | --- | --- | --- |
+| `qwen_tts` (f32, its default sampling) | 0.28% | 0% | 124 s |
+| Aether f32 | 0.83% | 0% | 120 s |
+| Aether Q8_0 (`-q q8_0`) | 0% | 0% | 129 s |
+
+The few errors are Whisper's on a tongue twister ("she sells sea shells …"),
+in both the reference's and ours. Q8_0 changes the codes themselves: fed
+the reference's codes, greedy Q8_0 picks the same first code 94% of the
+time and the same other codes 91%, so greedy Q8_0 output is a different
+(still intelligible) take, not the reference's.
+
 Speed is not tuned yet: on the PC (f32), a frame takes about 190 ms, so
 speech comes out at about 0.4x real time; the first audio comes after about
-0.23 s. The phone's numbers and a quantized talker are the plan's next step
+0.23 s (the PC has no SIMD kernels for Q8_0, so Q8_0 is no faster there).
+The phone's numbers are the plan's next step
 (`plans/architectures-and-audio.md`, G6).

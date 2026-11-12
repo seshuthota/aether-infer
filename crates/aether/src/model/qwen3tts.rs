@@ -41,13 +41,13 @@
 use super::config::Config;
 use super::hf::{Names, config_from_json, load_weights};
 use super::sampler::{Penalties, Sampler};
-use super::transformer::Transformer;
+use super::transformer::{Transformer, Weights};
 use crate::aligned::AlignedBuf;
 use crate::format::json::Json;
 use crate::format::safetensors::SafeTensors;
 use crate::kernels as k;
 use crate::pool::ThreadPool;
-use crate::weight::{Rows, Weight};
+use crate::weight::{Format, Rows, Weight};
 use std::io;
 use std::path::Path;
 
@@ -173,6 +173,13 @@ impl Qwen3Tts {
     /// Loads the talker from a checkpoint directory, its KV cache sized
     /// for `max_seq` positions (prompt rows plus frames).
     pub fn load(dir: impl AsRef<Path>, max_seq: usize) -> io::Result<Qwen3Tts> {
+        Qwen3Tts::load_as(dir, max_seq, Format::F32)
+    }
+
+    /// [`Qwen3Tts::load`] with the talker's and the code predictor's
+    /// matrices (layers, heads, the text projection) stored as `format`;
+    /// the embedding tables, which are only looked up, stay as they are.
+    pub fn load_as(dir: impl AsRef<Path>, max_seq: usize, format: Format) -> io::Result<Qwen3Tts> {
         let dir = dir.as_ref();
         let text = std::fs::read_to_string(dir.join("config.json"))?;
         let j = Json::parse(&text).map_err(|e| bad(format!("config.json: {e}")))?;
@@ -195,7 +202,7 @@ impl Qwen3Tts {
             norm: "talker.model.norm.weight",
             head: "talker.codec_head.weight",
         };
-        let weights = load_weights(&st, &config, &names)?;
+        let weights = quantize(load_weights(&st, &config, &names)?, &config, format);
         let dim = config.dim;
         let text_dim = num(tc, "text_hidden_size")?;
         let tensor = |name: &str, shape: &[usize]| -> io::Result<AlignedBuf> {
@@ -213,9 +220,9 @@ impl Qwen3Tts {
             return Err(bad(format!("talker.model.text_embedding.weight: expected [{text_vocab}, {text_dim}]")));
         }
         let text_embedding = st[0].rows("talker.model.text_embedding.weight")?;
-        let fc1 = Weight::from(tensor("talker.text_projection.linear_fc1.weight", &[text_dim, text_dim])?);
+        let fc1 = Weight::from(tensor("talker.text_projection.linear_fc1.weight", &[text_dim, text_dim])?).convert(text_dim, format);
         let fc1_b = tensor("talker.text_projection.linear_fc1.bias", &[text_dim])?;
-        let fc2 = Weight::from(tensor("talker.text_projection.linear_fc2.weight", &[dim, text_dim])?);
+        let fc2 = Weight::from(tensor("talker.text_projection.linear_fc2.weight", &[dim, text_dim])?).convert(text_dim, format);
         let fc2_b = tensor("talker.text_projection.linear_fc2.bias", &[dim])?;
         if tc.get("hidden_act").and_then(Json::as_str) != Some("silu") {
             return Err(bad("config.json: text_projection's activation is not silu".into()));
@@ -245,9 +252,9 @@ impl Qwen3Tts {
             norm: "talker.code_predictor.model.norm.weight",
             head: "talker.code_predictor.no_single_head",
         };
-        let cp_weights = load_weights(&st, &cp_config, &cp_names)?;
+        let cp_weights = quantize(load_weights(&st, &cp_config, &cp_names)?, &cp_config, format);
         let cp_heads = (0..GROUPS - 1)
-            .map(|i| tensor(&format!("talker.code_predictor.lm_head.{i}.weight"), &[cp_vocab, dim]).map(Weight::from))
+            .map(|i| tensor(&format!("talker.code_predictor.lm_head.{i}.weight"), &[cp_vocab, dim]).map(|w| Weight::from(w).convert(dim, format)))
             .collect::<io::Result<Vec<_>>>()?;
 
         let id = |k: &str| num(tc, k);
@@ -524,6 +531,19 @@ impl Qwen3Tts {
     }
 }
 
+/// `w`'s matrices as `format`, the token embedding (a lookup table here)
+/// kept as it is.
+fn quantize(w: Weights, c: &Config, format: Format) -> Weights {
+    if format == Format::F32 {
+        return w;
+    }
+    let mut w = w;
+    let embed = std::mem::replace(&mut w.token_embedding, Weight::from(AlignedBuf::zeros(0)));
+    let mut q = w.convert(c, format, None).expect("no importance matrix, no length to get wrong");
+    q.token_embedding = embed;
+    q
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -758,6 +778,72 @@ mod tests {
             n < 3
         });
         assert_eq!(d.unwrap().len(), 3 * GROUPS);
+    }
+
+    /// G6: Q8_0 talker and code predictor against the f32 reference,
+    /// teacher-forced on the reference's codes: the talker's logits, and
+    /// how often greedy picks the reference's code (talker and predictor);
+    /// then free-running greedy, the frames before the first different code.
+    #[test]
+    fn q8_0_drift_against_qwen_tts() {
+        let Some(dir) = host_golden(DIR) else { return };
+        let Some(refp) = host_golden(&format!("{DIR}/ref.safetensors")) else { return };
+        let mut m = Qwen3Tts::load_as(&dir, 512, Format::Q8_0).unwrap();
+        m.set_pool(pool());
+        let st = SafeTensors::open(refp).unwrap();
+        let d = m.dim;
+        let tv = m.talker.config.vocab_size;
+        let (mut agree, mut total, mut cp_agree, mut cp_total) = (0, 0, 0, 0);
+        let (mut t_cp, mut t_talk) = (0f64, 0f64);
+        for (i, (speaker, language, streaming)) in cases(&dir).into_iter().enumerate() {
+            let p = format!("c{i}");
+            let ids: Vec<usize> = get(&st, &format!("{p}.ids")).iter().map(|&v| v as usize).collect();
+            let codes: Vec<usize> = get(&st, &format!("{p}.codes")).iter().map(|&v| v as usize).collect();
+            let logits = get(&st, &format!("{p}.logits"));
+            let frames = codes.len() / GROUPS;
+            let pr = m.prompt(&ids, Some(&speaker), &language, streaming).unwrap();
+            let prefill = pr.rows.len() / d;
+            let mut got = m.talker.forward_batch_embeds(&pr.rows, 0).to_vec();
+            let mut worst = 0f32;
+            let mut row = vec![0f32; d];
+            for f in 0..=frames {
+                let (_, rel) = max_errors(&got, &logits[f * tv..(f + 1) * tv]);
+                worst = worst.max(rel);
+                if f == frames {
+                    break;
+                }
+                let want = &codes[f * GROUPS..(f + 1) * GROUPS];
+                total += 1;
+                agree += usize::from(argmax(&got[..2048]) == want[0]);
+                let mut c = want.to_vec();
+                let t0 = std::time::Instant::now();
+                m.predict_codes_traced(
+                    &mut c,
+                    &mut |j, l| {
+                        cp_total += 1;
+                        cp_agree += usize::from(argmax(l) == want[j]);
+                        want[j]
+                    },
+                    &mut |_, _| {},
+                );
+                t_cp += t0.elapsed().as_secs_f64();
+                m.frame_row(want, f, &pr, &mut row);
+                let t0 = std::time::Instant::now();
+                got = m.talker.forward_embed_traced(&row, prefill + f, &mut crate::model::NoTrace, true).to_vec();
+                t_talk += t0.elapsed().as_secs_f64();
+            }
+            let start = std::time::Instant::now();
+            let free = m.generate(&pr, &SpeakOptions::greedy(), &mut |_, _| true).unwrap();
+            let ms = start.elapsed().as_secs_f64() * 1e3 / (free.len() / GROUPS) as f64;
+            let same = free.chunks(GROUPS).zip(codes.chunks(GROUPS)).take_while(|(a, b)| a == b).count();
+            eprintln!(
+                "qwen3-tts q8_0 case {i}: talker logits worst relative {worst:.2e}; free-running greedy: {same} of {frames} frames equal, {} frames made, {ms:.0} ms/frame",
+                free.len() / GROUPS
+            );
+        }
+        eprintln!("qwen3-tts q8_0: teacher-forced per frame: talker {:.1} ms, predictor {:.1} ms", t_talk * 1e3 / total as f64, t_cp * 1e3 / total as f64);
+        eprintln!("qwen3-tts q8_0: teacher-forced greedy agrees on {agree}/{total} first codes and {cp_agree}/{cp_total} predictor codes");
+        assert!(agree * 100 >= total * 90 && cp_agree * 100 >= cp_total * 90);
     }
 
     /// The tokenizer (vocab.json + merges.txt) against the reference's

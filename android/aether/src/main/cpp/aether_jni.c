@@ -375,13 +375,14 @@ Java_dev_aether_Transcriber_nativeClose(JNIEnv *env, jclass cls, jlong handle) {
 /* Qwen3-TTS: dev.aether.Synthesizer. */
 
 JNIEXPORT jlong JNICALL
-Java_dev_aether_Synthesizer_nativeOpen(JNIEnv *env, jclass cls, jbyteArray dir, jbyteArray cores) {
+Java_dev_aether_Synthesizer_nativeOpen(JNIEnv *env, jclass cls, jbyteArray dir, jbyteArray cores, jbyteArray format) {
     (void)cls;
-    char *d = cstr(env, dir), *c = cstr(env, cores);
+    char *d = cstr(env, dir), *c = cstr(env, cores), *f = cstr(env, format);
     AetherSynthesizer *s = NULL;
-    int code = aether_synthesizer_open(d, c, &s);
+    int code = aether_synthesizer_open(d, c, f, &s);
     free(d);
     free(c);
+    free(f);
     if (code != AETHER_OK) {
         throw_error(env);
         return 0;

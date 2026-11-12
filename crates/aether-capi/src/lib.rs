@@ -14,7 +14,7 @@
 //!   and are only read during the call.
 
 use aether::{
-    Audio, Backend, Error, ErrorKind, Finish, GenerateOptions, LoadOptions, Message, Model, Penalties, Role, Session, SpeakOptions, Stats, Synthesizer,
+    Audio, Backend, Error, ErrorKind, Finish, Format, GenerateOptions, LoadOptions, Message, Model, Penalties, Role, Session, SpeakOptions, Stats, Synthesizer,
     TranscribeOptions, Transcriber,
 };
 use std::cell::RefCell;
@@ -1142,25 +1142,42 @@ pub struct AetherSynthesizer {
 pub type AetherAudioCallback = extern "C" fn(samples: *const f32, n: usize, user: *mut c_void) -> c_int;
 
 /// Loads a Qwen3-TTS checkpoint directory (with its `speech_tokenizer/`)
-/// on the CPU. `cores` as for [`aether_open`]. On success stores the
-/// handle in `*out`.
+/// on the CPU. `cores` as for [`aether_open`]; `format` the talker's and
+/// the code predictor's weights: `"f32"` (NULL or "") or `"q8_0"`. On
+/// success stores the handle in `*out`.
 ///
 /// # Safety
-/// `dir` and `cores` (if non-null) must be NUL-terminated strings; `out`
-/// must point to writable memory for one pointer.
+/// `dir`, `cores` and `format` (if non-null) must be NUL-terminated
+/// strings; `out` must point to writable memory for one pointer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn aether_synthesizer_open(dir: *const c_char, cores: *const c_char, out: *mut *mut AetherSynthesizer) -> c_int {
+pub unsafe extern "C" fn aether_synthesizer_open(dir: *const c_char, cores: *const c_char, format: *const c_char, out: *mut *mut AetherSynthesizer) -> c_int {
     guard(|| {
         // SAFETY: caller's contract.
         let (dir, cores) = match unsafe { (str_arg(dir, "dir"), cores_arg(cores)) } {
             (Ok(d), Ok(c)) => (d, c),
             (Err(code), _) | (_, Err(code)) => return code,
         };
+        let format = if format.is_null() {
+            Format::F32
+        } else {
+            // SAFETY: non-null and NUL-terminated (caller's contract).
+            match unsafe { str_arg(format, "format") } {
+                Ok("") => Format::F32,
+                Ok(f) => match Format::parse(f) {
+                    Some(f @ (Format::F32 | Format::Q8_0)) => f,
+                    _ => {
+                        set_error(format!("format {f:?}: f32 or q8_0"));
+                        return AETHER_ERR_ARGUMENT;
+                    }
+                },
+                Err(code) => return code,
+            }
+        };
         if out.is_null() {
             set_error("out is null");
             return AETHER_ERR_ARGUMENT;
         }
-        match Synthesizer::load(dir, &Backend::Cpu { cores }) {
+        match Synthesizer::load_as(dir, &Backend::Cpu { cores }, format) {
             Ok(synthesizer) => {
                 // SAFETY: non-null and writable (caller's contract).
                 unsafe { *out = Box::into_raw(Box::new(AetherSynthesizer { synthesizer, json: CString::default() })) };
@@ -1395,7 +1412,7 @@ mod tests {
         let mut json: *const c_char = std::ptr::null();
         // SAFETY: valid strings and pointers; the handle is closed once.
         unsafe {
-            assert_eq!(aether_synthesizer_open(cdir.as_ptr(), std::ptr::null(), &mut s), AETHER_OK);
+            assert_eq!(aether_synthesizer_open(cdir.as_ptr(), std::ptr::null(), std::ptr::null(), &mut s), AETHER_OK);
             assert_eq!(aether_synthesizer_info(s, &mut json), AETHER_OK);
             let info = CStr::from_ptr(json).to_str().unwrap();
             assert!(info.contains("\"ryan\"") && info.contains("\"english\"") && info.ends_with("\"sample_rate\": 24000}"), "{info}");
