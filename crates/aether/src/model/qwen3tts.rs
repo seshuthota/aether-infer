@@ -39,13 +39,15 @@
 //! rest of the text, then `tts_eos`, then `tts_pad`).
 
 use super::config::Config;
-use super::hf::{Names, config_from_json, load_weights_with};
+use super::hf::{Names, config_from_json, load_weights_from};
 use super::sampler::{Penalties, Sampler};
+use super::tensors::Tensors;
 use super::transformer::{Observer, Transformer, q4_k_m_six};
 use crate::aligned::AlignedBuf;
+use crate::format::gguf::{GgmlType, Gguf, Value, Writer};
 use crate::format::imatrix::Imatrix;
 use crate::format::json::Json;
-use crate::format::safetensors::SafeTensors;
+use crate::format::safetensors::{Dtype, SafeTensors};
 use crate::kernels as k;
 use crate::pool::ThreadPool;
 use crate::weight::{Format, Rows, Weight};
@@ -189,82 +191,65 @@ impl Qwen3Tts {
     /// `llama-quantize --imatrix` does.
     pub fn load_with(dir: impl AsRef<Path>, max_seq: usize, format: Format, imatrix: Option<&TtsImatrix>) -> io::Result<Qwen3Tts> {
         let dir = dir.as_ref();
-        let text = std::fs::read_to_string(dir.join("config.json"))?;
-        let j = Json::parse(&text).map_err(|e| bad(format!("config.json: {e}")))?;
-        if j.get("model_type").and_then(Json::as_str) != Some("qwen3_tts") {
-            return Err(bad("config.json: model_type is not qwen3_tts".into()));
-        }
-        if j.get("tokenizer_type").and_then(Json::as_str) != Some("qwen3_tts_tokenizer_12hz") {
-            return Err(bad("config.json: only the 12 Hz speech tokenizer is supported".into()));
-        }
+        let j = Json::parse(&std::fs::read_to_string(dir.join("config.json"))?).map_err(|e| bad(format!("config.json: {e}")))?;
+        let (config, cp_config) = configs(&j, max_seq)?;
+        let st = [SafeTensors::open(dir.join("model.safetensors"))?];
+        let talker = converter(format, config.n_layers, imatrix.map(|m| &m.talker));
+        let cp = converter(format, cp_config.n_layers, imatrix.map(|m| &m.code_predictor));
+        Qwen3Tts::build(&j, config, cp_config, &Tensors::Safetensors { st: &st, conv: &talker }, &Tensors::Safetensors { st: &st, conv: &cp })
+    }
+
+    /// Loads the model from a GGUF that [`write_gguf`] made: the config in
+    /// its metadata, the tensors used in place, in the formats written.
+    pub fn load_gguf(g: &Gguf, max_seq: usize) -> io::Result<Qwen3Tts> {
+        let j = Json::parse(meta(g, META_CONFIG)?).map_err(|e| bad(format!("{META_CONFIG}: {e}")))?;
+        let (config, cp_config) = configs(&j, max_seq)?;
+        let src = Tensors::Gguf { g, prefix: "" };
+        Qwen3Tts::build(&j, config, cp_config, &src, &src)
+    }
+
+    /// The model from `j` (config.json) and its tensors: `talker` gives the
+    /// talker's and everything outside the two stacks, `cp` the code
+    /// predictor's stack.
+    fn build(j: &Json, config: Config, cp_config: Config, talker: &Tensors, cp: &Tensors) -> io::Result<Qwen3Tts> {
         let tc = j.get("talker_config").ok_or_else(|| bad("config.json: no talker_config".into()))?;
         let num = |o: &Json, k: &str| o.get(k).and_then(Json::as_usize).ok_or_else(|| bad(format!("config.json: missing {k}")));
-        if num(tc, "num_code_groups")? != GROUPS {
-            return Err(bad(format!("config.json: {} code groups, expected {GROUPS}", num(tc, "num_code_groups")?)));
-        }
-        let config: Config = config_from_json(tc, "qwen3", max_seq)?;
-        let st = [SafeTensors::open(dir.join("model.safetensors"))?];
         let names = Names {
             layers: "talker.model.layers",
             embed: "talker.model.codec_embedding.weight",
             norm: "talker.model.norm.weight",
             head: "talker.codec_head.weight",
         };
-        let weights = load_weights_with(&st, &config, &names, &converter(format, config.n_layers, imatrix.map(|m| &m.talker)))?;
+        let weights = load_weights_from(talker, &config, &names)?;
         let dim = config.dim;
         let text_dim = num(tc, "text_hidden_size")?;
-        let tensor = |name: &str, shape: &[usize]| -> io::Result<AlignedBuf> {
-            let v = st[0].get(name).ok_or_else(|| bad(format!("missing tensor {name}")))?;
-            if v.shape != shape {
-                return Err(bad(format!("{name}: shape {:?}, expected {shape:?}", v.shape)));
-            }
-            let mut buf = AlignedBuf::zeros(v.numel());
-            v.to_f32(&mut buf);
-            st[0].release(name);
-            Ok(buf)
-        };
         let text_vocab = num(tc, "text_vocab_size")?;
-        let shape_of = |name: &str| st[0].info(name).map(|i| i.shape.clone());
-        if shape_of("talker.model.text_embedding.weight") != Some(vec![text_vocab, text_dim]) {
-            return Err(bad(format!("talker.model.text_embedding.weight: expected [{text_vocab}, {text_dim}]")));
-        }
-        let text_embedding = st[0].rows("talker.model.text_embedding.weight")?;
-        let fc1 = head(tensor("talker.text_projection.linear_fc1.weight", &[text_dim, text_dim])?, text_dim, format);
-        let fc1_b = tensor("talker.text_projection.linear_fc1.bias", &[text_dim])?;
-        let fc2 = head(tensor("talker.text_projection.linear_fc2.weight", &[dim, text_dim])?, text_dim, format);
-        let fc2_b = tensor("talker.text_projection.linear_fc2.bias", &[dim])?;
+        let text_embedding = talker.rows("talker.model.text_embedding.weight", [text_vocab, text_dim])?;
+        // The matrices outside the two stacks are converted as heads, and
+        // repacked here (Transformer::new repacks the stacks').
+        let head = |name: &str, shape: [usize; 2]| -> io::Result<Weight> {
+            let w = talker.matrix(name, shape, "output.weight")?;
+            Ok(if k::repack_weights() { w.repack(shape[1]) } else { w })
+        };
+        let fc1 = head("talker.text_projection.linear_fc1.weight", [text_dim, text_dim])?;
+        let fc1_b = talker.floats("talker.text_projection.linear_fc1.bias", &[text_dim])?;
+        let fc2 = head("talker.text_projection.linear_fc2.weight", [dim, text_dim])?;
+        let fc2_b = talker.floats("talker.text_projection.linear_fc2.bias", &[dim])?;
         if tc.get("hidden_act").and_then(Json::as_str) != Some("silu") {
             return Err(bad("config.json: text_projection's activation is not silu".into()));
         }
-        let cp_vocab = tc.get("code_predictor_config").map(|c| num(c, "vocab_size")).transpose()?.unwrap_or(0);
+        let cp_vocab = cp_config.vocab_size;
         let cp_tables = (0..GROUPS - 1)
-            .map(|i| {
-                let name = format!("talker.code_predictor.model.codec_embedding.{i}.weight");
-                if shape_of(&name) != Some(vec![cp_vocab, dim]) {
-                    return Err(bad(format!("{name}: expected [{cp_vocab}, {dim}]")));
-                }
-                st[0].rows(&name)
-            })
+            .map(|i| talker.rows(&format!("talker.code_predictor.model.codec_embedding.{i}.weight"), [cp_vocab, dim]))
             .collect::<io::Result<Vec<_>>>()?;
-
-        let cpc = tc.get("code_predictor_config").ok_or_else(|| bad("config.json: no code_predictor_config".into()))?;
-        // 2 prefill rows and 14 single steps: 16 positions per frame.
-        let cp_config = config_from_json(cpc, "qwen3", GROUPS)?;
-        if cp_config.dim != dim {
-            // The reference projects the talker's rows down when the widths
-            // differ (`small_to_mtp_projection`); the 0.6B has equal widths.
-            return Err(bad(format!("code predictor width {} differs from the talker's {dim}", cp_config.dim)));
-        }
         let cp_names = Names {
             layers: "talker.code_predictor.model.layers",
             embed: "talker.code_predictor.model.codec_embedding.0.weight",
             norm: "talker.code_predictor.model.norm.weight",
             head: "talker.code_predictor.no_single_head",
         };
-        let cp_weights = load_weights_with(&st, &cp_config, &cp_names, &converter(format, cp_config.n_layers, imatrix.map(|m| &m.code_predictor)))?;
-        let cp_heads = (0..GROUPS - 1)
-            .map(|i| tensor(&format!("talker.code_predictor.lm_head.{i}.weight"), &[cp_vocab, dim]).map(|w| head(w, dim, format)))
-            .collect::<io::Result<Vec<_>>>()?;
+        let cp_weights = load_weights_from(cp, &cp_config, &cp_names)?;
+        let cp_heads = (0..GROUPS - 1).map(|i| head(&format!("talker.code_predictor.lm_head.{i}.weight"), [cp_vocab, dim])).collect::<io::Result<Vec<_>>>()?;
 
         let id = |k: &str| num(tc, k);
         let map = |k: &str| -> io::Result<Vec<(String, usize)>> {
@@ -290,7 +275,7 @@ impl Qwen3Tts {
             languages: map("codec_language_id")?,
             speakers,
         };
-        let text = TextIds { tts_bos: num(&j, "tts_bos_token_id")?, tts_eos: num(&j, "tts_eos_token_id")?, tts_pad: num(&j, "tts_pad_token_id")? };
+        let text = TextIds { tts_bos: num(j, "tts_bos_token_id")?, tts_eos: num(j, "tts_eos_token_id")?, tts_pad: num(j, "tts_pad_token_id")? };
         let mut tts = Qwen3Tts {
             talker: Transformer::new(config, weights),
             text_embedding,
@@ -570,6 +555,203 @@ impl Qwen3Tts {
     }
 }
 
+/// GGUF metadata keys of a Qwen3-TTS file ([`write_gguf`]): the
+/// checkpoint's own config files and tokenizer files, verbatim.
+pub const META_CONFIG: &str = "qwen3_tts.config_json";
+pub const META_CODEC_CONFIG: &str = "qwen3_tts.codec_config_json";
+pub const META_VOCAB: &str = "qwen3_tts.vocab_json";
+pub const META_MERGES: &str = "qwen3_tts.merges_txt";
+pub const META_TOKENIZER_CONFIG: &str = "qwen3_tts.tokenizer_config_json";
+/// The codec decoder's tensors: `codec.decoder.…`.
+pub const CODEC_PREFIX: &str = "codec.";
+
+/// A string the GGUF's metadata must have.
+pub fn meta<'a>(g: &'a Gguf, key: &str) -> io::Result<&'a str> {
+    g.get(key).and_then(Value::as_str).ok_or_else(|| bad(format!("not a Qwen3-TTS GGUF: no {key}")))
+}
+
+/// How [`write_gguf`] stores one tensor of the checkpoint.
+enum Kind {
+    /// A matrix of the talker's (`false`) or the code predictor's (`true`)
+    /// stack, by its llama.cpp name.
+    Layer(bool, String),
+    /// An output head or a text-projection matrix ([`head_convert`]).
+    Head,
+    /// The text embedding table, only looked up.
+    Table,
+    /// Anything else (norms, biases, the codec-code tables): as stored.
+    Raw,
+}
+
+fn kind(name: &str, shape: &[usize]) -> Kind {
+    if shape.len() != 2 {
+        return Kind::Raw;
+    }
+    if name == "talker.codec_head.weight" || name.starts_with("talker.code_predictor.lm_head.") || name.starts_with("talker.text_projection.") {
+        return Kind::Head;
+    }
+    if name == "talker.model.text_embedding.weight" {
+        return Kind::Table;
+    }
+    let (cp, rest) = match (name.strip_prefix("talker.model.layers."), name.strip_prefix("talker.code_predictor.model.layers.")) {
+        (Some(r), _) => (false, r),
+        (_, Some(r)) => (true, r),
+        _ => return Kind::Raw,
+    };
+    let Some((l, m)) = rest.split_once('.') else { return Kind::Raw };
+    let llama = match m {
+        "self_attn.q_proj.weight" => "attn_q",
+        "self_attn.k_proj.weight" => "attn_k",
+        "self_attn.v_proj.weight" => "attn_v",
+        "self_attn.o_proj.weight" => "attn_output",
+        "mlp.gate_proj.weight" => "ffn_gate",
+        "mlp.up_proj.weight" => "ffn_up",
+        "mlp.down_proj.weight" => "ffn_down",
+        _ => return Kind::Raw,
+    };
+    Kind::Layer(cp, format!("blk.{l}.{llama}.weight"))
+}
+
+fn bytes_of<B: Copy>(b: &[B]) -> Vec<u8> {
+    // SAFETY: f32 or a plain #[repr(C)] block of integers, read as bytes.
+    unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u8, std::mem::size_of_val(b)) }.to_vec()
+}
+
+/// A converted (not repacked) matrix's GGUF type and bytes.
+fn stored(w: &Weight) -> (GgmlType, Vec<u8>) {
+    match w {
+        Weight::F32(f) => (GgmlType::F32, bytes_of(&f[..])),
+        Weight::Q8_0(b) => (GgmlType::Q8_0, bytes_of(&b[..])),
+        Weight::Q4_0(b) => (GgmlType::Q4_0, bytes_of(&b[..])),
+        Weight::Q5_0(b) => (GgmlType::Q5_0, bytes_of(&b[..])),
+        Weight::Q4_K(b) => (GgmlType::Q4_K, bytes_of(&b[..])),
+        Weight::Q6_K(b) => (GgmlType::Q6_K, bytes_of(&b[..])),
+        other => unreachable!("conversion made {}", other.format_name()),
+    }
+}
+
+/// A safetensors tensor as stored (its dtype, its bytes).
+fn raw(st: &SafeTensors, name: &str) -> (GgmlType, Vec<u8>) {
+    let v = st.get(name).expect("listed");
+    let ty = match v.dtype {
+        Dtype::F32 => GgmlType::F32,
+        Dtype::F16 => GgmlType::F16,
+        Dtype::BF16 => GgmlType::BF16,
+    };
+    (ty, v.bytes.to_vec())
+}
+
+/// Writes the Qwen3-TTS checkpoint at `dir` as one GGUF that
+/// [`Qwen3Tts::load_gguf`] and [`Codec::load_gguf`](super::codec12hz::Codec::load_gguf)
+/// read in place, so an app ships the quantized model and loads it without
+/// converting anything:
+///
+/// - the talker's and the code predictor's stacks as `format` would load
+///   them from `dir` ([`Qwen3Tts::load_with`], with `imatrix`), the heads
+///   and the text projection as [`head_convert`];
+/// - the text embedding (only looked up) as `format`'s lookup format if
+///   `quantize_table` (Q4_K under Q4_K_M, as llama.cpp's token_embd; Q4_0;
+///   Q8_0 under Q8_0 and Q5_0), else as stored;
+/// - the codec decoder (`codec.decoder.…`) in f16 when `format` is not
+///   f32 (its codebooks and vectors in f32), else in f32;
+/// - everything else as stored (bf16), and the config, codec config and
+///   tokenizer files verbatim in the metadata.
+pub fn write_gguf(dir: &Path, out: &Path, format: Format, imatrix: Option<&TtsImatrix>, quantize_table: bool) -> io::Result<()> {
+    let read = |p: &str| std::fs::read_to_string(dir.join(p)).map_err(|e| io::Error::new(e.kind(), format!("{p}: {e}")));
+    let config_text = read("config.json")?;
+    let j = Json::parse(&config_text).map_err(|e| bad(format!("config.json: {e}")))?;
+    let (config, cp_config) = configs(&j, GROUPS)?;
+    let talker = converter(format, config.n_layers, imatrix.map(|m| &m.talker));
+    let cp = converter(format, cp_config.n_layers, imatrix.map(|m| &m.code_predictor));
+    let mut w = Writer::default();
+    w.set_str("general.architecture", "qwen3_tts");
+    w.set_str("general.name", &dir.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()));
+    w.set_str("qwen3_tts.format", &format!("{format:?}").to_lowercase());
+    w.set_u32("qwen3_tts.imatrix", u32::from(imatrix.is_some()));
+    w.set_str(META_CONFIG, &config_text);
+    w.set_str(META_CODEC_CONFIG, &read("speech_tokenizer/config.json")?);
+    w.set_str(META_VOCAB, &read("vocab.json")?);
+    w.set_str(META_MERGES, &read("merges.txt")?);
+    w.set_str(META_TOKENIZER_CONFIG, &read("tokenizer_config.json")?);
+
+    let mut data = Vec::new();
+    let st = SafeTensors::open(dir.join("model.safetensors"))?;
+    let mut names: Vec<String> = st.names().map(String::from).collect();
+    names.sort();
+    for name in &names {
+        let shape = st.info(name).expect("listed").shape.clone();
+        let widened = || -> Weight {
+            let v = st.get(name).expect("listed");
+            let mut buf = AlignedBuf::zeros(v.numel());
+            v.to_f32(&mut buf);
+            Weight::from(buf)
+        };
+        let cols = shape.last().copied().unwrap_or(0);
+        let (ty, bytes) = match kind(name, &shape) {
+            _ if format == Format::F32 => raw(&st, name),
+            Kind::Layer(false, llama) => stored(&talker(widened(), cols, &llama)),
+            Kind::Layer(true, llama) => stored(&cp(widened(), cols, &llama)),
+            Kind::Head => stored(&head_convert(widened(), cols, format)),
+            Kind::Table if quantize_table => stored(&match format {
+                Format::Q4_K_M => widened().convert_k(cols, false, None),
+                Format::Q4_0 => widened().convert(cols, Format::Q4_0),
+                _ => widened().convert(cols, Format::Q8_0),
+            }),
+            Kind::Table | Kind::Raw => raw(&st, name),
+        };
+        st.release(name);
+        w.add_tensor(name, &shape.iter().rev().copied().collect::<Vec<_>>(), ty);
+        data.push(bytes);
+    }
+
+    let cst = SafeTensors::open(dir.join("speech_tokenizer/model.safetensors"))?;
+    let mut names: Vec<String> = cst.names().filter(|n| n.starts_with("decoder.")).map(String::from).collect();
+    names.sort();
+    for name in &names {
+        let v = cst.get(name).expect("listed");
+        let wide = format == Format::F32 || v.shape.len() < 2 || name.contains("_codebook") || v.dtype != Dtype::F32;
+        let (ty, bytes) = if wide {
+            raw(&cst, name)
+        } else {
+            let mut f = vec![0f32; v.numel()];
+            v.to_f32(&mut f);
+            (GgmlType::F16, f.iter().flat_map(|&x| crate::quant::f32_to_f16(x).to_le_bytes()).collect())
+        };
+        w.add_tensor(&format!("{CODEC_PREFIX}{name}"), &v.shape.iter().rev().copied().collect::<Vec<_>>(), ty);
+        data.push(bytes);
+        cst.release(name);
+    }
+    let mut f = io::BufWriter::new(std::fs::File::create(out)?);
+    w.write(&mut f, |i| Ok(std::mem::take(&mut data[i])))?;
+    io::Write::flush(&mut f)
+}
+
+/// The talker's and the code predictor's configs from config.json, the
+/// talker's KV cache sized for `max_seq` positions.
+fn configs(j: &Json, max_seq: usize) -> io::Result<(Config, Config)> {
+    if j.get("model_type").and_then(Json::as_str) != Some("qwen3_tts") {
+        return Err(bad("config.json: model_type is not qwen3_tts".into()));
+    }
+    if j.get("tokenizer_type").and_then(Json::as_str) != Some("qwen3_tts_tokenizer_12hz") {
+        return Err(bad("config.json: only the 12 Hz speech tokenizer is supported".into()));
+    }
+    let tc = j.get("talker_config").ok_or_else(|| bad("config.json: no talker_config".into()))?;
+    let groups = tc.get("num_code_groups").and_then(Json::as_usize);
+    if groups != Some(GROUPS) {
+        return Err(bad(format!("config.json: {groups:?} code groups, expected {GROUPS}")));
+    }
+    let config = config_from_json(tc, "qwen3", max_seq)?;
+    let cpc = tc.get("code_predictor_config").ok_or_else(|| bad("config.json: no code_predictor_config".into()))?;
+    // 2 prefill rows and 14 single steps: 16 positions per frame.
+    let cp_config = config_from_json(cpc, "qwen3", GROUPS)?;
+    if cp_config.dim != config.dim {
+        // The reference projects the talker's rows down when the widths
+        // differ (`small_to_mtp_projection`); the 0.6B has equal widths.
+        return Err(bad(format!("code predictor width {} differs from the talker's {}", cp_config.dim, config.dim)));
+    }
+    Ok((config, cp_config))
+}
+
 /// An output head (the talker's codec head, the code predictor's 15
 /// heads) or a text-projection matrix of `cols` columns for layers in
 /// `format`: wider than the layers, as llama.cpp keeps a model's
@@ -584,15 +766,8 @@ fn head_convert(w: Weight, cols: usize, format: Format) -> Weight {
     }
 }
 
-/// [`head_convert`], repacked where the `smmla` kernels run (as
-/// [`Transformer::new`] does the layers').
-fn head(w: AlignedBuf, cols: usize, format: Format) -> Weight {
-    let w = head_convert(Weight::from(w), cols, format);
-    if k::repack_weights() { w.repack(cols) } else { w }
-}
-
 /// How each matrix of a stack of `n` layers is stored, as
-/// [`load_weights_with`] reads it: the layers' as `format` (Q4_K_M: llama.cpp's
+/// [`load_weights_from`] reads it: the layers' as `format` (Q4_K_M: llama.cpp's
 /// mix), the classifier as [`head_convert`], the token embedding (a lookup
 /// table here) kept as it is.
 fn converter(format: Format, n: usize, imatrix: Option<&Imatrix>) -> impl Fn(Weight, usize, &str) -> Weight {
@@ -985,6 +1160,65 @@ mod tests {
             imatrix.is_some()
         );
         assert!(agree * 100 >= total * talker_pct && cp_agree * 100 >= cp_total * cp_pct);
+    }
+
+    /// The GGUF an app ships ([`write_gguf`], loaded by [`Qwen3Tts::load_gguf`]
+    /// and `Codec::load_gguf`). In f32 (bf16 tensors as stored, the codec in
+    /// f32) it is the checkpoint: greedy codes and waveform equal to the
+    /// reference's. In Q4_K_M (text table as stored) its stacks are what
+    /// loading the directory as Q4_K_M makes: the same greedy codes; its f16
+    /// codec decodes the reference's codes close to the reference's audio.
+    #[test]
+    fn gguf_matches_qwen_tts() {
+        let Some(dir) = host_golden(DIR) else { return };
+        let Some(refp) = host_golden(&format!("{DIR}/ref.safetensors")) else { return };
+        let st = SafeTensors::open(refp).unwrap();
+        let tmp = std::env::temp_dir().join(format!("aether-qwen3tts-{}.gguf", std::process::id()));
+        let snr = |a: &[f32], b: &[f32]| {
+            let sig: f64 = b.iter().map(|&v| (v as f64).powi(2)).sum();
+            let err: f64 = a.iter().zip(b).map(|(&x, &y)| ((x - y) as f64).powi(2)).sum();
+            10.0 * (sig / err.max(1e-30)).log10()
+        };
+        for format in [Format::F32, Format::Q4_K_M] {
+            write_gguf(&dir, &tmp, format, None, false).unwrap();
+            let g = Gguf::open(&tmp).unwrap();
+            let mut m = Qwen3Tts::load_gguf(&g, 512).unwrap();
+            m.set_pool(pool());
+            let codec = super::super::codec12hz::Codec::load_gguf(&g).unwrap();
+            drop(g);
+            let mut from_dir = (format != Format::F32).then(|| {
+                let mut d = Qwen3Tts::load_as(&dir, 512, format).unwrap();
+                d.set_pool(pool());
+                d
+            });
+            for (i, (speaker, language, streaming)) in cases(&dir).into_iter().enumerate() {
+                let p = format!("c{i}");
+                let ids: Vec<usize> = get(&st, &format!("{p}.ids")).iter().map(|&v| v as usize).collect();
+                let want: Vec<usize> = get(&st, &format!("{p}.codes")).iter().map(|&v| v as usize).collect();
+                let pr = m.prompt(&ids, Some(&speaker), &language, streaming).unwrap();
+                // Quantized greedy runs can go on (case 0 never chooses eos):
+                // 60 frames are enough to compare two loads of the same weights.
+                let opts = SpeakOptions { max_frames: if format == Format::F32 { usize::MAX } else { 60 }, ..SpeakOptions::greedy() };
+                let codes = m.generate(&pr, &opts, &mut |_, _| true).unwrap();
+                let wav = codec.decode(m.talker.pool(), &want);
+                let s = snr(&wav, &get(&st, &format!("{p}.wav")));
+                match &mut from_dir {
+                    None => {
+                        assert_eq!(codes, want, "case {i}: f32 GGUF greedy codes");
+                        let (abs, _) = max_errors(&wav, &get(&st, &format!("{p}.wav")));
+                        assert!(abs < 1e-4, "case {i}: f32 GGUF waveform max error {abs:.2e}");
+                    }
+                    Some(d) => {
+                        let pr = d.prompt(&ids, Some(&speaker), &language, streaming).unwrap();
+                        let theirs = d.generate(&pr, &opts, &mut |_, _| true).unwrap();
+                        assert_eq!(codes, theirs, "case {i}: Q4_K_M GGUF against the directory loaded as Q4_K_M");
+                        assert!(s > 30.0, "case {i}: f16 codec SNR {s:.1} dB");
+                    }
+                }
+                eprintln!("qwen3-tts GGUF {format:?} case {i}: {} frames as expected; reference codes decoded at SNR {s:.1} dB", codes.len() / GROUPS);
+            }
+        }
+        std::fs::remove_file(&tmp).unwrap();
     }
 
     /// The tokenizer (vocab.json + merges.txt) against the reference's

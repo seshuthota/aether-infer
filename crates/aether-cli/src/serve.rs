@@ -76,7 +76,7 @@ Aether's own:
   --whisper DIR             a Whisper checkpoint directory for the audio endpoints (a 16 kHz
                             WAV in the multipart `file` field; response_format json, text,
                             verbose_json, srt or vtt). It runs on the same cores as the slots
-  --tts DIR                 a Qwen3-TTS checkpoint directory for /v1/audio/speech (JSON: input,
+  --tts MODEL               a Qwen3-TTS GGUF (aether quantize) or checkpoint directory for /v1/audio/speech (JSON: input,
                             voice, response_format wav or pcm (24 kHz 16-bit mono, streamed),
                             and Aether's language, seed, temperature). Same cores as the slots
   --tts-format F            the synthesizer's talker and code predictor: f32 (default), q8_0, q5_0, q4_0 or q4_k_m

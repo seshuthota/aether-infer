@@ -50,7 +50,7 @@ cc -O2 -Icrates/aether-capi/include app.c -Ltarget/release -laether
 | `aether_transcriber_open(dir, cores, &t)` | load a Whisper checkpoint directory for speech to text ([speech.md](speech.md)) |
 | `aether_transcribe(t, samples, n, rate, language, translate, &json)` | 16 kHz mono f32 samples to a transcript: text, language and timed segments as JSON |
 | `aether_transcriber_close(t)` | free the transcriber |
-| `aether_synthesizer_open(dir, cores, format, imatrix, &s)` | load a Qwen3-TTS checkpoint directory for text to speech, its talker and code predictor as `"f32"` (NULL), `"q8_0"`, `"q5_0"`, `"q4_0"` or `"q4_k_m"`, quantized with an importance matrix file if `imatrix` is not NULL ([text-to-speech.md](text-to-speech.md)) |
+| `aether_synthesizer_open(path, cores, format, imatrix, &s)` | load a Qwen3-TTS model for text to speech: the GGUF from `aether quantize` (`format` and `imatrix` NULL), or a checkpoint directory, its talker and code predictor quantized at load time as `format` (`"f32"` or NULL, `"q8_0"`, `"q5_0"`, `"q4_0"`, `"q4_k_m"`) with the importance matrix `imatrix` if not NULL ([text-to-speech.md](text-to-speech.md)) |
 | `aether_synthesizer_info(s, &json)` | the voices, the languages and the sample rate (24000) as JSON |
 | `aether_speak(s, text, voice, language, temperature, seed, on_audio, user)` | text to 24 kHz mono f32 audio, streamed through `on_audio` (returning 0 stops) |
 | `aether_synthesizer_close(s)` | free the synthesizer |

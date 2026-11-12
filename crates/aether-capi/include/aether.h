@@ -243,11 +243,13 @@ typedef struct AetherSynthesizer AetherSynthesizer;
  * Return non-zero to go on, 0 to stop. */
 typedef int (*AetherAudioCallback)(const float *samples, size_t n, void *user);
 
-/* Loads a Qwen3-TTS checkpoint directory (with its speech_tokenizer/) on the
- * CPU. cores as for aether_open (NULL or "" for every core); format the
- * talker's and code predictor's weights: "f32" (NULL or ""), "q8_0", "q5_0",
- * "q4_0" or "q4_k_m"; imatrix (NULL or "" for none) an importance matrix to
- * quantize them with (aether imatrix -m DIR). */
+/* Loads a Qwen3-TTS model on the CPU: the GGUF made by aether quantize (what
+ * an app ships; format and imatrix NULL), or a checkpoint directory (with its
+ * speech_tokenizer/). cores as for aether_open (NULL or "" for every core).
+ * For a directory, format is the talker's and code predictor's weights,
+ * quantized at load time: "f32" (NULL or ""), "q8_0", "q5_0", "q4_0" or
+ * "q4_k_m"; imatrix (NULL or "" for none) an importance matrix to quantize
+ * them with (aether imatrix -m DIR). */
 int aether_synthesizer_open(const char *dir, const char *cores, const char *format, const char *imatrix, AetherSynthesizer **out);
 
 /* *json receives {"voices": [...], "languages": [...], "sample_rate":

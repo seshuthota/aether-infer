@@ -1141,11 +1141,14 @@ pub struct AetherSynthesizer {
 /// [-1, 1], valid during the call. Return non-zero to go on, 0 to stop.
 pub type AetherAudioCallback = extern "C" fn(samples: *const f32, n: usize, user: *mut c_void) -> c_int;
 
-/// Loads a Qwen3-TTS checkpoint directory (with its `speech_tokenizer/`)
-/// on the CPU. `cores` as for [`aether_open`]; `format` the talker's and
-/// the code predictor's weights: `"f32"` (NULL or ""), `"q8_0"`, `"q5_0"`, `"q4_0"` or `"q4_k_m"`;
-/// `imatrix` (NULL or "" for none) an importance matrix to quantize them
-/// with (`aether imatrix -m DIR`). On success stores the handle in `*out`.
+/// Loads a Qwen3-TTS model on the CPU: the GGUF made by `aether quantize`
+/// (what an app ships; `format` and `imatrix` NULL) or a checkpoint
+/// directory (with its `speech_tokenizer/`). `cores` as for
+/// [`aether_open`]. For a directory, `format` is the talker's and the code
+/// predictor's weights, quantized at load time: `"f32"` (NULL or ""),
+/// `"q8_0"`, `"q5_0"`, `"q4_0"` or `"q4_k_m"`; `imatrix` (NULL or "" for
+/// none) an importance matrix to quantize them with (`aether imatrix -m
+/// DIR`). On success stores the handle in `*out`.
 ///
 /// # Safety
 /// `dir`, `cores`, `format` and `imatrix` (if non-null) must be

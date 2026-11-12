@@ -26,11 +26,11 @@
 //! from bf16 to f32). transformers applies RoPE in the rotate-half layout.
 
 use super::config::{Arch, Config, RopeLayout};
+use super::tensors::Tensors;
 use super::transformer::{AttentionWeights, LayerWeights, Mixer, Weights};
 use crate::aligned::AlignedBuf;
 use crate::format::json::Json;
 use crate::format::safetensors::SafeTensors;
-use crate::weight::Weight;
 use std::io;
 use std::path::Path;
 
@@ -186,31 +186,19 @@ impl Names<'_> {
 /// The weights of the stack `config` describes, from the tensors `names`
 /// gives.
 pub fn load_weights(st: &[SafeTensors], config: &Config, names: &Names) -> io::Result<Weights> {
-    load_weights_with(st, config, names, &|w, _, _| w)
+    load_weights_from(&Tensors::Safetensors { st, conv: &|w, _, _| w }, config, names)
 }
 
-/// [`load_weights`], each matrix passed through `conv(matrix, columns,
-/// llama.cpp tensor name)` as soon as it is read (to quantize it), so the
-/// whole stack is never in memory as f32 at once.
-pub fn load_weights_with(st: &[SafeTensors], config: &Config, names: &Names, conv: &dyn Fn(Weight, usize, &str) -> Weight) -> io::Result<Weights> {
+/// [`load_weights`] from any [`Tensors`]: from safetensors each matrix is
+/// passed through the converter as soon as it is read (with its llama.cpp
+/// tensor name), so the whole stack is never in memory as f32 at once.
+pub(crate) fn load_weights_from(src: &Tensors, config: &Config, names: &Names) -> io::Result<Weights> {
     let c = config;
     let dim = c.dim;
-
-    // One tensor, checked against the shape the config implies, widened to f32.
-    let tensor = |name: &str, shape: &[usize]| -> io::Result<AlignedBuf> {
-        let v = st.iter().find_map(|s| s.get(name)).ok_or_else(|| bad(format!("missing tensor {name}")))?;
-        if v.shape != shape {
-            return Err(bad(format!("{name}: shape {:?}, expected {shape:?}", v.shape)));
-        }
-        let mut buf = AlignedBuf::zeros(v.numel());
-        v.to_f32(&mut buf);
-        st.iter().for_each(|s| s.release(name));
-        Ok(buf)
-    };
-
-    let mat = |name: &str, shape: &[usize], llama: &str| tensor(name, shape).map(|b| conv(Weight::from(b), shape[1], llama));
+    let tensor = |name: &str, shape: &[usize]| src.floats(name, shape);
+    let mat = |name: &str, shape: &[usize], llama: &str| src.matrix(name, [shape[0], shape[1]], llama);
     // A bias vector if the checkpoint has one (Qwen2's q/k/v), else None.
-    let has = |name: &str| st.iter().any(|s| s.info(name).is_some());
+    let has = |name: &str| src.has(name);
     let bias = |name: &str, n: usize| -> io::Result<Option<AlignedBuf>> { if has(name) { tensor(name, &[n]).map(Some) } else { Ok(None) } };
     let layers = (0..c.n_layers)
         .map(|l| {

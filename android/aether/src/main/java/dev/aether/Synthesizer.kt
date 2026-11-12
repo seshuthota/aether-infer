@@ -1,9 +1,9 @@
 package dev.aether
 
 /**
- * Text to speech with Qwen3-TTS 12 Hz 0.6B CustomVoice (docs/text-to-speech.md): its
- * Hugging Face checkpoint directory (config.json, model.safetensors, vocab.json,
- * merges.txt, tokenizer_config.json and speech_tokenizer/) on the CPU, through the C
+ * Text to speech with Qwen3-TTS 12 Hz 0.6B CustomVoice (docs/text-to-speech.md): the
+ * GGUF `aether quantize` makes from its checkpoint (what an app ships), or the
+ * Hugging Face checkpoint directory itself, on the CPU, through the C
  * interface's `aether_synthesizer_*` and `aether_speak`. The audio is 24 kHz mono f32
  * in [-1, 1]. One call at a time per instance.
  */
@@ -46,9 +46,11 @@ class Synthesizer private constructor(private var handle: Long) : AutoCloseable 
         const val SAMPLE_RATE = 24000
 
         /**
-         * Loads a Qwen3-TTS checkpoint directory; [cores] like "2-7", or "" for every core;
-         * [format] the talker's and code predictor's weights: "f32", "q8_0", "q5_0", "q4_0" or "q4_k_m";
-         * [imatrix] an importance matrix file to quantize them with ("" for none).
+         * Loads a Qwen3-TTS model: a GGUF from `aether quantize` (leave [format] and
+         * [imatrix] at their defaults) or a checkpoint directory; [cores] like "2-7", or ""
+         * for every core. For a directory, [format] quantizes the talker and code predictor
+         * at load time ("f32", "q8_0", "q5_0", "q4_0" or "q4_k_m"), [imatrix] an importance
+         * matrix file to quantize them with ("" for none).
          */
         fun open(dir: String, cores: String = "", format: String = "f32", imatrix: String = "") =
             Synthesizer(nativeOpen(dir.toByteArray(), cores.toByteArray(), format.toByteArray(), imatrix.toByteArray()))

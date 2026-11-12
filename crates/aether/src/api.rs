@@ -43,6 +43,7 @@ pub use crate::audio::Audio;
 use crate::chat::ThinkFilter;
 pub use crate::chat::{Message, Role};
 pub use crate::decision::{Answer, Decision, QuestionKind};
+use crate::format::gguf::Gguf;
 use crate::format::imatrix::Collector;
 pub use crate::image::Image;
 use crate::model::Transformer;
@@ -636,9 +637,11 @@ struct SynthesizerInner {
 }
 
 impl Synthesizer {
-    /// Loads a Qwen3-TTS checkpoint directory; the CPU runs it (the GPU and
-    /// the DSP are [`ErrorKind::Unsupported`] for now), on `cores` as for a
-    /// [`Model`], every core when `None`.
+    /// Loads a Qwen3-TTS model: a GGUF file made by `aether quantize` (the
+    /// quantized model an app ships, read in place), or the checkpoint
+    /// directory (f32). The CPU runs it (the GPU and the DSP are
+    /// [`ErrorKind::Unsupported`] for now), on `cores` as for a [`Model`],
+    /// every core when `None`.
     pub fn load(path: impl AsRef<Path>, backend: &Backend) -> Result<Synthesizer, Error> {
         Synthesizer::load_as(path, backend, Format::F32)
     }
@@ -649,7 +652,9 @@ impl Synthesizer {
         Synthesizer::load_with(path, backend, &SynthesizerOptions { format, imatrix: None })
     }
 
-    /// [`Synthesizer::load`] as `opts` says.
+    /// [`Synthesizer::load`] as `opts` says; a format or an importance
+    /// matrix applies to a checkpoint directory, quantized at load time (for
+    /// experiments; an app ships a GGUF made once by `aether quantize`).
     pub fn load_with(path: impl AsRef<Path>, backend: &Backend, opts: &SynthesizerOptions) -> Result<Synthesizer, Error> {
         let path = path.as_ref();
         let format = opts.format;
@@ -663,9 +668,22 @@ impl Synthesizer {
             Some(c) => c.clone(),
             None => (0..std::thread::available_parallelism().map_or(1, |n| n.get())).collect(),
         };
-        let mut model = Qwen3Tts::load_with(path, SPEAK_CONTEXT, format, imatrix.as_ref()).map_err(|e| Error::load(path, e))?;
-        let codec = Codec::load(path.join("speech_tokenizer")).map_err(|e| Error::load(path, e))?;
-        let tokenizer = ByteLevel::from_vocab_merges(path).map_err(|e| Error::load(path, e))?;
+        let (mut model, codec, tokenizer) = if path.is_file() {
+            if format != Format::F32 || opts.imatrix.is_some() {
+                return Err(Error::invalid(format!("{} is a GGUF, already in its formats: load it without a format or an importance matrix", path.display())));
+            }
+            let g = Gguf::open(path).map_err(|e| Error::load(path, e))?;
+            let text = |k| qwen3tts::meta(&g, k).map_err(|e| Error::load(path, e));
+            let tokenizer =
+                ByteLevel::from_vocab_merges_text(text(qwen3tts::META_VOCAB)?, text(qwen3tts::META_MERGES)?, text(qwen3tts::META_TOKENIZER_CONFIG)?)
+                    .map_err(|e| Error::load(path, e))?;
+            let model = Qwen3Tts::load_gguf(&g, SPEAK_CONTEXT).map_err(|e| Error::load(path, e))?;
+            (model, Codec::load_gguf(&g).map_err(|e| Error::load(path, e))?, tokenizer)
+        } else {
+            let model = Qwen3Tts::load_with(path, SPEAK_CONTEXT, format, imatrix.as_ref()).map_err(|e| Error::load(path, e))?;
+            let codec = Codec::load(path.join("speech_tokenizer")).map_err(|e| Error::load(path, e))?;
+            (model, codec, ByteLevel::from_vocab_merges(path).map_err(|e| Error::load(path, e))?)
+        };
         if cores.len() > 1 {
             model.set_pool(ThreadPool::new(&cores).map_err(|e| Error::load(path, e))?);
         }
@@ -2207,6 +2225,35 @@ mod tests {
         assert_eq!(refuse("Hi.", SpeakOptions { temperature: Some(-1.0), ..greedy.clone() }), Some(ErrorKind::InvalidInput));
         assert_eq!(refuse("Hi.", SpeakOptions { max_seconds: Some(0.0), ..greedy.clone() }), Some(ErrorKind::InvalidInput));
         assert_eq!(Synthesizer::load(&dir, &Backend::Gpu).err().map(|e| e.kind()), Some(ErrorKind::Unsupported));
+    }
+
+    /// A GGUF from `aether quantize` (here in f32: the checkpoint's tensors
+    /// as stored) loads through the same call and speaks the reference's
+    /// first case; a format or an importance matrix for it is refused.
+    #[test]
+    fn synthesizer_loads_a_gguf() {
+        let (Some(dir), Some(refp)) = (host_golden("Qwen3-TTS-12Hz-0.6B-CustomVoice"), host_golden("Qwen3-TTS-12Hz-0.6B-CustomVoice/ref.safetensors")) else {
+            return;
+        };
+        let path = std::env::temp_dir().join(format!("aether-synth-{}.gguf", std::process::id()));
+        qwen3tts::write_gguf(&dir, &path, Format::F32, None, true).unwrap();
+        let cpu = Backend::Cpu { cores: None };
+        let tts = Synthesizer::load(&path, &cpu).unwrap();
+        assert_eq!(tts.voices().len(), 9);
+        let st = crate::format::safetensors::SafeTensors::open(refp).unwrap();
+        let v = st.get("c0.wav").unwrap();
+        let mut want = vec![0f32; v.numel()];
+        v.to_f32(&mut want);
+        let greedy = SpeakOptions { voice: Some("ryan".into()), language: Some("en".into()), temperature: Some(0.0), ..Default::default() };
+        let audio = tts.speak("Hello! This is a quick test of the speech engine.", &greedy, &mut |_| true).unwrap();
+        assert_eq!(audio.samples.len(), want.len());
+        let (abs, _) = max_errors(&audio.samples, &want);
+        assert!(abs < 1e-4, "waveform max error {abs:.2e}");
+        drop(tts);
+        for opts in [SynthesizerOptions { format: Format::Q4_K_M, imatrix: None }, SynthesizerOptions { format: Format::F32, imatrix: Some(path.clone()) }] {
+            assert_eq!(Synthesizer::load_with(&path, &cpu, &opts).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

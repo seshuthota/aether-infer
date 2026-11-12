@@ -19,8 +19,8 @@ one frame.
 ## The command
 
 ```
-$ aether speak -m hostdata/Qwen3-TTS-12Hz-0.6B-CustomVoice -p "Hello there, how are you today?" --voice serena -l en -o hello.wav
-$ aether speak -m DIR --list-voices
+$ aether speak -m qwen3-tts-0.6b-q4_k_m.gguf -p "Hello there, how are you today?" --voice serena -l en -o hello.wav
+$ aether speak -m qwen3-tts-0.6b-q4_k_m.gguf --list-voices
 ```
 
 `-p` (the text) or `-f` (a text file), `-o` (the WAV file, 16-bit, default
@@ -29,55 +29,71 @@ $ aether speak -m DIR --list-voices
 `chinese`, … or `en`, `zh`, …; default `auto`, the model's own guess),
 sampling (`--temp`, `--top-k`, `--top-p`, `--repeat-penalty`, `-s`; the
 reference's defaults: temperature 0.9, top-k 50, repetition penalty 1.05),
-`--max-seconds`, `-q` and `--imatrix` (the talker and the code predictor
-quantized, below), and the thread flags of the other subcommands.
+`--max-seconds`, and the thread flags of the other subcommands. `-m` is
+the GGUF below or the checkpoint directory (f32, or quantized at load time
+with `-q` and `--imatrix`).
 
-## Quantized: Q4_K_M with an importance matrix
+## Shipping the model: one quantized GGUF
 
-On a phone, use **`-q q4_k_m` with an importance matrix**: it measures as
-intelligible as the f32 reference (the table under "How it is checked"),
-and the talker and code predictor read about a seventh of f32's bytes per
-frame.
+An app ships one GGUF file, made once on a PC, and loads it in place:
 
 ```
-$ aether imatrix -m DIR -f tools/tts_calibration.txt -o DIR/imatrix.gguf   # once, from the f32 model
-$ aether speak -m DIR -q q4_k_m --imatrix DIR/imatrix.gguf -p "Hello there." -o hello.wav
+$ aether imatrix -m DIR -f tools/tts_calibration.txt -o imatrix.gguf     # once per checkpoint, from the f32 model
+$ aether quantize --imatrix imatrix.gguf DIR qwen3-tts-0.6b-q4_k_m.gguf Q4_K_M
+$ aether speak -m qwen3-tts-0.6b-q4_k_m.gguf -p "Hello there." -o hello.wav
 ```
 
-`aether imatrix` with a Qwen3-TTS directory speaks each line of the text
-(the voices in turn) with the f32 model and records, for every layer matrix
-of the talker and of the code predictor, the mean x² of each input column:
-llama.cpp's importance matrix, in its GGUF format (entry names prefixed
-`talker.` and `code_predictor.`). The quantizers then spend their accuracy
-on the columns the model leans on, as `llama-quantize --imatrix` does.
-`tools/tts_calibration.txt` (34 lines, English and Chinese and a line in
-each other language, none of them the sentences scored below) took 30
-minutes on 8 PC cores. Quantizing happens at load time, so the same file
-serves every format.
+The file holds the whole model: the talker and the code predictor
+quantized, the codec decoder, the config and the tokenizer (the
+checkpoint's own files, verbatim, in the metadata). It is 837 MB in Q4_K_M
+(the checkpoint is 2.5 GB), loads in under a second on the PC (its matrices
+are read in place from the mapped file; on Arm they are repacked for the
+`smmla` kernels), and needs neither the checkpoint nor the importance
+matrix on the device. Every surface takes it where it takes a checkpoint
+directory: `Synthesizer::load`, `aether_synthesizer_open`, Kotlin's
+`Synthesizer.open`, `aether serve --tts`.
 
-The formats (`-q`; `--tts-format` for the server, `format` in C and
-Kotlin, `SynthesizerOptions::format` in Rust):
+**Use Q4_K_M with an importance matrix**: it measures as intelligible as
+the f32 reference ("How it is checked" below). What `aether quantize` puts
+in the file, by `TYPE`:
 
-| `-q` | The layers' matrices | The output heads and the text projection |
-| --- | --- | --- |
-| `f32` (default) | f32 | f32 |
-| `q8_0` | Q8_0 | Q8_0 |
-| `q5_0` | Q5_0 | Q8_0 |
-| `q4_0` | Q4_0 | Q8_0 |
-| `q4_k_m` | llama.cpp's Q4_K_M mix: Q4_K, with Q6_K for attn_v and ffn_down in the first and last eighth of the layers and every third one between | Q6_K |
+| `TYPE` | The stacks' matrices | Heads and text projection | Text embedding (looked up) | Codec decoder |
+| --- | --- | --- | --- | --- |
+| `F32` | as stored (bf16) | as stored | as stored | f32 |
+| `Q8_0` | Q8_0 | Q8_0 | Q8_0 | f16 |
+| `Q5_0` | Q5_0 | Q8_0 | Q8_0 | f16 |
+| `Q4_0` | Q4_0 | Q8_0 | Q4_0 | f16 |
+| `Q4_K_M` | llama.cpp's Q4_K_M mix: Q4_K, with Q6_K for attn_v and ffn_down in the first and last eighth of the layers and every third one between | Q6_K | Q4_K | f16 |
 
-The embedding tables (only looked up) and the codec stay as they are. The
-heads stay wider than the layers, as llama.cpp keeps a model's classifier
-wider: with 4-bit heads the talker drifted further from the reference.
+The heads stay wider than the layers, as llama.cpp keeps a model's
+classifier wider (with 4-bit heads the talker drifted further from the
+reference); the text embedding follows llama.cpp's `token_embd`. The small
+tables of codec codes, the norms and the biases stay as stored, and the
+codec's codebooks stay f32.
+
+The importance matrix: `aether imatrix` with a Qwen3-TTS directory speaks
+each line of the text (the voices in turn) with the f32 model and records,
+for every layer matrix of the talker and of the code predictor, the mean x²
+of each input column: llama.cpp's importance matrix, in its GGUF format
+(entry names prefixed `talker.` and `code_predictor.`). The quantizers then
+spend their accuracy on the columns the model leans on, as `llama-quantize
+--imatrix` does. `tools/tts_calibration.txt` (34 lines, English and Chinese
+and a line in each other language, none of them the sentences scored below)
+took 30 minutes on 8 PC cores. It is needed only to make the GGUF.
+
+For experiments, a checkpoint directory can also be quantized at load time
+(`aether speak -m DIR -q q4_k_m --imatrix FILE`, `--tts-format` /
+`--tts-imatrix` for the server, `SynthesizerOptions` in Rust, `format` and
+`imatrix` in C and Kotlin): the same stacks and heads as the GGUF, the text
+embedding and the codec as stored; it takes a while (14 s for Q4_K_M on the
+PC) and the checkpoint's memory, so it is not what an app does.
 
 ## The library
 
 ```rust
 use aether::{Backend, SpeakOptions, Synthesizer};
 
-let tts = Synthesizer::load("Qwen3-TTS-12Hz-0.6B-CustomVoice", &Backend::Cpu { cores: None })?;
-// or quantized: Synthesizer::load_with(dir, &backend, &SynthesizerOptions {
-//     format: Format::Q4_K_M, imatrix: Some("…/imatrix.gguf".into()) })
+let tts = Synthesizer::load("qwen3-tts-0.6b-q4_k_m.gguf", &Backend::Cpu { cores: None })?;
 let opts = SpeakOptions { voice: Some("ryan".into()), language: Some("en".into()), ..Default::default() };
 let audio = tts.speak("Hello there.", &opts, &mut |chunk| {
     // play `chunk` (24 kHz f32 samples) as it arrives; false stops
@@ -114,7 +130,7 @@ extra_body={"language": "en"})`, and `with_streaming_response` for `pcm`).
 On Android, the AAR's `dev.aether.Synthesizer` wraps the C calls:
 
 ```kotlin
-Synthesizer.open(dir, cores = "2-7", format = "q4_k_m", imatrix = "$dir/imatrix.gguf").use { tts ->
+Synthesizer.open("$models/qwen3-tts-0.6b-q4_k_m.gguf", cores = "2-7").use { tts ->
     tts.speak("Hello there.", voice = "ryan", language = "en") { samples ->   // FloatArray, 24 kHz
         track.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING)
         true
@@ -152,7 +168,8 @@ transcribed by Whisper small (transformers):
 | Aether Q4_0 (`-q q4_0`) | 1.57% | 0% | 135 s |
 | Aether Q4_0, importance matrix | 0.46% | 2.2% | 128 s |
 | Aether Q4_K_M (`-q q4_k_m`) | 1.29% | 0% | 140 s |
-| **Aether Q4_K_M, importance matrix** | **0.28%** | **0%** | 128 s |
+| Aether Q4_K_M, importance matrix | 0.28% | 0% | 128 s |
+| **The Q4_K_M GGUF an app ships** (importance matrix, text embedding Q4_K, codec f16) | **0.18%** | **0%** | 128 s |
 
 The errors left at f32, Q8_0 and Q4_K_M with the importance matrix are
 Whisper's on a tongue twister ("she sells sea shells …"), in the
@@ -186,9 +203,12 @@ faster there). Loading quantizes each matrix as it is read and lets go of
 the file's pages, so loading peaks at 3.2 GB (f32), 1.6 GB (Q8_0) or 1.4 GB
 (Q4_0, Q4_K_M) of memory; Q4_K_M takes longer to load (14 s on the PC
 against 2.5 s for Q4_0: its quantizer searches each block's scales).
-On the phone (iQOO 13, cores 2–7, a 5 s sentence): Q4_K_M with the
-importance matrix speaks at 1.20x real time, the first audio after 146 ms;
-Q4_0 1.25x (110 ms), Q8_0 1.00x, f32 0.47x. A 17.6 s passage ran at 0.74x
-on a phone that had warmed up (the clocks drop under sustained load), so
-speed work is still owed; `plans/architectures-and-audio.md`, G6, has the
+On the phone (iQOO 13, cores 2–7), the Q4_K_M GGUF loads in 1.4 s and
+speaks a 4 s sentence at 1.32x real time, the first audio after 137 ms,
+and a 20.6 s passage at 1.14x; peak memory 1.6 GB. That was on battery,
+with the governor capping the cores at 2.4 GHz (3.5–4.3 GHz in hardware);
+an earlier run with the clocks dropping further gave 0.74x on a long
+passage, so speed work is still owed. Load-time quantization of the
+directory, for comparison: Q4_K_M 1.20x, Q4_0 1.25x, Q8_0 1.00x, f32
+0.47x on a 5 s sentence. `plans/architectures-and-audio.md`, G6, has the
 details.

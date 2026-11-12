@@ -1267,6 +1267,42 @@ Q4 is the focus, as it is what a phone will run):
   every core (`by_rows`). Q4_K_M loads in 14 s on the PC (2.5 s Q4_0): its
   quantizer searches; on the phone, consider caching the quantized weights.
 
+**The shipped artifact: one GGUF** (Aether is an engine inside apps, so
+quantizing and the importance matrix are offline steps, not runtime
+inputs). `aether quantize [--imatrix FILE] TTS_DIR OUT.gguf TYPE`
+(`qwen3tts::write_gguf`) writes the whole model: the stacks as `TYPE` with
+the same converters as load-time quantization, heads and text projection
+as `head_convert`, the text embedding in the lookup format (Q4_K under
+Q4_K_M, as llama.cpp's token_embd; Q4_0; else Q8_0), the codec decoder in
+f16 (codebooks and vectors f32; f32 for `F32`), everything else as stored
+(bf16), and config.json, the codec config, vocab.json, merges.txt and
+tokenizer_config.json verbatim in the metadata. Tensors keep the
+checkpoint's names (`codec.decoder.…` for the codec). Loading
+(`Qwen3Tts::load_gguf`, `Codec::load_gguf`, `Synthesizer::load(path)` for
+a file) reads the matrices in place through `model::tensors::Tensors`, the
+one loader both sources share; a format or imatrix with a GGUF is refused.
+
+- Q4_K_M + imatrix: 837 MB (checkpoint 2.5 GB), written in 15 s; loads in
+  0.8 s on the PC (14 s quantizing the directory at load time).
+- `gguf_matches_qwen_tts`: the F32 GGUF gives the reference's greedy codes
+  in all four cases and its waveform (≤ 1e-4); the Q4_K_M GGUF (table as
+  stored) gives the same greedy codes as the directory loaded as Q4_K_M; its
+  f16 codec decodes the reference's codes at 63–66 dB SNR.
+  `synthesizer_loads_a_gguf`: the API path, and the refusals.
+- The shipped Q4_K_M + imatrix GGUF (text embedding Q4_K, codec f16) on the
+  24 scored clips: English 0.18% / Chinese 0% (one error: "kick-brown"),
+  as good as the reference (0.28% / 0%); quantizing the table and the
+  codec cost nothing measurable.
+- On the phone (2026-11-12 22:15, iQOO 13 on battery at 78%, wireless adb;
+  the governor capped cores 0–5 at 2.40 GHz and 6–7 at 2.44 GHz, against
+  3.53 / 4.32 GHz in hardware; cores 2–7): the GGUF loads in 1.4–1.5 s
+  (15.5 s quantizing the directory); a 4.2 s sentence at 1.32x real time,
+  137 ms to first audio; a 20.6 s passage at 1.14x, 234 ms, the clocks flat
+  at the cap throughout (SoC 38 → 64 °C), so the earlier 0.74x long run was
+  the phone's clocks, not the engine; peak RSS 1.63 GB (the mapped file's
+  pages, the codec widened to f32 ~460 MB, the KV caches). The AAR's
+  `SynthesizerTest` passes on the phone with the GGUF (9.9 s).
+
 **Later: mixed precision.** Rare checkpoints carry per-tensor precisions
 (a GGUF made by `llama-quantize --tensor-type`, safetensors with some
 tensors in f16/f32 and others quantized), and users may want to pick a

@@ -14,6 +14,7 @@ pub mod qwen3tts;
 #[cfg(test)]
 pub(crate) mod reference;
 pub mod sampler;
+pub mod tensors;
 pub mod transformer;
 pub mod vision;
 pub mod whisper;

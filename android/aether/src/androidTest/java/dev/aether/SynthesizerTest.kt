@@ -12,22 +12,24 @@ import java.io.File
 import java.io.IOException
 
 /**
- * The AAR's [Synthesizer] on the phone. The checkpoint (2.5 GB with the codec) is not
- * in testdata/, so push it by hand first:
+ * The AAR's [Synthesizer] on the phone, with the GGUF an app ships (made on the PC,
+ * not in testdata/), so push it by hand first:
  *
- *     adb push hostdata/Qwen3-TTS-12Hz-0.6B-CustomVoice /data/local/tmp/aether/
+ *     aether quantize --imatrix imatrix.gguf hostdata/Qwen3-TTS-12Hz-0.6B-CustomVoice \
+ *         qwen3-tts-0.6b-q4_k_m.gguf Q4_K_M
+ *     adb push qwen3-tts-0.6b-q4_k_m.gguf /data/local/tmp/aether/
  *
- * Skips when it is not there. The waveform itself is checked against the reference
- * on the PC (crates/aether/src/model/qwen3tts.rs); this checks the binding.
+ * Skips when it is not there. The model itself is checked against the reference on
+ * the PC (crates/aether/src/model/qwen3tts.rs); this checks the binding.
  */
 @RunWith(AndroidJUnit4::class)
 class SynthesizerTest {
-    private val dir = File("/data/local/tmp/aether/Qwen3-TTS-12Hz-0.6B-CustomVoice")
+    private val model = File("/data/local/tmp/aether/qwen3-tts-0.6b-q4_k_m.gguf")
 
     @Test
     fun speaksThroughTheBinding() {
-        assumeTrue("$dir missing; adb push it first", File(dir, "speech_tokenizer").isDirectory)
-        Synthesizer.open(dir.path, "0-5").use { tts ->
+        assumeTrue("$model missing; adb push it first", model.isFile)
+        Synthesizer.open(model.path, "0-5").use { tts ->
             val info = JSONObject(tts.info())
             assertEquals(Synthesizer.SAMPLE_RATE, info.getInt("sample_rate"))
             assertEquals(9, info.getJSONArray("voices").length())

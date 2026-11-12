@@ -29,8 +29,10 @@
 //! (the transformer's positions restart at the chunk's first frame).
 
 use super::moonshine::window_attention;
+use super::tensors::Tensors;
 use super::vision::gelu_erf;
 use crate::aligned::AlignedBuf;
+use crate::format::gguf::Gguf;
 use crate::format::json::Json;
 use crate::format::safetensors::SafeTensors;
 use crate::kernels as k;
@@ -255,6 +257,21 @@ impl Codec {
     pub fn load(dir: impl AsRef<Path>) -> io::Result<Codec> {
         let dir = dir.as_ref();
         let j = Json::parse(&std::fs::read_to_string(dir.join("config.json"))?).map_err(|e| bad(format!("config.json: {e}")))?;
+        let st = [SafeTensors::open(dir.join("model.safetensors"))?];
+        Codec::build(&j, &Tensors::Safetensors { st: &st, conv: &|w, _, _| w })
+    }
+
+    /// Loads the decoder from a Qwen3-TTS GGUF
+    /// ([`super::qwen3tts::write_gguf`]): its config in the metadata, its
+    /// tensors under `codec.`.
+    pub fn load_gguf(g: &Gguf) -> io::Result<Codec> {
+        let key = super::qwen3tts::META_CODEC_CONFIG;
+        let j = Json::parse(super::qwen3tts::meta(g, key)?).map_err(|e| bad(format!("{key}: {e}")))?;
+        Codec::build(&j, &Tensors::Gguf { g, prefix: super::qwen3tts::CODEC_PREFIX })
+    }
+
+    /// The decoder from its config.json `j` and its tensors (`decoder.…`).
+    fn build(j: &Json, src: &Tensors) -> io::Result<Codec> {
         if j.get("model_type").and_then(Json::as_str) != Some("qwen3_tts_tokenizer_12hz") {
             return Err(bad("config.json: model_type is not qwen3_tts_tokenizer_12hz".into()));
         }
@@ -278,18 +295,7 @@ impl Codec {
         let ratios = list("upsampling_ratios")?;
         let float = |k: &str, d: f64| dc.get(k).and_then(Json::as_f64).unwrap_or(d) as f32;
 
-        let st = SafeTensors::open(dir.join("model.safetensors"))?;
-        let get = |name: &str, shape: &[usize]| -> io::Result<Vec<f32>> {
-            let name = format!("decoder.{name}");
-            let v = st.get(&name).ok_or_else(|| bad(format!("missing tensor {name}")))?;
-            if v.shape != shape {
-                return Err(bad(format!("{name}: shape {:?}, expected {shape:?}", v.shape)));
-            }
-            let mut out = vec![0f32; v.numel()];
-            v.to_f32(&mut out);
-            st.release(&name);
-            Ok(out)
-        };
+        let get = |name: &str, shape: &[usize]| -> io::Result<Vec<f32>> { Ok(src.floats(&format!("decoder.{name}"), shape)?.to_vec()) };
         let mat = |name: &str, shape: &[usize]| -> io::Result<Weight> {
             let v = get(name, shape)?;
             let mut b = AlignedBuf::zeros(v.len());
@@ -416,8 +422,8 @@ impl Codec {
             out_conv: conv(&format!("decoder.{}.conv", n_dec + 1), 1, out_dim, 7, 1)?,
             latent,
             inter,
-            upsample_rate: num(&j, "decode_upsample_rate")?,
-            sample_rate: num(&j, "output_sample_rate")?,
+            upsample_rate: num(j, "decode_upsample_rate")?,
+            sample_rate: num(j, "output_sample_rate")?,
         })
     }
 

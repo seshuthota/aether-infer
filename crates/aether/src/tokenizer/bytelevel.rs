@@ -425,7 +425,14 @@ impl Tokenizer {
     /// pre-tokenizer after NFC.
     pub fn from_vocab_merges(dir: impl AsRef<Path>) -> io::Result<Tokenizer> {
         let dir = dir.as_ref();
-        let j = Json::parse(&std::fs::read_to_string(dir.join("vocab.json"))?).map_err(|e| bad(format!("vocab.json: {e}")))?;
+        let read = |f: &str| std::fs::read_to_string(dir.join(f));
+        Tokenizer::from_vocab_merges_text(&read("vocab.json")?, &read("merges.txt")?, &read("tokenizer_config.json")?)
+    }
+
+    /// [`Tokenizer::from_vocab_merges`] from the three files' contents
+    /// (kept in a Qwen3-TTS GGUF's metadata).
+    pub fn from_vocab_merges_text(vocab_json: &str, merges_text: &str, tokenizer_config: &str) -> io::Result<Tokenizer> {
+        let j = Json::parse(vocab_json).map_err(|e| bad(format!("vocab.json: {e}")))?;
         let obj = j.as_object().ok_or_else(|| bad("vocab.json is not an object".into()))?;
         let mut vocab = HashMap::with_capacity(obj.len());
         let mut id_to_token = vec![String::new(); obj.len()];
@@ -437,14 +444,13 @@ impl Tokenizer {
             id_to_token[id] = tok.clone();
             vocab.insert(tok.clone(), id);
         }
-        let merges_text = std::fs::read_to_string(dir.join("merges.txt"))?;
         let merge_list: Vec<(String, String)> = merges_text
             .lines()
             .filter(|l| !l.starts_with("#version") && !l.is_empty())
             .map(|l| l.split_once(' ').map(|(a, b)| (a.to_string(), b.to_string())).ok_or_else(|| bad(format!("merges.txt: bad line {l:?}"))))
             .collect::<io::Result<_>>()?;
         let merges = merge_ranks(&vocab, &merge_list)?;
-        let cfg = Json::parse(&std::fs::read_to_string(dir.join("tokenizer_config.json"))?).map_err(|e| bad(format!("tokenizer_config.json: {e}")))?;
+        let cfg = Json::parse(tokenizer_config).map_err(|e| bad(format!("tokenizer_config.json: {e}")))?;
         if cfg.get("tokenizer_class").and_then(Json::as_str) != Some("Qwen2Tokenizer") {
             return Err(bad("tokenizer_config.json: only Qwen2Tokenizer is supported without tokenizer.json".into()));
         }

@@ -9,13 +9,14 @@ use aether::{Format, SpeakOptions, Synthesizer, SynthesizerOptions};
 use std::path::PathBuf;
 use std::time::Instant;
 
-const HELP: &str = "usage: aether speak -m MODEL_DIR (-p TEXT | -f FILE) [-o OUT.wav] [flags]
+const HELP: &str = "usage: aether speak -m MODEL (-p TEXT | -f FILE) [-o OUT.wav] [flags]
 
-Speaks text with Qwen3-TTS (a checkpoint directory such as
-Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice, with its speech_tokenizer/), and writes
-24 kHz mono 16-bit WAV.
+Speaks text with Qwen3-TTS, and writes 24 kHz mono 16-bit WAV. MODEL is the
+GGUF aether quantize made from a checkpoint (what an app ships), or the
+checkpoint directory itself (Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice, with its
+speech_tokenizer/).
 
-  -m, --model DIR         the Qwen3-TTS checkpoint directory
+  -m, --model MODEL       the Qwen3-TTS GGUF or checkpoint directory
   -p, --prompt TEXT       the text to speak
   -f, --file FILE         ... or read it from a file
   -o, --output FILE       the WAV file (default output.wav)
@@ -27,8 +28,9 @@ Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice, with its speech_tokenizer/), and writes
   --repeat-penalty F      on the first code of each frame (default 1.05)
   -s, --seed N            random seed (default: from the clock)
   --max-seconds F         stop after this much audio
-  -q FORMAT               the talker's and code predictor's weights: f32 (default), q8_0, q5_0, q4_0 or q4_k_m
-  --imatrix FILE          quantize -q with this importance matrix (aether imatrix -m MODEL_DIR)
+  -q FORMAT               a directory's talker and code predictor quantized at load time:
+                          f32 (default), q8_0, q5_0, q4_0 or q4_k_m (a GGUF is already quantized)
+  --imatrix FILE          quantize -q with this importance matrix (aether imatrix -m DIR)
   --list-voices           print the voices and languages, then exit
   -t, --threads N         CPU threads, one per core
   -C, --cpu-mask M        the cores, as a hex mask
@@ -78,7 +80,7 @@ pub fn main(items: Vec<String>) {
     if dev.kind != Kind::Cpu {
         args.fail("the CPU runs speech synthesis for now");
     }
-    let model = model.unwrap_or_else(|| args.fail("-m MODEL_DIR is required"));
+    let model = model.unwrap_or_else(|| args.fail("-m MODEL is required"));
     let start = Instant::now();
     let tts = Synthesizer::load_with(&model, &dev.backend(), &load).unwrap_or_else(|e| crate::die(e));
     if list {
