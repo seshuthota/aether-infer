@@ -1,8 +1,7 @@
 # Plan: a smaller KV cache on the CPU (f16, then Q8_0)
 
-Written 2026-11-04 on branch `phone-prep`. C1–C2 and the C0/C4 phone runs are
-done (2026-11-13, branch `kv-f16-cache`; see §4.1); C3 still needs the
-llama.cpp reference run. It touches
+Written 2026-11-04 on branch `phone-prep`. C0–C4 are done (2026-11-13,
+branch `kv-f16-cache`; see §4.1), with C5 (Q8_0) still open. It touches
 `model/transformer.rs` and the attention kernels, and `plans/kquant-decode.md`
 touches the matmul dispatch next to them, so it starts after `kquant-decode`
 is merged.
@@ -137,14 +136,25 @@ C1 and C2 are in, on branch `kv-f16-cache` (a worktree):
   `llama-bench` (same cores, its CPU): Qwen f16 178.5/122.1/75.1/45.8
   tok/s at d0/512/2048/4096, q8_0 with `-fa on` 173.8/130.3/84.0/51.8;
   LFM3 f16 43.8/39.8/35.3/25.2, q8_0 43.9/41.7/36.6/29.3.
-- **C3 (partial):** Qwen Q4_0 on the phone, wikitext-2 `wiki.test.raw`,
-  8 chunks of 512: PPL 18.5571 (f32) against 18.5648 (f16), +0.04 %, every
-  chunk within 0.06. Not yet against llama.cpp's f16 cache (C3 proper).
+- **C3 (phone, `wiki.test.raw`, 8 chunks × 512):** ours f32 / f16, then
+  llama.cpp on the same chunks:
+
+  | model | ours f32 | ours f16 | llama.cpp f16 | llama.cpp q8_0 | KL f32 / f16 vs llama.cpp f16 | same top-p f32 / f16 |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | Qwen2.5-0.5B Q4_0 | 18.5571 | 18.5648 | 18.5542 | 18.8868 | 0.002017 / 0.002043 | 96.96 / 96.62 % |
+  | LFM3-1.7B Q4_K_M | 18.3545 | 18.3801 | 18.1724 | — | 0.008033 / 0.008199 | 95.74 / 94.95 % |
+
+  The cache's own cost is the f16 − f32 column: +0.008 PPL (Qwen) and
+  +0.026 (LFM3), both under the plan's 0.1, with KL moving by 3e-5 and 2e-4.
+  Most of the gap to `PPL(base)` is already in f32 (our kernels' order
+  differs from llama.cpp's). llama.cpp's q8_0 cache costs more accuracy
+  than our f16 does (+0.33 PPL on Qwen), before any of our own q8_0 work.
 - **Decision, per C4's rule:** f16 is not faster from d512 up, so the
   **default stays f32**. f16 is selectable and buys ~50 MB (Qwen) / ~55 MB
-  (LFM3) at 4 k positions for no measured accuracy cost. The plan's rule is
+  (LFM3) at 4 k positions for +0.008 / +0.026 PPL. The plan's rule is
   speed-based; if memory later matters more than bit-identical outputs, the
-  measurement above supports flipping the default.
+  measurement above supports flipping the default (well inside the 0.1
+  bound).
 - **C5:** llama.cpp's q8_0 cache is faster than its own f16 at depth
   (Qwen 51.8 vs 45.8 tok/s at d4096, LFM3 29.3 vs 25.2), so Q8_0 K/V may
   still be worth implementing and measuring against our f16. Our f16 is
