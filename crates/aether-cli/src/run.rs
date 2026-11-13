@@ -3,11 +3,12 @@
 //!
 //!   aether run -m qwen2.5-0.5b-q4_0.gguf -p "The capital of France is" -n 64 --temp 0
 //!   aether run -m qwen2.5-0.5b-q4_0.gguf -cnv -p "Why is the sky blue?" -t 6
+//!   aether run -m LFM3-VL-2B-Q4_K_M.gguf --mmproj mmproj-LFM3-VL-2B-F16.gguf --image photo.jpg -p "What is in the picture?"
 //!
 //! The differences from llama.cpp are in `docs/llama-cpp-migration.md`.
 
 use crate::args::{Args, Device, unescape};
-use aether::{GenerateOptions, LoadOptions, Model, Sampler};
+use aether::{GenerateOptions, LoadOptions, Message, Model, Sampler};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -41,6 +42,10 @@ llama.cpp's flags (llama-completion / llama-cli -no-cnv):
   --frequency-penalty F     subtract F per repeat of a token (default 0: off)
   --presence-penalty F      subtract F once if a token occurs (default 0: off)
   --repeat-last-n N         tokens the penalties look back over (default 64; 0 = off, -1 = the context)
+  --mmproj FILE             the vision encoder (llama.cpp's mmproj GGUF; LFM3-VL)
+  --image FILE              a picture for the prompt (PNG, JPEG, WebP), with --mmproj; repeat for
+                            more. Images put the prompt in the chat template (as -cnv), before its text
+  --image-max-tokens N      the most tokens one image becomes (default 256; each is 32 x 32 pixels)
 
 Aether's own:
   --cores LIST              the cores as a list (2-7)
@@ -59,6 +64,7 @@ pub fn main(items: Vec<String>) {
     let mut opts = GenerateOptions { echo: true, ..Default::default() };
     let (mut escape, mut reverse) = (true, Vec::<String>::new());
     let mut last_n = 64i64;
+    let (mut mmproj, mut image_files, mut image_max_tokens) = (None::<PathBuf>, Vec::<PathBuf>::new(), 256usize);
     while let Some(flag) = args.next() {
         if dev.take(&flag, &mut args) || args.ignored(&flag) || sampling(&flag, &mut args, &mut opts, &mut last_n) {
             continue;
@@ -97,6 +103,9 @@ pub fn main(items: Vec<String>) {
             "--draft-max" | "--draft" | "--draft-n" => opts.draft_k = args.parse(&flag),
             "--hide-reasoning" => opts.hide_think = true,
             "--lookup" => opts.lookup = args.parse(&flag),
+            "--mmproj" => mmproj = Some(args.value(&flag).into()),
+            "--image" => image_files.push(args.value(&flag).into()),
+            "--image-max-tokens" => image_max_tokens = args.parse(&flag),
             "-i" | "--interactive" | "-if" | "--interactive-first" => {
                 args.fail(&format!("{flag}: interactive mode is not supported yet; -cnv answers one prompt"))
             }
@@ -125,6 +134,13 @@ pub fn main(items: Vec<String>) {
         prompt = unescape(&prompt);
         opts.system = opts.system.map(|s| unescape(&s));
     }
+    let images: Vec<aether::Image> = image_files.iter().map(|p| crate::images::open(p).unwrap_or_else(|e: String| args.fail(&e))).collect();
+    if !images.is_empty() {
+        if mmproj.is_none() {
+            args.fail("images need the vision encoder: --mmproj FILE");
+        }
+        opts.chat = true;
+    }
     // A chat reply starts after the template; llama.cpp prints no template.
     if opts.chat {
         opts.echo = false;
@@ -135,6 +151,8 @@ pub fn main(items: Vec<String>) {
         // 0 is the model's own length: the load caps the context at it.
         context: if ctx == 0 { usize::MAX } else { ctx },
         draft,
+        mmproj,
+        image_max_tokens,
         ..Default::default()
     };
     let model = Model::load(&model_path, &load).unwrap_or_else(|e| crate::die(e));
@@ -155,17 +173,24 @@ pub fn main(items: Vec<String>) {
     let mut seen = Vec::<u8>::new();
     let echoed = opts.echo;
     let mut first = true;
-    let stats = session
-        .generate(&prompt, &opts, |piece| {
-            let ok = out.write_all(piece).and_then(|_| out.flush()).is_ok();
-            // The echoed prompt is the first piece: it does not count.
-            if std::mem::take(&mut first) && echoed {
-                return ok;
-            }
-            seen.extend_from_slice(piece);
-            ok && !reverse.iter().any(|r| contains(&seen, r.as_bytes()))
-        })
-        .unwrap_or_else(|e| crate::die(e));
+    let emit = |piece: &[u8]| {
+        let ok = out.write_all(piece).and_then(|_| out.flush()).is_ok();
+        // The echoed prompt is the first piece: it does not count.
+        if std::mem::take(&mut first) && echoed {
+            return ok;
+        }
+        seen.extend_from_slice(piece);
+        ok && !reverse.iter().any(|r| contains(&seen, r.as_bytes()))
+    };
+    let stats = if images.is_empty() {
+        session.generate(&prompt, &opts, emit)
+    } else {
+        // The pictures go in the user's turn, before its text.
+        let mut messages: Vec<Message> = opts.system.iter().map(Message::system).collect();
+        messages.push(Message::user_with_images(prompt, images));
+        session.chat(&messages, &opts, emit)
+    }
+    .unwrap_or_else(|e| crate::die(e));
     let _ = writeln!(out);
     crate::print_stats(&stats, &session, dev.kind);
 }
