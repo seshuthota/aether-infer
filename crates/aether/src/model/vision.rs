@@ -382,6 +382,39 @@ mod tests {
         }
     }
 
+    /// LFM3-VL V1: `Lfm3VlImageProcessor` is the same pipeline with its
+    /// own bounds; its `pixel_values` hold each patch's frame twice
+    /// (`[c, t, y, x]`), and ours once (`[c, y, x]`).
+    #[test]
+    fn lfm3_vl_patches_match_the_processor() {
+        let Some(p) = golden("lfm3-vl/ref.safetensors") else { return };
+        let st = SafeTensors::open(p).unwrap();
+        let g = Geometry { patch: 16, merge: 2, min_pixels: MIN_PIXELS, max_pixels: 256 * 32 * 32, mean: [0.5; 3], std: [0.5; 3] };
+        let imgs = images(&st);
+        assert_eq!(imgs.len(), 4);
+        for (i, img) in imgs.iter().enumerate() {
+            let ours = patches(img, &g).unwrap();
+            let grid = get(&st, &format!("img{i}.grid"));
+            assert_eq!(vec![1, ours.grid_h, ours.grid_w], grid.iter().map(|&v| v as usize).collect::<Vec<_>>(), "image {i}: grid");
+            let want = get(&st, &format!("img{i}.pixels"));
+            let n = ours.grid_h * ours.grid_w;
+            assert_eq!(want.len(), n * 2 * 768, "image {i}: two frames per patch");
+            let mut worst = 0f32;
+            for (q, (mine, theirs)) in ours.data.chunks_exact(768).zip(want.chunks_exact(1536)).enumerate() {
+                for c in 0..3 {
+                    for t in 0..2 {
+                        let a = &mine[c * 256..(c + 1) * 256];
+                        let b = &theirs[(c * 2 + t) * 256..(c * 2 + t + 1) * 256];
+                        let e = a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+                        assert!(e < 1e-5, "image {i} patch {q} channel {c} frame {t}: off by {e:.2e}");
+                        worst = worst.max(e);
+                    }
+                }
+            }
+            eprintln!("lfm3-vl image {i}: {}×{} grid, worst {worst:.2e}", ours.grid_h, ours.grid_w);
+        }
+    }
+
     fn check_encoder(path: std::path::PathBuf, tol: f32) {
         let Some(p) = golden("decision/vision.safetensors") else { return };
         let st = SafeTensors::open(p).unwrap();

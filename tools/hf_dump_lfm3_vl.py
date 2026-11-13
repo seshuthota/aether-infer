@@ -10,7 +10,7 @@ processor, the vision tower, the projector and the language model. Writes:
 - `images/*.png`: the four inputs (a 512x512 scene, a 512x512 chart, a
   1024x128 1:8 strip, a 40x40 icon), drawn deterministically here.
 - `ref.safetensors`, per image `i`:
-  - `img{i}.rgb` (uint8, [h, w, 3]) and `img{i}.grid` ([t, h, w] patches);
+  - `img{i}.rgb` (the 8-bit pixels as f32, [h, w, 3]) and `img{i}.grid` ([t, h, w] patches);
   - `img{i}.pixels`: the processor's `pixel_values` ([patches, 1536], f32);
   - `img{i}.patch`: the patchifier + embedding_norm output ([patches, 1024]);
   - `img{i}.blk{l}`: every vision layer's output (l = 0..13);
@@ -130,7 +130,7 @@ def main() -> None:
         for h in handles:
             h.remove()
 
-        acts[f"img{i}.rgb"] = np.asarray(image, dtype=np.uint8)
+        acts[f"img{i}.rgb"] = np.asarray(image, dtype=np.uint8).astype(np.float32)  # f32: the engine reads float tensors
         acts[f"img{i}.grid"] = inputs["image_grid_thw"][0].numpy().astype(np.float32)
         acts[f"img{i}.pixels"] = inputs["pixel_values"].float().numpy()
         acts[f"img{i}.patch"] = patch.float().numpy()
