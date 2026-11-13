@@ -600,11 +600,33 @@ TTFT, ms:
 
 Aether's 6× gap is the x86 scalar path (plan section 2, item 1), not the
 server: on the phone's NEON path P5 measured 660–778 prompt tok/s against
-llama.cpp's 815–958. The same script and GGUF on the phone are owed.
+llama.cpp's 815–958. The same script and GGUF were then run on the phone
+(below).
 Files: `../Aether/results/release/README-ttft.md`, `ttft-pc.json`,
 `ttft-pc.md`.
 
+**Done (2026-11-13).** W1–W3 are recorded.
 
+- W1: `aether:serve-owed`, amd64, 118,478,841 bytes (118 MB). The image
+  and the native binary give byte-identical `/v1/models` and the same
+  greedy chat on SmolLM2-360M Q8_0. arm64 untested (no QEMU).
+- W2: Open WebUI v0.13.3's checklist is in `docs/serve.md`; all items pass
+  except speech-to-text, which sends MP3 against Aether's WAV-only
+  endpoint (open, with the decision on an MP3 decoder). Built-in tools
+  must be off for the model; that is a documented setting.
+- W3: PC and phone rows in `../Aether/results/release/README-ttft.md`.
+  Phone (iQOO 13, cores 2–7, 6 threads, `-np 1`, both servers on the
+  phone, client over adb forward, battery 59 % discharging, start
+  41.5 °C, end 51.1 °C, caps 2.400/2.4384 GHz at the start and
+  1.7856/1.9584 GHz at the end — the phone throttled, peak 87.2 °C;
+  engines alternated within each cell). Medians, aether vs llama-server:
+  90.13/86.37 ms at 64, 289.15/330.40 at 256, 719.08/718.24 at 512,
+  5884.09/6603.13 at 2048. Aether is level at 512, 4 % behind at 64 and
+  12 %/11 % ahead at 256/2048.
+
+The first two phone attempts had llama's worker threads on `0xff`
+(all cores); they are kept as `ttft-phone-run{1,2}.*` and are not the
+comparison. Run 3 has every server thread in `0xfc`.
 
 **Done when** W1–W3 are recorded and `docs/serve.md` gains a Docker
 section and the Open WebUI line. Section 8 of
@@ -623,4 +645,4 @@ Update this table as tasks finish.
 | T3 | not started (method in `plans/kv-cache.md`) |
 | T4 | not started |
 | T5 | not started |
-| T6 | W1, W2 done; W3 PC done, phone owed |
+| T6 | done (Open WebUI STT needs MP3, open) |

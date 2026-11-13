@@ -55,7 +55,7 @@ engines run the same command line (`docs/llama-cpp-migration.md`).
 | --- | --- | --- |
 | Prefill tok/s | `-p 64,256,512,2048` | Short and long prompts stress different code |
 | Decode tok/s | `-n 128` at `-d 0,512,2048` | Decode slows as the KV cache grows; one depth hides it |
-| Time to first token | Through the servers, once `aether serve` exists (plan P5) | What a chat user feels |
+| Time to first token | `bench/ttft.py` (the `openai` package, streaming), against `llama-server` on the same GGUF | What a chat user feels |
 | Peak memory | `/proc/<pid>/status` VmHWM (`aether run` prints it) | Phones have little RAM |
 | Energy per token | Battery current × voltage over the run (`monitor.rs`) | The phone's real budget |
 | Quality, same file | `perplexity` on wikitext-2 (fixed chunks), and KL against llama.cpp's f16 / bf16 logits (`--kl-divergence-base`) | Speed bought with wrong math does not count |
