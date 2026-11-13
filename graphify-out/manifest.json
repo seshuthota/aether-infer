@@ -1,0 +1,1490 @@
+{
+  ".github/workflows/ci.yml": {
+    "mtime": 1794559504.3479686,
+    "seen": 1794561013.7224402,
+    "ast_hash": "fd9ad7b8e8d762eaa1dfa8990c4df586",
+    "semantic_hash": ""
+  },
+  ".github/workflows/release.yml": {
+    "mtime": 1794559504.3486423,
+    "seen": 1794561013.7224445,
+    "ast_hash": "775c60d8c8aee071176f34772bb293f9",
+    "semantic_hash": ""
+  },
+  "Cargo.toml": {
+    "mtime": 1794559504.3488708,
+    "seen": 1794561013.7224464,
+    "ast_hash": "dd0b7b3b569c079973136e408d070644",
+    "semantic_hash": ""
+  },
+  "android/aether/build.gradle.kts": {
+    "mtime": 1794559504.3515205,
+    "seen": 1794561013.7224476,
+    "ast_hash": "1388a5698f11e51f76644ad5d76ab150",
+    "semantic_hash": ""
+  },
+  "android/aether/src/androidTest/java/dev/aether/SynthesizerTest.kt": {
+    "mtime": 1794559504.3520036,
+    "seen": 1794561013.7224483,
+    "ast_hash": "70edb2cf86c32e9f4432ece5d5e02228",
+    "semantic_hash": ""
+  },
+  "android/aether/src/androidTest/java/dev/aether/TranscriberTest.kt": {
+    "mtime": 1794559504.3522155,
+    "seen": 1794561013.7224488,
+    "ast_hash": "05f778f2ca6d86eef27687a6e4385cfb",
+    "semantic_hash": ""
+  },
+  "android/aether/src/androidTest/java/dev/aether/VisionChatTest.kt": {
+    "mtime": 1794559504.3522155,
+    "seen": 1794561013.7224498,
+    "ast_hash": "fb87338e7aebce1a637b0e317975f9b4",
+    "semantic_hash": ""
+  },
+  "android/aether/src/main/cpp/aether_jni.c": {
+    "mtime": 1794559504.3530715,
+    "seen": 1794561013.7224505,
+    "ast_hash": "c975ddb4b95bcd22eedaa6ee06ac558b",
+    "semantic_hash": ""
+  },
+  "android/aether/src/main/java/dev/aether/Aether.kt": {
+    "mtime": 1794559504.353424,
+    "seen": 1794561013.7224512,
+    "ast_hash": "db24efc43535de4890a18c8af310b341",
+    "semantic_hash": ""
+  },
+  "android/aether/src/main/java/dev/aether/Synthesizer.kt": {
+    "mtime": 1794559504.3535721,
+    "seen": 1794561013.722452,
+    "ast_hash": "1b3476d2cfca01999a89a087a9746c1c",
+    "semantic_hash": ""
+  },
+  "android/aether/src/main/java/dev/aether/Transcriber.kt": {
+    "mtime": 1794559504.3535721,
+    "seen": 1794561013.7224524,
+    "ast_hash": "6fc2ce9969675ead9aacfd26e263c3de",
+    "semantic_hash": ""
+  },
+  "android/app/build.gradle.kts": {
+    "mtime": 1794559504.3535721,
+    "seen": 1794561013.7224534,
+    "ast_hash": "d46df298f991f06c99db6f62eebe0f51",
+    "semantic_hash": ""
+  },
+  "android/app/src/main/java/dev/aether/chat/MainActivity.kt": {
+    "mtime": 1794559504.354327,
+    "seen": 1794561013.722454,
+    "ast_hash": "82915b4bb01b2144f06bb89f09dc61dc",
+    "semantic_hash": ""
+  },
+  "android/build.gradle.kts": {
+    "mtime": 1794559504.354327,
+    "seen": 1794561013.7224548,
+    "ast_hash": "eeeb20712c871e826456c49f393d827d",
+    "semantic_hash": ""
+  },
+  "android/gradlew": {
+    "mtime": 1794559504.3554943,
+    "seen": 1794561013.7224553,
+    "ast_hash": "a43be8432bac3ffd05b3769aa42fe996",
+    "semantic_hash": ""
+  },
+  "android/settings.gradle.kts": {
+    "mtime": 1794559504.3554943,
+    "seen": 1794561013.722456,
+    "ast_hash": "acf43ae0c8afb7afbdabde900dfff686",
+    "semantic_hash": ""
+  },
+  "bench/Cargo.toml": {
+    "mtime": 1794559504.3554943,
+    "seen": 1794561013.7224567,
+    "ast_hash": "77f975fdf32b65505c2f5c9cf1753722",
+    "semantic_hash": ""
+  },
+  "bench/compare.py": {
+    "mtime": 1794559504.355939,
+    "seen": 1794561013.7224572,
+    "ast_hash": "3c7f70d9c5093f504aa6610d8d9e73de",
+    "semantic_hash": ""
+  },
+  "bench/compare.sh": {
+    "mtime": 1794559504.355939,
+    "seen": 1794561013.722458,
+    "ast_hash": "1a983c2eda90282b0c64dc2d041b88dc",
+    "semantic_hash": ""
+  },
+  "bench/examples/bench_suite.rs": {
+    "mtime": 1794559504.355939,
+    "seen": 1794561013.7224586,
+    "ast_hash": "daab2a5a9377eb7a14cbbc3fbe4160a5",
+    "semantic_hash": ""
+  },
+  "bench/examples/bench_sum.rs": {
+    "mtime": 1794559504.3572202,
+    "seen": 1794561013.722459,
+    "ast_hash": "0c14a42557ccfdcb74616b3029f1ffc8",
+    "semantic_hash": ""
+  },
+  "bench/examples/bw_sustained.rs": {
+    "mtime": 1794559504.3572202,
+    "seen": 1794561013.7224598,
+    "ast_hash": "c025345c114608afb3e2856b2660bb70",
+    "semantic_hash": ""
+  },
+  "bench/examples/bw_sweep.rs": {
+    "mtime": 1794559504.3572202,
+    "seen": 1794561013.7224607,
+    "ast_hash": "f9958bd3af9d7bfe64b085f7dc81eb5d",
+    "semantic_hash": ""
+  },
+  "bench/examples/dsp_bandwidth.rs": {
+    "mtime": 1794559504.3572202,
+    "seen": 1794561013.7224615,
+    "ast_hash": "3892308bc142b09e272c5ddfd22826c9",
+    "semantic_hash": ""
+  },
+  "bench/examples/dsp_gemm.rs": {
+    "mtime": 1794559504.3572202,
+    "seen": 1794561013.7224622,
+    "ast_hash": "416479866671294d0382df372e67e61f",
+    "semantic_hash": ""
+  },
+  "bench/examples/dsp_gemma.rs": {
+    "mtime": 1794559504.3572202,
+    "seen": 1794561013.7224627,
+    "ast_hash": "55d51f98b08b50106a54ee24e780bcf9",
+    "semantic_hash": ""
+  },
+  "bench/examples/dsp_gemv.rs": {
+    "mtime": 1794559504.3572202,
+    "seen": 1794561013.7224631,
+    "ast_hash": "44d50202cc5ea316a5aa80e097504042",
+    "semantic_hash": ""
+  },
+  "bench/examples/dsp_hello.rs": {
+    "mtime": 1794559504.3572202,
+    "seen": 1794561013.722464,
+    "ast_hash": "75749c829fe4fa85f3e7f2e5cd7f0977",
+    "semantic_hash": ""
+  },
+  "bench/examples/dsp_ppl.rs": {
+    "mtime": 1794559504.3572202,
+    "seen": 1794561013.7224648,
+    "ast_hash": "20f1b9529d8960202993393d7b23a71c",
+    "semantic_hash": ""
+  },
+  "bench/examples/gemm_bench.rs": {
+    "mtime": 1794559504.3572202,
+    "seen": 1794561013.7224653,
+    "ast_hash": "b56c76728c4872b86c955aed4622c617",
+    "semantic_hash": ""
+  },
+  "bench/examples/gemma_window.rs": {
+    "mtime": 1794559504.3572202,
+    "seen": 1794561013.7224658,
+    "ast_hash": "624e0927a06922c925734d36be3e5999",
+    "semantic_hash": ""
+  },
+  "bench/examples/gemv_bench.rs": {
+    "mtime": 1794559504.3572202,
+    "seen": 1794561013.7224665,
+    "ast_hash": "cd04efd013604ca4594649fd018b8727",
+    "semantic_hash": ""
+  },
+  "bench/examples/kquant_bench.rs": {
+    "mtime": 1794559504.3578713,
+    "seen": 1794561013.7224672,
+    "ast_hash": "db63fa563d474344a870893b40b2c59a",
+    "semantic_hash": ""
+  },
+  "bench/examples/logit_gap.rs": {
+    "mtime": 1794559504.3578713,
+    "seen": 1794561013.722468,
+    "ast_hash": "118f3978a11dfc19be0b74b937d92061",
+    "semantic_hash": ""
+  },
+  "bench/examples/pool_handoff.rs": {
+    "mtime": 1794559504.3578713,
+    "seen": 1794561013.7224684,
+    "ast_hash": "0f077d8c75be77a7f25b69e1b61cbcab",
+    "semantic_hash": ""
+  },
+  "bench/examples/profile_lfm3.rs": {
+    "mtime": 1794559504.3578713,
+    "seen": 1794561013.722469,
+    "ast_hash": "ef4042239dc9fb5fbd45665124e933f0",
+    "semantic_hash": ""
+  },
+  "bench/examples/timing.rs": {
+    "mtime": 1794559504.3578713,
+    "seen": 1794561013.7224696,
+    "ast_hash": "1832fd90b2d140cb2e23f5de3ddbad68",
+    "semantic_hash": ""
+  },
+  "bench/examples/vk_bandwidth.rs": {
+    "mtime": 1794559504.3588712,
+    "seen": 1794561013.72247,
+    "ast_hash": "7c944c8858e25a2365dc06dc26bb4645",
+    "semantic_hash": ""
+  },
+  "bench/examples/vk_decode.rs": {
+    "mtime": 1794559504.3588712,
+    "seen": 1794561013.722471,
+    "ast_hash": "9b932f5c18b096f67e3bff3a020b3ebf",
+    "semantic_hash": ""
+  },
+  "bench/examples/vk_few.rs": {
+    "mtime": 1794559504.3588712,
+    "seen": 1794561013.7224717,
+    "ast_hash": "75cb7639e3e251c758d308fb0aa1714b",
+    "semantic_hash": ""
+  },
+  "bench/examples/vk_gemm.rs": {
+    "mtime": 1794559504.3588712,
+    "seen": 1794561013.7224722,
+    "ast_hash": "912ad71c6eead9462ba2843e16a7183e",
+    "semantic_hash": ""
+  },
+  "bench/examples/vk_gemma.rs": {
+    "mtime": 1794559504.3588712,
+    "seen": 1794561013.722473,
+    "ast_hash": "fe102115687e5dc95f51c54d3cd1c20c",
+    "semantic_hash": ""
+  },
+  "bench/examples/vk_gemv.rs": {
+    "mtime": 1794559504.3588712,
+    "seen": 1794561013.7224734,
+    "ast_hash": "9e0a6f09cc2b54f937caae4fa15e31ac",
+    "semantic_hash": ""
+  },
+  "bench/examples/vk_gemv_n.rs": {
+    "mtime": 1794559504.3588712,
+    "seen": 1794561013.7224762,
+    "ast_hash": "a65be79dc93a31d12045c05a7a4727dc",
+    "semantic_hash": ""
+  },
+  "bench/examples/vk_pp.rs": {
+    "mtime": 1794559504.3588712,
+    "seen": 1794561013.722477,
+    "ast_hash": "e55b3281552fb4d53af8b9196faf669b",
+    "semantic_hash": ""
+  },
+  "bench/examples/vk_ppl.rs": {
+    "mtime": 1794559504.3598714,
+    "seen": 1794561013.7224777,
+    "ast_hash": "1ef33adea3895d9cf4db70adcd6b906d",
+    "semantic_hash": ""
+  },
+  "bench/examples/vk_prefill.rs": {
+    "mtime": 1794559504.3598714,
+    "seen": 1794561013.7224784,
+    "ast_hash": "e7550312563aefa6c3e372a2cd0424ec",
+    "semantic_hash": ""
+  },
+  "bench/migrate-check.sh": {
+    "mtime": 1794559504.3598714,
+    "seen": 1794561013.7224789,
+    "ast_hash": "ee8f228b18284d6723ad082b9869a44c",
+    "semantic_hash": ""
+  },
+  "bench/ttft.py": {
+    "mtime": 1794559504.3598714,
+    "seen": 1794561013.7224796,
+    "ast_hash": "8994aede63029fcd0cd5826ec8604024",
+    "semantic_hash": ""
+  },
+  "crates/aether-capi/Cargo.toml": {
+    "mtime": 1794559504.3617125,
+    "seen": 1794561013.72248,
+    "ast_hash": "59a65584112e41954a3ecc900c96c96d",
+    "semantic_hash": ""
+  },
+  "crates/aether-capi/examples/c/chat.c": {
+    "mtime": 1794559504.3618386,
+    "seen": 1794561013.7224805,
+    "ast_hash": "f7c2ed64a2e28cf0c8a74fd2a91e25aa",
+    "semantic_hash": ""
+  },
+  "crates/aether-capi/examples/c/logits.c": {
+    "mtime": 1794559504.3621812,
+    "seen": 1794561013.7224815,
+    "ast_hash": "76aead88b7d3c93bc15cfd9f7a7b03c3",
+    "semantic_hash": ""
+  },
+  "crates/aether-capi/examples/c/smoke.c": {
+    "mtime": 1794559504.3621812,
+    "seen": 1794561013.722482,
+    "ast_hash": "5c039a118e342bfc5b0149529640ee6e",
+    "semantic_hash": ""
+  },
+  "crates/aether-capi/include/aether.h": {
+    "mtime": 1794559504.3621812,
+    "seen": 1794561013.7224827,
+    "ast_hash": "1dfd850fac1037cbffa5c29cdf1a7a1f",
+    "semantic_hash": ""
+  },
+  "crates/aether-capi/src/lib.rs": {
+    "mtime": 1794559504.3621812,
+    "seen": 1794561013.7224832,
+    "ast_hash": "97b951690b8ec5ece9aa424ef0da83dc",
+    "semantic_hash": ""
+  },
+  "crates/aether-cli/Cargo.toml": {
+    "mtime": 1794559504.3621812,
+    "seen": 1794561013.7224839,
+    "ast_hash": "a0380a5804570ad5e1f24e417c98802f",
+    "semantic_hash": ""
+  },
+  "crates/aether-cli/build.rs": {
+    "mtime": 1794559504.3635216,
+    "seen": 1794561013.7224846,
+    "ast_hash": "4bec56e8ce5e004a9e21aa02b8ac3f3b",
+    "semantic_hash": ""
+  },
+  "crates/aether-cli/src/args.rs": {
+    "mtime": 1794559504.3635216,
+    "seen": 1794561013.722485,
+    "ast_hash": "508a28af471f909177c3f64fc15f850b",
+    "semantic_hash": ""
+  },
+  "crates/aether-cli/src/bench.rs": {
+    "mtime": 1794560820.8710845,
+    "seen": 1794561013.7224858,
+    "ast_hash": "d7224b6c4be6b6b7e4ba66a6022d5663",
+    "semantic_hash": ""
+  },
+  "crates/aether-cli/src/bin/aether-imatrix.rs": {
+    "mtime": 1794559504.3638613,
+    "seen": 1794561013.7224863,
+    "ast_hash": "19d16eba75eb7f630ea1ece6348f1ec1",
+    "semantic_hash": ""
+  },
+  "crates/aether-cli/src/bin/aether-quantize.rs": {
+    "mtime": 1794559504.3644967,
+    "seen": 1794561013.7224867,
+    "ast_hash": "fbb4ebde2e14eba8f888888da51ac6c2",
+    "semantic_hash": ""
+  },
+  "crates/aether-cli/src/decide.rs": {
+    "mtime": 1794559504.3644967,
+    "seen": 1794561013.7224874,
+    "ast_hash": "e195cabdd1578ecad55c0f57dbb34f27",
+    "semantic_hash": ""
+  },
+  "crates/aether-cli/src/images.rs": {
+    "mtime": 1794559504.3644967,
+    "seen": 1794561013.7224882,
+    "ast_hash": "ef5493ad942610e5f15ad5239573b4d7",
+    "semantic_hash": ""
+  },
+  "crates/aether-cli/src/main.rs": {
+    "mtime": 1794559504.3644967,
+    "seen": 1794561013.7224886,
+    "ast_hash": "25ddc556f4918ba3bdedec7e629cb8b8",
+    "semantic_hash": ""
+  },
+  "crates/aether-cli/src/multipart.rs": {
+    "mtime": 1794559504.3644967,
+    "seen": 1794561013.7224894,
+    "ast_hash": "07447eb2bddd995dd186de1f37fd4e38",
+    "semantic_hash": ""
+  },
+  "crates/aether-cli/src/perplexity.rs": {
+    "mtime": 1794560827.700461,
+    "seen": 1794561013.72249,
+    "ast_hash": "fc8b955434463f7c409de3cd51da35f8",
+    "semantic_hash": ""
+  },
+  "crates/aether-cli/src/quantize.rs": {
+    "mtime": 1794559504.3644967,
+    "seen": 1794561013.7224905,
+    "ast_hash": "ce48fea30bb159a5b27b8ad452bff36e",
+    "semantic_hash": ""
+  },
+  "crates/aether-cli/src/run.rs": {
+    "mtime": 1794560502.0316389,
+    "seen": 1794561013.7224915,
+    "ast_hash": "0121d91e179d18fafee748c5caa09a60",
+    "semantic_hash": ""
+  },
+  "crates/aether-cli/src/serve.rs": {
+    "mtime": 1794560582.1529891,
+    "seen": 1794561013.722492,
+    "ast_hash": "900a4b150017e5fd3dae1f7585afe19f",
+    "semantic_hash": ""
+  },
+  "crates/aether-cli/src/speak.rs": {
+    "mtime": 1794559504.3648715,
+    "seen": 1794561013.7224927,
+    "ast_hash": "5f740bb721987f1486b5fdfa6446b3ad",
+    "semantic_hash": ""
+  },
+  "crates/aether-cli/src/transcribe.rs": {
+    "mtime": 1794559504.3648715,
+    "seen": 1794561013.7224932,
+    "ast_hash": "b8c054d11f97e68ae119cdf8ab8cc646",
+    "semantic_hash": ""
+  },
+  "crates/aether-cli/src/wav.rs": {
+    "mtime": 1794559504.3658717,
+    "seen": 1794561013.7224936,
+    "ast_hash": "750944608f2fa2d78bf4475977989caa",
+    "semantic_hash": ""
+  },
+  "crates/aether/Cargo.toml": {
+    "mtime": 1794559504.3658717,
+    "seen": 1794561013.7224944,
+    "ast_hash": "4fd72a441734e9a45a040fd4bcd79952",
+    "semantic_hash": ""
+  },
+  "crates/aether/build.rs": {
+    "mtime": 1794559504.3671374,
+    "seen": 1794561013.722495,
+    "ast_hash": "fe1b9b07770a0cabf3d6462566f86293",
+    "semantic_hash": ""
+  },
+  "crates/aether/dsp/aether_dsp.c": {
+    "mtime": 1794559504.3671374,
+    "seen": 1794561013.7224958,
+    "ast_hash": "61d89ae270e225d2d5a27657749638bd",
+    "semantic_hash": ""
+  },
+  "crates/aether/dsp/dsp.h": {
+    "mtime": 1794559504.3676565,
+    "seen": 1794561013.7224963,
+    "ast_hash": "73f962dc0374ae11d31a71da64efb03a",
+    "semantic_hash": ""
+  },
+  "crates/aether/dsp/f16_hvx.h": {
+    "mtime": 1794559504.3676565,
+    "seen": 1794561013.722497,
+    "ast_hash": "acc3c770793cd4a3256e2e9c95ddfe72",
+    "semantic_hash": ""
+  },
+  "crates/aether/dsp/gemma.c": {
+    "mtime": 1794559504.3678718,
+    "seen": 1794561013.7224977,
+    "ast_hash": "a14434ab796d152781580e4b76cf6af7",
+    "semantic_hash": ""
+  },
+  "crates/aether/dsp/gemma_attn.h": {
+    "mtime": 1794559504.3678718,
+    "seen": 1794561013.7224984,
+    "ast_hash": "fadc4eb3f3aa4b974894d992b597f45f",
+    "semantic_hash": ""
+  },
+  "crates/aether/dsp/gemma_hvx.h": {
+    "mtime": 1794559504.3678718,
+    "seen": 1794561013.7224991,
+    "ast_hash": "be86185864cdc3bf2c5c9149abaaae41",
+    "semantic_hash": ""
+  },
+  "crates/aether/dsp/hmx.c": {
+    "mtime": 1794559504.3678718,
+    "seen": 1794561013.7224998,
+    "ast_hash": "db7366f75e23fc60bac418310e997260",
+    "semantic_hash": ""
+  },
+  "crates/aether/dsp/hmx_tiles.h": {
+    "mtime": 1794559504.3678718,
+    "seen": 1794561013.7225003,
+    "ast_hash": "2657a2949de8d294c944554b3dc42fd4",
+    "semantic_hash": ""
+  },
+  "crates/aether/dsp/model.c": {
+    "mtime": 1794559504.3688717,
+    "seen": 1794561013.7225008,
+    "ast_hash": "7f7bab43ed7619460dcf43a79bd29fee",
+    "semantic_hash": ""
+  },
+  "crates/aether/dsp/q4_0_hvx.h": {
+    "mtime": 1794559504.3688717,
+    "seen": 1794561013.7225015,
+    "ast_hash": "94194a92f500b43fcc78eb8d4c545bc7",
+    "semantic_hash": ""
+  },
+  "crates/aether/dsp/qx_hvx.h": {
+    "mtime": 1794559504.3688717,
+    "seen": 1794561013.7225022,
+    "ast_hash": "10d500b397eb78e77c2ffa9918bda522",
+    "semantic_hash": ""
+  },
+  "crates/aether/dsp/sim/f16cvt.c": {
+    "mtime": 1794559504.3688717,
+    "seen": 1794561013.7225027,
+    "ast_hash": "ee83e61ab1995b2d7e36de4886f6a7a4",
+    "semantic_hash": ""
+  },
+  "crates/aether/dsp/sim/gemma_attn.c": {
+    "mtime": 1794559504.370398,
+    "seen": 1794561013.722504,
+    "ast_hash": "46956c1893273c6cacc48094ff2b573f",
+    "semantic_hash": ""
+  },
+  "crates/aether/dsp/sim/gemma_conv.c": {
+    "mtime": 1794559504.370398,
+    "seen": 1794561013.7225044,
+    "ast_hash": "a1b0788e9aa946f298a57999749be77e",
+    "semantic_hash": ""
+  },
+  "crates/aether/dsp/sim/gemma_ew.c": {
+    "mtime": 1794559504.370398,
+    "seen": 1794561013.7225053,
+    "ast_hash": "80e572a145e75d9235dd0dc0d65bf329",
+    "semantic_hash": ""
+  },
+  "crates/aether/dsp/sim/hmx_tiles.c": {
+    "mtime": 1794559504.370398,
+    "seen": 1794561013.7225058,
+    "ast_hash": "f4d315ef91483ab0723af054316a41ed",
+    "semantic_hash": ""
+  },
+  "crates/aether/dsp/sim/rows_n.c": {
+    "mtime": 1794559504.370398,
+    "seen": 1794561013.7225065,
+    "ast_hash": "8e153dea411702af46acf39ae7aa0808",
+    "semantic_hash": ""
+  },
+  "crates/aether/dsp/vmath_hvx.h": {
+    "mtime": 1794559504.370398,
+    "seen": 1794561013.722507,
+    "ast_hash": "4b635c9af51f787678135969e743c293",
+    "semantic_hash": ""
+  },
+  "crates/aether/examples/chat.rs": {
+    "mtime": 1794559504.370398,
+    "seen": 1794561013.7225077,
+    "ast_hash": "025a62d44a4f0596358e2570c0697a06",
+    "semantic_hash": ""
+  },
+  "crates/aether/examples/generate.rs": {
+    "mtime": 1794559504.3711967,
+    "seen": 1794561013.7225082,
+    "ast_hash": "06f1821584bba5ce35d8158d0d80ffe7",
+    "semantic_hash": ""
+  },
+  "crates/aether/examples/logits.rs": {
+    "mtime": 1794559504.3711967,
+    "seen": 1794561013.722509,
+    "ast_hash": "65e012db5bc25d5255f179cc69ae42be",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/aligned.rs": {
+    "mtime": 1794559864.8993864,
+    "seen": 1794561013.7225096,
+    "ast_hash": "8a996ce302bfcd38ccc9aa798dfe8832",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/api.rs": {
+    "mtime": 1794560576.195665,
+    "seen": 1794561013.72251,
+    "ast_hash": "c2d56b861092ea7cea1086eebc858775",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/audio.rs": {
+    "mtime": 1794559504.3733497,
+    "seen": 1794561013.7225106,
+    "ast_hash": "acee384efe44f8d64515616efc3e2fa3",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/bench.rs": {
+    "mtime": 1794559504.373872,
+    "seen": 1794561013.7225113,
+    "ast_hash": "eff263dd53d814a596a76dfca82b5736",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/chat.rs": {
+    "mtime": 1794559504.373872,
+    "seen": 1794561013.7225118,
+    "ast_hash": "68189480fb20738907f645648e39e9ac",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/decision.rs": {
+    "mtime": 1794559504.373872,
+    "seen": 1794561013.7225127,
+    "ast_hash": "1bc1e0f563c62f4bd4344458de758412",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/eval.rs": {
+    "mtime": 1794559504.373872,
+    "seen": 1794561013.7225132,
+    "ast_hash": "ebaefed0bdbc7c38e04c45dc327fd297",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/format/gguf.rs": {
+    "mtime": 1794559504.3748722,
+    "seen": 1794561013.722514,
+    "ast_hash": "7dd756c487990038f4d146f747bf1882",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/format/imatrix.rs": {
+    "mtime": 1794559504.3748722,
+    "seen": 1794561013.7225144,
+    "ast_hash": "1771d83745521f8a854eac46b651aa77",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/format/json.rs": {
+    "mtime": 1794559504.3748722,
+    "seen": 1794561013.722515,
+    "ast_hash": "a4aefdc61f83b51cfed52f0f5d576fce",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/format/mmap.rs": {
+    "mtime": 1794559504.3758721,
+    "seen": 1794561013.7225158,
+    "ast_hash": "05bf4732ca677a6046374055c9b9f3a5",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/format/mod.rs": {
+    "mtime": 1794559504.3758721,
+    "seen": 1794561013.7225165,
+    "ast_hash": "c7474be5cfd8cda2caa9a06efba72cb7",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/format/quantize.rs": {
+    "mtime": 1794559504.3758721,
+    "seen": 1794561013.722517,
+    "ast_hash": "aad2a903fe550de0807b411083e8ca91",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/format/safetensors.rs": {
+    "mtime": 1794559504.3758721,
+    "seen": 1794561013.7225175,
+    "ast_hash": "8ce4ecf8c4e28e6e71a4b07f207957a8",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/image.rs": {
+    "mtime": 1794559504.3758721,
+    "seen": 1794561013.7225182,
+    "ast_hash": "ed09b316407f31b2c42ca8f555bf1844",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/kernels/hexagon.rs": {
+    "mtime": 1794559504.3768723,
+    "seen": 1794561013.7225187,
+    "ast_hash": "c3097d1f27221a74f9882a769f118ea3",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/kernels/mod.rs": {
+    "mtime": 1794560696.7312555,
+    "seen": 1794561013.7225194,
+    "ast_hash": "e9b34b247ca801b3144a3f906457df0c",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/kernels/neon.rs": {
+    "mtime": 1794560678.159237,
+    "seen": 1794561013.72252,
+    "ast_hash": "ba293346cad6e124db8ed4757e7d8310",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/kernels/neon_quant.rs": {
+    "mtime": 1794559504.3778722,
+    "seen": 1794561013.7225206,
+    "ast_hash": "90438cb622b1bdcdde21839739d38488",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/kernels/scalar.rs": {
+    "mtime": 1794560673.4199772,
+    "seen": 1794561013.722521,
+    "ast_hash": "bdd71cd43241ab6556fcf59b8c9422df",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/kernels/vulkan.rs": {
+    "mtime": 1794559504.3788724,
+    "seen": 1794561013.7225218,
+    "ast_hash": "c3e98ab2b424cb3700922225f5d398b7",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/kernels/x86.rs": {
+    "mtime": 1794560711.6030717,
+    "seen": 1794561013.7225223,
+    "ast_hash": "f8518867592b1d44487ce87e7086f67d",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/lib.rs": {
+    "mtime": 1794560284.5810602,
+    "seen": 1794561013.7225232,
+    "ast_hash": "15b85711d3e56fb44d1af06fc613b3ec",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/membench.rs": {
+    "mtime": 1794559504.3798723,
+    "seen": 1794561013.7225237,
+    "ast_hash": "90590391b7bb14ba2fa63646da76ba6c",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/model/codec12hz.rs": {
+    "mtime": 1794559504.3798723,
+    "seen": 1794561013.7225242,
+    "ast_hash": "3f09fcac5fa3597b7a351c4b0c4b9ff7",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/model/config.rs": {
+    "mtime": 1794559504.3817017,
+    "seen": 1794561013.722525,
+    "ast_hash": "fe7dfcb3603e94b072593b406b7daba3",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/model/dsp.rs": {
+    "mtime": 1794559504.3817017,
+    "seen": 1794561013.7225256,
+    "ast_hash": "c48899f11e5bfd30931391e58ebfd777",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/model/dsp/gemma.rs": {
+    "mtime": 1794559504.3818724,
+    "seen": 1794561013.7225263,
+    "ast_hash": "83665fa661d7b25f4aecd5a4ffd1263f",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/model/gguf.rs": {
+    "mtime": 1794559504.3818724,
+    "seen": 1794561013.7225268,
+    "ast_hash": "38d094037449184c8b02cddb7201e160",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/model/gpu.rs": {
+    "mtime": 1794559504.3828726,
+    "seen": 1794561013.7225292,
+    "ast_hash": "b7ccb34ab67e2fec3c3c5d0bd0e8bb99",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/model/gpu/gemma.rs": {
+    "mtime": 1794559504.3828726,
+    "seen": 1794561013.7225301,
+    "ast_hash": "9b3b103194ad1ba2eafd33c99bc66b8a",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/model/hf.rs": {
+    "mtime": 1794559504.3838725,
+    "seen": 1794561013.7225306,
+    "ast_hash": "29ba56c35d40a6dc30b7f6dabc3b72ee",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/model/llama2c.rs": {
+    "mtime": 1794559504.3838725,
+    "seen": 1794561013.7225313,
+    "ast_hash": "8bd6d9f195cc11140d2939710a02e529",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/model/mod.rs": {
+    "mtime": 1794559504.3838725,
+    "seen": 1794561013.7225318,
+    "ast_hash": "74471a5ae085f0e89c906ab0c5798799",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/model/moonshine.rs": {
+    "mtime": 1794559504.3838725,
+    "seen": 1794561013.7225325,
+    "ast_hash": "6f57d67bc08199bfc3e053beea621693",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/model/qwen3tts.rs": {
+    "mtime": 1794559504.3848727,
+    "seen": 1794561013.7225332,
+    "ast_hash": "4689688798b8aadcc80a19050d55163f",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/model/reference.rs": {
+    "mtime": 1794559504.3848727,
+    "seen": 1794561013.722534,
+    "ast_hash": "88c9437de291f9a87848dfb72cd1b272",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/model/sampler.rs": {
+    "mtime": 1794559504.3858726,
+    "seen": 1794561013.7225344,
+    "ast_hash": "738c37f84619432984e63b54aaa061c1",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/model/tensors.rs": {
+    "mtime": 1794559504.3858726,
+    "seen": 1794561013.722535,
+    "ast_hash": "31567b4b819e0d2c6e4c12f576ac7bcc",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/model/transformer.rs": {
+    "mtime": 1794560688.9778302,
+    "seen": 1794561013.7225356,
+    "ast_hash": "40cc27fdd48de5292df1d99e18253a1f",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/model/vision.rs": {
+    "mtime": 1794559504.3858726,
+    "seen": 1794561013.7225366,
+    "ast_hash": "100e50869bea535b640a6e0cb51f6e76",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/model/vision_lfm3.rs": {
+    "mtime": 1794559504.3858726,
+    "seen": 1794561013.722537,
+    "ast_hash": "9df0314c3830dce189d9169e4ff6e610",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/model/whisper.rs": {
+    "mtime": 1794559504.3868728,
+    "seen": 1794561013.7225378,
+    "ast_hash": "e044cf6a58f2902c7b96cf0271ebdedf",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/monitor.rs": {
+    "mtime": 1794559504.3868728,
+    "seen": 1794561013.7225385,
+    "ast_hash": "72c39b36a31b1181c9fb8a6801a21122",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/pool.rs": {
+    "mtime": 1794559504.3878727,
+    "seen": 1794561013.722539,
+    "ast_hash": "828b3cc7671a6a8d8edec1b1b2f9263b",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/quant.rs": {
+    "mtime": 1794559504.3878727,
+    "seen": 1794561013.7225397,
+    "ast_hash": "276a53ec675184545743b4b85d5daad2",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/session.rs": {
+    "mtime": 1794560857.305094,
+    "seen": 1794561013.7225404,
+    "ast_hash": "acf213126a2ceef070c413e044741ea1",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/sys/affinity.rs": {
+    "mtime": 1794559504.3888729,
+    "seen": 1794561013.722541,
+    "ast_hash": "b61c3cf77642d12febee3ff5d57ada67",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/sys/cpu.rs": {
+    "mtime": 1794559504.3899603,
+    "seen": 1794561013.7225416,
+    "ast_hash": "67cd58bb470ea3250153b2e1023b37d0",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/sys/mod.rs": {
+    "mtime": 1794559504.3899603,
+    "seen": 1794561013.7225423,
+    "ast_hash": "b30dfade1a86b67cecd6664dc8e58943",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/sys/sysfs.rs": {
+    "mtime": 1794559504.3899603,
+    "seen": 1794561013.7225428,
+    "ast_hash": "155e10cc9085ada85c62b709b9a5a577",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/tensor.rs": {
+    "mtime": 1794559504.3899603,
+    "seen": 1794561013.7225437,
+    "ast_hash": "598df5ad277db47ed9c926987959ba2c",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/testutil.rs": {
+    "mtime": 1794559504.3899603,
+    "seen": 1794561013.7225442,
+    "ast_hash": "933d52925a124b2b64f418c9a0b02f55",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/tokenizer/bytelevel.rs": {
+    "mtime": 1794559504.3899603,
+    "seen": 1794561013.722545,
+    "ast_hash": "7838bd04b24d7dedb4f0dde1e3ede18c",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/tokenizer/llama2c.rs": {
+    "mtime": 1794559504.391307,
+    "seen": 1794561013.7225454,
+    "ast_hash": "669f2a0773eba4d73c4b2bc70157dbce",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/tokenizer/mod.rs": {
+    "mtime": 1794559504.391307,
+    "seen": 1794561013.7225459,
+    "ast_hash": "3d471024e002aa08c59a77256b267f32",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/tokenizer/nfc.rs": {
+    "mtime": 1794559504.391307,
+    "seen": 1794561013.7225466,
+    "ast_hash": "1944f7fee960b144cc03925c004796ad",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/tokenizer/spm_bpe.rs": {
+    "mtime": 1794559504.391307,
+    "seen": 1794561013.7225475,
+    "ast_hash": "22dea2638efb2dc44524239b8032f8cb",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/tokenizer/unicode_tables.rs": {
+    "mtime": 1794559504.391307,
+    "seen": 1794561013.722548,
+    "ast_hash": "841ad9a5bcea9753e5a9f39546091d9a",
+    "semantic_hash": ""
+  },
+  "crates/aether/src/weight.rs": {
+    "mtime": 1794559504.391873,
+    "seen": 1794561013.7225487,
+    "ast_hash": "92642c06a8098605f503b46fd9dfd431",
+    "semantic_hash": ""
+  },
+  "scripts/adb-run.sh": {
+    "mtime": 1794559504.3988733,
+    "seen": 1794561013.7225494,
+    "ast_hash": "1b2b5a29f20d668a32a1418c3ca84399",
+    "semantic_hash": ""
+  },
+  "scripts/android-native.sh": {
+    "mtime": 1794559504.4000957,
+    "seen": 1794561013.72255,
+    "ast_hash": "3d3b42f2aa2597970fc3bdb2ab122887",
+    "semantic_hash": ""
+  },
+  "scripts/backends-bench.sh": {
+    "mtime": 1794559504.4000957,
+    "seen": 1794561013.7225509,
+    "ast_hash": "0b5a43696fe706bb02b008125c634858",
+    "semantic_hash": ""
+  },
+  "scripts/flash-checks.sh": {
+    "mtime": 1794559504.4000957,
+    "seen": 1794561013.7225513,
+    "ast_hash": "81714eb9fd4d484bdc4409f4113b28c9",
+    "semantic_hash": ""
+  },
+  "scripts/gpu-pp-vs-llamacpp.sh": {
+    "mtime": 1794559504.4000957,
+    "seen": 1794561013.722552,
+    "ast_hash": "0034d76b445018a899c6ba053948d9e2",
+    "semantic_hash": ""
+  },
+  "scripts/kquant-phone.sh": {
+    "mtime": 1794559504.4000957,
+    "seen": 1794561013.7225525,
+    "ast_hash": "e968b48ce42e5e124674b99c72c4d5b9",
+    "semantic_hash": ""
+  },
+  "scripts/lfm3-a0.sh": {
+    "mtime": 1794559504.4000957,
+    "seen": 1794561013.7225533,
+    "ast_hash": "c37852df58c1a6594fd356057b6d6f67",
+    "semantic_hash": ""
+  },
+  "scripts/lfm3-a7.sh": {
+    "mtime": 1794559504.4000957,
+    "seen": 1794561013.722554,
+    "ast_hash": "d4a28da3a76b48f42ac89b5330bee761",
+    "semantic_hash": ""
+  },
+  "scripts/model-speed.sh": {
+    "mtime": 1794559504.4000957,
+    "seen": 1794561013.7225547,
+    "ast_hash": "04337fc37f9ed5b12ab706ba091cc390",
+    "semantic_hash": ""
+  },
+  "scripts/opt-ab.sh": {
+    "mtime": 1794559504.4000957,
+    "seen": 1794561013.7225554,
+    "ast_hash": "e9524099aaa49e12492de71742f0a350",
+    "semantic_hash": ""
+  },
+  "scripts/perfetto-trace.sh": {
+    "mtime": 1794559504.4000957,
+    "seen": 1794561013.7225559,
+    "ast_hash": "b00ae213a3467038a633d032cf9d69fc",
+    "semantic_hash": ""
+  },
+  "scripts/phase1-runs.sh": {
+    "mtime": 1794559504.4008734,
+    "seen": 1794561013.7225564,
+    "ast_hash": "1a5a62ed64f1a98dcd22a7d1c13836ec",
+    "semantic_hash": ""
+  },
+  "scripts/phase4-sweep.sh": {
+    "mtime": 1794559504.4008734,
+    "seen": 1794561013.722557,
+    "ast_hash": "185b2860a29fa92c3ef8b01179497f70",
+    "semantic_hash": ""
+  },
+  "scripts/phase7-bench.sh": {
+    "mtime": 1794559504.4008734,
+    "seen": 1794561013.7225578,
+    "ast_hash": "76b1043d4760f25ac5787e168e7c7d0c",
+    "semantic_hash": ""
+  },
+  "scripts/plan-checks.sh": {
+    "mtime": 1794559504.4008734,
+    "seen": 1794561013.7225585,
+    "ast_hash": "db320f30908474fb7de5e9065e55b017",
+    "semantic_hash": ""
+  },
+  "scripts/prefill-ab.sh": {
+    "mtime": 1794559504.4008734,
+    "seen": 1794561013.722559,
+    "ast_hash": "a5df3a9b09d7966d69b205c307eb4e7d",
+    "semantic_hash": ""
+  },
+  "scripts/qemu-run.sh": {
+    "mtime": 1794559504.4008734,
+    "seen": 1794561013.7225604,
+    "ast_hash": "772574f73fb9cefe2eee5e76194a4273",
+    "semantic_hash": ""
+  },
+  "tools/chat_golden.py": {
+    "mtime": 1794559504.402572,
+    "seen": 1794561013.7225614,
+    "ast_hash": "de6dd230aa83a45061b8ddf874e1c715",
+    "semantic_hash": ""
+  },
+  "tools/chat_multiturn_golden.py": {
+    "mtime": 1794559504.402572,
+    "seen": 1794561013.7225618,
+    "ast_hash": "d0d1d3cf9fce5aa96c19bad91aee3f15",
+    "semantic_hash": ""
+  },
+  "tools/check_decision_engine.py": {
+    "mtime": 1794559504.402572,
+    "seen": 1794561013.7225623,
+    "ast_hash": "922efe375e096199b85849b69b027d16",
+    "semantic_hash": ""
+  },
+  "tools/fetch_models.sh": {
+    "mtime": 1794559504.402572,
+    "seen": 1794561013.722563,
+    "ast_hash": "7176b67da0912e87bfa2898a0e3f44b2",
+    "semantic_hash": ""
+  },
+  "tools/gen_decision_goldens.py": {
+    "mtime": 1794559504.402572,
+    "seen": 1794561013.7225637,
+    "ast_hash": "14699d64c6f3577d7c1407014e594d34",
+    "semantic_hash": ""
+  },
+  "tools/gen_gemma3_tokenizer.py": {
+    "mtime": 1794559504.402572,
+    "seen": 1794561013.7225647,
+    "ast_hash": "be7cc32bce5c96ba8f4b356217e35eaa",
+    "semantic_hash": ""
+  },
+  "tools/gen_gemma4_tokenizer.py": {
+    "mtime": 1794559504.402572,
+    "seen": 1794561013.7225654,
+    "ast_hash": "96dbb0632c31d5d07ce3a02494284dd4",
+    "semantic_hash": ""
+  },
+  "tools/gen_kernels.py": {
+    "mtime": 1794559504.4028735,
+    "seen": 1794561013.722566,
+    "ast_hash": "90b3db6f2eaf8dbb913f7b6773b6ba66",
+    "semantic_hash": ""
+  },
+  "tools/gen_lfm3_tokenizer.py": {
+    "mtime": 1794559504.4028735,
+    "seen": 1794561013.7225666,
+    "ast_hash": "8cd71bb6ac717980a3cfa0e2a66635b6",
+    "semantic_hash": ""
+  },
+  "tools/gen_nfc_tests.py": {
+    "mtime": 1794559504.4028735,
+    "seen": 1794561013.722567,
+    "ast_hash": "8aa4ebc140bb64d3b219254475d4f3e5",
+    "semantic_hash": ""
+  },
+  "tools/gen_q5k.py": {
+    "mtime": 1794559504.4028735,
+    "seen": 1794561013.7225678,
+    "ast_hash": "8bc66591109b7bde3d422a8769749a53",
+    "semantic_hash": ""
+  },
+  "tools/gen_q8k.py": {
+    "mtime": 1794559504.4028735,
+    "seen": 1794561013.7225685,
+    "ast_hash": "28f2f4d0deb638d289f78a99bec9d755",
+    "semantic_hash": ""
+  },
+  "tools/gen_quant.py": {
+    "mtime": 1794559504.4028735,
+    "seen": 1794561013.7225692,
+    "ast_hash": "6230e09a5158b6fba6e3df83c239e5f0",
+    "semantic_hash": ""
+  },
+  "tools/gen_quant_imatrix.py": {
+    "mtime": 1794559504.4028735,
+    "seen": 1794561013.7225697,
+    "ast_hash": "7f9dd0807f107255be4840f8b7797fc1",
+    "semantic_hash": ""
+  },
+  "tools/gen_qwen35_tokenizer.py": {
+    "mtime": 1794559504.4028735,
+    "seen": 1794561013.7225704,
+    "ast_hash": "d12ff33f0dfb61eba797c1e6b19c715a",
+    "semantic_hash": ""
+  },
+  "tools/gen_tokenizer_corpus.py": {
+    "mtime": 1794559504.4028735,
+    "seen": 1794561013.722571,
+    "ast_hash": "4cff29d543ef221511d910fd73269bc1",
+    "semantic_hash": ""
+  },
+  "tools/gen_unicode_tables.py": {
+    "mtime": 1794559504.4028735,
+    "seen": 1794561013.7225716,
+    "ast_hash": "ef3addeddc3496e870d6d31ea2a8261e",
+    "semantic_hash": ""
+  },
+  "tools/gen_vision_goldens.py": {
+    "mtime": 1794559504.4028735,
+    "seen": 1794561013.7225723,
+    "ast_hash": "10701e7edb7b51973a23271201f1cad9",
+    "semantic_hash": ""
+  },
+  "tools/hf_dump.py": {
+    "mtime": 1794559504.4038737,
+    "seen": 1794561013.722573,
+    "ast_hash": "3739ad3e82c36cf72ff4b97ae9239413",
+    "semantic_hash": ""
+  },
+  "tools/hf_dump_gemma3.py": {
+    "mtime": 1794559504.4038737,
+    "seen": 1794561013.7225735,
+    "ast_hash": "1df032b9909862e639e7c7c396e65eb6",
+    "semantic_hash": ""
+  },
+  "tools/hf_dump_gemma4.py": {
+    "mtime": 1794559504.4038737,
+    "seen": 1794561013.7225742,
+    "ast_hash": "9f217efc6a78fd417f5c3e5e9c85cc2b",
+    "semantic_hash": ""
+  },
+  "tools/hf_dump_lfm3.py": {
+    "mtime": 1794559504.4038737,
+    "seen": 1794561013.722575,
+    "ast_hash": "69ab5cf53e3963f605191a72e956ca87",
+    "semantic_hash": ""
+  },
+  "tools/hf_dump_lfm3_vl.py": {
+    "mtime": 1794559504.4038737,
+    "seen": 1794561013.7225757,
+    "ast_hash": "ede9990c388169b2b72ff3558a4f2cfe",
+    "semantic_hash": ""
+  },
+  "tools/hf_dump_llama3.py": {
+    "mtime": 1794559504.4038737,
+    "seen": 1794561013.7225764,
+    "ast_hash": "ef1c3c2422c6a8140b6fd3edca7b10a1",
+    "semantic_hash": ""
+  },
+  "tools/hf_dump_moonshine.py": {
+    "mtime": 1794559504.4038737,
+    "seen": 1794561013.7225769,
+    "ast_hash": "b403f73ac296769de592ff9b62b0c9a9",
+    "semantic_hash": ""
+  },
+  "tools/hf_dump_qwen3.py": {
+    "mtime": 1794559504.4038737,
+    "seen": 1794561013.7225776,
+    "ast_hash": "483433cd30becb8c810265d3b231e4cd",
+    "semantic_hash": ""
+  },
+  "tools/hf_dump_qwen35.py": {
+    "mtime": 1794559504.4048736,
+    "seen": 1794561013.7225783,
+    "ast_hash": "5270e70b3bcbc3e34d2c7011788a6bdb",
+    "semantic_hash": ""
+  },
+  "tools/hf_dump_qwen3tts.py": {
+    "mtime": 1794559504.4048736,
+    "seen": 1794561013.7225788,
+    "ast_hash": "4a95fd5e8af9c32ed3b4eb6f70e67b95",
+    "semantic_hash": ""
+  },
+  "tools/hf_dump_whisper.py": {
+    "mtime": 1794559504.4048736,
+    "seen": 1794561013.7225795,
+    "ast_hash": "b3d015f489f39484c462b2887b3f6128",
+    "semantic_hash": ""
+  },
+  "tools/hf_gap_lfm3_vl.py": {
+    "mtime": 1794559504.4048736,
+    "seen": 1794561013.7225802,
+    "ast_hash": "f8e1055e0a4a68c9ce0c2b6ebe910739",
+    "semantic_hash": ""
+  },
+  "tools/hf_ppl_lfm3.py": {
+    "mtime": 1794559504.4048736,
+    "seen": 1794561013.7225807,
+    "ast_hash": "c49f5775a360569fe800e4db997094c3",
+    "semantic_hash": ""
+  },
+  "tools/llama2c_encode.c": {
+    "mtime": 1794559504.4048736,
+    "seen": 1794561013.7225814,
+    "ast_hash": "acd79aff5c9ccd56064b1f3f9ee4cb58",
+    "semantic_hash": ""
+  },
+  "tools/llamacpp_lfm3_vl.py": {
+    "mtime": 1794559504.4048736,
+    "seen": 1794561013.7225823,
+    "ast_hash": "b65d238442ea94e0ba24b480d5c9dbed",
+    "semantic_hash": ""
+  },
+  "tools/penalty_text_golden.sh": {
+    "mtime": 1794559504.4058738,
+    "seen": 1794561013.7225828,
+    "ast_hash": "b0e834d0f8905440a2cb292e31e59a0e",
+    "semantic_hash": ""
+  },
+  "tools/plot_sweep.py": {
+    "mtime": 1794559504.4058738,
+    "seen": 1794561013.7225833,
+    "ast_hash": "718a90515e904e12bb60dfc3ace8453e",
+    "semantic_hash": ""
+  },
+  "tools/sampler_golden.c": {
+    "mtime": 1794559504.4058738,
+    "seen": 1794561013.722584,
+    "ast_hash": "45bfc0730fb02fbb4a8f9ada12bd235c",
+    "semantic_hash": ""
+  },
+  "tools/serve_check.py": {
+    "mtime": 1794559504.4058738,
+    "seen": 1794561013.7225847,
+    "ast_hash": "5cfde7a7e4aa06268b4c25c936e1cfac",
+    "semantic_hash": ""
+  },
+  "tools/serve_vision_check.py": {
+    "mtime": 1794559504.4058738,
+    "seen": 1794561013.7225854,
+    "ast_hash": "b6a8c1ace6992ed9224695d0116a7cba",
+    "semantic_hash": ""
+  },
+  "tools/stories15m_goldens.sh": {
+    "mtime": 1794559504.4058738,
+    "seen": 1794561013.7225862,
+    "ast_hash": "cf14fb09a7b88bbde2d99569b0f48cb9",
+    "semantic_hash": ""
+  },
+  "tools/tts_quality.py": {
+    "mtime": 1794559504.4058738,
+    "seen": 1794561013.7225869,
+    "ast_hash": "60fedc2d62be60af646eee99e98a366c",
+    "semantic_hash": ""
+  },
+  ".github/ISSUE_TEMPLATE/bug_report.md": {
+    "mtime": 1794559504.3476586,
+    "seen": 1794561013.7225873,
+    "ast_hash": "0b83a3de22849b90fd7b82387e2a3cc6",
+    "semantic_hash": ""
+  },
+  ".github/ISSUE_TEMPLATE/feature_request.md": {
+    "mtime": 1794559504.3479686,
+    "seen": 1794561013.722588,
+    "ast_hash": "a5c2e105e18fcad88516543eb7c25fff",
+    "semantic_hash": ""
+  },
+  "CHANGELOG.md": {
+    "mtime": 1794560926.5129163,
+    "seen": 1794561013.7225888,
+    "ast_hash": "2b7d458eb7ead8517ef2d92023ef3c41",
+    "semantic_hash": ""
+  },
+  "CLAUDE.md": {
+    "mtime": 1794559504.3488708,
+    "seen": 1794561013.7225895,
+    "ast_hash": "0e24539ed5cc21d7a3d7f76c58530c47",
+    "semantic_hash": ""
+  },
+  "CONTRIBUTING.md": {
+    "mtime": 1794559504.3488708,
+    "seen": 1794561013.72259,
+    "ast_hash": "15bcb3c551393d4d14e92b4f426b70ee",
+    "semantic_hash": ""
+  },
+  "README.md": {
+    "mtime": 1794559504.3498707,
+    "seen": 1794561013.7225907,
+    "ast_hash": "6e1efeeee99f65f64b33d53e68c3d0be",
+    "semantic_hash": ""
+  },
+  "android/README.md": {
+    "mtime": 1794559504.3515205,
+    "seen": 1794561013.7225912,
+    "ast_hash": "55443353667e35992fcdd8dffbeda9be",
+    "semantic_hash": ""
+  },
+  "docs/README.md": {
+    "mtime": 1794559504.391873,
+    "seen": 1794561013.722592,
+    "ast_hash": "fd11528b8dcdfab3c019ea029932e92e",
+    "semantic_hash": ""
+  },
+  "docs/architecture.md": {
+    "mtime": 1794559504.3931513,
+    "seen": 1794561013.7225926,
+    "ast_hash": "233e4f151e4cb049676dd6d33430e412",
+    "semantic_hash": ""
+  },
+  "docs/backends.md": {
+    "mtime": 1794559504.3931513,
+    "seen": 1794561013.722593,
+    "ast_hash": "84d4189f27c2045677448f500998a800",
+    "semantic_hash": ""
+  },
+  "docs/benchmarks.md": {
+    "mtime": 1794559504.3931513,
+    "seen": 1794561013.7225938,
+    "ast_hash": "20f9493f64723535d4920ab2e692876a",
+    "semantic_hash": ""
+  },
+  "docs/c-api.md": {
+    "mtime": 1794559504.3931513,
+    "seen": 1794561013.7225943,
+    "ast_hash": "fe30e8f014efce7da9150b2fa4ed2bab",
+    "semantic_hash": ""
+  },
+  "docs/decision.md": {
+    "mtime": 1794559504.3931513,
+    "seen": 1794561013.722595,
+    "ast_hash": "43eb336eb3178052cf617b5a7cb90ab2",
+    "semantic_hash": ""
+  },
+  "docs/getting-started.md": {
+    "mtime": 1794559504.3931513,
+    "seen": 1794561013.722596,
+    "ast_hash": "fbabbf299e2e81fbd0e14832af90ad28",
+    "semantic_hash": ""
+  },
+  "docs/llama-cpp-migration.md": {
+    "mtime": 1794559504.3931513,
+    "seen": 1794561013.7225964,
+    "ast_hash": "2eb232cb5ea3e06a33aa6eb055de225e",
+    "semantic_hash": ""
+  },
+  "docs/releasing.md": {
+    "mtime": 1794559504.3938732,
+    "seen": 1794561013.7225971,
+    "ast_hash": "727b6efe68dd7ee6b51ba25b373445d7",
+    "semantic_hash": ""
+  },
+  "docs/serve.md": {
+    "mtime": 1794560932.8252652,
+    "seen": 1794561013.7225978,
+    "ast_hash": "bce9c765c0b6fe9ca0d41609f5b97c07",
+    "semantic_hash": ""
+  },
+  "docs/speech.md": {
+    "mtime": 1794559504.3938732,
+    "seen": 1794561013.7225986,
+    "ast_hash": "464104a00c684369cee0b589a433498e",
+    "semantic_hash": ""
+  },
+  "docs/text-to-speech.md": {
+    "mtime": 1794559504.3938732,
+    "seen": 1794561013.7225993,
+    "ast_hash": "c1dc72c59b81f097d9043851abbcc856",
+    "semantic_hash": ""
+  },
+  "docs/vision.md": {
+    "mtime": 1794559504.3938732,
+    "seen": 1794561013.7226,
+    "ast_hash": "69aaf829efcb61aadfc7f6e620f80642",
+    "semantic_hash": ""
+  },
+  "plans/HANDOFF-2026-11-07.md": {
+    "mtime": 1794559504.3938732,
+    "seen": 1794561013.7226005,
+    "ast_hash": "d9654527ae7dc0f71768ea4f01c806e4",
+    "semantic_hash": ""
+  },
+  "plans/architectures-and-audio.md": {
+    "mtime": 1794559504.395725,
+    "seen": 1794561013.7226012,
+    "ast_hash": "c8e99a586f4e1531a4ced354e4b67d6c",
+    "semantic_hash": ""
+  },
+  "plans/flash-attention.md": {
+    "mtime": 1794559504.3958733,
+    "seen": 1794561013.7226017,
+    "ast_hash": "34550d6f70d0d3e0f56aafa70bdde979",
+    "semantic_hash": ""
+  },
+  "plans/gemma4-close.md": {
+    "mtime": 1794559504.3958733,
+    "seen": 1794561013.7226026,
+    "ast_hash": "f8f2d8711cc4126b9bb09db71689c78c",
+    "semantic_hash": ""
+  },
+  "plans/gemma4-dsp-phone-checks.md": {
+    "mtime": 1794559504.3958733,
+    "seen": 1794561013.722603,
+    "ast_hash": "5f55a5cecd08ae7e622bb02f667d923a",
+    "semantic_hash": ""
+  },
+  "plans/gemma4-phone-checks.md": {
+    "mtime": 1794559504.3958733,
+    "seen": 1794561013.7226038,
+    "ast_hash": "184438a0b992a692fc233cef33b4ba19",
+    "semantic_hash": ""
+  },
+  "plans/gemma4.md": {
+    "mtime": 1794559504.3968732,
+    "seen": 1794561013.7226045,
+    "ast_hash": "b0123f723441b35c511ae6282889bacd",
+    "semantic_hash": ""
+  },
+  "plans/kquant-decode.md": {
+    "mtime": 1794559504.3968732,
+    "seen": 1794561013.722605,
+    "ast_hash": "45f3b95c81abec00f3c8f9a490877e43",
+    "semantic_hash": ""
+  },
+  "plans/kv-cache.md": {
+    "mtime": 1794560899.4744222,
+    "seen": 1794561013.7226057,
+    "ast_hash": "ac7f04e7a6d2a320de6ded478c6619af",
+    "semantic_hash": ""
+  },
+  "plans/lfm3-devices.md": {
+    "mtime": 1794559504.3968732,
+    "seen": 1794561013.7226064,
+    "ast_hash": "19d73747d2b5266b36fbc798a2128285",
+    "semantic_hash": ""
+  },
+  "plans/lfm3.md": {
+    "mtime": 1794559504.3968732,
+    "seen": 1794561013.7226071,
+    "ast_hash": "2bed74eb3c2fc7aa56da01b5aebab5ec",
+    "semantic_hash": ""
+  },
+  "plans/new-architectures.md": {
+    "mtime": 1794559504.3978734,
+    "seen": 1794561013.7226076,
+    "ast_hash": "87b6916cca8fd62188e71e0d3955b023",
+    "semantic_hash": ""
+  },
+  "plans/next-six.md": {
+    "mtime": 1794559504.3978734,
+    "seen": 1794561013.7226083,
+    "ast_hash": "f985ba120658e6103cb44fcd83424290",
+    "semantic_hash": ""
+  },
+  "plans/release-and-llamacpp-compat.md": {
+    "mtime": 1794559504.3978734,
+    "seen": 1794561013.7226088,
+    "ast_hash": "c5e0ac2dc518843727b91d130c3e2eb4",
+    "semantic_hash": ""
+  },
+  "tools/requirements.txt": {
+    "mtime": 1794559504.4058738,
+    "seen": 1794561013.7226098,
+    "ast_hash": "1b0d9f754243097b5c48fd45c474fdfc",
+    "semantic_hash": ""
+  },
+  "tools/tts_calibration.txt": {
+    "mtime": 1794559504.4058738,
+    "seen": 1794561013.7226102,
+    "ast_hash": "65d54d2132b4b8d1da028902dc152ea4",
+    "semantic_hash": ""
+  }
+}

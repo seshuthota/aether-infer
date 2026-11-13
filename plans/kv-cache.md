@@ -1,6 +1,8 @@
 # Plan: a smaller KV cache on the CPU (f16, then Q8_0)
 
-Written 2026-11-04 on branch `phone-prep`. Not started. It touches
+Written 2026-11-04 on branch `phone-prep`. C1–C2 are implemented (2026-11-13,
+branch `kv-f16-cache`; see §4.1); C0, C3 and C4 still need the phone and the
+reference runs. It touches
 `model/transformer.rs` and the attention kernels, and `plans/kquant-decode.md`
 touches the matmul dispatch next to them, so it starts after `kquant-decode`
 is merged.
@@ -116,11 +118,16 @@ C1 and C2 are in, on branch `kv-f16-cache` (a worktree):
   `-ctk`/`-ctv` and `--cache-type-k`/`-v` as aliases. The GPU handoff
   (`kv_cache()`) converts once; a pure GPU or DSP session keeps its own
   cache.
-- **Not yet:** C0 (phone baseline), C3 (PPL/KL against llama.cpp) and C4
-  (same-session timings, the default). The f32 path is unchanged by
-  construction, but the existing model goldens have not been run here
-  (`testdata/` is empty in this checkout). The default therefore stays f32
-  until C4.
+- **Validated here** on stories15M (stories15M.bin, 58 MB): a new test runs
+  64 positions through an f32 and an f16 model; every greedy token is
+  unchanged, the worst logit movement is 8.8e-4 (relative to each vector's
+  largest magnitude), and f16 batched prefill (5+12+13 tokens) then decode
+  picks the same tokens as f16 one-at-a-time. A CLI smoke test on 8 chunks
+  of 128 positions gave PPL 8913.7575 (f32) against 8913.7698 (f16) on
+  unrelated README text — not a C3 corpus, just a plumbing check.
+- **Not yet:** C0 (phone baseline), C3 (PPL/KL against llama.cpp on
+  wikitext) and C4 (same-session timings, the default). The default
+  therefore stays f32 until C4.
 - **Out of scope, as planned:** Q8_0 (C5), the Vulkan cache and the DSP
   (already f16). Whisper and Moonshine keep their own f32 caches.
 

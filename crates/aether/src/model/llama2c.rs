@@ -288,6 +288,49 @@ mod tests {
         assert!(one == many, "four threads changed a batched-prefill activation");
     }
 
+    /// The f16 cache: greedy tokens unchanged from f32, logits within
+    /// tolerance, and the batched prompt path picks the same tokens as
+    /// decoding one at a time (both write the same rounded rows).
+    #[test]
+    fn f16_cache_matches_f32() {
+        use crate::model::transformer::KvCache;
+        let Some(mut wide) = model() else { return };
+        let vocab = wide.config.vocab_size;
+        // Fixed pseudo-random token ids, as bench_suite uses.
+        let seq: Vec<usize> = (0..64).map(|i| 100 + ((i * 2_654_435_761 + 12_345) % (vocab - 200)) as usize).collect();
+
+        let mut half = wide.share();
+        half.set_kv_cache(KvCache::F16);
+        assert_eq!(half.kv_cache_type(), KvCache::F16);
+        let mut picks = Vec::new();
+        let mut worst = 0.0f32;
+        for pos in 0..64 {
+            let a = wide.forward(seq[pos], pos).to_vec();
+            let b = half.forward(seq[pos], pos).to_vec();
+            let (ta, tb) = (crate::kernels::argmax(&a), crate::kernels::argmax(&b));
+            assert_eq!(ta, tb, "the f16 cache changed the token at {pos}");
+            picks.push(tb);
+            worst = worst.max(max_errors(&b, &a).1);
+        }
+        assert!(worst < 2e-3, "f16 logits moved by {worst:.2e}");
+
+        // Batched prefill (awkward tile sizes) then decode, also f16: the
+        // picks must match the one-at-a-time run above.
+        let mut batched = model().unwrap();
+        batched.set_kv_cache(KvCache::F16);
+        let mut start = 0;
+        for (i, len) in [5, 12, 13].into_iter().enumerate() {
+            let logits = batched.forward_batch(&seq[start..start + len], start).to_vec();
+            start += len;
+            assert_eq!(crate::kernels::argmax(&logits), picks[start - 1], "f16 batch {i} ending at {start}");
+        }
+        for pos in start..64 {
+            let logits = batched.forward(seq[pos], pos).to_vec();
+            assert_eq!(crate::kernels::argmax(&logits), picks[pos], "f16 decode at {pos}");
+        }
+        println!("f16 cache: tokens identical to f32, worst logit movement {worst:.2e}");
+    }
+
     fn batched_prefill_run(cores: Option<&[usize]>) -> Option<Activations> {
         let (Some(mut t), Some(path)) = (model(), golden("stories15M/greedy.dump")) else { return None };
         if let Some(cores) = cores {

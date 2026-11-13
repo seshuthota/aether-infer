@@ -6,6 +6,7 @@
 //!       testdata/gguf/qwen2.5-0.5b-q4_0.gguf -c 2-7 --sustain 300
 //!
 //! Flags: -q f32|q8_0|q4_0 (convert at load; GGUF keeps its formats),
+//! --kv f32|f16 (CPU KV cache, default f32),
 //! -c CORES, --pp LIST (prompt lengths, default 64,256,512), --tg N (tokens
 //! per decode measurement, default 64), --depth LIST (context already in
 //! the cache when decoding starts, default 0,256,512), --reps N (default 3),
@@ -25,7 +26,7 @@
 //! Like llama-bench, token ids are synthetic (a fixed pseudo-random
 //! sequence): speed does not depend on which tokens they are.
 
-use aether::model::transformer::Weights;
+use aether::model::transformer::{KvCache, Weights};
 use aether::model::{Config, Transformer, load_any};
 use aether::monitor::Monitor;
 use aether::pool::ThreadPool;
@@ -76,10 +77,10 @@ enum Engine {
 }
 
 impl Engine {
-    fn new(backend: &str, config: Config, weights: Weights, dsp_threads: u32) -> Engine {
-        let _ = dsp_threads; // used with --features hexagon
+    fn new(backend: &str, config: Config, weights: Weights, dsp_threads: u32, kv: KvCache) -> Engine {
+        let _ = (dsp_threads, kv); // used with --features hexagon / by the CPU path
         match backend {
-            "cpu" => Engine::Cpu(Box::new(Transformer::new(config, weights))),
+            "cpu" => Engine::Cpu(Box::new(Transformer::new_with(config, weights, kv))),
             #[cfg(feature = "vulkan")]
             "gpu" => {
                 let gpu = aether::kernels::vulkan::Gpu::new().unwrap();
@@ -156,6 +157,7 @@ fn main() {
         (Format::F32, None, vec![64, 256, 512], 64usize, vec![0, 256, 512], 3usize, 0u64);
     let (mut warmup, mut json, mut monitor_on) = (0usize, false, false);
     let (mut backend, mut dsp_threads) = ("cpu".to_string(), 6u32);
+    let mut kv = KvCache::F32;
     while let Some(flag) = args.next() {
         if flag == "--json" || flag == "--monitor" {
             if flag == "--json" {
@@ -168,6 +170,13 @@ fn main() {
         let val = args.next().expect("flag value");
         match flag.as_str() {
             "-q" => format = Format::parse(&val).expect("format"),
+            "--kv" => {
+                kv = match val.as_str() {
+                    "f32" => KvCache::F32,
+                    "f16" => KvCache::F16,
+                    other => panic!("--kv {other}: f32 or f16"),
+                }
+            }
             "-c" => cores = Some(affinity::parse_cpu_list(&val).unwrap()),
             "--pp" => pp = list(&val),
             "--tg" => tg = val.parse().unwrap(),
@@ -203,7 +212,7 @@ fn main() {
     let (quant, weight_mb) = (formats.join("+"), weights.bytes() as f64 / 1e6);
     // Until the model is ready: includes the repacking in Transformer::new,
     // the upload to the GPU or the DSP.
-    let mut model = Engine::new(&backend, config, weights, dsp_threads);
+    let mut model = Engine::new(&backend, config, weights, dsp_threads, kv);
     let load_ms = t_load.elapsed().as_secs_f64() * 1e3;
     let threads = cores.as_ref().map_or(1, |c: &Vec<usize>| c.len());
     if let (Some(c), Engine::Cpu(m)) = (&cores, &mut model) {
