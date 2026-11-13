@@ -502,13 +502,27 @@ Done, on the PC (CPU, and the GPU on the Intel iGPU); user docs in
   64-token sample each, decode: 74 tok/s (a 2-core CPU slot), 95 (Adreno),
   128 (DSP).
 
+The three items that were owed are done (2026-11-13, branch
+`serve-owed`):
+
+- **Open WebUI** v0.13.3, driven with Chrome; the checklist is in
+  `docs/serve.md` ("Checked with Open WebUI v0.13.3"). Two findings: its
+  built-in `tools` need turning off for the model (Aether answers 400 for
+  `tools` by design), and its speech-to-text converts uploads to MP3 while
+  Aether takes 16 kHz WAV only, so Open WebUI STT is still open.
+- **The Docker image**: `Dockerfile` at the root, 118 MB amd64, built in
+  CI, no push. arm64 is untested (no QEMU binfmt).
+- **Time to first token** through both servers: `bench/ttft.py`, PC and
+  phone, 64/256/512/2048 tokens; results and conditions in
+  `../Aether/results/release/README-ttft.md`. On the phone Aether is level
+  at 512, 4 % behind at 64, 12 % ahead at 256 and 11 % ahead at 2048 (both
+  servers on cores 2–7, the phone throttling during the run).
+
 Open:
 
-- Open WebUI pointed at it, by hand (4.4).
-- The Docker image (P5's second half), and the time-to-first-token row of
-  the section 7 table through both servers.
 - Later (4.1): `logprobs`, JSON mode, tools, embeddings, `n` > 1;
   `reasoning_content`; batching across slots.
+
 
 ## 9. Decisions (taken 2026-11-06, seshu: "go with your suggestions, no mac test for now")
 

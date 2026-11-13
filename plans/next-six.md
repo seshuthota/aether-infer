@@ -568,6 +568,66 @@ From `plans/release-and-llamacpp-compat.md`, section 8:
 | W2 | Open WebUI: run it in Docker (`ghcr.io/open-webui/open-webui`, pinned tag) with `OPENAI_API_BASE_URL` pointing at `aether serve` on the host. Go through a checklist: the model list; a streamed chat; stop mid-reply (the client disconnect must stop generation); regenerate; a system prompt; two chats at once (`-np 2`); title generation; with `--whisper` and `--tts`, Open WebUI's speech-to-text and text-to-speech set to the OpenAI engine at the same base URL; after T1, an image in a chat. If no one can click through it, drive it with the browser automation tools, or leave the checklist for seshu | the checklist's results in `docs/serve.md` ("Checked with Open WebUI vX.Y on DATE"); any failure is a bug filed in this section, fixed on this branch if small |
 | W3 | TTFT: `bench/ttft.py` (the `openai` package, `stream=True`): the time from request to the first content chunk, for prompts of 64, 256, 512 and 2048 tokens (from the same text as `llama-bench`'s `-p`), 5 runs each after one warm-up, `cache_prompt: false`. Same GGUF, `-np 1`, same threads, `llama-server` and `aether serve` alternated. On the PC, then on the phone (both servers run on the phone; the client on the PC over adb forward) | the section 7 row filled in `../Aether/results/release/` with conditions; median and spread per prompt length |
 
+**W2 findings (2026-11-13, Open WebUI v0.13.3).** The checklist is in
+`../Aether/results/next-six/t6-serve-owed/README.md`. Two format
+mismatches, both from Open WebUI's choices, not engine bugs:
+
+1. Open WebUI sends its built-in `tools` in every chat request, and
+   `aether serve` answers 400 for `tools` by design. Chat works after the
+   model's **Builtin Tools** are turned off in Admin Panel > Settings >
+   Models. `docs/serve.md` says so.
+2. Open WebUI converts an uploaded WAV to MP3 before calling
+   `/v1/audio/transcriptions`; Aether accepts a 16 kHz WAV only, so Open
+   WebUI's speech-to-text does not work with `--whisper` yet. Accepting
+   MP3 needs a decoder (a new dependency and a new decision), so it is
+   open. Text to speech works (Aether returns a WAV; Open WebUI transcodes
+   it to MP3 for the browser).
+
+**W3 on the PC (2026-11-13).** `bench/ttft.py` (the `openai` package,
+`stream=True`, greedy, `max_tokens 16`, `cache_prompt: false`), the same
+SmolLM2-360M Q8_0, both servers `-c 4096 -t 8 -np 1`, one warm-up and 5
+measured runs per cell, the engine order alternating by run. Prompt: the
+first N tokens of `testdata/wikitext/wikitext-2-raw/wiki.test.raw`, built
+with the server's tokenizer and checked to be N on both. Median (min–max)
+TTFT, ms:
+
+| tokens | aether | llama-server |
+| ---: | ---: | ---: |
+| 64 | 990.74 (976.41–1007.77) | 170.40 (156.93–358.02) |
+| 256 | 4033.23 (3989.04–4072.81) | 655.64 (638.61–703.32) |
+| 512 | 8416.38 (8275.62–8428.46) | 1322.96 (1300.12–1366.55) |
+| 2048 | 36197.73 (35756.38–36401.28) | 6276.30 (6197.03–6376.65) |
+
+Aether's 6× gap is the x86 scalar path (plan section 2, item 1), not the
+server: on the phone's NEON path P5 measured 660–778 prompt tok/s against
+llama.cpp's 815–958. The same script and GGUF were then run on the phone
+(below).
+Files: `../Aether/results/release/README-ttft.md`, `ttft-pc.json`,
+`ttft-pc.md`.
+
+**Done (2026-11-13).** W1–W3 are recorded.
+
+- W1: `aether:serve-owed`, amd64, 118,478,841 bytes (118 MB). The image
+  and the native binary give byte-identical `/v1/models` and the same
+  greedy chat on SmolLM2-360M Q8_0. arm64 untested (no QEMU).
+- W2: Open WebUI v0.13.3's checklist is in `docs/serve.md`; all items pass
+  except speech-to-text, which sends MP3 against Aether's WAV-only
+  endpoint (open, with the decision on an MP3 decoder). Built-in tools
+  must be off for the model; that is a documented setting.
+- W3: PC and phone rows in `../Aether/results/release/README-ttft.md`.
+  Phone (iQOO 13, cores 2–7, 6 threads, `-np 1`, both servers on the
+  phone, client over adb forward, battery 59 % discharging, start
+  41.5 °C, end 51.1 °C, caps 2.400/2.4384 GHz at the start and
+  1.7856/1.9584 GHz at the end — the phone throttled, peak 87.2 °C;
+  engines alternated within each cell). Medians, aether vs llama-server:
+  90.13/86.37 ms at 64, 289.15/330.40 at 256, 719.08/718.24 at 512,
+  5884.09/6603.13 at 2048. Aether is level at 512, 4 % behind at 64 and
+  12 %/11 % ahead at 256/2048.
+
+The first two phone attempts had llama's worker threads on `0xff`
+(all cores); they are kept as `ttft-phone-run{1,2}.*` and are not the
+comparison. Run 3 has every server thread in `0xfc`.
+
 **Done when** W1–W3 are recorded and `docs/serve.md` gains a Docker
 section and the Open WebUI line. Section 8 of
 `plans/release-and-llamacpp-compat.md` then marks the three items done.
@@ -585,4 +645,4 @@ Update this table as tasks finish.
 | T3 | not started (method in `plans/kv-cache.md`) |
 | T4 | not started |
 | T5 | not started |
-| T6 | not started |
+| T6 | done (Open WebUI STT needs MP3, open) |

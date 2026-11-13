@@ -1,0 +1,12 @@
+# The build stage needs the workspace and nothing else: no models, no
+# goldens, no phone build, no local tooling (plan next-six.md, W1).
+target/
+target-phone/
+hostdata/
+testdata/
+android/
+graphify-out/
+third_party/
+tools/.venv
+.git/
+perf.data
