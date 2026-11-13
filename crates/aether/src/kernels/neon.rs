@@ -28,6 +28,45 @@
 //! 4 or 8: those tails are where SIMD bugs live.
 
 use std::arch::aarch64::*;
+use std::sync::OnceLock;
+
+use super::Row;
+
+/// Whether the CPU converts f16 to f32 in vector registers (ARMv8.2 FP16).
+/// Every phone this engine targets (Cortex-A55/A76 and later) has it; the
+/// scalar path stays for the rest.
+pub fn has_fp16() -> bool {
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| std::arch::is_aarch64_feature_detected!("fp16"))
+}
+
+/// Four halves at `src` widened to f32.
+#[inline]
+#[target_feature(enable = "fp16")]
+unsafe fn load4_f16(src: *const u16) -> float32x4_t {
+    // SAFETY: the caller guarantees FP16 and four readable halves at `src`.
+    unsafe { vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(src))) }
+}
+
+/// `dst[i] = f16_to_f32(src[i])`, four at a time.
+///
+/// # Safety
+/// The CPU must have FP16 (`has_fp16`).
+#[target_feature(enable = "fp16")]
+pub unsafe fn f16_to_f32(dst: &mut [f32], src: &[u16]) {
+    let n = src.len();
+    let n4 = n / 4 * 4;
+    let (dp, sp) = (dst.as_mut_ptr(), src.as_ptr());
+    // SAFETY: the caller guarantees FP16; i + 4 <= n4 <= n for both buffers.
+    unsafe {
+        for i in (0..n4).step_by(4) {
+            vst1q_f32(dp.add(i), load4_f16(sp.add(i)));
+        }
+        for i in n4..n {
+            *dp.add(i) = crate::quant::f16_to_f32(*sp.add(i));
+        }
+    }
+}
 
 fn check(out: &[f32], x: &[f32], w: &[f32]) -> usize {
     assert_eq!(w.len(), out.len() * x.len(), "W must be out.len() x x.len()");
@@ -224,7 +263,14 @@ pub unsafe fn gemm_rows(out: *mut f32, d: usize, rows: std::ops::Range<usize>, x
 /// [`super::scalar::attention_head`]. It is [`attention_group`] with one
 /// head, so the two give the same bits.
 #[inline(never)] // keep a separate symbol so profiles attribute time per kernel
-pub fn attention_head<'a>(out: &mut [f32], q: &[f32], keys: impl Fn(usize) -> &'a [f32], values: impl Fn(usize) -> &'a [f32], pos: usize, scores: &mut [f32]) {
+pub fn attention_head<'a, R: Into<Row<'a>> + Copy>(
+    out: &mut [f32],
+    q: &[f32],
+    keys: impl Fn(usize) -> R,
+    values: impl Fn(usize) -> R,
+    pos: usize,
+    scores: &mut [f32],
+) {
     attention_group(out, q, q.len(), keys, values, pos, scores)
 }
 
@@ -239,15 +285,18 @@ const POS_BLOCK: usize = 32;
 /// multiply-add then loads only the value). Positions go in blocks of
 /// [`POS_BLOCK`], heads inside a block.
 ///
+/// f16 rows are widened four at a time before the FMA; the caller has
+/// checked that the CPU has FP16.
+///
 /// # Safety
 /// `q` and `out` must hold g·4V floats, `scores` g·(pos + 1), and every
 /// `keys(t)` / `values(t)` 4V floats (checked by the caller).
 #[inline(always)]
-unsafe fn group_fixed<'a, const V: usize>(
+unsafe fn group_fixed<'a, const V: usize, R: Into<Row<'a>> + Copy>(
     out: &mut [f32],
     q: &[f32],
-    keys: &impl Fn(usize) -> &'a [f32],
-    values: &impl Fn(usize) -> &'a [f32],
+    keys: &impl Fn(usize) -> R,
+    values: &impl Fn(usize) -> R,
     n: usize,
     scores: &mut [f32],
     ms: Option<&mut [f32]>,
@@ -268,9 +317,20 @@ unsafe fn group_fixed<'a, const V: usize>(
                 while t + 4 <= te {
                     let mut acc = [[vdupq_n_f32(0.0); 2]; 4];
                     for (p, a) in acc.iter_mut().enumerate() {
-                        let k = keys(t + p).as_ptr();
-                        for j in 0..V {
-                            a[j % 2] = vfmaq_f32(a[j % 2], vld1q_f32(k.add(4 * j)), qv[j]);
+                        let k = keys(t + p).into();
+                        match k {
+                            Row::F32(k) => {
+                                let k = k.as_ptr();
+                                for j in 0..V {
+                                    a[j % 2] = vfmaq_f32(a[j % 2], vld1q_f32(k.add(4 * j)), qv[j]);
+                                }
+                            }
+                            Row::F16(k) => {
+                                let k = k.as_ptr();
+                                for j in 0..V {
+                                    a[j % 2] = vfmaq_f32(a[j % 2], load4_f16(k.add(4 * j)), qv[j]);
+                                }
+                            }
                         }
                     }
                     let s = acc.map(|a| vaddq_f32(a[0], a[1]));
@@ -279,10 +339,21 @@ unsafe fn group_fixed<'a, const V: usize>(
                     t += 4;
                 }
                 for t in t..te {
-                    let k = keys(t).as_ptr();
+                    let k = keys(t).into();
                     let mut a = [vdupq_n_f32(0.0); 2];
-                    for j in 0..V {
-                        a[j % 2] = vfmaq_f32(a[j % 2], vld1q_f32(k.add(4 * j)), qv[j]);
+                    match k {
+                        Row::F32(k) => {
+                            let k = k.as_ptr();
+                            for j in 0..V {
+                                a[j % 2] = vfmaq_f32(a[j % 2], vld1q_f32(k.add(4 * j)), qv[j]);
+                            }
+                        }
+                        Row::F16(k) => {
+                            let k = k.as_ptr();
+                            for j in 0..V {
+                                a[j % 2] = vfmaq_f32(a[j % 2], load4_f16(k.add(4 * j)), qv[j]);
+                            }
+                        }
                     }
                     *sh.add(t) = vaddvq_f32(vaddq_f32(a[0], a[1])) * scale;
                 }
@@ -304,9 +375,21 @@ unsafe fn group_fixed<'a, const V: usize>(
                 let op = out.as_mut_ptr().add(h * hs);
                 let mut o = if tb == 0 { [vdupq_n_f32(0.0); V] } else { load(op) };
                 for t in tb..te {
-                    let (a, v) = (*scores.get_unchecked(h * n + t), values(t).as_ptr());
-                    for (j, oj) in o.iter_mut().enumerate() {
-                        *oj = vfmaq_n_f32(*oj, vld1q_f32(v.add(4 * j)), a);
+                    let a = *scores.get_unchecked(h * n + t);
+                    let v = values(t).into();
+                    match v {
+                        Row::F32(v) => {
+                            let v = v.as_ptr();
+                            for (j, oj) in o.iter_mut().enumerate() {
+                                *oj = vfmaq_n_f32(*oj, vld1q_f32(v.add(4 * j)), a);
+                            }
+                        }
+                        Row::F16(v) => {
+                            let v = v.as_ptr();
+                            for (j, oj) in o.iter_mut().enumerate() {
+                                *oj = vfmaq_n_f32(*oj, load4_f16(v.add(4 * j)), a);
+                            }
+                        }
                     }
                 }
                 for (j, oj) in o.iter().enumerate() {
@@ -317,9 +400,9 @@ unsafe fn group_fixed<'a, const V: usize>(
     }
 }
 
-/// `row`, after checking it holds `hs` floats.
+/// `row`, after checking it holds `hs` elements.
 #[inline(always)]
-fn checked(row: &[f32], hs: usize) -> &[f32] {
+fn checked(row: Row, hs: usize) -> Row {
     assert_eq!(row.len(), hs);
     row
 }
@@ -334,12 +417,12 @@ fn checked(row: &[f32], hs: usize) -> &[f32] {
 /// does not depend on the other heads of its group, so it matches
 /// [`attention_head`] bit for bit.
 #[inline(never)] // keep a separate symbol so profiles attribute time per kernel
-pub fn attention_group<'a>(
+pub fn attention_group<'a, R: Into<Row<'a>> + Copy>(
     out: &mut [f32],
     q: &[f32],
     hs: usize,
-    keys: impl Fn(usize) -> &'a [f32],
-    values: impl Fn(usize) -> &'a [f32],
+    keys: impl Fn(usize) -> R,
+    values: impl Fn(usize) -> R,
     pos: usize,
     scores: &mut [f32],
 ) {
@@ -347,16 +430,24 @@ pub fn attention_group<'a>(
     assert!(g * hs == q.len() && out.len() == q.len());
     let n = pos + 1;
     assert!(scores.len() >= g * n);
+    // f16 rows need FP16 for the vector widening. A CPU without it takes
+    // the portable scalar kernel (the same result, just slower).
+    if keys(0).into().is_f16() && !has_fp16() {
+        for (oh, qh) in out.chunks_exact_mut(hs).zip(q.chunks_exact(hs)) {
+            super::scalar::attention_head(oh, qh, &keys, &values, pos, scores);
+        }
+        return;
+    }
     if hs == 64 || hs == 48 || hs == 128 {
-        let (k, v) = (|t: usize| checked(keys(t), hs), |t: usize| checked(values(t), hs));
+        let (k, v) = (|t: usize| checked(keys(t).into(), hs), |t: usize| checked(values(t).into(), hs));
         // SAFETY: lengths checked above and in `checked`.
         unsafe {
             if hs == 64 {
-                group_fixed::<16>(out, q, &k, &v, n, scores, None)
+                group_fixed::<16, _>(out, q, &k, &v, n, scores, None)
             } else if hs == 48 {
-                group_fixed::<12>(out, q, &k, &v, n, scores, None)
+                group_fixed::<12, _>(out, q, &k, &v, n, scores, None)
             } else {
-                group_fixed::<32>(out, q, &k, &v, n, scores, None)
+                group_fixed::<32, _>(out, q, &k, &v, n, scores, None)
             }
         }
         return;
@@ -364,12 +455,16 @@ pub fn attention_group<'a>(
     let scores = &mut scores[..g * n];
     let scale = 1.0 / (hs as f32).sqrt();
     for t in 0..n {
-        let k = keys(t);
+        let k = keys(t).into();
         assert_eq!(k.len(), hs);
         for h in 0..g {
-            // SAFETY: k holds hs floats (checked) and q holds g·hs, so head
-            // h's query q[h·hs..(h+1)·hs] is in bounds.
-            scores[h * n + t] = unsafe { dot_row(k.as_ptr(), q.as_ptr().add(h * hs), hs) } * scale;
+            let qh = &q[h * hs..(h + 1) * hs];
+            let sum = match k {
+                // SAFETY: k holds hs floats (checked) and qh is hs long.
+                Row::F32(k) => unsafe { dot_row(k.as_ptr(), qh.as_ptr(), hs) },
+                Row::F16(k) => (0..hs).map(|i| qh[i] * crate::quant::f16_to_f32(k[i])).sum(),
+            };
+            scores[h * n + t] = sum * scale;
         }
     }
     for s in scores.chunks_exact_mut(n) {
@@ -378,7 +473,7 @@ pub fn attention_group<'a>(
     out.fill(0.0);
     let hs4 = hs / 4 * 4;
     for t in 0..n {
-        let v = values(t);
+        let v = values(t).into();
         assert_eq!(v.len(), hs);
         for (h, oh) in out.chunks_exact_mut(hs).enumerate() {
             let a = scores[h * n + t];
@@ -387,13 +482,42 @@ pub fn attention_group<'a>(
             // stay below hs4 <= hs.
             unsafe {
                 let av = vdupq_n_f32(a);
-                for j in (0..hs4).step_by(4) {
-                    vst1q_f32(op.add(j), vfmaq_f32(vld1q_f32(op.add(j)), av, vld1q_f32(v.as_ptr().add(j))));
+                match v {
+                    Row::F32(v) => {
+                        for j in (0..hs4).step_by(4) {
+                            vst1q_f32(op.add(j), vfmaq_f32(vld1q_f32(op.add(j)), av, vld1q_f32(v.as_ptr().add(j))));
+                        }
+                    }
+                    Row::F16(v) => {
+                        for j in (0..hs4).step_by(4) {
+                            vst1q_f32(op.add(j), vfmaq_f32(vld1q_f32(op.add(j)), av, load4_f16(v.as_ptr().add(j))));
+                        }
+                    }
                 }
             }
             for j in hs4..hs {
-                oh[j] += a * v[j];
+                oh[j] += a * v.at(j);
             }
+        }
+    }
+}
+
+/// `dst[i] = f32_to_f16(src[i])`, four at a time, rounding to nearest even.
+///
+/// # Safety
+/// The CPU must have FP16 (`has_fp16`).
+#[target_feature(enable = "fp16")]
+pub unsafe fn f32_to_f16(dst: &mut [u16], src: &[f32]) {
+    let n = src.len();
+    let n4 = n / 4 * 4;
+    let (dp, sp) = (dst.as_mut_ptr(), src.as_ptr());
+    // SAFETY: the caller guarantees FP16; i + 4 <= n4 <= n for both buffers.
+    unsafe {
+        for i in (0..n4).step_by(4) {
+            vst1_u16(dp.add(i), vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(sp.add(i)))));
+        }
+        for i in n4..n {
+            *dp.add(i) = crate::quant::f32_to_f16(*sp.add(i));
         }
     }
 }
@@ -404,12 +528,12 @@ pub fn attention_group<'a>(
 /// then each head's (m, Σ e^(s − m)) (2g floats), m the head's largest score
 /// in the chunk. Parts are merged by [`merge_parts`]. Head sizes 64 and 48
 /// only.
-pub fn attention_group_part<'a>(
+pub fn attention_group_part<'a, R: Into<Row<'a>> + Copy>(
     part: &mut [f32],
     q: &[f32],
     hs: usize,
-    keys: impl Fn(usize) -> &'a [f32],
-    values: impl Fn(usize) -> &'a [f32],
+    keys: impl Fn(usize) -> R,
+    values: impl Fn(usize) -> R,
     n: usize,
     scores: &mut [f32],
 ) {
@@ -417,15 +541,19 @@ pub fn attention_group_part<'a>(
     assert!(g * hs == q.len() && part.len() == q.len() + 2 * g && scores.len() >= g * n);
     let (acc, ms) = part.split_at_mut(q.len());
     assert!(hs == 64 || hs == 48 || hs == 128, "attention_group_part: head size {hs}");
-    let (k, v) = (|t: usize| checked(keys(t), hs), |t: usize| checked(values(t), hs));
+    if keys(0).into().is_f16() && !has_fp16() {
+        super::scalar::attention_group_part(part, q, hs, &keys, &values, n, scores);
+        return;
+    }
+    let (k, v) = (|t: usize| checked(keys(t).into(), hs), |t: usize| checked(values(t).into(), hs));
     // SAFETY: lengths checked above and in `checked`.
     unsafe {
         if hs == 64 {
-            group_fixed::<16>(acc, q, &k, &v, n, scores, Some(ms))
+            group_fixed::<16, _>(acc, q, &k, &v, n, scores, Some(ms))
         } else if hs == 48 {
-            group_fixed::<12>(acc, q, &k, &v, n, scores, Some(ms))
+            group_fixed::<12, _>(acc, q, &k, &v, n, scores, Some(ms))
         } else {
-            group_fixed::<32>(acc, q, &k, &v, n, scores, Some(ms))
+            group_fixed::<32, _>(acc, q, &k, &v, n, scores, Some(ms))
         }
     }
 }

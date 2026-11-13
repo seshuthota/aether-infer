@@ -28,8 +28,8 @@
 
 use crate::args::{Args, Device, Kind};
 use aether::{
-    Audio, Backend, Error, ErrorKind, Finish, Format, GenerateOptions, LoadOptions, Message, Model, Role, SpeakOptions, Stats, Synthesizer, SynthesizerOptions,
-    TranscribeOptions, Transcriber, Transcript,
+    Audio, Backend, Error, ErrorKind, Finish, Format, GenerateOptions, KvCache, LoadOptions, Message, Model, Role, SpeakOptions, Stats, Synthesizer,
+    SynthesizerOptions, TranscribeOptions, Transcriber, Transcript,
 };
 use serde_json::{Map, Value, json};
 use std::io::{Read, Write};
@@ -67,6 +67,7 @@ llama-server's flags:
   -C, --cpu-mask M          the cores, as a hex mask (0xfc = cores 2-7)
   -ngl, --n-gpu-layers N    0 = CPU, more = the whole model on the GPU (Vulkan builds; -np 1)
   -dev, --device D          cpu | gpu | dsp (also none, Vulkan0, HTP0)
+  --kv TYPE, -ctk/-ctv TYPE each slot's CPU KV cache: f32 (default) or f16
   --temp, --top-k, --top-p, --min-p, -s/--seed, --repeat-penalty, --repeat-last-n,
   --presence-penalty, --frequency-penalty
                             sampling defaults, for requests that do not set them
@@ -148,6 +149,7 @@ pub fn main(items: Vec<String>) {
     let (mut keys, mut parallel, mut ctx, mut n_predict, mut queue) = (Vec::<String>::new(), 1usize, 4096usize, -1i64, 64usize);
     let (mut mmproj, mut image_max_tokens, mut whisper) = (None::<PathBuf>, 256usize, None::<PathBuf>);
     let (mut tts, mut tts_load) = (None::<PathBuf>, SynthesizerOptions::default());
+    let mut kv_cache = KvCache::F32;
     let mut defaults = GenerateOptions::default();
     while let Some(flag) = args.next() {
         if dev.take(&flag, &mut args) || args.ignored(&flag) || ignored(&flag, &mut args) {
@@ -172,6 +174,13 @@ pub fn main(items: Vec<String>) {
             "-c" | "--ctx-size" => ctx = args.parse(&flag),
             "--mmproj" => mmproj = Some(args.value(&flag).into()),
             "--image-max-tokens" => image_max_tokens = args.parse(&flag),
+            "--kv" | "-ctk" | "-ctv" | "--cache-type-k" | "--cache-type-v" => {
+                kv_cache = match args.value(&flag).as_str() {
+                    "f32" => KvCache::F32,
+                    "f16" => KvCache::F16,
+                    v => args.fail(&format!("{flag}: cache type {v:?} is not f32 or f16")),
+                }
+            }
             "--whisper" => whisper = Some(args.value(&flag).into()),
             "--tts" => tts = Some(args.value(&flag).into()),
             "--tts-format" => {
@@ -220,7 +229,8 @@ pub fn main(items: Vec<String>) {
     let groups: Vec<Option<Vec<usize>>> =
         (0..parallel).map(|i| (dev.kind == Kind::Cpu).then(|| cores.iter().skip(i).step_by(parallel).copied().collect())).collect();
 
-    let load = LoadOptions { backend: dev.backend(), context: if ctx == 0 { usize::MAX } else { ctx }, mmproj, image_max_tokens, ..Default::default() };
+    let load =
+        LoadOptions { backend: dev.backend(), context: if ctx == 0 { usize::MAX } else { ctx }, mmproj, image_max_tokens, kv_cache, ..Default::default() };
     let model = Model::load(&model_path, &load).unwrap_or_else(|e| crate::die(e));
     eprintln!("{}", model.summary());
     let slots = Slots::start(&model, groups, queue).unwrap_or_else(|e| crate::die(e));

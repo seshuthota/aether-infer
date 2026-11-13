@@ -15,10 +15,48 @@ use std::sync::OnceLock;
 
 use std::arch::x86_64::*;
 
+use super::Row;
+
 /// Whether this CPU has AVX2 and FMA (checked once).
 pub fn has_avx2() -> bool {
     static HAS: OnceLock<bool> = OnceLock::new();
     *HAS.get_or_init(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"))
+}
+
+/// Whether this CPU can convert f16 to f32 in registers (F16C). Every CPU
+/// with AVX2 has it in practice, but the check keeps the kernels honest.
+pub fn has_f16c() -> bool {
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| is_x86_feature_detected!("f16c"))
+}
+
+/// Eight half-precision values at `src` widened to f32.
+#[inline]
+#[target_feature(enable = "f16c")]
+unsafe fn load8_f16(src: *const u16) -> __m256 {
+    // SAFETY: the caller guarantees the CPU has F16C and `src` holds eight
+    // readable halves.
+    unsafe { _mm256_cvtph_ps(_mm_loadu_si128(src.cast::<__m128i>())) }
+}
+
+/// `dst[i] = f16_to_f32(src[i])`, eight at a time.
+///
+/// # Safety
+/// The CPU must have F16C (`has_f16c`).
+#[target_feature(enable = "f16c")]
+pub unsafe fn f16_to_f32(dst: &mut [f32], src: &[u16]) {
+    let n = src.len();
+    let n8 = n / 8 * 8;
+    let (dp, sp) = (dst.as_mut_ptr(), src.as_ptr());
+    // SAFETY: the caller guarantees F16C; i + 8 <= n8 <= n for both buffers.
+    unsafe {
+        for i in (0..n8).step_by(8) {
+            _mm256_storeu_ps(dp.add(i), load8_f16(sp.add(i)));
+        }
+        for i in n8..n {
+            *dp.add(i) = crate::quant::f16_to_f32(*sp.add(i));
+        }
+    }
 }
 
 #[inline]
@@ -91,19 +129,48 @@ unsafe fn gemv_avx2(out: &mut [f32], x: &[f32], w: &[f32]) {
     }
 }
 
+/// `dst[i] = f32_to_f16(src[i])`, eight at a time, rounding to nearest even.
+///
+/// # Safety
+/// The CPU must have F16C (`has_f16c`).
+#[target_feature(enable = "f16c")]
+pub unsafe fn f32_to_f16(dst: &mut [u16], src: &[f32]) {
+    let n = src.len();
+    let n8 = n / 8 * 8;
+    let (dp, sp) = (dst.as_mut_ptr(), src.as_ptr());
+    // SAFETY: the caller guarantees F16C; i + 8 <= n8 <= n for both buffers.
+    unsafe {
+        for i in (0..n8).step_by(8) {
+            let h = _mm256_cvtps_ph(_mm256_loadu_ps(sp.add(i)), 0); // round to nearest even, MXCSR
+            _mm_storeu_si128(dp.add(i).cast::<__m128i>(), h);
+        }
+        for i in n8..n {
+            *dp.add(i) = crate::quant::f32_to_f16(*sp.add(i));
+        }
+    }
+}
+
 /// [`crate::kernels::scalar::attention_head`] with AVX2 dots and value sums:
-/// the same scores, softmax and weighted sum, eight floats at a time.
-pub fn attention_head<'a>(out: &mut [f32], q: &[f32], keys: impl Fn(usize) -> &'a [f32], values: impl Fn(usize) -> &'a [f32], pos: usize, scores: &mut [f32]) {
-    // SAFETY: `has_avx2` is the dispatch condition.
+/// the same scores, softmax and weighted sum, eight floats at a time. f16
+/// rows are widened with F16C.
+pub fn attention_head<'a, R: Into<Row<'a>> + Copy>(
+    out: &mut [f32],
+    q: &[f32],
+    keys: impl Fn(usize) -> R,
+    values: impl Fn(usize) -> R,
+    pos: usize,
+    scores: &mut [f32],
+) {
+    // SAFETY: the dispatch condition includes AVX2, FMA and F16C.
     unsafe { attention_head_avx2(out, q, keys, values, pos, scores) }
 }
 
-#[target_feature(enable = "avx2,fma")]
-unsafe fn attention_head_avx2<'a>(
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn attention_head_avx2<'a, R: Into<Row<'a>> + Copy>(
     out: &mut [f32],
     q: &[f32],
-    keys: impl Fn(usize) -> &'a [f32],
-    values: impl Fn(usize) -> &'a [f32],
+    keys: impl Fn(usize) -> R,
+    values: impl Fn(usize) -> R,
     pos: usize,
     scores: &mut [f32],
 ) {
@@ -113,36 +180,69 @@ unsafe fn attention_head_avx2<'a>(
     let n8 = hs / 8 * 8;
     let qp = q.as_ptr();
     for (t, s) in scores.iter_mut().enumerate() {
-        let kp = keys(t).as_ptr();
+        let k = keys(t).into();
+        assert_eq!(k.len(), hs);
         // SAFETY: q and this key head both hold hs floats; every vector load
-        // reads 8 floats at j + 8 <= n8 <= hs.
+        // reads 8 values at j + 8 <= n8 <= hs.
         unsafe {
             let mut acc = _mm256_setzero_ps();
-            for j in (0..n8).step_by(8) {
-                acc = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add(j)), _mm256_loadu_ps(kp.add(j)), acc);
+            match k {
+                Row::F32(k) => {
+                    let kp = k.as_ptr();
+                    for j in (0..n8).step_by(8) {
+                        acc = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add(j)), _mm256_loadu_ps(kp.add(j)), acc);
+                    }
+                    let mut dot = hsum(acc);
+                    for j in n8..hs {
+                        dot += *qp.add(j) * *kp.add(j);
+                    }
+                    *s = dot / norm;
+                }
+                Row::F16(k) => {
+                    let kp = k.as_ptr();
+                    for j in (0..n8).step_by(8) {
+                        acc = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add(j)), load8_f16(kp.add(j)), acc);
+                    }
+                    let mut dot = hsum(acc);
+                    for j in n8..hs {
+                        dot += *qp.add(j) * crate::quant::f16_to_f32(*kp.add(j));
+                    }
+                    *s = dot / norm;
+                }
             }
-            let mut dot = hsum(acc);
-            for j in n8..hs {
-                dot += *qp.add(j) * *kp.add(j);
-            }
-            *s = dot / norm;
         }
     }
     super::scalar::softmax(scores);
     out.fill(0.0);
     let op = out.as_mut_ptr();
     for (t, &a) in scores.iter().enumerate() {
-        let vp = values(t).as_ptr();
+        let v = values(t).into();
+        assert_eq!(v.len(), hs);
         let a8 = _mm256_set1_ps(a);
         // SAFETY: out and this value head both hold hs floats; every vector
         // access is at j + 8 <= n8 <= hs.
         unsafe {
-            for j in (0..n8).step_by(8) {
-                let o = _mm256_loadu_ps(op.add(j));
-                _mm256_storeu_ps(op.add(j), _mm256_fmadd_ps(a8, _mm256_loadu_ps(vp.add(j)), o));
-            }
-            for j in n8..hs {
-                *op.add(j) += a * *vp.add(j);
+            match v {
+                Row::F32(v) => {
+                    let vp = v.as_ptr();
+                    for j in (0..n8).step_by(8) {
+                        let o = _mm256_loadu_ps(op.add(j));
+                        _mm256_storeu_ps(op.add(j), _mm256_fmadd_ps(a8, _mm256_loadu_ps(vp.add(j)), o));
+                    }
+                    for j in n8..hs {
+                        *op.add(j) += a * *vp.add(j);
+                    }
+                }
+                Row::F16(v) => {
+                    let vp = v.as_ptr();
+                    for j in (0..n8).step_by(8) {
+                        let o = _mm256_loadu_ps(op.add(j));
+                        _mm256_storeu_ps(op.add(j), _mm256_fmadd_ps(a8, load8_f16(vp.add(j)), o));
+                    }
+                    for j in n8..hs {
+                        *op.add(j) += a * crate::quant::f16_to_f32(*vp.add(j));
+                    }
+                }
             }
         }
     }

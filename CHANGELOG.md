@@ -7,6 +7,13 @@ change between minor versions.
 
 ## Unreleased
 
+- KV cache: an f16 storage option on the CPU (`LoadOptions::kv_cache`,
+  `--kv f16`, with `-ctk`/`-ctv` accepted). f32 stays the default and the
+  bit-identical path; f16 halves the cache and the bytes attention reads,
+  with keys and values rounded on store (as llama.cpp's default cache).
+  The attention kernels widen f16 in registers (F16C / NEON FP16) and fall
+  back to scalar on CPUs without either. See `plans/kv-cache.md` §4.1.
+
 - Speech to text: Whisper (tiny, base, small; multilingual), from Hugging
   Face checkpoint directories, on the CPU. `audio.rs` (`Audio`, a
   mixed-radix FFT, Slaney's mel filter bank, Whisper's log-mel for one

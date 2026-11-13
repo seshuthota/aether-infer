@@ -717,7 +717,7 @@ impl GpuSession {
             if start == 0 {
                 let logits = cpu.forward_batch(tokens, 0).to_vec();
                 let (k, v) = cpu.kv_cache();
-                self.model.load_kv(k, v, cpu.config.seq_len, tokens.len())?;
+                self.model.load_kv(&k, &v, cpu.config.seq_len, tokens.len())?;
                 return Ok(logits);
             }
             let mut logits = Vec::new();

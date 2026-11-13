@@ -147,6 +147,90 @@ impl Drop for AlignedBuf {
     }
 }
 
+/// An owned, zero-initialised, 64-byte-aligned buffer of `u16` (IEEE f16
+/// bits), for a KV cache stored at half precision.
+///
+/// The invariants and the allocator protocol are those of [`AlignedBuf`],
+/// with `u16` elements; only the element type and the size arithmetic differ.
+pub struct AlignedBuf16 {
+    /// Address of element 0.
+    ptr: NonNull<u16>,
+    /// Number of `u16` elements (not bytes).
+    len: usize,
+    /// Exactly what `alloc_zeroed` was given.
+    layout: Layout,
+}
+
+impl AlignedBuf16 {
+    /// A buffer of `len` halves (all zero bits, i.e. `+0.0`), starting on a
+    /// 64-byte boundary.
+    pub fn zeros(len: usize) -> AlignedBuf16 {
+        let layout = Layout::array::<u16>(len).and_then(|l| l.align_to(ALIGN)).expect("AlignedBuf16 size overflows");
+        if layout.size() == 0 {
+            let ptr = NonNull::new(std::ptr::without_provenance_mut(ALIGN)).unwrap();
+            return AlignedBuf16 { ptr, len, layout };
+        }
+        // SAFETY: `layout.size()` is non-zero, the only requirement of
+        // `alloc_zeroed`. Zeroed u16 is a valid f16 (`+0.0`).
+        let raw = unsafe { alloc_zeroed(layout) };
+        let Some(ptr) = NonNull::new(raw.cast::<u16>()) else { handle_alloc_error(layout) };
+        AlignedBuf16 { ptr, len, layout }
+    }
+
+    /// Number of `u16` elements.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Address of element 0. Always a multiple of [`ALIGN`].
+    pub fn as_ptr(&self) -> *const u16 {
+        self.ptr.as_ptr()
+    }
+
+    pub fn as_slice(&self) -> &[u16] {
+        // SAFETY: as in `AlignedBuf::as_slice`: `ptr` is valid for `len`
+        // initialised, aligned u16s and `&self` rules out writers.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u16] {
+        // SAFETY: as above; `&mut self` makes this the only live view.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl std::ops::Deref for AlignedBuf16 {
+    type Target = [u16];
+    fn deref(&self) -> &[u16] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for AlignedBuf16 {
+    fn deref_mut(&mut self) -> &mut [u16] {
+        self.as_mut_slice()
+    }
+}
+
+// SAFETY: owns its memory exclusively, exactly like `AlignedBuf`; see there.
+unsafe impl Send for AlignedBuf16 {}
+// SAFETY: `&AlignedBuf16` only hands out `&[u16]`, which is `Sync`.
+unsafe impl Sync for AlignedBuf16 {}
+
+impl Drop for AlignedBuf16 {
+    fn drop(&mut self) {
+        if self.layout.size() == 0 {
+            return;
+        }
+        // SAFETY: same value as in `zeros`, dropped once.
+        unsafe { dealloc(self.ptr.as_ptr().cast::<u8>(), self.layout) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,5 +299,21 @@ mod tests {
     #[should_panic(expected = "overflows")]
     fn huge_length_is_rejected() {
         AlignedBuf::zeros(usize::MAX);
+    }
+
+    /// The f16 buffer keeps the same alignment, zeroing and drop guarantees
+    /// as the f32 one (the f16 cache is read four or eight halves at a time).
+    #[test]
+    fn f16_buffer_is_aligned_zeroed_and_writable() {
+        for len in [0, 1, 3, 31, 32, 4097] {
+            let mut b = AlignedBuf16::zeros(len);
+            assert_eq!(b.len(), len);
+            assert_eq!(b.as_ptr() as usize % ALIGN, 0, "len {len}");
+            assert!(b.iter().all(|&h| h == 0));
+            if len > 0 {
+                b[len - 1] = 0x3C00; // 1.0
+                assert_eq!(b.as_slice()[len - 1], 0x3C00);
+            }
+        }
     }
 }

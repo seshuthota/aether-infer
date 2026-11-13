@@ -8,7 +8,7 @@
 //! The differences from llama.cpp are in `docs/llama-cpp-migration.md`.
 
 use crate::args::{Args, Device, unescape};
-use aether::{GenerateOptions, LoadOptions, Message, Model, Sampler};
+use aether::{GenerateOptions, KvCache, LoadOptions, Message, Model, Sampler};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -24,6 +24,8 @@ llama.cpp's flags (llama-completion / llama-cli -no-cnv):
   -C, --cpu-mask M          the cores, as a hex mask (0xfc = cores 2-7)
   -ngl, --n-gpu-layers N    0 = CPU, more = the whole model on the GPU (Vulkan builds)
   -dev, --device D          cpu | gpu | dsp (also none, Vulkan0, HTP0)
+  --kv TYPE                 CPU KV cache storage: f32 (default) or f16 (half the memory);
+                            -ctk/-ctv and --cache-type-k/-v are accepted as aliases
   --temp F                  temperature, 0 = greedy (default: the family's, 1.0 for most)
   --top-k N                 top-k, 0 = off
   --top-p F                 top-p
@@ -64,6 +66,7 @@ pub fn main(items: Vec<String>) {
     let mut opts = GenerateOptions { echo: true, ..Default::default() };
     let (mut escape, mut reverse) = (true, Vec::<String>::new());
     let mut last_n = 64i64;
+    let mut kv_cache = KvCache::F32;
     let (mut mmproj, mut image_files, mut image_max_tokens) = (None::<PathBuf>, Vec::<PathBuf>::new(), 256usize);
     while let Some(flag) = args.next() {
         if dev.take(&flag, &mut args) || args.ignored(&flag) || sampling(&flag, &mut args, &mut opts, &mut last_n) {
@@ -106,6 +109,13 @@ pub fn main(items: Vec<String>) {
             "--mmproj" => mmproj = Some(args.value(&flag).into()),
             "--image" => image_files.push(args.value(&flag).into()),
             "--image-max-tokens" => image_max_tokens = args.parse(&flag),
+            "--kv" | "-ctk" | "-ctv" | "--cache-type-k" | "--cache-type-v" => {
+                kv_cache = match args.value(&flag).as_str() {
+                    "f32" => KvCache::F32,
+                    "f16" => KvCache::F16,
+                    v => args.fail(&format!("{flag}: cache type {v:?} is not f32 or f16")),
+                }
+            }
             "-i" | "--interactive" | "-if" | "--interactive-first" => {
                 args.fail(&format!("{flag}: interactive mode is not supported yet; -cnv answers one prompt"))
             }
@@ -153,6 +163,7 @@ pub fn main(items: Vec<String>) {
         draft,
         mmproj,
         image_max_tokens,
+        kv_cache,
         ..Default::default()
     };
     let model = Model::load(&model_path, &load).unwrap_or_else(|e| crate::die(e));

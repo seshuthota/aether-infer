@@ -6,6 +6,7 @@
 //!   aether perplexity -m qwen2.5-0.5b-q4_0.gguf -f wiki.test.raw --kl-divergence-base base.kld --kl-divergence
 
 use crate::args::{Args, Device, Kind};
+use aether::KvCache;
 use aether::eval::{BaseFile, Score};
 use aether::session::Session;
 use aether::weight::Format;
@@ -18,6 +19,7 @@ llama.cpp's flags (llama-perplexity):
   -m, --model PATH              GGUF file, Hugging Face directory or llama2.c .bin
   -f, --file FILE               the text (wikitext-2's wiki.test.raw for published numbers)
   -c, --ctx-size N              chunk length (default 512)
+  --kv TYPE                     CPU KV cache: f32 (default) or f16
   --chunks N                    score only the first N chunks (default: all)
   -t, --threads N               CPU threads, one per core (default: one per physical core)
   -C, --cpu-mask M              the cores, as a hex mask
@@ -40,6 +42,7 @@ pub fn main(items: Vec<String>) {
     let mut dev = Device::default();
     let (mut model, mut file, mut base_file, mut kl_model) = (None::<PathBuf>, None::<PathBuf>, None::<PathBuf>, None::<PathBuf>);
     let (mut ctx, mut chunks, mut kl) = (512usize, usize::MAX, false);
+    let mut kv_cache = KvCache::F32;
     while let Some(flag) = args.next() {
         if dev.take(&flag, &mut args) || args.ignored(&flag) {
             continue;
@@ -60,6 +63,13 @@ pub fn main(items: Vec<String>) {
             "--kl-divergence-base" => base_file = Some(args.value(&flag).into()),
             "--kl-divergence" => kl = true,
             "--kl-model" => kl_model = Some(args.value(&flag).into()),
+            "--kv" | "-ctk" | "-ctv" | "--cache-type-k" | "--cache-type-v" => {
+                kv_cache = match args.value(&flag).as_str() {
+                    "f32" => KvCache::F32,
+                    "f16" => KvCache::F16,
+                    v => args.fail(&format!("{flag}: cache type {v:?} is not f32 or f16")),
+                }
+            }
             _ => args.unknown(&flag),
         }
     }
@@ -82,19 +92,21 @@ pub fn main(items: Vec<String>) {
     let cores = dev.cpu_cores();
     let raw = std::fs::read_to_string(&file).unwrap_or_else(|e| crate::fail(&file, e));
     match base_file {
-        Some(base) => vs_base_file(&model, &raw, &file, &base, chunks, &cores),
-        None => plain(&model, &raw, ctx, chunks, kl_model, &cores),
+        Some(base) => vs_base_file(&model, &raw, &file, &base, chunks, &cores, kv_cache),
+        None => plain(&model, &raw, ctx, chunks, kl_model, &cores, kv_cache),
     }
 }
 
-fn open(path: &Path, ctx: usize, cores: &[usize]) -> Session {
-    Session::open(path, None, ctx, Format::F32, Some(cores)).unwrap_or_else(|e| crate::fail(path, e))
+fn open(path: &Path, ctx: usize, cores: &[usize], kv: KvCache) -> Session {
+    let mut s = Session::open(path, None, ctx, Format::F32, Some(cores)).unwrap_or_else(|e| crate::fail(path, e));
+    s.model.set_kv_cache(kv);
+    s
 }
 
 /// Perplexity, and with `--kl-model` KL against a second model run here.
-fn plain(model_path: &Path, raw: &str, ctx: usize, chunks: usize, kl_model: Option<PathBuf>, cores: &[usize]) {
-    let Session { mut model, text, .. } = open(model_path, ctx, cores);
-    let mut base = kl_model.as_deref().map(|b| open(b, ctx, cores).model);
+fn plain(model_path: &Path, raw: &str, ctx: usize, chunks: usize, kl_model: Option<PathBuf>, cores: &[usize], kv: KvCache) {
+    let Session { mut model, text, .. } = open(model_path, ctx, cores, kv);
+    let mut base = kl_model.as_deref().map(|b| open(b, ctx, cores, kv).model);
     let tokens = text.encode(raw);
     let n_chunks = (tokens.len() / ctx).min(chunks);
     eprintln!("perplexity: tokenizing the input: {} tokens", tokens.len());
@@ -116,10 +128,10 @@ fn plain(model_path: &Path, raw: &str, ctx: usize, chunks: usize, kl_model: Opti
 /// Perplexity and KL against llama-perplexity's `--kl-divergence-base` file,
 /// on that file's tokens (ours must equal them: checked, so a tokenizer
 /// difference cannot hide in the comparison).
-fn vs_base_file(model_path: &Path, raw: &str, file: &Path, base_path: &Path, chunks: usize, cores: &[usize]) {
+fn vs_base_file(model_path: &Path, raw: &str, file: &Path, base_path: &Path, chunks: usize, cores: &[usize], kv: KvCache) {
     let mut base = BaseFile::open(base_path).unwrap_or_else(|e| crate::fail(base_path, e));
     let ctx = base.n_ctx;
-    let Session { mut model, text, .. } = open(model_path, ctx, cores);
+    let Session { mut model, text, .. } = open(model_path, ctx, cores, kv);
     let n = base.n_chunk.min(chunks) * ctx;
     let ours = text.encode(raw);
     if ours.len() < n || ours[..n] != base.tokens[..n] {

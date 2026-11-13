@@ -52,6 +52,7 @@ use crate::model::config::Config;
 use crate::model::moonshine::Moonshine;
 use crate::model::qwen3tts::{self, Qwen3Tts};
 pub use crate::model::sampler::{Penalties, Sampler};
+pub use crate::model::transformer::KvCache;
 use crate::model::transformer::Weights;
 use crate::model::vision::{Kind as VisionKind, Vision};
 use crate::model::whisper::{Task, Whisper};
@@ -247,6 +248,10 @@ pub struct LoadOptions {
     /// larger image is scaled down to fit. The checkpoint's own processor
     /// allows 16 M pixels (16 384 tokens), far too many for a phone.
     pub image_max_tokens: usize,
+    /// Storage precision of the CPU KV cache. f16 halves its memory and the
+    /// bytes attention reads per token, at the cost of rounding each stored
+    /// key and value; f32 is the bit-identical default.
+    pub kv_cache: KvCache,
 }
 
 impl Default for LoadOptions {
@@ -260,6 +265,7 @@ impl Default for LoadOptions {
             draft: None,
             mmproj: None,
             image_max_tokens: 256,
+            kv_cache: KvCache::F32,
         }
     }
 }
@@ -296,6 +302,8 @@ struct CpuParts {
     config: Config,
     weights: Arc<Weights>,
     cores: Option<Vec<usize>>,
+    /// The cache format every session of this model is built with.
+    kv_cache: KvCache,
     /// The draft model's, likewise.
     draft: Option<(Config, Arc<Weights>)>,
 }
@@ -316,7 +324,8 @@ impl Model {
         if opts.draft.is_some() && !matches!(opts.backend, Backend::Cpu { .. }) {
             return Err(Error::unsupported("a draft model runs on the cpu backend only"));
         }
-        let engine = load_engine(path, opts)?;
+        let mut engine = load_engine(path, opts)?;
+        engine.set_kv_cache(opts.kv_cache);
         let vision = match &opts.mmproj {
             None => None,
             Some(p) => {
@@ -342,7 +351,8 @@ impl Model {
         let draft = match &opts.draft {
             None => None,
             Some(p) => {
-                let d = CpuSession::open(p, None, opts.context, opts.format, None).map_err(|e| Error::load(p, e))?;
+                let mut d = CpuSession::open(p, None, opts.context, opts.format, None).map_err(|e| Error::load(p, e))?;
+                d.model.set_kv_cache(opts.kv_cache);
                 let (target, draft) = (engine.vocab_size(), d.model.config.vocab_size);
                 if draft != target {
                     return Err(Error::invalid(format!("the draft model's vocabulary has {draft} tokens, the model's {target}")));
@@ -354,7 +364,7 @@ impl Model {
             (Engine::Cpu(s), Backend::Cpu { cores }) => {
                 let parts = |m: &Transformer| (m.config.clone(), Arc::clone(&m.weights));
                 let (config, weights) = parts(&s.model);
-                Some(CpuParts { config, weights, cores: cores.clone(), draft: draft.as_ref().map(|d| parts(&d.model)) })
+                Some(CpuParts { config, weights, cores: cores.clone(), kv_cache: opts.kv_cache, draft: draft.as_ref().map(|d| parts(&d.model)) })
             }
             _ => None,
         };
@@ -461,7 +471,7 @@ impl Model {
         let Idle { mut engine, draft } = match (idle, &self.shared.cpu) {
             (Some(idle), _) => idle,
             (None, Some(cpu)) => {
-                let mut model = Transformer::on(cpu.config.clone(), Arc::clone(&cpu.weights));
+                let mut model = Transformer::on(cpu.config.clone(), Arc::clone(&cpu.weights), cpu.kv_cache);
                 // A new engine gets the model's cores unless it has its own.
                 if let (None, Some(c)) = (&own, &cpu.cores) {
                     own = Some(pool(c)?);
@@ -470,7 +480,7 @@ impl Model {
                     model.set_pool(p);
                 }
                 let engine = Engine::Cpu(CpuSession { model, text: Arc::clone(&self.shared.text), lookup_fixed: false });
-                Idle { engine, draft: cpu.draft.as_ref().map(|(c, w)| Drafter::on(Transformer::on(c.clone(), Arc::clone(w)))) }
+                Idle { engine, draft: cpu.draft.as_ref().map(|(c, w)| Drafter::on(Transformer::on(c.clone(), Arc::clone(w), cpu.kv_cache))) }
             }
             (None, None) => return Err(Error::unsupported("this backend runs one session at a time; drop the other session first")),
         };
@@ -1907,6 +1917,21 @@ impl Engine {
             Engine::Gpu(s) => s.model.config().vocab_size,
             #[cfg(feature = "hexagon")]
             Engine::Dsp(s) => s.model.config.vocab_size,
+        }
+    }
+
+    /// Sets the CPU KV cache format; the device backends keep their own.
+    fn set_kv_cache(&mut self, kv: KvCache) {
+        match self {
+            Engine::Cpu(s) => s.model.set_kv_cache(kv),
+            #[cfg(feature = "vulkan")]
+            Engine::Gpu(s) => {
+                if let Some(cpu) = &mut s.cpu {
+                    cpu.set_kv_cache(kv);
+                }
+            }
+            #[cfg(feature = "hexagon")]
+            Engine::Dsp(_) => {}
         }
     }
 

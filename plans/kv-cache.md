@@ -94,6 +94,36 @@ run from C0. Kept only if C4's method shows a gain over f16.
   own f32.
 - Same-session, alternated timings with conditions recorded.
 
+## 4.1 Progress (2026-11-13)
+
+C1 and C2 are in, on branch `kv-f16-cache` (a worktree):
+
+- **C1:** `kernels::f16_to_f32` / `f32_to_f16` convert with F16C on x86
+  (`_mm256_cvtph_ps` / `_mm256_cvtps_ph`), FP16 NEON on AArch64
+  (`vcvt_f32_f16` / `vcvt_f16_f32`), and the scalar round-to-nearest-even
+  path elsewhere. One test checks every f16 bit pattern against
+  `quant::f16_to_f32` and the f32→f16 rounding at subnormal and overflow
+  edges.
+- **C2:** the cache is `Cache::{F32, F16}` in `model/transformer.rs`
+  (`State::key_cache` / `value_cache`), written from one f32 K/V row per
+  token: decode, the batched prompt pass and the sliding rings all store
+  through it and read it back before attention, so a later token reads the
+  same rounded values. Attention kernels take `kernels::Row`
+  (`F32`/`F16`) closures; the f16 paths widen four (NEON) or eight (AVX2)
+  values per load. A CPU without FP16/F16C keeps the scalar kernel.
+- **API:** `LoadOptions::kv_cache` (`aether::KvCache::{F32, F16}`), default
+  F32; `--kv f32|f16` in `run`, `serve`, `bench` and `perplexity`, with
+  `-ctk`/`-ctv` and `--cache-type-k`/`-v` as aliases. The GPU handoff
+  (`kv_cache()`) converts once; a pure GPU or DSP session keeps its own
+  cache.
+- **Not yet:** C0 (phone baseline), C3 (PPL/KL against llama.cpp) and C4
+  (same-session timings, the default). The f32 path is unchanged by
+  construction, but the existing model goldens have not been run here
+  (`testdata/` is empty in this checkout). The default therefore stays f32
+  until C4.
+- **Out of scope, as planned:** Q8_0 (C5), the Vulkan cache and the DSP
+  (already f16). Whisper and Moonshine keep their own f32 caches.
+
 ## 5. References
 
 - results/phase-l5.md, "f16 K/V cache" (the DSP's version)

@@ -11,6 +11,8 @@
 //! most activations bit-identical on the host, which makes real bugs stand
 //! out against a zero background.
 
+use super::Row;
+
 /// Matrix-vector product: `out = W · x`, with `W` stored row-major as
 /// `out.len()` rows of `x.len()` columns.
 ///
@@ -212,25 +214,117 @@ pub fn add_inplace(x: &mut [f32], y: &[f32]) {
 /// - `out`: the weighted sum of values, `head_size` floats.
 ///
 /// score_t = q·k_t / sqrt(head_size); weights = softmax(scores);
-/// out = Σ weight_t · v_t.
+/// out = Σ weight_t · v_t. Rows may be f16 ([`Row::F16`]); the same
+/// arithmetic runs on their f32 values.
 #[inline(never)] // keep a separate symbol so profiles attribute time per kernel
-pub fn attention_head<'a>(out: &mut [f32], q: &[f32], keys: impl Fn(usize) -> &'a [f32], values: impl Fn(usize) -> &'a [f32], pos: usize, scores: &mut [f32]) {
+pub fn attention_head<'a, R: Into<Row<'a>> + Copy>(
+    out: &mut [f32],
+    q: &[f32],
+    keys: impl Fn(usize) -> R,
+    values: impl Fn(usize) -> R,
+    pos: usize,
+    scores: &mut [f32],
+) {
     let head_size = q.len();
     let scores = &mut scores[..=pos];
     let norm = (head_size as f32).sqrt();
     for (t, s) in scores.iter_mut().enumerate() {
-        let k = keys(t);
+        let k = keys(t).into();
+        assert_eq!(k.len(), head_size);
         let mut dot = 0.0f32;
-        for (&a, &b) in q.iter().zip(k) {
-            dot += a * b;
+        match k {
+            Row::F32(k) => {
+                for (&a, &b) in q.iter().zip(k) {
+                    dot += a * b;
+                }
+            }
+            Row::F16(k) => {
+                for (i, &a) in q.iter().enumerate() {
+                    dot += a * crate::quant::f16_to_f32(k[i]);
+                }
+            }
         }
         *s = dot / norm;
     }
     softmax(scores);
     out.fill(0.0);
     for (t, &a) in scores.iter().enumerate() {
-        for (o, &v) in out.iter_mut().zip(values(t)) {
-            *o += a * v;
+        let v = values(t).into();
+        assert_eq!(v.len(), head_size);
+        match v {
+            Row::F32(v) => {
+                for (o, &v) in out.iter_mut().zip(v) {
+                    *o += a * v;
+                }
+            }
+            Row::F16(v) => {
+                for (i, o) in out.iter_mut().enumerate() {
+                    *o += a * crate::quant::f16_to_f32(v[i]);
+                }
+            }
+        }
+    }
+}
+
+/// `dst[i] = f16_to_f32(src[i])`, the portable path (no vector conversion).
+pub fn f16_to_f32(dst: &mut [f32], src: &[u16]) {
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = crate::quant::f16_to_f32(s);
+    }
+}
+
+/// `dst[i] = f32_to_f16(src[i])`, the portable path.
+pub fn f32_to_f16(dst: &mut [u16], src: &[f32]) {
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = crate::quant::f32_to_f16(s);
+    }
+}
+
+/// One part of [`super::attention_group`], portable version of the NEON
+/// kernel: unnormalised `Σ e^(s − m)·v` per head plus each head's `(m, sum)`,
+/// for [`super::neon::merge_parts`].
+pub fn attention_group_part<'a, R: Into<Row<'a>> + Copy>(
+    part: &mut [f32],
+    q: &[f32],
+    hs: usize,
+    keys: impl Fn(usize) -> R,
+    values: impl Fn(usize) -> R,
+    n: usize,
+    scores: &mut [f32],
+) {
+    let g = q.len() / hs;
+    assert!(g * hs == q.len() && part.len() == q.len() + 2 * g && scores.len() >= g * n);
+    let (acc, ms) = part.split_at_mut(q.len());
+    acc.fill(0.0);
+    let scale = 1.0 / (hs as f32).sqrt();
+    for t in 0..n {
+        let k = keys(t).into();
+        assert_eq!(k.len(), hs);
+        for (h, qh) in q.chunks_exact(hs).enumerate() {
+            let mut dot = 0.0f32;
+            for (i, &a) in qh.iter().enumerate() {
+                dot += a * k.at(i);
+            }
+            scores[h * n + t] = dot * scale;
+        }
+    }
+    for (h, s) in scores[..g * n].chunks_exact_mut(n).enumerate() {
+        let m = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum = 0.0f32;
+        for x in s.iter_mut() {
+            *x = (*x - m).exp();
+            sum += *x;
+        }
+        (ms[2 * h], ms[2 * h + 1]) = (m, sum);
+    }
+    for t in 0..n {
+        let v = values(t).into();
+        assert_eq!(v.len(), hs);
+        for (h, a) in acc.chunks_exact_mut(hs).enumerate() {
+            let w = scores[h * n + t];
+            for (i, o) in a.iter_mut().enumerate() {
+                *o += w * v.at(i);
+            }
         }
     }
 }

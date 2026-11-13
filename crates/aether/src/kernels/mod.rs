@@ -24,6 +24,90 @@ pub use scalar::{
     add_inplace, argmax, rmsnorm, rmsnorm_inplace, rope_adjacent, rope_adjacent_div, rope_halves, rope_halves_pairs, rope_halves_pairs_div, softmax,
 };
 
+/// One cached key or value row: f32 floats, or IEEE f16 bits (a half-
+/// precision KV cache). Kernels take rows through this type so the same
+/// code serves both cache formats.
+#[derive(Clone, Copy)]
+pub enum Row<'a> {
+    F32(&'a [f32]),
+    F16(&'a [u16]),
+}
+
+impl<'a> Row<'a> {
+    /// Floats (or halves) in the row.
+    pub fn len(self) -> usize {
+        match self {
+            Row::F32(r) => r.len(),
+            Row::F16(r) => r.len(),
+        }
+    }
+
+    /// Element `i` as an f32. The per-element form is for cold paths; hot
+    /// loops match the variant once per row and use the arch helpers.
+    #[inline]
+    pub fn at(self, i: usize) -> f32 {
+        match self {
+            Row::F32(r) => r[i],
+            Row::F16(r) => crate::quant::f16_to_f32(r[i]),
+        }
+    }
+
+    pub fn is_f16(self) -> bool {
+        matches!(self, Row::F16(_))
+    }
+
+    /// Elements `at..at + len` of this row.
+    pub fn slice(self, at: usize, len: usize) -> Row<'a> {
+        match self {
+            Row::F32(r) => Row::F32(&r[at..at + len]),
+            Row::F16(r) => Row::F16(&r[at..at + len]),
+        }
+    }
+}
+
+impl<'a> From<&'a [f32]> for Row<'a> {
+    fn from(r: &'a [f32]) -> Row<'a> {
+        Row::F32(r)
+    }
+}
+
+/// `dst[i] = f16_to_f32(src[i])`, with the widest conversion the CPU has.
+pub fn f16_to_f32(dst: &mut [f32], src: &[u16]) {
+    assert_eq!(dst.len(), src.len());
+    #[cfg(target_arch = "aarch64")]
+    if neon::has_fp16() {
+        // SAFETY: the feature was just detected.
+        unsafe { neon::f16_to_f32(dst, src) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if x86::has_f16c() {
+        // SAFETY: the feature was just detected.
+        unsafe { x86::f16_to_f32(dst, src) };
+        return;
+    }
+    scalar::f16_to_f32(dst, src);
+}
+
+/// `dst[i] = f32_to_f16(src[i])`, rounding to nearest, ties to even, with
+/// the widest conversion the CPU has.
+pub fn f32_to_f16(dst: &mut [u16], src: &[f32]) {
+    assert_eq!(dst.len(), src.len());
+    #[cfg(target_arch = "aarch64")]
+    if neon::has_fp16() {
+        // SAFETY: the feature was just detected.
+        unsafe { neon::f32_to_f16(dst, src) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if x86::has_f16c() {
+        // SAFETY: the feature was just detected.
+        unsafe { x86::f32_to_f16(dst, src) };
+        return;
+    }
+    scalar::f32_to_f16(dst, src);
+}
+
 /// RMSNorm each head of `x` with the same gain (LFM3's QK-norm).
 pub fn rmsnorm_heads(x: &mut [f32], weight: &[f32], head_size: usize, eps: f32) {
     assert_eq!(weight.len(), head_size);
@@ -120,13 +204,21 @@ pub fn matmul_batch(out: &mut [f32], x: &[f32], w: &[f32], t: usize) {
 }
 
 /// Attention of one query head over positions `0..=pos` (see
-/// [`scalar::attention_head`] for the contract).
+/// [`scalar::attention_head`] for the contract). `keys` / `values` may hand
+/// out [`Row::F16`] rows for a half-precision cache.
 #[inline]
-pub fn attention_head<'a>(out: &mut [f32], q: &[f32], keys: impl Fn(usize) -> &'a [f32], values: impl Fn(usize) -> &'a [f32], pos: usize, scores: &mut [f32]) {
+pub fn attention_head<'a, R: Into<Row<'a>> + Copy>(
+    out: &mut [f32],
+    q: &[f32],
+    keys: impl Fn(usize) -> R,
+    values: impl Fn(usize) -> R,
+    pos: usize,
+    scores: &mut [f32],
+) {
     #[cfg(target_arch = "aarch64")]
     neon::attention_head(out, q, keys, values, pos, scores);
     #[cfg(target_arch = "x86_64")]
-    if x86::has_avx2() {
+    if x86::has_avx2() && x86::has_f16c() {
         return x86::attention_head(out, q, keys, values, pos, scores);
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -138,12 +230,12 @@ pub fn attention_head<'a>(out: &mut [f32], q: &[f32], keys: impl Fn(usize) -> &'
 /// needs one row of `pos + 1` per head. Same results as calling
 /// [`attention_head`] once per head.
 #[inline]
-pub fn attention_group<'a>(
+pub fn attention_group<'a, R: Into<Row<'a>> + Copy>(
     out: &mut [f32],
     q: &[f32],
     hs: usize,
-    keys: impl Fn(usize) -> &'a [f32],
-    values: impl Fn(usize) -> &'a [f32],
+    keys: impl Fn(usize) -> R,
+    values: impl Fn(usize) -> R,
     pos: usize,
     scores: &mut [f32],
 ) {
@@ -158,12 +250,12 @@ pub fn attention_group<'a>(
 /// [`attention_group`] over only the last `window` positions ending at
 /// `pos` (a sliding-window layer). `scores` needs `min(window, pos + 1)`
 /// entries. A full layer passes `usize::MAX`.
-pub fn attention_group_window<'a>(
+pub fn attention_group_window<'a, R: Into<Row<'a>> + Copy>(
     out: &mut [f32],
     q: &[f32],
     hs: usize,
-    keys: impl Fn(usize) -> &'a [f32],
-    values: impl Fn(usize) -> &'a [f32],
+    keys: impl Fn(usize) -> R,
+    values: impl Fn(usize) -> R,
     pos: usize,
     window: usize,
     scores: &mut [f32],
@@ -175,11 +267,11 @@ pub fn attention_group_window<'a>(
 
 /// [`attention_head`] with a sliding window.
 #[allow(clippy::too_many_arguments)]
-pub fn attention_head_window<'a>(
+pub fn attention_head_window<'a, R: Into<Row<'a>> + Copy>(
     out: &mut [f32],
     q: &[f32],
-    keys: impl Fn(usize) -> &'a [f32],
-    values: impl Fn(usize) -> &'a [f32],
+    keys: impl Fn(usize) -> R,
+    values: impl Fn(usize) -> R,
     pos: usize,
     window: usize,
     scores: &mut [f32],
@@ -1344,5 +1436,62 @@ mod tests {
             let (_, rel) = max_errors(&out, &want);
             assert!(rel < 1e-5, "{}: rel {rel:.2e}", dir.display());
         }
+    }
+
+    /// The vector f16→f32 conversion is the scalar one bit for bit (sign,
+    /// subnormals, infinities; NaNs only have to stay NaNs), and an f16 row
+    /// gives the attention kernel exactly what the same values as f32 give.
+    #[test]
+    fn f16_rows_match_f32_rows() {
+        let src: Vec<u16> = (0..=u16::MAX).collect();
+        let mut got = vec![0.0f32; src.len()];
+        f16_to_f32(&mut got, &src);
+        for (i, &h) in src.iter().enumerate() {
+            let want = crate::quant::f16_to_f32(h);
+            assert!(
+                got[i].to_bits() == want.to_bits() || (got[i].is_nan() && want.is_nan()),
+                "half {h:#06x}: {:#010x} != {:#010x}",
+                got[i].to_bits(),
+                want.to_bits()
+            );
+        }
+        // f32 → f16 rounds like the scalar reference (subnormals, overflow
+        // and ties included).
+        let xs: Vec<f32> = src
+            .iter()
+            .step_by(97)
+            .map(|&h| crate::quant::f16_to_f32(h))
+            .chain([0.0, -0.0, 6.103_515_6e-5, 5.96e-8, 65_504.0, 70_000.0, -1.5, 0.1, f32::INFINITY])
+            .collect();
+        let mut packed = vec![0u16; xs.len()];
+        f32_to_f16(&mut packed, &xs);
+        for (i, &x) in xs.iter().enumerate() {
+            let want = crate::quant::f32_to_f16(x);
+            assert!(
+                packed[i] == want || (crate::quant::f16_to_f32(packed[i]).is_nan() && crate::quant::f16_to_f32(want).is_nan()),
+                "f32 {x:e}: {:#06x} != {:#06x}",
+                packed[i],
+                want
+            );
+        }
+
+        let (hs, n) = (64usize, 37usize);
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / ((1u32 << 24) as f32) - 0.5
+        };
+        let q: Vec<f32> = (0..hs).map(|_| next()).collect();
+        let kf: Vec<f32> = (0..hs * n).map(|_| next()).collect();
+        let vf: Vec<f32> = (0..hs * n).map(|_| next()).collect();
+        let kh: Vec<u16> = kf.iter().map(|&x| crate::quant::f32_to_f16(x)).collect();
+        let vh: Vec<u16> = vf.iter().map(|&x| crate::quant::f32_to_f16(x)).collect();
+        let kd: Vec<f32> = kh.iter().map(|&h| crate::quant::f16_to_f32(h)).collect();
+        let vd: Vec<f32> = vh.iter().map(|&h| crate::quant::f16_to_f32(h)).collect();
+        let (mut wide, mut half) = (vec![0.0f32; hs], vec![0.0f32; hs]);
+        let (mut sw, mut sh) = (vec![0.0f32; n], vec![0.0f32; n]);
+        attention_head(&mut wide, &q, |t| &kd[t * hs..(t + 1) * hs], |t| &vd[t * hs..(t + 1) * hs], n - 1, &mut sw);
+        attention_head(&mut half, &q, |t| Row::F16(&kh[t * hs..(t + 1) * hs]), |t| Row::F16(&vh[t * hs..(t + 1) * hs]), n - 1, &mut sh);
+        assert_eq!(wide, half, "f16 rows changed attention's result");
     }
 }
