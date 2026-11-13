@@ -47,6 +47,8 @@ cc -O2 -Icrates/aether-capi/include app.c -Ltarget/release -laether
 | `aether_decide(s, request, &json)` | a decision model's typed answers, JSON in and out ([decision.md](decision.md)) |
 | `aether_open_vision(path, mmproj, cores, max_seq, image_max_tokens, &s)` | `aether_open` with a vision encoder (an mmproj GGUF), for images |
 | `aether_decide_images(s, request, images, n, &json)` | `aether_decide` with `n` `AetherImage`s (RGB pixels) |
+| `aether_chat_vision(s, msgs, n, temperature, top_p, max_tokens, seed, cb, user, &stats_v2)` | `aether_chat` with pictures (LFM3-VL): `AetherVisionMessage`s ([vision.md](vision.md)) |
+| `aether_chat_vision_prompt_len(s, msgs, n, &len)` | the tokens such a conversation takes, its images included |
 | `aether_transcriber_open(dir, cores, &t)` | load a Whisper checkpoint directory for speech to text ([speech.md](speech.md)) |
 | `aether_transcribe(t, samples, n, rate, language, translate, &json)` | 16 kHz mono f32 samples to a transcript: text, language and timed segments as JSON |
 | `aether_transcriber_close(t)` | free the transcriber |
@@ -72,6 +74,14 @@ all KV cache (Qwen, SmolLM2) reuse any common prefix; LFM3 and Gemma 4
 cache exactly, and start over otherwise. Before a turn, check
 `aether_chat_prompt_len` + `max_tokens` against `aether_n_ctx` and drop old
 turns if it does not fit (`aether_chat` refuses it).
+
+With LFM3-VL (a session from `aether_open_vision` with its mmproj), user
+messages can show pictures: `aether_chat_vision` takes
+`AetherVisionMessage { int role; const char *content; const AetherImage
+*images; size_t n_images; }`, each image's RGB pixels copied during the
+call and placed before the message's text. The session remembers which
+picture sits where in its cache, so a next turn keeping the same pictures
+does not encode them again ([vision.md](vision.md)). CPU sessions only.
 
 `AetherStatsV2` starts with `size`: set it to `sizeof(AetherStatsV2)`.
 Fields are only added at the end and only `size` bytes are written, so a

@@ -4,6 +4,7 @@
 - [Moving from llama.cpp](llama-cpp-migration.md): the `aether run` / `bench` / `perplexity` / `quantize` / `imatrix` commands with llama.cpp's flags, side by side with llama.cpp's, and where the engines differ.
 - [`aether serve`](serve.md): the OpenAI-compatible server (`llama-server`'s endpoints and flags), its slots and what it does not do yet.
 - [Decision models](decision.md): typed answers (choice, score, yes/no) with calibrated probabilities from one forward pass: `aether decide`, `POST /v1/decide`, `Session::decide`, `aether_decide`.
+- [Images in chat](vision.md): LFM3-VL: pictures in a conversation's user messages, `aether run --image`, `Session::chat`, `aether_chat_vision`, `image_url` in `aether serve`.
 - [Speech to text](speech.md): Whisper (tiny, base, small): `aether transcribe`, `Transcriber`, long audio with timestamps.
 - [Text to speech](text-to-speech.md): Qwen3-TTS (nine voices, ten languages, streamed audio): `aether speak`, `Synthesizer`, `POST /v1/audio/speech`.
 - [Backends](backends.md): CPU, Adreno GPU (Vulkan), Hexagon DSP; what each needs and which phones they run on.

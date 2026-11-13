@@ -4,7 +4,8 @@ Two Gradle modules:
 
 - **`aether/`, the library (an AAR):** the Kotlin class `dev.aether.Aether`
   (open on the CPU, the GPU or the DSP, generate or chat (multi-turn) with a streaming callback,
-  prompt lookup), `Utf8Stream` for pieces that end inside a character, the
+  prompt lookup; with `openVision`, chat about pictures: `Aether.Message(role, text,
+  listOf(Aether.Image.of(bitmap)))` with LFM3-VL, see `docs/vision.md`), `Utf8Stream` for pieces that end inside a character, the
   JNI shim, and `libaether.so`. An app depends on the module, or on the AAR
   it builds (`aether/build/outputs/aar/aether-release.aar`).
 - **`app/`, a sample chat app on it:** pick a `.gguf` model, type a prompt,

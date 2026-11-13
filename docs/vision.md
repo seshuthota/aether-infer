@@ -1,0 +1,113 @@
+# Images in chat (LFM3-VL)
+
+LFM3-VL-2B answers questions about pictures: a conversation's user messages
+carry images, and the model replies in text. Aether runs its vision encoder
+and its language model on the CPU, from llama.cpp's files: the model GGUF
+and its `mmproj` GGUF.
+
+(Qwen3.5's vision encoder, for Intern-Decision, answers typed decision
+requests instead: [decision.md](decision.md).)
+
+## What an app ships
+
+From [`LiquidAI/LFM3-VL-2B-GGUF`](https://huggingface.co/LiquidAI/LFM3-VL-2B-GGUF)
+(licence: LFM Open License v1.0):
+
+| File | Size |
+| --- | --- |
+| `LFM3-VL-2B-Q4_K_M.gguf` | 1,099,627,808 B |
+| `LFM3-VL-2B-Q8_0.gguf` | 1,846,238,496 B |
+| `mmproj-LFM3-VL-2B-Q8_0.gguf` | 203,031,872 B |
+| `mmproj-LFM3-VL-2B-F16.gguf` | 378,996,032 B |
+
+So about 1.3 GB (Q4_K_M + the Q8_0 mmproj) to 2.2 GB (Q8_0 + F16). The
+library takes decoded RGB pixels; decoding PNG or JPEG is the app's (on
+Android, `BitmapFactory` and `Aether.Image.of(bitmap)`).
+
+## How an image becomes tokens
+
+An image is scaled (bicubic, antialiased, as the checkpoint's processor) so
+both sides are multiples of 32 pixels, with at least 65,536 pixels and at
+most `image_max_tokens` × 1024 (default 256 tokens, a 512 × 512 picture).
+Each 32 × 32 block is one token of the prompt, so a 512 × 512 picture is
+256 tokens and a 40 × 40 icon (scaled up to 256 × 256) is 64. Larger
+`image_max_tokens` keeps more detail and costs prompt time and context.
+
+In the prompt each image is `<|vision_start|>`, its tokens, `<|vision_end|>`,
+before the message's text, as the model's chat template writes it.
+
+## The CLI
+
+```
+aether run -m LFM3-VL-2B-Q4_K_M.gguf --mmproj mmproj-LFM3-VL-2B-Q8_0.gguf \
+    --image photo.jpg -p "What is in the picture?" --reasoning-budget 0
+```
+
+`--image` may be repeated; images put the prompt in the chat template.
+`--image-max-tokens N` sets the cap.
+
+## Rust
+
+```rust
+use aether::{GenerateOptions, Image, LoadOptions, Message, Model};
+
+let opts = LoadOptions { mmproj: Some("mmproj-LFM3-VL-2B-Q8_0.gguf".into()), ..Default::default() };
+let model = Model::load("LFM3-VL-2B-Q4_K_M.gguf", &opts)?;
+let mut session = model.session()?;
+let photo = Image::new(width, height, rgb)?; // RGB, 3 bytes a pixel, row by row
+let messages = vec![Message::user_with_images("What is in the picture?", vec![photo])];
+let gen = GenerateOptions { thinking: Some(false), ..Default::default() };
+session.chat(&messages, &gen, |piece| { print!("{}", String::from_utf8_lossy(piece)); true })?;
+```
+
+`Session::chat_prompt_len` counts the images' tokens. Send the whole
+conversation each turn, as for text: the session remembers which picture
+sits where in its KV cache, so a next turn that keeps the same pictures
+runs only its new tokens and does not encode them again; a changed picture
+runs again from its first token (from 0 on LFM3, whose conv layers cannot
+step back).
+
+## C and Kotlin
+
+C: open with `aether_open_vision(path, mmproj, cores, max_seq,
+image_max_tokens, &s)`, then `aether_chat_vision` with
+`AetherVisionMessage { role, content, images, n_images }`, and
+`aether_chat_vision_prompt_len` ([c-api.md](c-api.md)).
+
+Kotlin (`android/aether`):
+
+```kotlin
+Aether.openVision(model, mmproj, "2-7", 2048).use { s ->
+    s.setThinking(false)
+    val ask = listOf(Aether.Message(Aether.Role.USER, "What is in the picture?", listOf(Aether.Image.of(bitmap))))
+    s.chat(ask, 0f, 1f, 256, 1) { bytes -> print(String(bytes)); true }
+}
+```
+
+## The server
+
+`aether serve -m LFM3-VL-2B-Q4_K_M.gguf --mmproj mmproj-LFM3-VL-2B-Q8_0.gguf`
+takes OpenAI's `image_url` content parts in `/v1/chat/completions`, as data
+URLs (`data:image/png;base64,...`; PNG, JPEG or WebP). The server fetches no
+remote URLs (a 400). A message's images go before its text, whatever the
+order of its parts ([serve.md](serve.md)).
+
+## Limits
+
+- The CPU backend only: with the GPU or the DSP, images are
+  `ErrorKind::Unsupported` for now.
+- Images in user messages only; not with prompt lookup or a draft model.
+- No video (the model's `<|video|>`), and one vision model family for
+  chat: LFM3-VL.
+
+## How it was checked
+
+Against transformers (the checkpoint's own code, f32) on four drawn images
+(a scene, a chart, a 1:8 strip, a 40 × 40 icon): the pixels equal exactly;
+every encoder layer and the projector within 2.3e-5 of the largest value;
+with the checkpoint's weights (bf16) the prompt's last logits within 3e-6
+and 32 greedy tokens the same on all four. With the published Q8_0 + F16
+files, three of four answers are the same and the fourth leaves at a
+near-tie (the top two logits 0.28 apart in transformers), where llama.cpp's
+answer leaves it the same way. Raw numbers: the learning repo's
+`results/next-six/t1-lfm3-vl/`.
