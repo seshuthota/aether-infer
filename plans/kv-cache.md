@@ -1,8 +1,8 @@
 # Plan: a smaller KV cache on the CPU (f16, then Q8_0)
 
-Written 2026-11-04 on branch `phone-prep`. C1–C2 are implemented (2026-11-13,
-branch `kv-f16-cache`; see §4.1); C0, C3 and C4 still need the phone and the
-reference runs. It touches
+Written 2026-11-04 on branch `phone-prep`. C1–C2 and the C0/C4 phone runs are
+done (2026-11-13, branch `kv-f16-cache`; see §4.1); C3 still needs the
+llama.cpp reference run. It touches
 `model/transformer.rs` and the attention kernels, and `plans/kquant-decode.md`
 touches the matmul dispatch next to them, so it starts after `kquant-decode`
 is merged.
@@ -118,16 +118,39 @@ C1 and C2 are in, on branch `kv-f16-cache` (a worktree):
   `-ctk`/`-ctv` and `--cache-type-k`/`-v` as aliases. The GPU handoff
   (`kv_cache()`) converts once; a pure GPU or DSP session keeps its own
   cache.
-- **Validated here** on stories15M (stories15M.bin, 58 MB): a new test runs
-  64 positions through an f32 and an f16 model; every greedy token is
-  unchanged, the worst logit movement is 8.8e-4 (relative to each vector's
-  largest magnitude), and f16 batched prefill (5+12+13 tokens) then decode
-  picks the same tokens as f16 one-at-a-time. A CLI smoke test on 8 chunks
-  of 128 positions gave PPL 8913.7575 (f32) against 8913.7698 (f16) on
-  unrelated README text — not a C3 corpus, just a plumbing check.
-- **Not yet:** C0 (phone baseline), C3 (PPL/KL against llama.cpp on
-  wikitext) and C4 (same-session timings, the default). The default
-  therefore stays f32 until C4.
+- **Validated** on stories15M (58 MB): the new
+  `model::llama2c::tests::f16_cache_matches_f32` runs 64 positions through an
+  f32 and an f16 model; every greedy token is unchanged, the worst logit
+  movement is 8.8e-4 of scale, and f16 batched prefill (5+12+13 tokens) then
+  decode picks the same tokens as f16 one-at-a-time.
+- **One implementation gotcha:** the f16 row load must not carry
+  `#[target_feature(enable = "fp16")]`. LLVM then refuses to inline it into
+  the (un-gated) attention kernel and emits one call per four halves, which
+  measured 2.3× slower at d2048; it is `#[inline(always)]` with the runtime
+  `has_fp16` check at the call sites instead.
+- **C0/C4 (iQOO 13, SM8750, cores 2–7, AC, ~46 °C before each run, 3 reps,
+  tg 64):** f16 is not measurably faster. Qwen2.5-0.5B Q4_0 (f32 → f16):
+  d0 179.6 → 179.6 tok/s, d512 154.6 → 157.2, d2048 111.6 → 114.3,
+  d4096 81.7 → 81.5; RSS 781 → 731 MB. LFM3-1.7B Q4_K_M: 47.3 → 47.5,
+  44.5 → 44.8, 38.7 → 38.3, 29.8 → 30.3; RSS 1295 → 1240 MB. Every
+  difference is inside the run-to-run spread at d0/d4096.
+  `llama-bench` (same cores, its CPU): Qwen f16 178.5/122.1/75.1/45.8
+  tok/s at d0/512/2048/4096, q8_0 with `-fa on` 173.8/130.3/84.0/51.8;
+  LFM3 f16 43.8/39.8/35.3/25.2, q8_0 43.9/41.7/36.6/29.3.
+- **C3 (partial):** Qwen Q4_0 on the phone, wikitext-2 `wiki.test.raw`,
+  8 chunks of 512: PPL 18.5571 (f32) against 18.5648 (f16), +0.04 %, every
+  chunk within 0.06. Not yet against llama.cpp's f16 cache (C3 proper).
+- **Decision, per C4's rule:** f16 is not faster from d512 up, so the
+  **default stays f32**. f16 is selectable and buys ~50 MB (Qwen) / ~55 MB
+  (LFM3) at 4 k positions for no measured accuracy cost. The plan's rule is
+  speed-based; if memory later matters more than bit-identical outputs, the
+  measurement above supports flipping the default.
+- **C5:** llama.cpp's q8_0 cache is faster than its own f16 at depth
+  (Qwen 51.8 vs 45.8 tok/s at d4096, LFM3 29.3 vs 25.2), so Q8_0 K/V may
+  still be worth implementing and measuring against our f16. Our f16 is
+  already faster in absolute terms than llama.cpp's q8_0 on this phone
+  (Qwen 81.5 vs 51.8, LFM3 30.3 vs 29.3), so the bar is a gain over f16,
+  not over llama.cpp.
 - **Out of scope, as planned:** Q8_0 (C5), the Vulkan cache and the DSP
   (already f16). Whisper and Moonshine keep their own f32 caches.
 

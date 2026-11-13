@@ -41,8 +41,12 @@ pub fn has_fp16() -> bool {
 }
 
 /// Four halves at `src` widened to f32.
-#[inline]
-#[target_feature(enable = "fp16")]
+///
+/// Deliberately not `#[target_feature(enable = "fp16")]`: LLVM refuses to
+/// inline a feature-gated function into the kernel (which is not gated), and
+/// one call per four halves costs more than the conversion saves. Callers
+/// check [`has_fp16`] first, so the `fcvtl` this emits is safe at run time.
+#[inline(always)]
 unsafe fn load4_f16(src: *const u16) -> float32x4_t {
     // SAFETY: the caller guarantees FP16 and four readable halves at `src`.
     unsafe { vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(src))) }
