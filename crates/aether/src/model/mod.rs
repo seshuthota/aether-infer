@@ -17,6 +17,7 @@ pub mod sampler;
 pub mod tensors;
 pub mod transformer;
 pub mod vision;
+pub mod vision_lfm3;
 pub mod whisper;
 
 pub use config::{Config, RopeLayout};

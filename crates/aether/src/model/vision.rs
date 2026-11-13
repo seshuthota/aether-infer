@@ -1,21 +1,22 @@
-//! Qwen3.5's vision encoder (the Qwen3-VL ViT and its patch merger), from
-//! llama.cpp's `mmproj` GGUF split (`clip.projector_type`
-//! `qwen3vl_merger`).
+//! Vision encoders from llama.cpp's `mmproj` GGUF split: Qwen3.5's (the
+//! Qwen3-VL ViT, `clip.projector_type` `qwen3vl_merger`) and LFM3-VL's
+//! (`lfm3vl`, the blocks in [`super::vision_lfm3`]).
 //!
 //! An image's patches ([`crate::image::patches`], merge-block order) go
 //! through:
 //!
 //! 1. the patch embedding: a linear map of each 3 × 16 × 16 patch. The
-//!    checkpoint's is a 3D convolution over two frames; an image repeats
-//!    its one frame, so the two temporal kernels (`v.patch_embd.weight`,
-//!    `.weight.1`) are summed once at load;
-//! 2. plus a learned position table (48 × 48), resampled bilinearly
-//!    (align corners) to the image's patch grid;
-//! 3. `depth` pre-norm blocks: LayerNorm, attention over all the image's
-//!    patches (no mask) with a 2D rotary embedding (a head's first quarter
-//!    of pairs turns with the patch row, the second with its column),
-//!    LayerNorm, an MLP with tanh-GELU;
-//! 4. the merger: LayerNorm per patch, each 2 × 2 block of patches
+//!    checkpoints' is a map of two frames; an image repeats its one frame,
+//!    so the two temporal kernels (`v.patch_embd.weight`, `.weight.1`) are
+//!    summed once at load;
+//! 2. the encoder's blocks. Qwen3-VL: a bias plus a learned position table
+//!    (48 × 48), resampled bilinearly (align corners) to the image's patch
+//!    grid, then `depth` pre-norm blocks: LayerNorm, attention over all the
+//!    image's patches (no mask) with a 2D rotary embedding (a head's first
+//!    quarter of pairs turns with the patch row, the second with its
+//!    column), LayerNorm, an MLP with tanh-GELU. LFM3-VL: see
+//!    [`super::vision_lfm3`];
+//! 3. the merger (both): LayerNorm per patch, each 2 × 2 block of patches
 //!    concatenated, then fc1, exact (erf) GELU, fc2 to the LM's width.
 //!
 //! The output is one LM embedding per merged block, in the same order.
@@ -24,6 +25,7 @@ use std::io;
 use std::path::Path;
 
 use super::gguf::{floats, matrix, vector};
+use super::vision_lfm3::Lfm3Tower;
 use crate::aligned::AlignedBuf;
 use crate::format::gguf::{Gguf, Value};
 use crate::image::{Geometry, Patches};
@@ -32,9 +34,22 @@ use crate::pool::{ThreadPool, par_chunks_mut};
 use crate::weight::Weight;
 
 /// The checkpoint processor's minimum pixel count (`preprocessor_config.json`
-/// `size.shortest_edge`): smaller images are scaled up to it. The mmproj
-/// GGUF does not carry it.
+/// `size.shortest_edge`): smaller images are scaled up to it. Qwen3.5's
+/// mmproj GGUF does not carry it (LFM3-VL's does, as the same number).
 pub const MIN_PIXELS: usize = 65536;
+
+/// LFM3-VL's projector LayerNorm epsilon (`projector_layer_norm_eps` in
+/// `config.json`); the mmproj GGUF does not carry it.
+const LFM3_MERGER_EPS: f32 = 1e-6;
+
+/// Which kind of vision model an mmproj holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Qwen3.5 (`qwen3vl_merger`): the LM takes multimodal RoPE positions.
+    Qwen3Vl,
+    /// LFM3-VL (`lfm3vl`): image rows at plain 1D positions in an LFM3 LM.
+    Lfm3Vl,
+}
 
 struct Block {
     ln1: (AlignedBuf, AlignedBuf),
@@ -49,29 +64,42 @@ struct Block {
     down_b: AlignedBuf,
 }
 
-pub struct Vision {
-    pub geometry: Geometry,
-    /// The LM width of one merged token.
-    pub out_dim: usize,
-    dim: usize,
+/// The Qwen3-VL ViT's blocks.
+struct QwenTower {
     heads: usize,
     ffn: usize,
     eps: f32,
     /// The learned position table is `side × side`.
     side: usize,
     theta: f32,
-    patch: Weight,
     patch_b: AlignedBuf,
     pos: AlignedBuf,
     blocks: Vec<Block>,
-    post_ln: (AlignedBuf, AlignedBuf),
+}
+
+enum Tower {
+    Qwen(QwenTower),
+    Lfm3(Lfm3Tower),
+}
+
+pub struct Vision {
+    pub geometry: Geometry,
+    /// The LM width of one merged token.
+    pub out_dim: usize,
+    pub kind: Kind,
+    dim: usize,
+    patch: Weight,
+    tower: Tower,
+    /// The merger's LayerNorm and its epsilon.
+    merge_ln: (AlignedBuf, AlignedBuf),
+    merge_eps: f32,
     fc1: Weight,
     fc1_b: AlignedBuf,
     fc2: Weight,
     fc2_b: AlignedBuf,
 }
 
-fn bad(msg: String) -> io::Error {
+pub(crate) fn bad(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
 
@@ -84,10 +112,13 @@ impl Vision {
         if s("general.architecture") != Some("clip") || !matches!(g.get("clip.has_vision_encoder"), Some(Value::Bool(true))) {
             return Err(bad("not a vision encoder (an mmproj GGUF with clip.has_vision_encoder)".into()));
         }
-        match s("clip.projector_type") {
-            Some("qwen3vl_merger") => {}
-            other => return Err(bad(format!("projector {other:?} is not supported (qwen3vl_merger: Qwen3.5)"))),
-        }
+        // The key is `clip.projector_type` in Qwen3.5's mmproj and
+        // `clip.vision.projector_type` in LFM3-VL's.
+        let kind = match s("clip.projector_type").or_else(|| s("clip.vision.projector_type")) {
+            Some("qwen3vl_merger") => Kind::Qwen3Vl,
+            Some("lfm3vl") => Kind::Lfm3Vl,
+            other => return Err(bad(format!("projector {other:?} is not supported (qwen3vl_merger: Qwen3.5; lfm3vl: LFM3-VL)"))),
+        };
         let num =
             |k: &str| g.get(&format!("clip.vision.{k}")).and_then(Value::as_u64).map(|v| v as usize).ok_or_else(|| bad(format!("missing clip.vision.{k}")));
         let (dim, heads, depth, ffn, patch, merge, out_dim) = (
@@ -119,45 +150,61 @@ impl Vision {
             let second = floats(&g, "v.patch_embd.weight.1", dim * pp)?;
             kernel.iter_mut().zip(second.iter()).for_each(|(a, b)| *a += b);
         }
-        let pos_t = g.tensor("v.position_embd.weight").ok_or_else(|| bad("missing tensor v.position_embd.weight".into()))?;
-        let rows = pos_t.numel() / dim;
-        let side = (rows as f64).sqrt() as usize;
-        if side * side != rows {
-            return Err(bad(format!("a position table of {rows} rows is not square")));
-        }
-        let blocks = (0..depth)
-            .map(|l| {
-                let p = |n: &str| format!("v.blk.{l}.{n}");
-                Ok(Block {
-                    ln1: (req(&p("ln1.weight"), dim)?, req(&p("ln1.bias"), dim)?),
-                    qkv: matrix(&g, &p("attn_qkv.weight"), 3 * dim, dim)?,
-                    qkv_b: req(&p("attn_qkv.bias"), 3 * dim)?,
-                    out: matrix(&g, &p("attn_out.weight"), dim, dim)?,
-                    out_b: req(&p("attn_out.bias"), dim)?,
-                    ln2: (req(&p("ln2.weight"), dim)?, req(&p("ln2.bias"), dim)?),
-                    up: matrix(&g, &p("ffn_up.weight"), ffn, dim)?,
-                    up_b: req(&p("ffn_up.bias"), ffn)?,
-                    down: matrix(&g, &p("ffn_down.weight"), dim, ffn)?,
-                    down_b: req(&p("ffn_down.bias"), dim)?,
-                })
-            })
-            .collect::<io::Result<Vec<Block>>>()?;
+        let (tower, merge_ln, merge_eps, min_pixels) = match kind {
+            Kind::Qwen3Vl => {
+                let pos_t = g.tensor("v.position_embd.weight").ok_or_else(|| bad("missing tensor v.position_embd.weight".into()))?;
+                let rows = pos_t.numel() / dim;
+                let side = (rows as f64).sqrt() as usize;
+                if side * side != rows {
+                    return Err(bad(format!("a position table of {rows} rows is not square")));
+                }
+                let blocks = (0..depth)
+                    .map(|l| {
+                        let p = |n: &str| format!("v.blk.{l}.{n}");
+                        Ok(Block {
+                            ln1: (req(&p("ln1.weight"), dim)?, req(&p("ln1.bias"), dim)?),
+                            qkv: matrix(&g, &p("attn_qkv.weight"), 3 * dim, dim)?,
+                            qkv_b: req(&p("attn_qkv.bias"), 3 * dim)?,
+                            out: matrix(&g, &p("attn_out.weight"), dim, dim)?,
+                            out_b: req(&p("attn_out.bias"), dim)?,
+                            ln2: (req(&p("ln2.weight"), dim)?, req(&p("ln2.bias"), dim)?),
+                            up: matrix(&g, &p("ffn_up.weight"), ffn, dim)?,
+                            up_b: req(&p("ffn_up.bias"), ffn)?,
+                            down: matrix(&g, &p("ffn_down.weight"), dim, ffn)?,
+                            down_b: req(&p("ffn_down.bias"), dim)?,
+                        })
+                    })
+                    .collect::<io::Result<Vec<Block>>>()?;
+                let tower = QwenTower {
+                    heads,
+                    ffn,
+                    eps,
+                    side,
+                    theta: 10000.0,
+                    patch_b: req("v.patch_embd.bias", dim)?,
+                    pos: floats(&g, "v.position_embd.weight", rows * dim)?,
+                    blocks,
+                };
+                (Tower::Qwen(tower), (req("v.post_ln.weight", dim)?, req("v.post_ln.bias", dim)?), eps, MIN_PIXELS)
+            }
+            Kind::Lfm3Vl => {
+                let kv_heads = num("attention.head_count_kv")?;
+                let tower = Lfm3Tower::load(&g, dim, heads, kv_heads, depth, ffn, eps)?;
+                let min = g.get("clip.vision.image_min_pixels").and_then(Value::as_u64).map_or(MIN_PIXELS, |v| v as usize);
+                (Tower::Lfm3(tower), (req("mm.input_norm.weight", dim)?, req("mm.input_norm.bias", dim)?), LFM3_MERGER_EPS, min)
+            }
+        };
         let merged = dim * merge * merge;
         let unit = patch * merge;
         Ok(Vision {
-            geometry: Geometry { patch, merge, min_pixels: MIN_PIXELS, max_pixels: max_tokens.max(1) * unit * unit, mean, std },
+            geometry: Geometry { patch, merge, min_pixels, max_pixels: max_tokens.max(1) * unit * unit, mean, std },
             out_dim,
+            kind,
             dim,
-            heads,
-            ffn,
-            eps,
-            side,
-            theta: 10000.0,
             patch: Weight::from(kernel),
-            patch_b: req("v.patch_embd.bias", dim)?,
-            pos: floats(&g, "v.position_embd.weight", rows * dim)?,
-            blocks,
-            post_ln: (req("v.post_ln.weight", dim)?, req("v.post_ln.bias", dim)?),
+            tower,
+            merge_ln,
+            merge_eps,
             fc1: matrix(&g, "mm.0.weight", merged, merged)?,
             fc1_b: req("mm.0.bias", merged)?,
             fc2: matrix(&g, "mm.2.weight", out_dim, merged)?,
@@ -179,80 +226,15 @@ impl Vision {
     /// and each block's output (`blk{l}`).
     pub fn encode_traced(&self, p: &Patches, pool: Option<&ThreadPool>, tap: &mut dyn FnMut(&str, &[f32])) -> Vec<f32> {
         let (dim, n) = (self.dim, p.pos.len());
-        let hs = dim / self.heads;
-        // 1-2. Patch embedding plus the resampled position table.
         let mut x = vec![0f32; n * dim];
         k::linear_batch_on(pool, &mut x, &p.data, &self.patch, n);
-        par_chunks_mut(pool, &mut x, dim, &|i, row| {
-            add(row, &self.patch_b);
-            self.add_position(row, p.pos[i], p.grid_h, p.grid_w);
-        });
-        tap("embed", &x);
-        // The rotary angles of each patch: pairs 0..hs/4 turn with the row,
-        // hs/4..hs/2 with the column (`hs/4` frequencies each).
-        let quarter = hs / 4;
-        let inv: Vec<f32> = (0..quarter).map(|j| 1.0 / self.theta.powf((2 * j) as f32 / (hs / 2) as f32)).collect();
-        let rot: Vec<(f32, f32)> = p
-            .pos
-            .iter()
-            .flat_map(|&(r, c)| {
-                let inv = &inv;
-                (0..2 * quarter).map(move |j| {
-                    let a = if j < quarter { r as f32 * inv[j] } else { c as f32 * inv[j - quarter] };
-                    (a.sin(), a.cos())
-                })
-            })
-            .collect();
-        let mut h = vec![0f32; n * dim];
-        let mut qkv = vec![0f32; n * 3 * dim];
-        let mut att = vec![0f32; n * dim];
-        let mut up = vec![0f32; n * self.ffn];
-        for (l, b) in self.blocks.iter().enumerate() {
-            par_chunks_mut(pool, &mut h, dim, &|i, o| layer_norm(o, &x[i * dim..(i + 1) * dim], &b.ln1, self.eps));
-            k::linear_batch_on(pool, &mut qkv, &h, &b.qkv, n);
-            par_chunks_mut(pool, &mut qkv, 3 * dim, &|i, row| {
-                add(row, &b.qkv_b);
-                let rot = &rot[i * 2 * quarter..(i + 1) * 2 * quarter];
-                for head in row[..2 * dim].chunks_exact_mut(hs) {
-                    for (j, &(sin, cos)) in rot.iter().enumerate() {
-                        let (a, z) = (head[j], head[j + hs / 2]);
-                        head[j] = a * cos - z * sin;
-                        head[j + hs / 2] = a * sin + z * cos;
-                    }
-                }
-            });
-            let qkv = &qkv;
-            par_chunks_mut(pool, &mut att, dim, &|i, o| {
-                let mut scores = vec![0f32; n];
-                for hd in 0..self.heads {
-                    let q = &qkv[i * 3 * dim + hd * hs..][..hs];
-                    let keys = |j: usize| &qkv[j * 3 * dim + dim + hd * hs..][..hs];
-                    let values = |j: usize| &qkv[j * 3 * dim + 2 * dim + hd * hs..][..hs];
-                    k::attention_head(&mut o[hd * hs..(hd + 1) * hs], q, keys, values, n - 1, &mut scores);
-                }
-            });
-            k::linear_batch_on(pool, &mut h, &att, &b.out, n);
-            par_chunks_mut(pool, &mut x, dim, &|i, row| {
-                for ((v, &a), &bias) in row.iter_mut().zip(&h[i * dim..(i + 1) * dim]).zip(b.out_b.iter()) {
-                    *v += a + bias;
-                }
-            });
-            par_chunks_mut(pool, &mut h, dim, &|i, o| layer_norm(o, &x[i * dim..(i + 1) * dim], &b.ln2, self.eps));
-            k::linear_batch_on(pool, &mut up, &h, &b.up, n);
-            par_chunks_mut(pool, &mut up, self.ffn, &|_, row| {
-                add(row, &b.up_b);
-                row.iter_mut().for_each(|v| *v = gelu_tanh(*v));
-            });
-            k::linear_batch_on(pool, &mut h, &up, &b.down, n);
-            par_chunks_mut(pool, &mut x, dim, &|i, row| {
-                for ((v, &a), &bias) in row.iter_mut().zip(&h[i * dim..(i + 1) * dim]).zip(b.down_b.iter()) {
-                    *v += a + bias;
-                }
-            });
-            tap(&format!("blk{l}"), &x);
+        match &self.tower {
+            Tower::Qwen(t) => t.run(&mut x, dim, p, pool, tap),
+            Tower::Lfm3(t) => t.run(&mut x, p, pool, tap),
         }
-        // 4. The merger: each run of merge² patches is one LM token.
-        par_chunks_mut(pool, &mut h, dim, &|i, o| layer_norm(o, &x[i * dim..(i + 1) * dim], &self.post_ln, self.eps));
+        // The merger: each run of merge² patches is one LM token.
+        let mut h = vec![0f32; n * dim];
+        par_chunks_mut(pool, &mut h, dim, &|i, o| layer_norm(o, &x[i * dim..(i + 1) * dim], &self.merge_ln, self.merge_eps));
         let m = n / (self.geometry.merge * self.geometry.merge);
         let wide = dim * self.geometry.merge * self.geometry.merge;
         let mut mid = vec![0f32; m * wide];
@@ -266,10 +248,71 @@ impl Vision {
         par_chunks_mut(pool, &mut out, self.out_dim, &|_, row| add(row, &self.fc2_b));
         out
     }
+}
+
+impl QwenTower {
+    fn run(&self, x: &mut [f32], dim: usize, p: &Patches, pool: Option<&ThreadPool>, tap: &mut dyn FnMut(&str, &[f32])) {
+        let n = p.pos.len();
+        let hs = dim / self.heads;
+        // The patch bias plus the resampled position table.
+        par_chunks_mut(pool, x, dim, &|i, row| {
+            add(row, &self.patch_b);
+            self.add_position(row, dim, p.pos[i], p.grid_h, p.grid_w);
+        });
+        tap("embed", x);
+        // The rotary angles of each patch: pairs 0..hs/4 turn with the row,
+        // hs/4..hs/2 with the column (`hs/4` frequencies each).
+        let rot = axial_rotation(&p.pos, hs, self.theta);
+        let quarter = hs / 4;
+        let mut h = vec![0f32; n * dim];
+        let mut qkv = vec![0f32; n * 3 * dim];
+        let mut att = vec![0f32; n * dim];
+        let mut up = vec![0f32; n * self.ffn];
+        for (l, b) in self.blocks.iter().enumerate() {
+            par_chunks_mut(pool, &mut h, dim, &|i, o| layer_norm(o, &x[i * dim..(i + 1) * dim], &b.ln1, self.eps));
+            k::linear_batch_on(pool, &mut qkv, &h, &b.qkv, n);
+            par_chunks_mut(pool, &mut qkv, 3 * dim, &|i, row| {
+                add(row, &b.qkv_b);
+                let rot = &rot[i * 2 * quarter..(i + 1) * 2 * quarter];
+                for head in row[..2 * dim].chunks_exact_mut(hs) {
+                    rotate_halves(head, rot);
+                }
+            });
+            let qkv = &qkv;
+            par_chunks_mut(pool, &mut att, dim, &|i, o| {
+                let mut scores = vec![0f32; n];
+                for hd in 0..self.heads {
+                    let q = &qkv[i * 3 * dim + hd * hs..][..hs];
+                    let keys = |j: usize| &qkv[j * 3 * dim + dim + hd * hs..][..hs];
+                    let values = |j: usize| &qkv[j * 3 * dim + 2 * dim + hd * hs..][..hs];
+                    k::attention_head(&mut o[hd * hs..(hd + 1) * hs], q, keys, values, n - 1, &mut scores);
+                }
+            });
+            k::linear_batch_on(pool, &mut h, &att, &b.out, n);
+            par_chunks_mut(pool, x, dim, &|i, row| {
+                for ((v, &a), &bias) in row.iter_mut().zip(&h[i * dim..(i + 1) * dim]).zip(b.out_b.iter()) {
+                    *v += a + bias;
+                }
+            });
+            par_chunks_mut(pool, &mut h, dim, &|i, o| layer_norm(o, &x[i * dim..(i + 1) * dim], &b.ln2, self.eps));
+            k::linear_batch_on(pool, &mut up, &h, &b.up, n);
+            par_chunks_mut(pool, &mut up, self.ffn, &|_, row| {
+                add(row, &b.up_b);
+                row.iter_mut().for_each(|v| *v = gelu_tanh(*v));
+            });
+            k::linear_batch_on(pool, &mut h, &up, &b.down, n);
+            par_chunks_mut(pool, x, dim, &|i, row| {
+                for ((v, &a), &bias) in row.iter_mut().zip(&h[i * dim..(i + 1) * dim]).zip(b.down_b.iter()) {
+                    *v += a + bias;
+                }
+            });
+            tap(&format!("blk{l}"), x);
+        }
+    }
 
     /// `row += ` the position table resampled to a `gh × gw` grid at patch
     /// `(r, c)`: bilinear, the grid's corners on the table's corners.
-    fn add_position(&self, row: &mut [f32], (r, c): (usize, usize), gh: usize, gw: usize) {
+    fn add_position(&self, row: &mut [f32], dim: usize, (r, c): (usize, usize), gh: usize, gw: usize) {
         let side = self.side;
         let taps = |i: usize, size: usize| {
             let src = i as f32 * (side - 1) as f32 / (size.max(2) - 1) as f32;
@@ -281,14 +324,42 @@ impl Vision {
         for (hr, wh) in taps(r, gh) {
             for (wc, ww) in taps(c, gw) {
                 let w = wh * ww;
-                let t = &self.pos[(hr * side + wc) * self.dim..][..self.dim];
+                let t = &self.pos[(hr * side + wc) * dim..][..dim];
                 row.iter_mut().zip(t).for_each(|(v, &p)| *v += w * p);
             }
         }
     }
 }
 
-fn add(x: &mut [f32], b: &[f32]) {
+/// Each patch's 2D rotation, `hs / 2` (sin, cos) pairs a patch: pair `j <
+/// hs/4` turns by the patch row times `θ^(-2j / (hs/2))`, pair `hs/4 + j`
+/// by the column times the same frequency.
+pub(crate) fn axial_rotation(pos: &[(usize, usize)], hs: usize, theta: f32) -> Vec<(f32, f32)> {
+    let quarter = hs / 4;
+    let inv: Vec<f32> = (0..quarter).map(|j| 1.0 / theta.powf((2 * j) as f32 / (hs / 2) as f32)).collect();
+    pos.iter()
+        .flat_map(|&(r, c)| {
+            let inv = &inv;
+            (0..2 * quarter).map(move |j| {
+                let a = if j < quarter { r as f32 * inv[j] } else { c as f32 * inv[j - quarter] };
+                (a.sin(), a.cos())
+            })
+        })
+        .collect()
+}
+
+/// Rotates one head by `rot` in the rotate-half layout: pair `j` is
+/// `(head[j], head[j + hs/2])`.
+pub(crate) fn rotate_halves(head: &mut [f32], rot: &[(f32, f32)]) {
+    let half = head.len() / 2;
+    for (j, &(sin, cos)) in rot.iter().enumerate() {
+        let (a, z) = (head[j], head[j + half]);
+        head[j] = a * cos - z * sin;
+        head[j + half] = a * sin + z * cos;
+    }
+}
+
+pub(crate) fn add(x: &mut [f32], b: &[f32]) {
     x.iter_mut().zip(b).for_each(|(v, &b)| *v += b);
 }
 
@@ -413,6 +484,74 @@ mod tests {
             }
             eprintln!("lfm3-vl image {i}: {}×{} grid, worst {worst:.2e}", ours.grid_h, ours.grid_w);
         }
+    }
+
+    /// LFM3-VL V2: the mmproj loads as LFM3-VL with the processor's pixel
+    /// bounds; a projector we do not know, or a file missing tensors, is
+    /// refused naming what is wrong.
+    #[test]
+    fn lfm3_vl_mmproj_loads_and_refuses() {
+        let Some(path) = host_golden("lfm3-vl/gguf/mmproj-LFM3-VL-2B-F16.gguf") else { return };
+        let v = Vision::load(&path, 256).unwrap();
+        assert_eq!(v.kind, Kind::Lfm3Vl);
+        assert_eq!((v.out_dim, v.dim, v.geometry.patch, v.geometry.merge), (2048, 1024, 16, 2));
+        assert_eq!((v.geometry.min_pixels, v.geometry.max_pixels), (65536, 256 * 32 * 32));
+        let Tower::Lfm3(t) = &v.tower else { panic!("not the LFM3-VL tower") };
+        assert_eq!(t.layer_kinds(), "CCACACACACACAC", "layer_types of config.json");
+        assert_eq!(v.merge_eps, 1e-6);
+
+        let g = Gguf::open(&path).unwrap();
+        let dir = std::env::temp_dir().join(format!("aether-vision-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, kind: &str| {
+            let mut w = crate::format::gguf::Writer::with_metadata_of(&g);
+            w.set_str("clip.vision.projector_type", kind);
+            let p = dir.join(name);
+            w.write(&mut std::fs::File::create(&p).unwrap(), |_| unreachable!()).unwrap();
+            p
+        };
+        let e = Vision::load(write("other.gguf", "resampler"), 256).err().unwrap().to_string();
+        assert!(e.contains("\"resampler\"") && e.contains("lfm3vl"), "{e}");
+        let e = Vision::load(write("empty.gguf", "lfm3vl"), 256).err().unwrap().to_string();
+        assert!(e.contains("missing tensor v.patch_embd.weight"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// LFM3-VL V3: every block and the projector rows against transformers.
+    fn check_lfm3_encoder(path: std::path::PathBuf, tol: f32) {
+        let Some(p) = golden("lfm3-vl/ref.safetensors") else { return };
+        let st = SafeTensors::open(p).unwrap();
+        let v = Vision::load(&path, 256).unwrap();
+        let cores: Vec<usize> = (0..std::thread::available_parallelism().map_or(4, |n| n.get()).min(8)).collect();
+        let pool = ThreadPool::new(&cores).unwrap();
+        for (i, img) in images(&st).iter().enumerate() {
+            let p = patches(img, &v.geometry).unwrap();
+            let mut taps: Vec<(String, f32)> = Vec::new();
+            let out = v.encode_traced(&p, Some(&pool), &mut |name, x| {
+                let key = if name == "embed" { format!("img{i}.patch") } else { format!("img{i}.{name}") };
+                taps.push((name.to_string(), rel_err(x, &get(&st, &key))));
+            });
+            let proj = rel_err(&out, &get(&st, &format!("img{i}.proj")));
+            let worst = taps.iter().fold(0f32, |m, (_, e)| m.max(*e));
+            eprintln!("{}: image {i} ({} tokens): worst tap {worst:.2e}, projector {proj:.2e}; {taps:?}", path.display(), v.tokens(&p));
+            assert_eq!(taps.len(), 15, "the embedding and 14 blocks");
+            for (name, e) in &taps {
+                assert!(*e < tol, "image {i} {name}: relative error {e:.2e}");
+            }
+            assert!(proj < tol, "image {i}: projector relative error {proj:.2e}");
+        }
+    }
+
+    #[test]
+    fn lfm3_vl_f32_encoder_matches_transformers() {
+        let Some(p) = host_golden("lfm3-vl/gguf/mmproj-LFM3-VL-2B-f32.gguf") else { return };
+        check_lfm3_encoder(p, 1e-4);
+    }
+
+    #[test]
+    fn lfm3_vl_f16_encoder_matches_transformers() {
+        let Some(p) = host_golden("lfm3-vl/gguf/mmproj-LFM3-VL-2B-F16.gguf") else { return };
+        check_lfm3_encoder(p, 1e-2);
     }
 
     fn check_encoder(path: std::path::PathBuf, tol: f32) {
