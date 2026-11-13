@@ -58,6 +58,16 @@ names `none`, `Vulkan0` and `HTP0` too; a list of different devices is an
 error (no split). `--cpu-prompt` runs the prompt on the CPU and decodes on
 the GPU, which is the fastest mix on the Adreno (`docs/backends.md`).
 
+### The KV cache's format
+
+`-ctk` / `-ctv` (`--cache-type-k` / `--cache-type-v`) take `f32` or `f16`,
+one format for both, on `run`, `serve`, `perplexity`, `bench` (a list
+sweeps) and `speak`; `q8_0` is not supported yet. llama.cpp's default is
+f16; Aether's is f32 for now (the default is chosen by measuring both on the
+phone, `plans/kv-cache.md`). The format applies to the CPU; the GPU keeps its
+own cache and the DSP's is f16. On wikitext-2 the two engines' f16 caches
+give perplexities within 0.016 of each other.
+
 llama.cpp's default is to offload everything when it has a GPU backend;
 Aether's default is the CPU, which is the faster backend for most models
 on the phone it was measured on.

@@ -7,6 +7,15 @@ change between minor versions.
 
 ## Unreleased
 
+- A smaller KV cache on the CPU: `LoadOptions::kv_cache` and
+  `SynthesizerOptions::kv_cache` (`KvCache::F32`, the default, or `F16`),
+  llama.cpp's `-ctk` / `-ctv` on `aether run`, `serve`, `perplexity`,
+  `bench` and `speak`, `aether_open_kv` in the C ABI and `Aether.open(...,
+  kvCache)` in the AAR. f16 halves the cache's memory and the bytes
+  attention reads per token; on wikitext-2 it moves perplexity by at most
+  0.023 and stays within 0.016 of llama.cpp's f16 cache
+  (`plans/kv-cache.md`). With f32 every result is as before. The default
+  is decided on the phone.
 - Speech to text: Whisper (tiny, base, small; multilingual), from Hugging
   Face checkpoint directories, on the CPU. `audio.rs` (`Audio`, a
   mixed-radix FFT, Slaney's mel filter bank, Whisper's log-mel for one

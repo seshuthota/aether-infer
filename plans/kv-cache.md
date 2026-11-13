@@ -5,6 +5,36 @@ Written 2026-11-04 on branch `phone-prep`. Not started. It touches
 touches the matmul dispatch next to them, so it starts after `kquant-decode`
 is merged.
 
+## Progress (2026-11-13, branch `kv-f16`, `plans/next-six.md` T3)
+
+| Step | State | Result |
+| --- | --- | --- |
+| C0 | waits for the phone | – |
+| C1 | done | store/load bit for bit against numpy; every attention kernel with f16 K/V within the f32 bounds |
+| C2 | done | `LoadOptions::kv_cache`, `SynthesizerOptions::kv_cache`, `-ctk`/`-ctv`, `aether_open_kv`, the AAR's `KvCache`; batch = decode bit for bit on the host (Gemma 3, LFM3, Qwen2.5), f32 unchanged |
+| C3 | done on the PC | PPL f16 − f32: Qwen Q4_0 +0.011, Q4_K_M +0.002, LFM3 −0.023; within 0.016 of llama.cpp's f16 (below). Qwen3-TTS: Q4_K_M codes agree with the reference as often as with f32 (148 vs 147 of 173); the shipped GGUF as intelligible (Whisper, 24 clips) |
+| C4 | waits for the phone | the default stays f32 until then |
+| C5 | not started | measurement-gated; llama.cpp's q8_0 cache costs Qwen +0.23 to +0.29 PPL |
+
+C3, 20 × 512 wikitext-2, KL against the f32 / bf16 bases (raw output:
+`../Aether/results/next-six/t3-kv-f16/`):
+
+| model | llama.cpp f16 | Aether f32 | Aether f16 | llama.cpp q8_0 |
+| --- | --- | --- | --- | --- |
+| Qwen2.5 0.5B Q4_0 | 19.7283 / 0.18101 | 19.7254 / 0.18129 | 19.7366 / 0.18128 | 20.0143 / 0.19704 |
+| Qwen2.5 0.5B Q4_K_M | 16.7508 / 0.03276 | 16.7394 / 0.03312 | 16.7414 / 0.03294 | 16.9846 / 0.04539 |
+| LFM3 1.7B Q4_K_M | 24.8278 / 0.11797 | 24.8663 / 0.11872 | 24.8431 / 0.11988 | 24.9045 / 0.11686 |
+
+(PPL / mean KLD.) llama.cpp's `-ctk f32` run equals its f16 run to the last
+digit although it stores f32 (48 against 24 MiB): with `-fa on` its CPU
+attention apparently works at f16 precision either way, so it has no f32
+row of its own here.
+
+Left out, with their own caches: Whisper (self-attention cache, per-window
+cross-attention K/V), Moonshine, the GPU (its own buffers) and the DSP
+(already f16). Qwen3.5's Gated DeltaNet layers keep a recurrent state, not
+a KV cache.
+
 ## 1. Why
 
 - **The CPU cache is f32.** `State::key_cache` / `value_cache` are
