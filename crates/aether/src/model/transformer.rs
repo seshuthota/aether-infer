@@ -1483,6 +1483,29 @@ impl Transformer {
         self.batch_run(&tokens, start, Rows::From(t - 1), Some(&mm), obs)
     }
 
+    /// [`Transformer::forward_batch`] where some tokens take given
+    /// embeddings instead of their own (an LFM3-VL prompt's image tokens):
+    /// `embeds` are runs of `(first position, rows [n, dim])`, positions
+    /// absolute, every token at its plain 1D position. Chunked like
+    /// `forward_batch` for a windowed or recurrent model.
+    pub fn forward_batch_with(&mut self, tokens: &[usize], start: usize, embeds: &[(usize, &[f32])]) -> &[f32] {
+        let dim = self.config.dim;
+        for &(first, e) in embeds {
+            assert!(e.len() % dim == 0 && first >= start && first + e.len() / dim <= start + tokens.len(), "embeddings beyond the tokens");
+        }
+        assert!(self.weights.ple.is_none(), "per-layer embeddings need the tokens");
+        let mm = Multimodal { pos: &[], embeds };
+        let t = tokens.len();
+        let chunk = if self.config.has_recurrent() || self.config.has_window() { PREFILL_CHUNK } else { t.max(1) };
+        let mut last = Vec::new();
+        for a in (0..t).step_by(chunk) {
+            let b = (a + chunk).min(t);
+            last = self.batch_run(&tokens[a..b], start + a, Rows::From(b - a - 1), Some(&mm), &mut NoTrace).to_vec();
+        }
+        self.state.logits[..last.len()].copy_from_slice(&last);
+        &self.state.logits[..last.len()]
+    }
+
     fn rows_impl(&mut self, tokens: &[usize], start: usize, rows: &[usize], mm: Option<&Multimodal>) -> &[f32] {
         assert!(rows.windows(2).all(|w| w[0] < w[1]) && rows.last().is_none_or(|&r| r < tokens.len()), "rows must ascend within the tokens");
         let t = tokens.len();

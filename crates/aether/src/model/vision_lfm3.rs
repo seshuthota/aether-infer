@@ -215,3 +215,123 @@ impl Lfm3Tower {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::chat::{Message, lfm3_messages};
+    use crate::format::safetensors::SafeTensors;
+    use crate::image::{Image, patches};
+    use crate::model::vision::{Vision, expand_image_tokens};
+    use crate::testutil::{golden, host_golden};
+    use crate::weight::Format;
+
+    const QUESTION: &str = "Describe the image in one sentence.";
+    /// `eos_token_id`, which HF's `min_new_tokens=32` masks for the dump's 32 steps.
+    const EOS: usize = 124900;
+
+    fn get(st: &SafeTensors, name: &str) -> Vec<f32> {
+        let v = st.get(name).unwrap_or_else(|| panic!("reference has no {name}"));
+        let mut out = vec![0.0; v.numel()];
+        v.to_f32(&mut out);
+        out
+    }
+
+    fn argmax(x: &[f32]) -> usize {
+        x.iter().enumerate().fold((0, f32::NEG_INFINITY), |(bi, bv), (i, &v)| if v > bv { (i, v) } else { (bi, bv) }).0
+    }
+
+    /// The top two logits' gap.
+    fn gap(x: &[f32]) -> f32 {
+        let (mut a, mut b) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for &v in x {
+            if v > a {
+                (a, b) = (v, a);
+            } else if v > b {
+                b = v;
+            }
+        }
+        a - b
+    }
+
+    /// V4: the chat template with an image, the expanded prompt, the image
+    /// rows in LFM3's prefill, then 32 greedy steps (the end token masked,
+    /// as the dump's `min_new_tokens`). Returns, per image, the first step
+    /// where our greedy differs from HF's (None: all 32 equal) and our
+    /// top-two gap there.
+    fn run(lm: std::path::PathBuf, mmproj: std::path::PathBuf, logit_tol: Option<f32>) -> Vec<Option<(usize, f32)>> {
+        let st = SafeTensors::open(golden("lfm3-vl/ref.safetensors").unwrap()).unwrap();
+        let cores: Vec<usize> = (0..std::thread::available_parallelism().map_or(4, |n| n.get()).min(8)).collect();
+        let mut s = crate::session::Session::open(&lm, None, 512, Format::F32, Some(&cores)).unwrap();
+        let v = Vision::load(&mmproj, 256).unwrap();
+        let image = s.text.token_id("<|image|>").unwrap();
+        let mut out = Vec::new();
+        for i in 0..4 {
+            let rgb = st.get(&format!("img{i}.rgb")).unwrap();
+            let (h, w) = (rgb.shape[0], rgb.shape[1]);
+            let img = Image::new(w, h, get(&st, &format!("img{i}.rgb")).iter().map(|&x| x as u8).collect()).unwrap();
+            let p = patches(&img, &v.geometry).unwrap();
+            let rendered = lfm3_messages(&[Message::user_with_images(QUESTION, vec![img])], false);
+            let (ids, firsts) = expand_image_tokens(&s.text.encode(&rendered), image, &[v.tokens(&p)]).unwrap();
+            let want: Vec<usize> = get(&st, &format!("img{i}.ids")).iter().map(|&x| x as usize).collect();
+            assert_eq!(ids, want, "image {i}: prompt ids");
+            let rows = v.encode(&p, s.model.pool());
+            let mut logits = s.model.forward_batch_with(&ids, 0, &[(firsts[0], &rows)]).to_vec();
+            let hf = get(&st, &format!("img{i}.logits"));
+            let scale = hf.iter().fold(0f32, |m, x| m.max(x.abs()));
+            let err = logits.iter().zip(&hf).fold(0f32, |m, (a, b)| m.max((a - b).abs())) / scale;
+            let greedy: Vec<usize> = get(&st, &format!("img{i}.greedy")).iter().map(|&x| x as usize).collect();
+            let mut diverged = None;
+            let mut mine = Vec::new();
+            for (step, &theirs) in greedy.iter().enumerate() {
+                logits[EOS] = f32::NEG_INFINITY;
+                let t = argmax(&logits);
+                if t != theirs && diverged.is_none() {
+                    diverged = Some((step, gap(&logits)));
+                }
+                mine.push(t);
+                if step + 1 < greedy.len() {
+                    logits = s.model.forward(t, ids.len() + step).to_vec();
+                }
+            }
+            let text = |t: &[usize]| String::from_utf8_lossy(&t.iter().flat_map(|&x| s.text.piece(0, x)).collect::<Vec<u8>>()).into_owned();
+            eprintln!(
+                "{} + {}: image {i}: last logits {err:.2e} of the largest; greedy {diverged:?}\n  ours {:?}\n  HF   {:?}",
+                lm.file_name().unwrap().display(),
+                mmproj.file_name().unwrap().display(),
+                text(&mine),
+                text(&greedy)
+            );
+            if let Some(tol) = logit_tol {
+                assert!(err < tol, "image {i}: last-position logits off by {err:.2e} of the largest");
+            }
+            out.push(diverged);
+        }
+        out
+    }
+
+    /// V4 with the checkpoint's own numbers: the bf16 LM (converted from
+    /// HF, widened to f32 at load) and the f32 mmproj.
+    #[test]
+    fn lfm3_vl_bf16_matches_transformers() {
+        let (Some(lm), Some(mm)) = (host_golden("lfm3-vl/gguf/LFM3-VL-2B-bf16.gguf"), host_golden("lfm3-vl/gguf/mmproj-LFM3-VL-2B-f32.gguf")) else {
+            return;
+        };
+        let d = run(lm, mm, Some(1e-4));
+        assert!(d.iter().all(Option::is_none), "greedy differs from HF: {d:?}");
+    }
+
+    /// V4 with what an app ships: the Q8_0 LM and the F16 mmproj. The
+    /// answer is HF's on at least 3 of the 4 images, and a divergence is
+    /// at a near-tie.
+    #[test]
+    fn lfm3_vl_q8_0_answers_as_transformers() {
+        let (Some(lm), Some(mm)) = (host_golden("lfm3-vl/gguf/LFM3-VL-2B-Q8_0.gguf"), host_golden("lfm3-vl/gguf/mmproj-LFM3-VL-2B-F16.gguf")) else {
+            return;
+        };
+        let d = run(lm, mm, None);
+        assert!(d.iter().filter(|x| x.is_none()).count() >= 3, "greedy differs from HF on more than one image: {d:?}");
+        for (step, g) in d.iter().flatten() {
+            assert!(*g < 0.5, "a divergence at step {step} with a top-two gap of {g}");
+        }
+    }
+}

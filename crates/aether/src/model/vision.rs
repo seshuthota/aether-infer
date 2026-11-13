@@ -359,6 +359,29 @@ pub(crate) fn rotate_halves(head: &mut [f32], rot: &[(f32, f32)]) {
     }
 }
 
+/// LFM3-VL's prompt: each `image` token of `ids` (one per image, in
+/// order) repeated `counts[k]` times, the image's LM tokens. Returns the
+/// expanded ids and the position of each image's first token.
+pub fn expand_image_tokens(ids: &[usize], image: usize, counts: &[usize]) -> Result<(Vec<usize>, Vec<usize>), String> {
+    let found = ids.iter().filter(|&&t| t == image).count();
+    if found != counts.len() {
+        return Err(format!("the prompt has {found} image placeholders for {} images", counts.len()));
+    }
+    let mut out = Vec::with_capacity(ids.len() + counts.iter().sum::<usize>());
+    let mut firsts = Vec::with_capacity(counts.len());
+    let mut k = 0;
+    for &t in ids {
+        if t == image {
+            firsts.push(out.len());
+            out.extend(std::iter::repeat_n(image, counts[k]));
+            k += 1;
+        } else {
+            out.push(t);
+        }
+    }
+    Ok((out, firsts))
+}
+
 pub(crate) fn add(x: &mut [f32], b: &[f32]) {
     x.iter_mut().zip(b).for_each(|(v, &b)| *v += b);
 }
