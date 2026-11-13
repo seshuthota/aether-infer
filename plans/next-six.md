@@ -414,6 +414,60 @@ Read 2026-11-13 from `config.json`, `audio_tokenizer/config.json`,
     divided by the summed squared-window envelope.
   - It streams with a cache (`LiquidCodecStreamingCache`).
 
+### H0 findings (2026-11-13)
+
+- **Pins:** HF `LiquidAI/LFM3-Audio-2B` at `2d6c1f9`, GGUF repo at
+  `39670cb`, in `hostdata/lfm3-audio/{hf,gguf}/` (`hostdata/lfm3-audio/fetch.sh`
+  fetches in 256 MiB ranges; the Xet download stalled twice). Sizes:
+  checkpoint 4,004,729,320 B (BF16); LM Q4_K_M 1,099,626,016 B, Q8_0
+  1,846,236,704 B; mmproj F16 570,846,400 B, Q8_0 303,811,840 B, Q4_K_M
+  172,418,048 B. So an app ships **1.40 GB** (Q4_K_M + Q8_0 mmproj) or
+  1.27 GB (both Q4_K_M).
+- **LM GGUF:** architecture `lfm3`, 287 tensors: LFM3's own loader.
+- **The mmproj holds everything else** (`clip`, 319 tensors), so nothing
+  needs `aether quantize`:
+  - the encoder (`clip.audio.projector_type` `lfm3a`): `a.conv1d.{0,2,3,5,6}`
+    (conv_in, conv_mid, lin_mid, conv_end, lin_end; F32), `a.pre_encode.out`
+    (lin_out), `a.blk.*` (LFM2: `ln1`/`ln2`, attention `attn_{q,k,v,out}` +
+    `attn_{q,k}_norm` at layers 2, 5, 8, 11, 14, 15, 16, conv `conv_pw1` /
+    `conv_dw` (width 3) / `conv_pw2` elsewhere, `ffn_{gate,up,down}`),
+    `a.post_ln` (final norm), projector `mm.a.mlp.{0,1,3}`;
+  - the depth decoder (`clip.gen.audio.projector_type` `lfm3a_gen`):
+    `a.gen.code.proj_in` (depth_linear, bias), `mask_embd`, `embd`
+    (`[12][2017][1024]`, the per-codebook tables, tied heads), `head_norm`
+    (`[12][1024]`), `blk.{0,1,2}` (LFM3 attention with `attn_gate`),
+    `output_norm`, and `out_embd` (`[12 · 2017][2048]`: the LM-side
+    codebook table, for frames fed back);
+  - the codec decoder `a.gen.wav.*`: `quant.first.codebook` (the FSQ table,
+    `[2016][4]`), `quant.first.out_proj` (48 → 256), `tfm.in_proj` (256 →
+    512, `from_quantizer`), `tfm.blk.*` (8 LFM3 blocks with
+    `attn_post_norm` / `ffn_post_norm`: the sandwich; conv width 7;
+    attention at 2, 4, 6), `tfm.output_norm`, `tfm.out_proj` (512 → 1282).
+  - Keys carry the encoder's and the depth decoder's shapes, the window
+    (32) and the speech sampling defaults; not the RoPE bases (1e6 for all
+    three), the codec's shape or MaskGIT's 3 passes, which the engine
+    takes from the checkpoint's config.
+- **Corrections to the facts above:** the encoder's MLP is **1792** wide
+  (LFM2's `block_auto_adjust_ff_dim` turns 2560 into 1792), not 2560. The
+  end-of-audio code is **2016** (`audio_eos_code`); a frame with it in any
+  codebook ends the speech and is fed back as twelve 2016s. MaskGIT's
+  schedule is 4, 4, 4 codebooks. The LM template adds no `<think>` block.
+- **The F16 mmproj is the checkpoint's values:** the checkpoint is BF16,
+  and BF16 values in F16's range convert exactly. The checks hold it to the
+  f32 tolerance; no f32 mmproj is needed. For the LM, a BF16 GGUF converted
+  with llama.cpp's `convert_hf_to_gguf.py` (host only) is exact.
+- **llama.cpp** (`d02b4c0d6`) has the model in `mtmd` (`lfm3a`, `lfm3a-gen`):
+  the second reference for H4 / H8.
+- **Goldens** (`tools/hf_dump_lfm3_audio.py` → `testdata/lfm3-audio/`): 4
+  ASR clips (jfk and librispeech-1 from `testdata/audio`; Chinese and French
+  spoken by Qwen3-TTS through `aether speak`, resampled with ffmpeg, in
+  `hostdata/lfm3-audio/clips`). The reference transcribes all four
+  correctly. 3 TTS prompts (two English, one Chinese; greedy speech ends by
+  itself after 41, 37, 23 frames) and 2 interleaved replies (83 and 96 slots).
+- **The reference's features are f32:** at near-silent mel bins (energy
+  ~1e-10) its STFT is loose. An f64 numpy run of the same pipeline differs
+  from it by 1.27e-3, as ours does; H1's check allows that.
+
 ### What exists to reuse
 
 - LFM3 on CPU, GPU and DSP (`Arch::Lfm3`; `plans/lfm3.md`). Check whether
