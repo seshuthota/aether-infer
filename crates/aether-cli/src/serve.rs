@@ -1080,9 +1080,10 @@ fn parse(app: &App, b: &Map<String, Value>, chat: bool) -> Result<Ask, ApiError>
 }
 
 /// OpenAI's `messages`: a role and a content that is a string, null, or a
-/// list of text and `image_url` parts. An image is a data URL (the server
-/// fetches nothing); a message's images go before its text, whatever the
-/// parts' order.
+/// list of text, `image_url` and `input_audio` parts. An image is a data URL
+/// (the server fetches nothing); a clip is base64 WAV at 16 kHz (LFM3-Audio
+/// with its `--mmproj`). A message's images and clips go before its text,
+/// whatever the parts' order.
 fn messages(v: Option<&Value>) -> Result<Vec<Message>, ApiError> {
     let list = v.and_then(Value::as_array).ok_or_else(|| ApiError::bad("\"messages\" must be an array"))?;
     if list.is_empty() {
@@ -1098,7 +1099,7 @@ fn messages(v: Option<&Value>) -> Result<Vec<Message>, ApiError> {
                 Some(r) => return Err(ApiError::bad(format!("messages[{i}]: the role {r:?} is not supported (system, user, assistant)"))),
                 None => return Err(ApiError::bad(format!("messages[{i}] has no \"role\""))),
             };
-            let mut images = Vec::new();
+            let (mut images, mut audio) = (Vec::new(), Vec::new());
             let content = match m.get("content") {
                 None | Some(Value::Null) => String::new(),
                 Some(Value::String(s)) => s.clone(),
@@ -1119,7 +1120,29 @@ fn messages(v: Option<&Value>) -> Result<Vec<Message>, ApiError> {
                                 let k = images.len() + 1;
                                 images.push(crate::images::from_data_url(url).map_err(|e| ApiError::bad(format!("messages[{i}]: image {k}: {e}")))?);
                             }
-                            (t, _) => return Err(ApiError::bad(format!("messages[{i}]: content parts of type {t:?} are not supported (text, image_url)"))),
+                            (Some("input_audio"), _) => {
+                                let k = audio.len() + 1;
+                                let bad = |e: String| ApiError::bad(format!("messages[{i}]: clip {k}: {e}"));
+                                let a = p.get("input_audio");
+                                let data =
+                                    a.and_then(|a| a.get("data")).and_then(Value::as_str).ok_or_else(|| bad("an input_audio part has no \"data\"".into()))?;
+                                let format = a.and_then(|a| a.get("format")).and_then(Value::as_str).unwrap_or("wav");
+                                if format != "wav" {
+                                    return Err(bad(format!("format {format:?}: send wav (16 kHz)")));
+                                }
+                                use base64::Engine as _;
+                                let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| bad(format!("base64: {e}")))?;
+                                let wav = crate::wav::read(&bytes).map_err(bad)?;
+                                if wav.rate != 16000 {
+                                    return Err(bad(format!("{} Hz: send 16 kHz (ffmpeg -i IN -ar 16000 -ac 1 OUT.wav)", wav.rate)));
+                                }
+                                audio.push(Audio::new(wav.rate, wav.samples).map_err(bad)?);
+                            }
+                            (t, _) => {
+                                return Err(ApiError::bad(format!(
+                                    "messages[{i}]: content parts of type {t:?} are not supported (text, image_url, input_audio)"
+                                )));
+                            }
                         }
                     }
                     text
@@ -1129,7 +1152,7 @@ fn messages(v: Option<&Value>) -> Result<Vec<Message>, ApiError> {
             if m.get("tool_calls").and_then(Value::as_array).is_some_and(|t| !t.is_empty()) {
                 return Err(ApiError::bad(format!("messages[{i}]: tool calls are not supported yet")));
             }
-            Ok(Message { role, content, images, audio: Vec::new() })
+            Ok(Message { role, content, images, audio })
         })
         .collect()
 }
@@ -1368,6 +1391,16 @@ mod tests {
         assert!(messages(Some(&json!([{"role": "user", "content": [{"type": "image_url"}]}]))).is_err());
         assert!(messages(Some(&json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}]))).is_err());
         assert!(messages(Some(&json!([{"role": "user", "content": [{"type": "input_audio"}]}]))).is_err());
+        assert!(messages(Some(&json!([{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": "AAAA", "format": "mp3"}}]}]))).is_err());
+        // A clip: base64 WAV at 16 kHz, before the text.
+        let wav = |rate: u32| {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(crate::wav::write(rate, &[0.0, 0.5, -0.5, 0.25]))
+        };
+        let v = json!([{"role": "user", "content": [{"type": "text", "text": "Who speaks?"}, {"type": "input_audio", "input_audio": {"data": wav(16000), "format": "wav"}}]}]);
+        let m = messages(Some(&v)).ok().unwrap();
+        assert_eq!((m[0].content.as_str(), m[0].audio.len(), m[0].audio[0].samples.len()), ("Who speaks?", 1, 4));
+        assert!(messages(Some(&json!([{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": wav(24000)}}]}]))).is_err());
         // A data URL, in either spelling, before the text whatever the order.
         let png = crate::images::tests_png_data_url();
         let v = json!([{"role": "user", "content": [

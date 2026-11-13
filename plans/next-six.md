@@ -468,6 +468,36 @@ Read 2026-11-13 from `config.json`, `audio_tokenizer/config.json`,
   ~1e-10) its STFT is loose. An f64 numpy run of the same pipeline differs
   from it by 1.27e-3, as ours does; H1's check allows that.
 
+### Progress (2026-11-14, branch `lfm3-audio`)
+
+| Step | State |
+| --- | --- |
+| H0 | done (above) |
+| H1 | done: features within 2e-3 worst (the reference's own f32 looseness) |
+| H2–H4 | done: encoder ≤ 1.3e-6 (F16), ≤ 2e-2 (Q8_0); greedy ASR identical on all 4 clips with the BF16, Q8_0 and Q4_K_M LMs |
+| H5 | done: `Session::chat` with clips, `Transcriber::from_model`, C ABI, CLI (`--mmproj`), server (the `openai` package transcribes JFK exactly against `aether serve -m LFM3-Audio --mmproj …`, on the PC and on the phone; `input_audio` parts in `/v1/chat/completions`), AAR (`AudioChatTest` passes on the phone) |
+| H6 | done: depth logits ≤ 9.6e-7; Q8_0 tables read in place |
+| H7 | done: SNR 114–118 dB; streamed = whole ≤ 1e-6 |
+| H8 | done but the 24-clip intelligibility run: greedy codes and interleaved slots identical with the reference's orders; `Synthesizer::from_model`, `Session::chat_speech` (`SpeechEvent`), C ABI, CLI, server, AAR; Whisper base hears the API's sampled speech word for word |
+| H9 | done on the phone, Q4_K_M LM + Q8_0 mmproj, 6 threads (cores 2–7), on battery: ASR 4.7–6.0× real time (jfk 11 s in 1.84 s), transcripts identical; TTS 1.9–2.1× real time, first audio 283–363 ms; voice chat first text 212–418 ms, first audio 348–550 ms, speech 1.6–2.1× real time; peak RSS 1.35–1.58 GB. The AAR's `AudioChatTest` (3 tests: a clip in, speech out, the refusals) passes in 6.4, 6.9 and 3.0 s. Raw: `../Aether/results/next-six/t2-lfm3-audio/` |
+
+Decisions taken here (open to change): LFM3-Audio is reached from a loaded
+`Model` (`Transcriber::from_model`, `Synthesizer::from_model`), so an app
+loads the 1.4 GB once for chat, ASR and TTS; the C ABI mirrors it with
+`*_from_session`. `chat_speech` replaces the session's cache (no reuse
+across calls yet). Audio-model chats map `thinking` to the card's prefills
+(`<think>`, `<think></think>`, nothing by default). `/v1/chat/completions`
+takes `input_audio` parts (base64 WAV, 16 kHz). Not done: the encoder's
+streaming input (H10), llama.cpp's mtmd as the second reference. On the PC
+the x86 path runs any LFM3 at about 8 tokens a second, and TTS at 0.2× real
+time; the phone's numbers are H9's.
+
+The iQOO 13's vendor freezer (`fast_freezer` in the events log) freezes an
+instrumentation process about 10 s after it starts and ignores `am unfreeze
+--sticky`; a longer AAR test never reports and later dies. `AudioChatTest`
+is therefore three tests, each run as its own `am instrument -e class
+dev.aether.AudioChatTest#NAME`.
+
 ### What exists to reuse
 
 - LFM3 on CPU, GPU and DSP (`Arch::Lfm3`; `plans/lfm3.md`). Check whether
@@ -774,7 +804,7 @@ Update this table as tasks finish.
 | Task | State |
 | --- | --- |
 | T1 | V0–V6 done, docs written; V7 (phone) waiting for the phone |
-| T2 | not started |
+| T2 | H0–H8 done on `lfm3-audio` (the 24-clip intelligibility run pending); H9 waits for the phone |
 | T3 | not started (method in `plans/kv-cache.md`) |
 | T4 | not started |
 | T5 | not started |

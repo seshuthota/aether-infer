@@ -49,10 +49,16 @@ cc -O2 -Icrates/aether-capi/include app.c -Ltarget/release -laether
 | `aether_decide_images(s, request, images, n, &json)` | `aether_decide` with `n` `AetherImage`s (RGB pixels) |
 | `aether_chat_vision(s, msgs, n, temperature, top_p, max_tokens, seed, cb, user, &stats_v2)` | `aether_chat` with pictures (LFM3-VL): `AetherVisionMessage`s ([vision.md](vision.md)) |
 | `aether_chat_vision_prompt_len(s, msgs, n, &len)` | the tokens such a conversation takes, its images included |
-| `aether_transcriber_open(dir, cores, &t)` | load a Whisper checkpoint directory for speech to text ([speech.md](speech.md)) |
+| `aether_open_audio(path, mmproj, cores, max_seq, &s)` | `aether_open` with LFM3-Audio's audio mmproj, for audio in and speech out |
+| `aether_chat_audio(s, msgs, n, temperature, top_p, max_tokens, seed, cb, user, &stats_v2)` | `aether_chat` with clips (LFM3-Audio): `AetherAudioMessage`s ([speech.md](speech.md)) |
+| `aether_chat_audio_prompt_len(s, msgs, n, &len)` | the tokens such a conversation takes, its clips included |
+| `aether_chat_speech(s, msgs, n, temperature, top_p, max_tokens, seed, on_text, on_audio, user, &stats_v2)` | a reply in text and speech, interleaved (LFM3-Audio's voice chat; [text-to-speech.md](text-to-speech.md)) |
+| `aether_transcriber_open(dir, cores, &t)` | load a Whisper or Moonshine checkpoint directory for speech to text ([speech.md](speech.md)) |
+| `aether_transcriber_from_session(s, &t)` | a transcriber on an LFM3-Audio session's weights (shared; it may outlive the session) |
 | `aether_transcribe(t, samples, n, rate, language, translate, &json)` | 16 kHz mono f32 samples to a transcript: text, language and timed segments as JSON |
 | `aether_transcriber_close(t)` | free the transcriber |
 | `aether_synthesizer_open(path, cores, format, imatrix, &s)` | load a Qwen3-TTS model for text to speech: the GGUF from `aether quantize` (`format` and `imatrix` NULL), or a checkpoint directory, its talker and code predictor quantized at load time as `format` (`"f32"` or NULL, `"q8_0"`, `"q5_0"`, `"q4_0"`, `"q4_k_m"`) with the importance matrix `imatrix` if not NULL ([text-to-speech.md](text-to-speech.md)) |
+| `aether_synthesizer_from_session(s, &syn)` | a synthesizer on an LFM3-Audio session's weights (its mmproj with the speech generator) |
 | `aether_synthesizer_info(s, &json)` | the voices, the languages and the sample rate (24000) as JSON |
 | `aether_speak(s, text, voice, language, temperature, seed, on_audio, user)` | text to 24 kHz mono f32 audio, streamed through `on_audio` (returning 0 stops) |
 | `aether_synthesizer_close(s)` | free the synthesizer |
@@ -82,6 +88,13 @@ messages can show pictures: `aether_chat_vision` takes
 call and placed before the message's text. The session remembers which
 picture sits where in its cache, so a next turn keeping the same pictures
 does not encode them again ([vision.md](vision.md)). CPU sessions only.
+
+With LFM3-Audio (a session from `aether_open_audio`), user messages can
+hold clips the same way: `aether_chat_audio` takes `AetherAudioMessage {
+int role; const char *content; const AetherAudio *audio; size_t n_audio;
+}`, each `AetherAudio { const float *samples; size_t n; uint32_t rate; }`
+16 kHz mono, copied during the call ([speech.md](speech.md)).
+`aether_chat_speech` answers in text and speech at once.
 
 `AetherStatsV2` starts with `size`: set it to `sizeof(AetherStatsV2)`.
 Fields are only added at the end and only `size` bytes are written, so a

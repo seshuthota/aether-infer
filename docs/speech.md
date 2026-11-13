@@ -1,8 +1,10 @@
 # Speech to text
 
 Aether transcribes speech with **Whisper** (OpenAI, MIT), the multilingual
-tiny, base and small checkpoints, from their Hugging Face directories. The
-CPU runs it; the GPU and the DSP refuse it (`Unsupported`) for now.
+tiny, base and small checkpoints, from their Hugging Face directories, with
+**Moonshine Streaming**, and with **LFM3-Audio-2B** (LiquidAI, LFM Open
+License v1.0), a chat model that also hears and speaks ([below](#lfm3-audio-a-chat-model-that-hears)).
+The CPU runs them; the GPU and the DSP refuse them (`Unsupported`) for now.
 
 ```
 tools/fetch_models.sh whisper      # whisper-tiny and -base in testdata/models/, -small's weights in hostdata/,
@@ -86,6 +88,82 @@ Transcriber.open(dir, cores = "2-7").use { w ->
     val json = w.transcribe(samples, rate = 16000, language = "en")   // samples: FloatArray
 }
 ```
+
+## LFM3-Audio: a chat model that hears
+
+LFM3-Audio-2B is LFM3 (the text model Aether already runs) with an audio
+encoder in front and a speech generator behind ([text-to-speech.md](text-to-speech.md)).
+LiquidAI ships it as two files, and an app ships the same two:
+
+| File | Size |
+| --- | --- |
+| `LFM3-Audio-2B-Q4_K_M.gguf` (the LM; `-Q8_0`: 1.85 GB) | 1.10 GB |
+| `mmproj-LFM3-Audio-2B-Q8_0.gguf` (the encoder, depth decoder and codec; `-F16`: 571 MB) | 304 MB |
+
+The mmproj loads with the model, so one load serves a chat with clips,
+transcription and speech. Clips are 16 kHz mono; each becomes 12.5 tokens a
+second of the context.
+
+```
+$ aether transcribe -m LFM3-Audio-2B-Q4_K_M.gguf --mmproj mmproj-LFM3-Audio-2B-Q8_0.gguf -f jfk.wav -l en
+[00:00:00.000 --> 00:00:11.000]  And so, my fellow Americans, ask not what your country can do for you. Ask what you can do for your country.
+```
+
+`-l` names the language in the model card's prompt (`Perform ASR in
+English.`; 18 languages: `ar`, `da`, `de`, `el`, `en`, `es`, `fi`, `fr`,
+`he`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `sv`, `tr`, `zh`); without it the
+prompt is `Perform ASR.`. `-tr` translates into English and needs `-l`. The
+transcript is one segment over the clip (the model gives no timestamps),
+and the clip must fit the context (`-c`, default 4096: about five
+minutes).
+
+In the library, the model is loaded once and the transcriber shares it:
+
+```rust
+use aether::{Audio, LoadOptions, Message, Model, TranscribeOptions, Transcriber};
+
+let model = Model::load("LFM3-Audio-2B-Q4_K_M.gguf", &LoadOptions { mmproj: Some("mmproj-LFM3-Audio-2B-Q8_0.gguf".into()), ..Default::default() })?;
+let asr = Transcriber::from_model(&model)?;
+let t = asr.transcribe(&Audio::new(16000, samples)?, &TranscribeOptions { language: Some("en".into()), ..Default::default() })?;
+
+// Or any chat about a clip (the card's prompts: "Perform ASR in English.",
+// "Translate the following speech from French to English in text form.",
+// questions about the sound):
+let mut s = model.session()?;
+let ask = [Message::system("Answer questions about the provided audio clip."), Message::user_with_audio("What is said here?", vec![clip])];
+s.chat(&ask, &opts, |piece| { print!("{}", String::from_utf8_lossy(piece)); true })?;
+```
+
+A next turn that keeps the same clips reuses their tokens from the cache.
+From C: `aether_open_audio`, `aether_chat_audio`,
+`aether_transcriber_from_session` ([c-api.md](c-api.md)); on Android,
+`Aether.openAudio`, `Aether.Message(..., audio = listOf(Aether.Audio(samples)))`
+and `Transcriber.fromSession`; over HTTP, `aether serve -m MODEL --mmproj
+MMPROJ` serves `/v1/audio/transcriptions` with the model itself.
+
+Checked against the checkpoint's own code (transformers, f32 CPU,
+`tools/hf_dump_lfm3_audio.py`, four clips: two English, Chinese, French):
+
+| Step | Check | Measured |
+| --- | --- | --- |
+| Log-mel features | the processor's | ≤ 2e-3 worst, < 1% of values over 1e-4 (the f32 reference is loose at near-silent bins: numpy in f64 differs from it by 1.3e-3 too) |
+| Encoder | every layer, the projector's rows (F16 mmproj; Q8_0) | ≤ 1.3e-6 (F16), ≤ 2e-2 (Q8_0) |
+| Prompt | the ids, the audio placeholders expanded | identical |
+| ASR | the last prompt logits and greedy text, BF16 LM | ≤ 3e-6; all four transcripts identical |
+| ASR, shipped | Q8_0 and Q4_K_M LMs with the Q8_0 mmproj | all four transcripts identical |
+
+On the phone (iQOO 13, 6 threads on cores 2–7, the Q4_K_M LM and the Q8_0
+mmproj, on battery; `plans/next-six.md`, T2 H9), each transcript identical
+to the reference's:
+
+| Clip | Audio | Time | Real time | Peak RSS |
+| --- | --- | --- | --- | --- |
+| jfk (English) | 11.0 s | 1.84 s | 6.0× | 1.42 GB |
+| French | 4.2 s | 0.91 s | 4.7× | 1.35 GB |
+| Chinese | 6.6 s | 1.25 s | 5.3× | 1.40 GB |
+
+The model load (about 1 s from a warm page cache) is not counted. The PC's
+x86 path is slow for any LFM3 (8 tokens a second).
 
 Not done yet (`plans/architectures-and-audio.md`, Part F): speed on the
 phone against whisper.cpp, and Moonshine's streaming models. Speed is not

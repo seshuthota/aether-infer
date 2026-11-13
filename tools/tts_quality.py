@@ -1,4 +1,4 @@
-"""Intelligibility of sampled Qwen3-TTS speech: the reference's against the engine's (f32, Q8_0).
+"""Intelligibility of sampled speech (Qwen3-TTS, LFM3-Audio): the reference's against the engine's.
 
 Sampled audio cannot equal the reference's (a different random generator), so
 quality is measured the way TTS papers do: transcribe each clip with an ASR
@@ -19,6 +19,18 @@ that "riverbank" and "river bank", "3" and "three" agree).
 3. The scores (the shared tools/.venv: transformers 5):
 
     tools/.venv/bin/python -I tools/tts_quality.py score hostdata/whisper-small OUT/ref OUT/f32 OUT/q8_0
+
+LFM3-Audio (plans/next-six.md, T2 H8) takes the same texts and seeds, each voice
+as its gender and each language as the model card names it; its reference runs
+in the shared tools/.venv (the checkpoint's remote code, f32 CPU, the card's
+sampling: audio temperature 1.0, top-k 128, repetition penalty 1.1 over 4096
+frames):
+
+    tools/.venv/bin/python -I tools/tts_quality.py ref-lfm3 hostdata/lfm3-audio/hf OUT/ref
+    tools/tts_quality.py list-lfm3 | while IFS=$'\\t' read -r name voice lang seed text; do
+        aether speak -m LFM3-Audio-2B-Q4_K_M.gguf --mmproj mmproj-LFM3-Audio-2B-Q8_0.gguf \\
+            --voice "$voice" -l "$lang" -s "$seed" -p "$text" -o OUT/q4_k_m/$name.wav
+    done
 """
 
 import json
@@ -38,6 +50,9 @@ TEXTS = [
     ("zh1", "uncle_fu", "chinese", "请在下午三点之前把报告发给我，谢谢。"),
 ]
 SEEDS = [1, 2, 3]
+# LFM3-Audio's voices are genders; its languages the model card's names.
+GENDER = {"ryan": "male", "serena": "female", "aiden": "male", "dylan": "male", "eric": "male", "vivian": "female", "uncle_fu": "male"}
+LFM3_LANGUAGE = {"english": "American English", "chinese": "Chinese"}
 
 
 def cases():
@@ -59,6 +74,49 @@ def ref(model_dir, out):
         wavs, sr = tts.generate_custom_voice(text=text, speaker=voice, language=lang)
         sf.write(out / f"{name}.wav", np.asarray(wavs[0], dtype=np.float32), sr, subtype="PCM_16")
         print(name, f"{len(wavs[0]) / sr:.2f} s", flush=True)
+
+
+def ref_lfm3(model_dir, out):
+    import wave
+
+    import numpy as np
+    import torch
+    from transformers import AutoModelForMultimodalLM, AutoProcessor
+
+    out.mkdir(parents=True, exist_ok=True)
+    proc = AutoProcessor.from_pretrained(str(model_dir), trust_remote_code=True)
+    model = AutoModelForMultimodalLM.from_pretrained(str(model_dir), trust_remote_code=True, dtype=torch.float32, attn_implementation="eager").eval()
+    codec = proc.audio_tokenizer.float().eval()
+    eos = model.config.audio_eos_code
+    for name, voice, lang, seed, text in cases():
+        conv = [
+            {"role": "system", "content": f"Perform TTS in {LFM3_LANGUAGE[lang]} using a {GENDER[voice]} voice."},
+            {"role": "user", "content": text},
+            {"role": "assistant", "content": "<|audio_start|>"},
+        ]
+        inputs = proc.apply_chat_template(conv, continue_final_message=True, tokenize=True, return_dict=True, return_tensors="pt")
+        torch.manual_seed(seed)
+        with torch.no_grad():
+            gen = model.generate(
+                **inputs,
+                max_new_tokens=1024,
+                audio_temperature=1.0,
+                audio_top_k=128,
+                audio_repetition_penalty=1.1,
+                audio_repetition_window=4096,
+                return_dict_in_generate=True,
+            )
+            n = int(gen.audio_lengths[0])
+            codes = gen.audio_codes[:1, :, :n]
+            if n and bool((codes[0, :, -1] == eos).all()):
+                codes = codes[:, :, :-1]
+            wav = codec.decode(codes).audio_values[0].float().numpy().reshape(-1)
+        with wave.open(str(out / f"{name}.wav"), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(24000)
+            w.writeframes((np.clip(wav, -1, 1) * 32767).round().astype("<i2").tobytes())
+        print(name, f"{len(wav) / 24000:.2f} s ({n} frames)", flush=True)
 
 
 def norm(text, lang):
@@ -129,6 +187,11 @@ def main():
     if mode == "list":
         for c in cases():
             print("\t".join(str(x) for x in c))
+    elif mode == "list-lfm3":
+        for name, voice, lang, seed, text in cases():
+            print("\t".join(str(x) for x in (name, GENDER[voice], LFM3_LANGUAGE[lang].lower(), seed, text)))
+    elif mode == "ref-lfm3":
+        ref_lfm3(Path(sys.argv[2]), Path(sys.argv[3]))
     elif mode == "ref":
         ref(Path(sys.argv[2]), Path(sys.argv[3]))
     elif mode == "score":

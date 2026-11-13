@@ -25,6 +25,10 @@ import java.nio.ByteOrder
  * (crates/aether/src/model/lfm3_audio.rs); this checks the binding: samples in, the
  * reference's transcript out, the prompt length, the transcriber and the synthesizer on
  * the same weights, an interleaved reply, the refusals.
+ *
+ * Three short tests rather than one: the iQOO 13's vendor freezer freezes an instrumentation
+ * process about 10 s after it starts, so each runs in its own process
+ * (`am instrument -e class dev.aether.AudioChatTest#hearsAClip ...`).
  */
 @RunWith(AndroidJUnit4::class)
 class AudioChatTest {
@@ -49,11 +53,14 @@ class AudioChatTest {
         error("no data chunk in ${file.path}")
     }
 
+    private fun files() = assumeTrue("$model, $mmproj or $jfk missing; adb push them first", model.isFile && mmproj.isFile && jfk.isFile)
+
+    private val want = "ask not what your country can do for you"
+
     @Test
-    fun transcribesAClip() {
-        assumeTrue("$model, $mmproj or $jfk missing; adb push them first", model.isFile && mmproj.isFile && jfk.isFile)
+    fun hearsAClip() {
+        files()
         val clip = Aether.Audio(wav(jfk))
-        val want = "ask not what your country can do for you"
         Aether.openAudio(model.path, mmproj.path, "2-7", 1024).use { s ->
             val ask = listOf(Aether.Message(Aether.Role.SYSTEM, "Perform ASR in English."), Aether.Message(Aether.Role.USER, "", audio = listOf(clip)))
             // HF's prompt: 138 audio tokens and the text.
@@ -68,7 +75,13 @@ class AudioChatTest {
                 assertTrue(j.toString(), j.getString("text").contains(want))
                 assertEquals("en", j.getString("language"))
             }
+        }
+    }
 
+    @Test
+    fun speaks() {
+        files()
+        Aether.openAudio(model.path, mmproj.path, "2-7", 1024).use { s ->
             // Speech out: TTS on the session's weights, and an interleaved reply.
             Synthesizer.fromSession(s).use { tts ->
                 var n = 0
@@ -82,7 +95,14 @@ class AudioChatTest {
             assertTrue(text.toString(), text.startsWith("The capital of France is Paris"))
             assertTrue("$samples samples", samples > Synthesizer.SAMPLE_RATE)
             assertEquals(Aether.Finish.END_OF_TURN, sp.finish)
+        }
+    }
 
+    @Test
+    fun refusesWhatItCannotHear() {
+        files()
+        val clip = Aether.Audio(wav(jfk))
+        Aether.openAudio(model.path, mmproj.path, "2-7", 256).use { s ->
             try {
                 s.chat(listOf(Aether.Message(Aether.Role.USER, "", audio = listOf(Aether.Audio(clip.samples, 44100)))), 0f, 1f, 4, 1) { true }
                 fail("44.1 kHz must throw")

@@ -2,8 +2,10 @@
 
 Aether speaks text with **Qwen3-TTS 12 Hz 0.6B CustomVoice** (Qwen, Apache
 2.0), from its Hugging Face directory: nine preset voices, ten languages,
-24 kHz mono audio, streamed as it is made. The CPU runs it; the GPU and the
-DSP refuse it (`Unsupported`) for now.
+24 kHz mono audio, streamed as it is made. It also speaks with
+**LFM3-Audio-2B** (LiquidAI), a chat model that answers in speech, alone or
+interleaved with its text ([below](#lfm3-audio-speech-from-a-chat-model)).
+The CPU runs them; the GPU and the DSP refuse them (`Unsupported`) for now.
 
 ```
 tools/fetch_models.sh qwen3tts     # the small files in testdata/models/, the 1.8 GB checkpoint and
@@ -137,6 +139,86 @@ Synthesizer.open("$models/qwen3-tts-0.6b-q4_k_m.gguf", cores = "2-7").use { tts 
     }
 }
 ```
+
+## LFM3-Audio: speech from a chat model
+
+LFM3-Audio-2B's mmproj ([speech.md](speech.md#lfm3-audio-a-chat-model-that-hears))
+carries a speech generator: for each 80 ms frame, a depth decoder makes 12
+codes from the LM's last hidden state (MaskGIT, three passes of a small
+bidirectional transformer), and LiquidCodec turns frames into 24 kHz audio
+(an inverse STFT). The frame goes back into the LM as the sum of its codes'
+rows. The codec streams: the first audio comes after one frame.
+
+Three ways to use it, all on one loaded model:
+
+```
+$ aether speak -m LFM3-Audio-2B-Q4_K_M.gguf --mmproj mmproj-LFM3-Audio-2B-Q8_0.gguf -p "Hello there." --voice male -l en-gb -o hello.wav
+$ aether speak -m LFM3-Audio-2B-Q4_K_M.gguf --mmproj mmproj-LFM3-Audio-2B-Q8_0.gguf --chat -p "What is the capital of France?" -o reply.wav
+$ aether speak -m LFM3-Audio-2B-Q4_K_M.gguf --mmproj mmproj-LFM3-Audio-2B-Q8_0.gguf --chat --audio question.wav -o reply.wav
+```
+
+`--chat` answers the question (`-p`, or a 16 kHz clip with `--audio`) in
+text and speech; the text goes to stdout as it comes, the speech to `-o`,
+and `-n` bounds the reply's tokens.
+
+```rust
+use aether::{GenerateOptions, LoadOptions, Message, Model, SpeakOptions, SpeechEvent, Synthesizer};
+
+let model = Model::load("LFM3-Audio-2B-Q4_K_M.gguf", &LoadOptions { mmproj: Some("mmproj-LFM3-Audio-2B-Q8_0.gguf".into()), ..Default::default() })?;
+
+// 1. Text to speech: the card's prompt, "Perform TTS in <language> using a <voice> voice."
+let tts = Synthesizer::from_model(&model)?;
+tts.speak("Hello there.", &SpeakOptions { voice: Some("female".into()), language: Some("en".into()), ..Default::default() }, &mut |chunk| true)?;
+
+// 2. Voice chat: text and speech interleaved (6 text tokens, then 12 frames, ...),
+//    the question in text or as a clip (Message::user_with_audio).
+let mut s = model.session()?;
+s.chat_speech(&[Message::user("What is the capital of France?")], &GenerateOptions::default(), &SpeakOptions::default(), &mut |e| {
+    match e {
+        SpeechEvent::Text(piece) => print!("{}", String::from_utf8_lossy(piece)),
+        SpeechEvent::Audio(samples) => { /* play, 24 kHz */ }
+    }
+    true
+})?;
+```
+
+The voices are `female` and `male`; the languages the card's 19
+(`american english` by default, `british english`, `arabic`, `chinese`, …,
+or `en` / `en-us`, `en-gb`, `zh`, …). Sampling defaults to the card's
+(temperature 1.0, top-k 128, a repetition penalty of 1.1 over each
+codebook's last 4096 frames); `seed` fixes it. An interleaved reply's text
+is greedy unless `GenerateOptions` says otherwise, and its speech says the
+text.
+
+From C: `aether_synthesizer_from_session` (then `aether_speak`) and
+`aether_chat_speech` (two callbacks); on Android,
+`Synthesizer.fromSession(session)` and `session.chatSpeech(...)`; over HTTP,
+`aether serve -m MODEL --mmproj MMPROJ` serves `/v1/audio/speech` with the
+model itself.
+
+On the phone (iQOO 13, 6 threads on cores 2–7, the Q4_K_M LM and the Q8_0
+mmproj, on battery; `plans/next-six.md`, T2 H9):
+
+| Use | Real time | First audio | Peak RSS |
+| --- | --- | --- | --- |
+| Text to speech, 24 clips of 3.4–5.9 s (English and Chinese) | 1.5–2.2× | 297–488 ms | 1.47 GB |
+| Voice chat, a typed question | 1.9–2.1× | 348–443 ms (first text 212–311 ms) | 1.48 GB |
+| Voice chat, a spoken question (3 s) | 1.6× | 550 ms (first text 418 ms) | 1.58 GB |
+
+The model load (about 1 s from a warm page cache) is not counted.
+
+Checked against the checkpoint's own code (transformers, f32 CPU,
+`tools/hf_dump_lfm3_audio.py`): the dump records the MaskGIT orders of its
+seeded run, and the engine takes them in the test.
+
+| Step | Check | Measured |
+| --- | --- | --- |
+| Depth decoder | the logits of every pass of every frame, with the reference's codes fed in | ≤ 9.6e-7 |
+| Codec | the FSQ rows, the stack, the spectra and the waveform for the reference's codes | SNR 114–118 dB |
+| Streaming codec | 1 frame, then 4 at a time, against the whole decode | ≤ 1e-6 |
+| Speech, greedy | three prompts (English female and male, Chinese): every frame's codes, BF16 LM | identical |
+| Interleaved, greedy | two questions: every text token and every frame's codes | identical |
+| Through the API | sampled speech (Q8_0), transcribed by Whisper base | the words of the text |
 
 ## How it is checked
 
