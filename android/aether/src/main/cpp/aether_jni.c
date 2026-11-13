@@ -206,6 +206,114 @@ Java_dev_aether_Aether_nativeChatPromptLen(JNIEnv *env, jclass cls, jlong handle
     return (jint)len;
 }
 
+/* A conversation with pictures from Kotlin: the messages as messages()
+ * reads them, counts[i] images for message i, and every image's width,
+ * height and pixels, one after another in rgb. vision_free releases it. */
+struct vision {
+    AetherMessage *plain;
+    AetherVisionMessage *m;
+    AetherImage *images;
+    jsize n;
+    jint *counts, *w, *h;
+    jbyte *px;
+    jintArray counts_a, widths_a, heights_a;
+    jbyteArray rgb_a;
+};
+
+static void vision_free(JNIEnv *env, struct vision *v) {
+    if (v->plain) free_messages(v->plain, v->n);
+    free(v->m);
+    free(v->images);
+    if (v->px) (*env)->ReleaseByteArrayElements(env, v->rgb_a, v->px, JNI_ABORT);
+    if (v->h) (*env)->ReleaseIntArrayElements(env, v->heights_a, v->h, JNI_ABORT);
+    if (v->w) (*env)->ReleaseIntArrayElements(env, v->widths_a, v->w, JNI_ABORT);
+    if (v->counts) (*env)->ReleaseIntArrayElements(env, v->counts_a, v->counts, JNI_ABORT);
+}
+
+/* Fills v; on failure throws (IllegalArgumentException for sizes that do
+ * not match, OutOfMemoryError) and returns 0 after freeing what it took. */
+static int vision_messages(JNIEnv *env, jintArray roles, jobjectArray contents, jintArray counts, jintArray widths, jintArray heights,
+                           jbyteArray rgb, struct vision *v) {
+    *v = (struct vision){.counts_a = counts, .widths_a = widths, .heights_a = heights, .rgb_a = rgb};
+    v->plain = messages(env, roles, contents, &v->n);
+    jsize k = (*env)->GetArrayLength(env, widths);
+    v->m = calloc((size_t)v->n + 1, sizeof *v->m);
+    v->images = calloc((size_t)k + 1, sizeof *v->images);
+    if (!v->plain || !v->m || !v->images) {
+        vision_free(env, v);
+        (*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/OutOfMemoryError"), "messages");
+        return 0;
+    }
+    v->counts = (*env)->GetIntArrayElements(env, counts, NULL);
+    v->w = (*env)->GetIntArrayElements(env, widths, NULL);
+    v->h = (*env)->GetIntArrayElements(env, heights, NULL);
+    v->px = (*env)->GetByteArrayElements(env, rgb, NULL);
+    jsize total = (*env)->GetArrayLength(env, rgb);
+    int ok = (*env)->GetArrayLength(env, counts) == v->n && (*env)->GetArrayLength(env, heights) == k;
+    size_t off = 0;
+    for (jsize j = 0; ok && j < k; j++) {
+        size_t len = (size_t)v->w[j] * (size_t)v->h[j] * 3;
+        if (v->w[j] <= 0 || v->h[j] <= 0 || off + len > (size_t)total) {
+            ok = 0;
+            break;
+        }
+        v->images[j] = (AetherImage){(uint32_t)v->w[j], (uint32_t)v->h[j], (const uint8_t *)v->px + off};
+        off += len;
+    }
+    jsize first = 0;
+    for (jsize i = 0; ok && i < v->n; i++) {
+        if (v->counts[i] < 0 || first + v->counts[i] > k) {
+            ok = 0;
+            break;
+        }
+        v->m[i] = (AetherVisionMessage){v->plain[i].role, v->plain[i].content, v->counts[i] ? v->images + first : NULL, (size_t)v->counts[i]};
+        first += v->counts[i];
+    }
+    if (!ok || first != k) {
+        vision_free(env, v);
+        (*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/IllegalArgumentException"), "the images' sizes do not match their pixels");
+        return 0;
+    }
+    return 1;
+}
+
+/* aether_chat_vision; returns the stats as stats_array does. */
+JNIEXPORT jdoubleArray JNICALL
+Java_dev_aether_Aether_nativeChatVision(JNIEnv *env, jclass cls, jlong handle, jintArray roles, jobjectArray contents, jintArray counts,
+                                        jintArray widths, jintArray heights, jbyteArray rgb, jfloat temperature, jfloat top_p,
+                                        jint max_tokens, jlong seed, jobject target) {
+    (void)cls;
+    jclass tc = (*env)->GetObjectClass(env, target);
+    struct callback cb = {env, target, (*env)->GetMethodID(env, tc, "onText", "([B)Z")};
+    struct vision v;
+    if (!vision_messages(env, roles, contents, counts, widths, heights, rgb, &v)) return NULL;
+    AetherSession *s = (AetherSession *)(intptr_t)handle;
+    int code = aether_chat_vision(s, v.m, (size_t)v.n, temperature, top_p, (uint32_t)max_tokens, (uint64_t)seed, on_text, &cb, NULL);
+    vision_free(env, &v);
+    if ((*env)->ExceptionCheck(env)) return NULL;
+    if (code != AETHER_OK) {
+        throw_error(env);
+        return NULL;
+    }
+    return stats_array(env, s);
+}
+
+JNIEXPORT jint JNICALL
+Java_dev_aether_Aether_nativeChatVisionPromptLen(JNIEnv *env, jclass cls, jlong handle, jintArray roles, jobjectArray contents,
+                                                 jintArray counts, jintArray widths, jintArray heights, jbyteArray rgb) {
+    (void)cls;
+    struct vision v;
+    if (!vision_messages(env, roles, contents, counts, widths, heights, rgb, &v)) return 0;
+    size_t len = 0;
+    int code = aether_chat_vision_prompt_len((AetherSession *)(intptr_t)handle, v.m, (size_t)v.n, &len);
+    vision_free(env, &v);
+    if (code != AETHER_OK) {
+        throw_error(env);
+        return 0;
+    }
+    return (jint)len;
+}
+
 JNIEXPORT jint JNICALL
 Java_dev_aether_Aether_nativeContext(JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
