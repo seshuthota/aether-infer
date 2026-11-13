@@ -212,6 +212,14 @@ impl Vision {
         })
     }
 
+    /// The LM tokens `img` becomes, without resizing it.
+    pub fn tokens_for(&self, img: &crate::image::Image) -> Result<usize, String> {
+        let g = &self.geometry;
+        let f = g.patch * g.merge;
+        let (h, w) = crate::image::smart_resize(img.height, img.width, f, g.min_pixels, g.max_pixels)?;
+        Ok((h / f) * (w / f))
+    }
+
     /// The LM tokens an image of `patches` becomes.
     pub fn tokens(&self, p: &Patches) -> usize {
         p.pos.len() / (self.geometry.merge * self.geometry.merge)
