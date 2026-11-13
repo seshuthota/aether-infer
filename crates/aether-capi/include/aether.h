@@ -78,9 +78,10 @@ typedef int (*AetherTokenCallback)(const uint8_t *bytes, size_t len, void *user)
  * thread. max_seq: longest prompt + reply in tokens. */
 int aether_open(const char *path, const char *cores, uint32_t max_seq, AetherSession **out);
 
-/* aether_open with a vision encoder for aether_decide_images: mmproj is
- * llama.cpp's mmproj GGUF of the model (e.g.
- * mmproj-Intern-Decision-0.8B-f16.gguf). image_max_tokens: the most tokens
+/* aether_open with a vision encoder: mmproj is llama.cpp's mmproj GGUF of
+ * the model, for aether_decide_images (Intern-Decision, e.g.
+ * mmproj-Intern-Decision-0.8B-f16.gguf) or aether_chat_vision (LFM3-VL,
+ * mmproj-LFM3-VL-2B-F16.gguf or -Q8_0). image_max_tokens: the most tokens
  * one image becomes, each 32 x 32 pixels (larger images are scaled down);
  * 0 means the default, 256. CPU only. */
 int aether_open_vision(const char *path, const char *mmproj, const char *cores, uint32_t max_seq, uint32_t image_max_tokens,
@@ -214,6 +215,30 @@ typedef struct {
  * are copied during the call. A session without a vision encoder is
  * AETHER_ERR_LOAD; a bad image AETHER_ERR_ARGUMENT. */
 int aether_decide_images(AetherSession *session, const char *request, const AetherImage *images, size_t n, const char **json);
+
+/* One message of a conversation with pictures, for aether_chat_vision: as
+ * AetherMessage, plus images[0..n_images] (NULL when n_images is 0), which
+ * go before its text. Only user messages take images. */
+typedef struct {
+    int role;
+    const char *content;
+    const AetherImage *images;
+    size_t n_images;
+} AetherVisionMessage;
+
+/* aether_chat with images, for an LFM3-VL session from aether_open_vision.
+ * The pixels are copied during the call. Each image is scaled to the
+ * session's image_max_tokens and encoded when its tokens run; a next turn
+ * that keeps the same pictures does not encode them again. A session
+ * without an LFM3-VL vision encoder (or a GPU or DSP one) is
+ * AETHER_ERR_LOAD; a bad image AETHER_ERR_ARGUMENT. */
+int aether_chat_vision(AetherSession *session, const AetherVisionMessage *msgs, size_t n,
+                       float temperature, float top_p, uint32_t max_tokens, uint64_t seed,
+                       AetherTokenCallback on_text, void *user, AetherStatsV2 *stats);
+
+/* aether_chat_prompt_len for aether_chat_vision's messages, the images'
+ * tokens included. */
+int aether_chat_vision_prompt_len(AetherSession *session, const AetherVisionMessage *msgs, size_t n, size_t *len);
 
 /* Speech to text (Whisper). An opaque handle of its own: a speech model
  * has no sessions or KV cache. */
