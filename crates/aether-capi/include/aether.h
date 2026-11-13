@@ -34,6 +34,10 @@ extern "C" {
 #define AETHER_FINISH_STOP      2  /* a stop string */
 #define AETHER_FINISH_CANCELLED 3  /* the callback returned 0 */
 
+/* KV cache element formats (aether_open_kv). */
+#define AETHER_KV_F32 0
+#define AETHER_KV_F16 1  /* half the cache's memory and bytes read per token */
+
 /* The library's version, e.g. "0.1.0" (a static string). */
 const char *aether_version(void);
 
@@ -77,6 +81,10 @@ typedef int (*AetherTokenCallback)(const uint8_t *bytes, size_t len, void *user)
  * cores: e.g. "2-7" (one thread per listed core), or NULL / "" for one
  * thread. max_seq: longest prompt + reply in tokens. */
 int aether_open(const char *path, const char *cores, uint32_t max_seq, AetherSession **out);
+
+/* aether_open with the KV cache's element format: AETHER_KV_F32 or
+ * AETHER_KV_F16 (anything else is AETHER_ERR_ARGUMENT). */
+int aether_open_kv(const char *path, const char *cores, uint32_t max_seq, int kv_cache, AetherSession **out);
 
 /* aether_open with a vision encoder for aether_decide_images: mmproj is
  * llama.cpp's mmproj GGUF of the model (e.g.

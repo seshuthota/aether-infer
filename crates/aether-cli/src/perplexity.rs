@@ -5,7 +5,8 @@
 //!   aether perplexity -m qwen2.5-0.5b-q4_0.gguf -f wiki.test.raw -c 512 --chunks 20 -t 6
 //!   aether perplexity -m qwen2.5-0.5b-q4_0.gguf -f wiki.test.raw --kl-divergence-base base.kld --kl-divergence
 
-use crate::args::{Args, Device, Kind};
+use crate::args::{Args, CacheType, Device, Kind};
+use aether::KvCache;
 use aether::eval::{BaseFile, Score};
 use aether::session::Session;
 use aether::weight::Format;
@@ -18,6 +19,7 @@ llama.cpp's flags (llama-perplexity):
   -m, --model PATH              GGUF file, Hugging Face directory or llama2.c .bin
   -f, --file FILE               the text (wikitext-2's wiki.test.raw for published numbers)
   -c, --ctx-size N              chunk length (default 512)
+  -ctk, -ctv T                  KV cache format: f32 (default) or f16 (one for both)
   --chunks N                    score only the first N chunks (default: all)
   -t, --threads N               CPU threads, one per core (default: one per physical core)
   -C, --cpu-mask M              the cores, as a hex mask
@@ -40,8 +42,9 @@ pub fn main(items: Vec<String>) {
     let mut dev = Device::default();
     let (mut model, mut file, mut base_file, mut kl_model) = (None::<PathBuf>, None::<PathBuf>, None::<PathBuf>, None::<PathBuf>);
     let (mut ctx, mut chunks, mut kl) = (512usize, usize::MAX, false);
+    let mut cache = CacheType::default();
     while let Some(flag) = args.next() {
-        if dev.take(&flag, &mut args) || args.ignored(&flag) {
+        if dev.take(&flag, &mut args) || cache.take(&flag, &mut args) || args.ignored(&flag) {
             continue;
         }
         match flag.as_str() {
@@ -80,10 +83,11 @@ pub fn main(items: Vec<String>) {
         _ => {}
     }
     let cores = dev.cpu_cores();
+    let kv = cache.get(&args, KvCache::F32);
     let raw = std::fs::read_to_string(&file).unwrap_or_else(|e| crate::fail(&file, e));
     match base_file {
-        Some(base) => vs_base_file(&model, &raw, &file, &base, chunks, &cores),
-        None => plain(&model, &raw, ctx, chunks, kl_model, &cores),
+        Some(base) => vs_base_file(&model, &raw, &file, &base, chunks, &cores, kv),
+        None => plain(&model, &raw, ctx, chunks, kl_model, &cores, kv),
     }
 }
 
@@ -92,16 +96,20 @@ fn open(path: &Path, ctx: usize, cores: &[usize]) -> Session {
 }
 
 /// Perplexity, and with `--kl-model` KL against a second model run here.
-fn plain(model_path: &Path, raw: &str, ctx: usize, chunks: usize, kl_model: Option<PathBuf>, cores: &[usize]) {
+/// The model under test gets the `kv` cache; a `--kl-model` reference keeps
+/// f32.
+fn plain(model_path: &Path, raw: &str, ctx: usize, chunks: usize, kl_model: Option<PathBuf>, cores: &[usize], kv: KvCache) {
     let Session { mut model, text, .. } = open(model_path, ctx, cores);
+    model.set_kv_type(kv);
     let mut base = kl_model.as_deref().map(|b| open(b, ctx, cores).model);
     let tokens = text.encode(raw);
     let n_chunks = (tokens.len() / ctx).min(chunks);
     eprintln!("perplexity: tokenizing the input: {} tokens", tokens.len());
     eprintln!(
-        "perplexity: calculating perplexity over {n_chunks} chunks, n_ctx={ctx}, weights {} {:.1} MB, {} threads",
+        "perplexity: calculating perplexity over {n_chunks} chunks, n_ctx={ctx}, weights {} {:.1} MB, KV cache {}, {} threads",
         model.weights.format_name(),
         model.weights.bytes() as f64 / 1e6,
+        model.kv_type().name(),
         cores.len()
     );
     if n_chunks == 0 {
@@ -116,10 +124,11 @@ fn plain(model_path: &Path, raw: &str, ctx: usize, chunks: usize, kl_model: Opti
 /// Perplexity and KL against llama-perplexity's `--kl-divergence-base` file,
 /// on that file's tokens (ours must equal them: checked, so a tokenizer
 /// difference cannot hide in the comparison).
-fn vs_base_file(model_path: &Path, raw: &str, file: &Path, base_path: &Path, chunks: usize, cores: &[usize]) {
+fn vs_base_file(model_path: &Path, raw: &str, file: &Path, base_path: &Path, chunks: usize, cores: &[usize], kv: KvCache) {
     let mut base = BaseFile::open(base_path).unwrap_or_else(|e| crate::fail(base_path, e));
     let ctx = base.n_ctx;
     let Session { mut model, text, .. } = open(model_path, ctx, cores);
+    model.set_kv_type(kv);
     let n = base.n_chunk.min(chunks) * ctx;
     let ours = text.encode(raw);
     if ours.len() < n || ours[..n] != base.tokens[..n] {
@@ -132,11 +141,12 @@ fn vs_base_file(model_path: &Path, raw: &str, file: &Path, base_path: &Path, chu
         std::process::exit(1);
     }
     eprintln!(
-        "perplexity: calculating perplexity and KL over {} chunks, n_ctx={ctx} (from {}), weights {} {:.1} MB, {} threads",
+        "perplexity: calculating perplexity and KL over {} chunks, n_ctx={ctx} (from {}), weights {} {:.1} MB, KV cache {}, {} threads",
         n / ctx,
         base_path.display(),
         model.weights.format_name(),
         model.weights.bytes() as f64 / 1e6,
+        model.kv_type().name(),
         cores.len()
     );
     let t = Instant::now();

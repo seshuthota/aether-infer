@@ -10,6 +10,15 @@ import java.nio.charset.CodingErrorAction
  * at a time; the engine pins the thread that opens it to the fastest core,
  * so open and generate on the same thread.
  */
+/** The element format of a CPU session's KV cache (ordinals are the C ABI's AETHER_KV_*). */
+enum class KvCache {
+    /** 4 bytes an element. */
+    F32,
+
+    /** 2 bytes an element: half the cache's memory and the bytes attention reads per token. */
+    F16,
+}
+
 class Aether private constructor(private var handle: Long) : AutoCloseable {
     /** Receives raw UTF-8 bytes; return false to stop generating. */
     fun interface OnText {
@@ -194,7 +203,11 @@ class Aether private constructor(private var handle: Long) : AutoCloseable {
         }
 
         /** Loads a .gguf file; [cores] like "2-7" (one thread per core). */
-        fun open(path: String, cores: String, maxSeq: Int) = Aether(nativeOpen(path.toByteArray(), cores.toByteArray(), maxSeq))
+        fun open(path: String, cores: String, maxSeq: Int) = Aether(nativeOpen(path.toByteArray(), cores.toByteArray(), maxSeq, -1))
+
+        /** [open] with the KV cache's element format ([KvCache.F16]: half the cache's memory). */
+        fun open(path: String, cores: String, maxSeq: Int, kvCache: KvCache) =
+            Aether(nativeOpen(path.toByteArray(), cores.toByteArray(), maxSeq, kvCache.ordinal))
 
         /**
          * [open] with a vision encoder ([mmproj], e.g. mmproj-Intern-Decision-0.8B-f16.gguf) for
@@ -219,7 +232,7 @@ class Aether private constructor(private var handle: Long) : AutoCloseable {
          */
         fun openDsp(path: String, dir: String, maxSeq: Int) = Aether(nativeOpenDsp(path.toByteArray(), dir.toByteArray(), maxSeq))
 
-        @JvmStatic private external fun nativeOpen(path: ByteArray, cores: ByteArray, maxSeq: Int): Long
+        @JvmStatic private external fun nativeOpen(path: ByteArray, cores: ByteArray, maxSeq: Int, kvCache: Int): Long
 
         @JvmStatic private external fun nativeOpenVision(path: ByteArray, mmproj: ByteArray, cores: ByteArray, maxSeq: Int, imageMaxTokens: Int): Long
 

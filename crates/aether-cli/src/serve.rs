@@ -26,10 +26,10 @@
 //! HTTP comes from `tiny_http`; the JSON from `serde_json`. Networking stays
 //! out of the engine (the library has no dependency on either).
 
-use crate::args::{Args, Device, Kind};
+use crate::args::{Args, CacheType, Device, Kind};
 use aether::{
-    Audio, Backend, Error, ErrorKind, Finish, Format, GenerateOptions, LoadOptions, Message, Model, Role, SpeakOptions, Stats, Synthesizer, SynthesizerOptions,
-    TranscribeOptions, Transcriber, Transcript,
+    Audio, Backend, Error, ErrorKind, Finish, Format, GenerateOptions, KvCache, LoadOptions, Message, Model, Role, SpeakOptions, Stats, Synthesizer,
+    SynthesizerOptions, TranscribeOptions, Transcriber, Transcript,
 };
 use serde_json::{Map, Value, json};
 use std::io::{Read, Write};
@@ -59,6 +59,8 @@ llama-server's flags:
   -np, --parallel N         slots: conversations served at once (default 1). On the CPU
                             the cores are dealt out among the slots, each its own
   -c, --ctx-size N          context positions of each slot (default 4096; 0 = the model's own)
+  -ctk, --cache-type-k T    KV cache format on the CPU: f32 (default) or f16
+  -ctv, --cache-type-v T    the same as -ctk (keys and values share one format)
   --mmproj FILE             a vision encoder: /v1/decide then takes images (data URLs)
   --image-max-tokens N      the most tokens one image becomes (default 256)
   -n, --n-predict N         a request's default max_tokens (default -1: until the context is full)
@@ -148,8 +150,9 @@ pub fn main(items: Vec<String>) {
     let (mut mmproj, mut image_max_tokens, mut whisper) = (None::<PathBuf>, 256usize, None::<PathBuf>);
     let (mut tts, mut tts_load) = (None::<PathBuf>, SynthesizerOptions::default());
     let mut defaults = GenerateOptions::default();
+    let mut cache = CacheType::default();
     while let Some(flag) = args.next() {
-        if dev.take(&flag, &mut args) || args.ignored(&flag) || ignored(&flag, &mut args) {
+        if dev.take(&flag, &mut args) || cache.take(&flag, &mut args) || args.ignored(&flag) || ignored(&flag, &mut args) {
             continue;
         }
         match flag.as_str() {
@@ -219,7 +222,14 @@ pub fn main(items: Vec<String>) {
     let groups: Vec<Option<Vec<usize>>> =
         (0..parallel).map(|i| (dev.kind == Kind::Cpu).then(|| cores.iter().skip(i).step_by(parallel).copied().collect())).collect();
 
-    let load = LoadOptions { backend: dev.backend(), context: if ctx == 0 { usize::MAX } else { ctx }, mmproj, image_max_tokens, ..Default::default() };
+    let load = LoadOptions {
+        backend: dev.backend(),
+        context: if ctx == 0 { usize::MAX } else { ctx },
+        mmproj,
+        image_max_tokens,
+        kv_cache: cache.get(&args, KvCache::F32),
+        ..Default::default()
+    };
     let model = Model::load(&model_path, &load).unwrap_or_else(|e| crate::die(e));
     eprintln!("{}", model.summary());
     let slots = Slots::start(&model, groups, queue).unwrap_or_else(|e| crate::die(e));

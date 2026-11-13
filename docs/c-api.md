@@ -31,6 +31,7 @@ cc -O2 -Icrates/aether-capi/include app.c -Ltarget/release -laether
 | --- | --- |
 | `aether_version()` | the library version, e.g. `"0.1.0"` |
 | `aether_open(path, cores, max_seq, &s)` | load on the CPU (`cores` e.g. `"2-7"`, or NULL) |
+| `aether_open_kv(path, cores, max_seq, kv_cache, &s)` | `aether_open` with the KV cache's format, `AETHER_KV_F32` or `AETHER_KV_F16` (half the cache's memory) |
 | `aether_open_gpu(path, cores, max_seq, &s)` | load for the GPU; with `cores`, prompts on the CPU |
 | `aether_open_dsp(path, dir, max_seq, &s)` | load for the Hexagon DSP (`dir`: writable) |
 | `aether_generate(s, prompt, chat, temperature, top_p, max_tokens, seed, cb, user, &stats)` | generate and stream the reply |

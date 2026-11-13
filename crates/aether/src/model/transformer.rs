@@ -18,6 +18,7 @@
 //! read of the cache, instead of recomputing the whole prefix.
 
 use super::config::{Activation, Config, LayerKind, RopeLayout};
+use super::kvcache::{KvBuf, KvCache, KvRows, with_kv};
 use crate::aligned::AlignedBuf;
 use crate::format::imatrix::Imatrix;
 use crate::kernels as k;
@@ -370,7 +371,7 @@ impl Weights {
 /// computed in chunks ([`attention_chunked`]), otherwise whole
 /// ([`attention_whole`]).
 #[allow(clippy::too_many_arguments)]
-fn attention(pool: Option<&ThreadPool>, c: &Config, layer: usize, out: &mut [f32], q: &[f32], kc: &[f32], vc: &[f32], scores: &mut [f32], pos: usize) {
+fn attention<S: KvRows>(pool: Option<&ThreadPool>, c: &Config, layer: usize, out: &mut [f32], q: &[f32], kc: S, vc: S, scores: &mut [f32], pos: usize) {
     #[cfg(target_arch = "aarch64")]
     {
         let hs = c.head_dim_of(layer);
@@ -388,13 +389,13 @@ fn attention(pool: Option<&ThreadPool>, c: &Config, layer: usize, out: &mut [f32
 /// `scores`), so with a pool they run in parallel, one thread per head at a
 /// time.
 #[allow(clippy::too_many_arguments)]
-fn attention_whole(pool: Option<&ThreadPool>, c: &Config, layer: usize, out: &mut [f32], q: &[f32], kc: &[f32], vc: &[f32], scores: &mut [f32], pos: usize) {
+fn attention_whole<S: KvRows>(pool: Option<&ThreadPool>, c: &Config, layer: usize, out: &mut [f32], q: &[f32], kc: S, vc: S, scores: &mut [f32], pos: usize) {
     let (hs, kv_dim, group, seq) = (c.head_dim_of(layer), c.kv_dim_of(layer), c.kv_group(), c.seq_len);
     let window = c.window(layer).unwrap_or(usize::MAX);
     let head = |h: usize, out_h: &mut [f32], scores_h: &mut [f32]| {
         let kv_off = (h / group) * hs; // which K/V head this query head reads
-        let keys = |t: usize| &kc[t * kv_dim + kv_off..t * kv_dim + kv_off + hs];
-        let values = |t: usize| &vc[t * kv_dim + kv_off..t * kv_dim + kv_off + hs];
+        let keys = |t: usize| kc.row(t * kv_dim + kv_off, hs);
+        let values = |t: usize| vc.row(t * kv_dim + kv_off, hs);
         k::attention_head_window(out_h, &q[h * hs..(h + 1) * hs], keys, values, pos, window, scores_h);
     };
     match pool.filter(|p| p.threads() > 1) {
@@ -434,7 +435,7 @@ const ATTN_CHUNK: usize = 64;
 /// depend only on `pos`, so the result does not depend on the threads.
 #[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments)]
-fn attention_chunked(pool: Option<&ThreadPool>, c: &Config, layer: usize, out: &mut [f32], q: &[f32], kc: &[f32], vc: &[f32], pos: usize) {
+fn attention_chunked<S: KvRows>(pool: Option<&ThreadPool>, c: &Config, layer: usize, out: &mut [f32], q: &[f32], kc: S, vc: S, pos: usize) {
     let (hs, kv_dim, g) = (c.head_dim_of(layer), c.kv_dim_of(layer), c.kv_group());
     let (n, gh) = (pos + 1, g * hs);
     let nc = n.div_ceil(ATTN_CHUNK);
@@ -446,8 +447,8 @@ fn attention_chunked(pool: Option<&ThreadPool>, c: &Config, layer: usize, out: &
         let (kvh, ch) = (i / nc, i % nc);
         let (t0, len) = (ch * ATTN_CHUNK, ATTN_CHUNK.min(n - ch * ATTN_CHUNK));
         let off = kvh * hs;
-        let keys = |t: usize| &kc[(t0 + t) * kv_dim + off..(t0 + t) * kv_dim + off + hs];
-        let values = |t: usize| &vc[(t0 + t) * kv_dim + off..(t0 + t) * kv_dim + off + hs];
+        let keys = |t: usize| kc.row((t0 + t) * kv_dim + off, hs);
+        let values = |t: usize| vc.row((t0 + t) * kv_dim + off, hs);
         let mut scores = [0.0f32; 8 * ATTN_CHUNK];
         let mut big;
         let scores: &mut [f32] = if g * ATTN_CHUNK <= scores.len() {
@@ -484,14 +485,14 @@ fn attention_chunked(pool: Option<&ThreadPool>, c: &Config, layer: usize, out: &
 /// ones fill in at the end. Each block of items has its own scores buffer;
 /// every head's result is computed exactly as in [`attention`].
 #[allow(clippy::too_many_arguments)]
-fn attention_batch(
+fn attention_batch<S: KvRows>(
     pool: Option<&ThreadPool>,
     c: &Config,
     layer: usize,
     out: &mut [f32],
     q: &[f32],
-    kc: &[f32],
-    vc: &[f32],
+    kc: S,
+    vc: S,
     scores: &mut [f32],
     start: usize,
     t: usize,
@@ -516,8 +517,8 @@ fn attention_batch(
             // the `group` query heads that read it (consecutive in q).
             let (i, kvh) = (t - 1 - j / nkv, j % nkv);
             let kv_off = kvh * hs;
-            let keys = |p: usize| &kc[p * kv_dim + kv_off..p * kv_dim + kv_off + hs];
-            let values = |p: usize| &vc[p * kv_dim + kv_off..p * kv_dim + kv_off + hs];
+            let keys = |p: usize| kc.row(p * kv_dim + kv_off, hs);
+            let values = |p: usize| vc.row(p * kv_dim + kv_off, hs);
             let h0 = (i * nh + kvh * group) * hs;
             let qg = &q[h0..h0 + group * hs];
             // SAFETY: item (i, kvh) is handed to exactly one thread, and its
@@ -909,8 +910,8 @@ struct State {
     /// Keys of every attention layer, concatenated: layer `l` starts at
     /// float `cache_off[l]` and has `cache_rows[l]` positions of
     /// `kv_dim_of(l)` floats (none for a layer reading another's cache).
-    key_cache: AlignedBuf,
-    value_cache: AlignedBuf,
+    key_cache: KvBuf,
+    value_cache: KvBuf,
     cache_off: Vec<usize>,
     cache_rows: Vec<usize>,
     /// The last 6 `u` rows of every conv layer, concatenated.
@@ -920,8 +921,11 @@ struct State {
     conv_snap: AlignedBuf,
     /// A linear copy of the sliding window for the current layer/token
     /// (or chunk): `window + PREFILL_CHUNK` K/V rows.
-    slide_k: AlignedBuf,
-    slide_v: AlignedBuf,
+    slide_k: KvBuf,
+    slide_v: KvBuf,
+    /// One token's key and value in f32, before they are stored.
+    k_row: AlignedBuf,
+    v_row: AlignedBuf,
     /// Gemma 4: this token's per-layer embedding inputs `[n_layers,
     /// ple_dim]`, and one layer's gate `[ple_dim]`.
     ple_in: AlignedBuf,
@@ -963,6 +967,8 @@ struct Batch {
     da: AlignedBuf,     // [cap, heads]
     db: AlignedBuf,     // [cap, heads]
     dout: AlignedBuf,   // [cap, value_dim]
+    k: AlignedBuf,      // [cap, kv_dim] keys before they are stored
+    v: AlignedBuf,      // [cap, kv_dim]
 }
 
 /// Which logits a batched pass returns.
@@ -1008,6 +1014,8 @@ impl Batch {
             da: z(c.delta.heads),
             db: z(c.delta.heads),
             dout: z(c.delta.value_dim()),
+            k: z(c.max_kv_dim()),
+            v: z(c.max_kv_dim()),
         }
     }
 }
@@ -1035,12 +1043,17 @@ impl Transformer {
     /// its own and no thread pool: one more conversation for the memory of
     /// its cache alone.
     pub fn share(&self) -> Transformer {
-        Transformer::on(self.config.clone(), Arc::clone(&self.weights))
+        Transformer::on_kv(self.config.clone(), Arc::clone(&self.weights), self.kv_type())
     }
 
     /// The model's state (KV cache, conv state, scratch) around `weights`,
     /// which are already in their run-time layout.
     pub fn on(config: Config, weights: Arc<Weights>) -> Transformer {
+        Transformer::on_kv(config, weights, KvCache::F32)
+    }
+
+    /// [`Transformer::on`] with a KV cache of `kv` elements.
+    pub fn on_kv(config: Config, weights: Arc<Weights>, kv: KvCache) -> Transformer {
         let c = &config;
         let mut cache_off = Vec::with_capacity(c.n_layers);
         let mut cache_rows = Vec::with_capacity(c.n_layers);
@@ -1087,15 +1100,17 @@ impl Transformer {
             att: AlignedBuf::zeros(c.n_heads * c.seq_len),
             gate: AlignedBuf::zeros(gate_len(c)),
             logits: AlignedBuf::zeros(c.vocab_size),
-            key_cache: AlignedBuf::zeros(total),
-            value_cache: AlignedBuf::zeros(total),
+            key_cache: KvBuf::zeros(kv, total),
+            value_cache: KvBuf::zeros(kv, total),
             cache_off,
             cache_rows,
             conv_state: AlignedBuf::zeros(conv_total),
             conv_off,
             conv_snap: AlignedBuf::zeros(conv_total * (MAX_DRAFT + 1)),
-            slide_k: AlignedBuf::zeros(if max_window > 0 { (max_window + PREFILL_CHUNK) * c.max_kv_dim() } else { 0 }),
-            slide_v: AlignedBuf::zeros(if max_window > 0 { (max_window + PREFILL_CHUNK) * c.max_kv_dim() } else { 0 }),
+            slide_k: KvBuf::zeros(kv, if max_window > 0 { (max_window + PREFILL_CHUNK) * c.max_kv_dim() } else { 0 }),
+            slide_v: KvBuf::zeros(kv, if max_window > 0 { (max_window + PREFILL_CHUNK) * c.max_kv_dim() } else { 0 }),
+            k_row: AlignedBuf::zeros(c.max_kv_dim()),
+            v_row: AlignedBuf::zeros(c.max_kv_dim()),
             ple_in: AlignedBuf::zeros(c.n_layers * c.ple_dim),
             ple_g: AlignedBuf::zeros(c.ple_dim),
             delta_state: AlignedBuf::zeros(delta_total),
@@ -1111,6 +1126,20 @@ impl Transformer {
         };
         let batch = Batch::new(&config, 0);
         Transformer { config, weights, state, batch, pool: None }
+    }
+
+    /// Makes the KV cache's elements `kv`, emptying it: call it before the
+    /// first pass (a model from [`Transformer::new`] starts with f32).
+    pub fn set_kv_type(&mut self, kv: KvCache) {
+        if kv == self.kv_type() {
+            return;
+        }
+        let s = &mut self.state;
+        let (n, slide) = (s.key_cache.len(), s.slide_k.len());
+        // Free the old cache before allocating the new one.
+        (s.key_cache, s.value_cache) = (KvBuf::zeros(kv, 0), KvBuf::zeros(kv, 0));
+        (s.key_cache, s.value_cache) = (KvBuf::zeros(kv, n), KvBuf::zeros(kv, n));
+        (s.slide_k, s.slide_v) = (KvBuf::zeros(kv, slide), KvBuf::zeros(kv, slide));
     }
 
     /// The threads the matrix products run on, if any (the vision encoder
@@ -1160,8 +1189,24 @@ impl Transformer {
     /// The KV cache, keys and values, each `[layer, pos, kv_dim]` (with
     /// `seq_len` positions per layer), e.g. to hand a prefilled prompt to
     /// the GPU decode path.
+    /// Panics on an f16 cache (the GPU hand-off makes its CPU model with
+    /// the default f32 cache).
     pub fn kv_cache(&self) -> (&[f32], &[f32]) {
-        (&self.state.key_cache, &self.state.value_cache)
+        match (&self.state.key_cache, &self.state.value_cache) {
+            (KvBuf::F32(k), KvBuf::F32(v)) => (k, v),
+            _ => panic!("kv_cache: the cache is not f32"),
+        }
+    }
+
+    /// The element format of the KV cache.
+    pub fn kv_type(&self) -> KvCache {
+        self.state.key_cache.kind()
+    }
+
+    /// The KV cache's size in bytes (keys and values, sliding rings
+    /// included; not the staging copies).
+    pub fn kv_bytes(&self) -> usize {
+        2 * self.state.key_cache.len() * self.kv_type().bytes()
     }
 
     /// Runs `token` at position `pos` and returns the logits for the next
@@ -1251,9 +1296,8 @@ impl Transformer {
                         let rows = if own { pre } else { pre + 1 };
                         for j in 0..rows {
                             let from = layer_off + ((pos - pre + j) % ring) * kv_dim;
-                            let dst = j * kv_dim;
-                            s.slide_k[dst..dst + kv_dim].copy_from_slice(&s.key_cache[from..from + kv_dim]);
-                            s.slide_v[dst..dst + kv_dim].copy_from_slice(&s.value_cache[from..from + kv_dim]);
+                            s.slide_k.copy_from(j * kv_dim, &s.key_cache, from, kv_dim);
+                            s.slide_v.copy_from(j * kv_dim, &s.value_cache, from, kv_dim);
                         }
                         att_pos = pre;
                         at = pre * kv_dim;
@@ -1264,15 +1308,20 @@ impl Transformer {
                     if let Some(g) = &a.gate {
                         k::linear_on(pool, &mut s.gate, &s.xb[..dim], g);
                     }
-                    let (k, v): (&mut [f32], &mut [f32]) = match window {
-                        Some(_) => (&mut s.slide_k[..], &mut s.slide_v[..]),
-                        None => (&mut s.key_cache[layer_off..], &mut s.value_cache[layer_off..]),
+                    // This token's key and value are made in f32 (`k_row`,
+                    // `v_row`), then stored in the cache's format, which
+                    // attention then reads; a layer sharing KV reads its
+                    // source's rows back (for the taps).
+                    let (kb, vb, off) = match window {
+                        Some(_) => (&mut s.slide_k, &mut s.slide_v, 0),
+                        None => (&mut s.key_cache, &mut s.value_cache, layer_off),
                     };
+                    let (k, v) = (&mut s.k_row[..kv_dim], &mut s.v_row[..kv_dim]);
                     let qr = if c.q_gate { 2 * qd } else { qd };
                     let q = &mut s.q[..qr];
                     match (&a.wk, &a.wv) {
                         (Some(wk), Some(wv)) if own => {
-                            let qkv: &mut [&mut [f32]] = &mut [&mut *q, &mut k[at..at + kv_dim], &mut v[at..at + kv_dim]];
+                            let qkv: &mut [&mut [f32]] = &mut [&mut *q, &mut *k, &mut *v];
                             k::linear_many_on(pool, qkv, &s.xb[..dim], &[&a.wq, wk, wv]);
                         }
                         _ => k::linear_on(pool, q, &s.xb[..dim], &a.wq),
@@ -1287,26 +1336,32 @@ impl Transformer {
                     }
                     bias_rope(c, l, q, None, pos);
                     if own {
-                        add_bias(&mut k[at..at + kv_dim], a.bk.as_ref());
-                        add_bias(&mut v[at..at + kv_dim], a.bv.as_ref());
+                        add_bias(k, a.bk.as_ref());
+                        add_bias(v, a.bv.as_ref());
                         if let Some(n) = &a.k_norm {
-                            k::rmsnorm_heads(&mut k[at..at + kv_dim], n, hs, c.norm_eps);
+                            k::rmsnorm_heads(k, n, hs, c.norm_eps);
                         }
                         if c.v_norm {
-                            k::rmsnorm_heads_plain(&mut v[at..at + kv_dim], hs, c.norm_eps);
+                            k::rmsnorm_heads_plain(v, hs, c.norm_eps);
                         }
-                        bias_rope(c, l, &mut k[at..at + kv_dim], None, pos);
+                        bias_rope(c, l, k, None, pos);
+                        kb.store(off + at, k);
+                        vb.store(off + at, v);
+                    } else {
+                        for i in 0..kv_dim {
+                            (k[i], v[i]) = (kb.at(off + at + i), vb.at(off + at + i));
+                        }
                     }
                     obs.tap("q", Some(l), pos, q);
-                    obs.tap("k", Some(l), pos, &k[at..at + kv_dim]);
-                    obs.tap("v", Some(l), pos, &v[at..at + kv_dim]);
+                    obs.tap("k", Some(l), pos, k);
+                    obs.tap("v", Some(l), pos, v);
                     // The kernels scale scores by 1/√hs; another scale is
                     // folded into q.
                     if let Some(sc) = c.attn_scale {
                         k::scale_inplace(q, sc * (hs as f32).sqrt());
                     }
 
-                    attention(pool, c, l, &mut s.xb[..qd], q, k, v, &mut s.att, att_pos);
+                    with_kv!(kb.view(off), vb.view(off), |kc, vc| attention(pool, c, l, &mut s.xb[..qd], q, kc, vc, &mut s.att, att_pos));
                     obs.tap("attn", Some(l), pos, &s.xb[..qd]);
                     if a.gate.is_some() {
                         k::gate_heads(&mut s.xb[..qd], &s.gate, hs);
@@ -1318,8 +1373,8 @@ impl Transformer {
                     if window.is_some() && own {
                         let ring = s.cache_rows[l];
                         let slot = layer_off + (pos % ring) * kv_dim;
-                        s.key_cache[slot..slot + kv_dim].copy_from_slice(&s.slide_k[at..at + kv_dim]);
-                        s.value_cache[slot..slot + kv_dim].copy_from_slice(&s.slide_v[at..at + kv_dim]);
+                        s.key_cache.copy_from(slot, &s.slide_k, at, kv_dim);
+                        s.value_cache.copy_from(slot, &s.slide_v, at, kv_dim);
                     }
 
                     k::linear_on(pool, &mut s.xb2, &s.xb[..qd], &a.wo);
@@ -1562,29 +1617,31 @@ impl Transformer {
                     // already holds these positions (the source runs first).
                     let (src, own) = (c.kv_source_of(l), c.owns_kv(l));
                     let layer_off = s.cache_off[src];
-                    let (att_start, c0, c1) = if let Some(w) = window {
+                    let (att_start, c0) = if let Some(w) = window {
                         let ring = s.cache_rows[src];
                         let pre = (w - 1).min(start);
                         let rows = if own { pre } else { pre + t };
                         for j in 0..rows {
                             let from = layer_off + ((start - pre + j) % ring) * kv_dim;
-                            let dst = j * kv_dim;
-                            s.slide_k[dst..dst + kv_dim].copy_from_slice(&s.key_cache[from..from + kv_dim]);
-                            s.slide_v[dst..dst + kv_dim].copy_from_slice(&s.value_cache[from..from + kv_dim]);
+                            s.slide_k.copy_from(j * kv_dim, &s.key_cache, from, kv_dim);
+                            s.slide_v.copy_from(j * kv_dim, &s.value_cache, from, kv_dim);
                         }
-                        (pre, pre * kv_dim, (pre + t) * kv_dim)
+                        (pre, pre * kv_dim)
                     } else {
-                        (start, start * kv_dim, (start + t) * kv_dim)
+                        (start, start * kv_dim)
                     };
-                    let (k, v): (&mut [f32], &mut [f32]) = match window {
-                        Some(_) => (&mut s.slide_k[..], &mut s.slide_v[..]),
-                        None => (&mut s.key_cache[layer_off..], &mut s.value_cache[layer_off..]),
+                    // As in the decode step: keys and values made in f32 in
+                    // `b.k` / `b.v`, then stored in the cache's format.
+                    let (kb, vb, off) = match window {
+                        Some(_) => (&mut s.slide_k, &mut s.slide_v, 0),
+                        None => (&mut s.key_cache, &mut s.value_cache, layer_off),
                     };
+                    let (k, v) = (&mut b.k[..t * kv_dim], &mut b.v[..t * kv_dim]);
                     let qr = if c.q_gate { 2 * qd } else { qd };
                     let q = &mut b.q[..t * qr];
                     match (&a.wk, &a.wv) {
                         (Some(wk), Some(wv)) if own => {
-                            let qkv: &mut [&mut [f32]] = &mut [&mut *q, &mut k[c0..c1], &mut v[c0..c1]];
+                            let qkv: &mut [&mut [f32]] = &mut [&mut *q, &mut *k, &mut *v];
                             k::linear_many_batch_on(pool, qkv, &b.xb[..t * dim], &[&a.wq, wk, wv], t);
                         }
                         _ => k::linear_batch_on(pool, q, &b.xb[..t * dim], &a.wq, t),
@@ -1599,15 +1656,21 @@ impl Transformer {
                     }
                     par_chunks_mut(pool, q, qd, &|i, q| rope_at(c, l, q, start + i, mm));
                     if own {
-                        par_chunks_mut(pool, &mut k[c0..c1], kv_dim, &|_, kr| add_bias(kr, a.bk.as_ref()));
-                        par_chunks_mut(pool, &mut v[c0..c1], kv_dim, &|_, vv| add_bias(vv, a.bv.as_ref()));
+                        par_chunks_mut(pool, k, kv_dim, &|_, kr| add_bias(kr, a.bk.as_ref()));
+                        par_chunks_mut(pool, v, kv_dim, &|_, vv| add_bias(vv, a.bv.as_ref()));
                         if let Some(n) = &a.k_norm {
-                            par_chunks_mut(pool, &mut k[c0..c1], kv_dim, &|_, kr| k::rmsnorm_heads(kr, n, hs, c.norm_eps));
+                            par_chunks_mut(pool, k, kv_dim, &|_, kr| k::rmsnorm_heads(kr, n, hs, c.norm_eps));
                         }
                         if c.v_norm {
-                            par_chunks_mut(pool, &mut v[c0..c1], kv_dim, &|_, vv| k::rmsnorm_heads_plain(vv, hs, c.norm_eps));
+                            par_chunks_mut(pool, v, kv_dim, &|_, vv| k::rmsnorm_heads_plain(vv, hs, c.norm_eps));
                         }
-                        par_chunks_mut(pool, &mut k[c0..c1], kv_dim, &|i, kr| rope_at(c, l, kr, start + i, mm));
+                        par_chunks_mut(pool, k, kv_dim, &|i, kr| rope_at(c, l, kr, start + i, mm));
+                        kb.store(off + c0, k);
+                        vb.store(off + c0, v);
+                    } else {
+                        for i in 0..t * kv_dim {
+                            (k[i], v[i]) = (kb.at(off + c0 + i), vb.at(off + c0 + i));
+                        }
                     }
                     if let Some(g) = &a.gate {
                         k::linear_batch_on(pool, &mut b.gate[..t * c.n_heads], &b.xb[..t * dim], g, t);
@@ -1615,8 +1678,8 @@ impl Transformer {
                     for i in 0..t {
                         let pos = start + i;
                         obs.tap("q", Some(l), pos, &q[i * qd..(i + 1) * qd]);
-                        obs.tap("k", Some(l), pos, &k[c0 + i * kv_dim..c0 + (i + 1) * kv_dim]);
-                        obs.tap("v", Some(l), pos, &v[c0 + i * kv_dim..c0 + (i + 1) * kv_dim]);
+                        obs.tap("k", Some(l), pos, &k[i * kv_dim..(i + 1) * kv_dim]);
+                        obs.tap("v", Some(l), pos, &v[i * kv_dim..(i + 1) * kv_dim]);
                     }
                     // The kernels scale scores by 1/√hs; another scale is
                     // folded into q.
@@ -1624,7 +1687,7 @@ impl Transformer {
                         k::scale_inplace(q, sc * (hs as f32).sqrt());
                     }
 
-                    attention_batch(pool, c, l, &mut b.xb[..t * qd], q, k, v, &mut s.att, att_start, t);
+                    with_kv!(kb.view(off), vb.view(off), |kc, vc| attention_batch(pool, c, l, &mut b.xb[..t * qd], q, kc, vc, &mut s.att, att_start, t));
                     for i in 0..t {
                         obs.tap("attn", Some(l), start + i, &b.xb[i * qd..(i + 1) * qd]);
                         if a.gate.is_some() {
@@ -1638,8 +1701,8 @@ impl Transformer {
                         let ring = s.cache_rows[l];
                         for i in 0..t {
                             let slot = layer_off + ((start + i) % ring) * kv_dim;
-                            s.key_cache[slot..slot + kv_dim].copy_from_slice(&s.slide_k[c0 + i * kv_dim..c0 + (i + 1) * kv_dim]);
-                            s.value_cache[slot..slot + kv_dim].copy_from_slice(&s.slide_v[c0 + i * kv_dim..c0 + (i + 1) * kv_dim]);
+                            s.key_cache.copy_from(slot, &s.slide_k, c0 + i * kv_dim, kv_dim);
+                            s.value_cache.copy_from(slot, &s.slide_v, c0 + i * kv_dim, kv_dim);
                         }
                     }
                     k::linear_batch_on(pool, &mut b.xb2[..t * dim], &b.xb[..t * qd], &a.wo, t);

@@ -65,6 +65,7 @@ defaults, as `aether run` does. `llama-server`'s defaults differ (0.8 /
 --api-key-file FILE     the keys, one per line
 -np, --parallel N       slots: conversations served at once (default 1)
 -c, --ctx-size N        positions of each slot's KV cache (default 4096; 0 = the model's own)
+-ctk, -ctv T            the KV cache's format on the CPU: f32 or f16 (one for both)
 --mmproj FILE           a vision encoder: /v1/decide then takes images
 --image-max-tokens N    the most tokens one image becomes (default 256)
 -n, --n-predict N       a request's default max_tokens (default -1: until the context is full)

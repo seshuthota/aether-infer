@@ -8,6 +8,7 @@ pub mod gguf;
 #[cfg(feature = "vulkan")]
 pub mod gpu;
 pub mod hf;
+pub mod kvcache;
 pub mod llama2c;
 pub mod moonshine;
 pub mod qwen3tts;
