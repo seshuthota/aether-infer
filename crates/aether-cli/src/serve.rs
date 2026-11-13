@@ -44,9 +44,9 @@ const HELP: &str = "usage: aether serve -m MODEL [flags]
 An OpenAI-compatible server (llama-server's flags and endpoints):
   POST /v1/chat/completions, POST /v1/completions, GET /v1/models,
   GET /health, POST /tokenize, POST /detokenize
-and with --whisper, OpenAI's speech endpoints:
+and with --whisper (or an LFM3-Audio model and its --mmproj), OpenAI's speech endpoints:
   POST /v1/audio/transcriptions, POST /v1/audio/translations
-and with --tts, OpenAI's speech synthesis:
+and with --tts (or an LFM3-Audio model and its --mmproj), OpenAI's speech synthesis:
   POST /v1/audio/speech
 
 llama-server's flags:
@@ -60,7 +60,9 @@ llama-server's flags:
                             the cores are dealt out among the slots, each its own
   -c, --ctx-size N          context positions of each slot (default 4096; 0 = the model's own)
   --mmproj FILE             a vision encoder: /v1/chat/completions (LFM3-VL) or /v1/decide
-                            (Intern-Decision) then takes images, as data URLs
+                            (Intern-Decision) then takes images, as data URLs; or
+                            LFM3-Audio's audio mmproj: the audio endpoints transcribe and
+                            speak with the model itself (unless --whisper / --tts is given)
   --image-max-tokens N      the most tokens one image becomes (default 256)
   -n, --n-predict N         a request's default max_tokens (default -1: until the context is full)
   -t, --threads N           CPU threads, one per core (default: one per physical core)
@@ -225,16 +227,28 @@ pub fn main(items: Vec<String>) {
     eprintln!("{}", model.summary());
     let slots = Slots::start(&model, groups, queue).unwrap_or_else(|e| crate::die(e));
     let alias = alias.unwrap_or_else(|| model_path.file_name().map_or_else(|| model_path.display().to_string(), |n| n.to_string_lossy().into_owned()));
-    let whisper = whisper.map(|dir| {
-        let t = Transcriber::load(&dir, &Backend::Cpu { cores: Some(cores.clone()) }).unwrap_or_else(|e| crate::die(e));
-        eprintln!("whisper: {} ({} languages)", dir.display(), t.languages().len());
-        t
-    });
-    let tts = tts.map(|dir| {
-        let t = Synthesizer::load_with(&dir, &Backend::Cpu { cores: Some(cores.clone()) }, &tts_load).unwrap_or_else(|e| crate::die(e));
-        eprintln!("tts: {} ({} voices)", dir.display(), t.voices().len());
-        t
-    });
+    let whisper = match whisper {
+        Some(dir) => {
+            let t = Transcriber::load(&dir, &Backend::Cpu { cores: Some(cores.clone()) }).unwrap_or_else(|e| crate::die(e));
+            eprintln!("whisper: {} ({} languages)", dir.display(), t.languages().len());
+            Some(t)
+        }
+        None if model.has_audio() => {
+            let t = Transcriber::from_model(&model).unwrap_or_else(|e| crate::die(e));
+            eprintln!("speech recognition: the model itself ({} languages)", t.languages().len());
+            Some(t)
+        }
+        None => None,
+    };
+    let tts = match tts {
+        Some(dir) => {
+            let t = Synthesizer::load_with(&dir, &Backend::Cpu { cores: Some(cores.clone()) }, &tts_load).unwrap_or_else(|e| crate::die(e));
+            eprintln!("tts: {} ({} voices)", dir.display(), t.voices().len());
+            Some(t)
+        }
+        // LFM3-Audio speaks itself when its mmproj has the speech generator.
+        None => Synthesizer::from_model(&model).ok().inspect(|t| eprintln!("tts: the model itself (voices {})", t.voices().join(", "))),
+    };
     let (in_whisper, in_tts) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let app = Arc::new(App { model, alias, keys, defaults, n_predict, created: now(), slots, whisper, tts, queue, in_whisper, in_tts });
 
@@ -659,7 +673,14 @@ fn decide(app: &App, mut request: Request) {
 fn audio(app: &App, mut request: Request, translate: bool) {
     let fail = |request: Request, e: ApiError| respond_json(request, e.status, &e.body());
     let Some(whisper) = &app.whisper else {
-        return fail(request, ApiError { status: 404, kind: "not_found_error", message: "no speech model: start the server with --whisper DIR".into() });
+        return fail(
+            request,
+            ApiError {
+                status: 404,
+                kind: "not_found_error",
+                message: "no speech model: start the server with --whisper DIR (or an LFM3-Audio model and its --mmproj)".into(),
+            },
+        );
     };
     let content_type = request.headers().iter().find(|h| h.field.equiv("Content-Type")).map(|h| h.value.as_str().to_string()).unwrap_or_default();
     let Some(boundary) = crate::multipart::boundary(&content_type) else {
@@ -694,7 +715,9 @@ fn audio(app: &App, mut request: Request, translate: bool) {
         Ok(a) => a,
         Err(e) => return fail(request, ApiError::bad(e)),
     };
-    let language = if translate { None } else { field("language").filter(|l| !l.is_empty()) };
+    // For a translation, `language` (not in OpenAI's form) names the
+    // spoken language, which LFM3-Audio needs.
+    let language = field("language").filter(|l| !l.is_empty());
     let Some(_place) = Place::take(&app.in_whisper, app.queue) else { return fail(request, queue_full()) };
     let t = match whisper.transcribe(&audio, &TranscribeOptions { language, translate }) {
         Ok(t) => t,
@@ -728,7 +751,14 @@ fn audio(app: &App, mut request: Request, translate: bool) {
 fn speech(app: &App, mut request: Request) {
     let fail = |request: Request, e: ApiError| respond_json(request, e.status, &e.body());
     let Some(tts) = &app.tts else {
-        return fail(request, ApiError { status: 404, kind: "not_found_error", message: "no speech synthesizer: start the server with --tts DIR".into() });
+        return fail(
+            request,
+            ApiError {
+                status: 404,
+                kind: "not_found_error",
+                message: "no speech synthesizer: start the server with --tts DIR (or an LFM3-Audio model and its --mmproj)".into(),
+            },
+        );
     };
     let b = match body(&mut request) {
         Ok(b) => b,
@@ -1099,7 +1129,7 @@ fn messages(v: Option<&Value>) -> Result<Vec<Message>, ApiError> {
             if m.get("tool_calls").and_then(Value::as_array).is_some_and(|t| !t.is_empty()) {
                 return Err(ApiError::bad(format!("messages[{i}]: tool calls are not supported yet")));
             }
-            Ok(Message { role, content, images })
+            Ok(Message { role, content, images, audio: Vec::new() })
         })
         .collect()
 }

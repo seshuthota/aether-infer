@@ -10,7 +10,7 @@ import java.nio.charset.CodingErrorAction
  * at a time; the engine pins the thread that opens it to the fastest core,
  * so open and generate on the same thread.
  */
-class Aether private constructor(private var handle: Long) : AutoCloseable {
+class Aether private constructor(internal var handle: Long) : AutoCloseable {
     /** Receives raw UTF-8 bytes; return false to stop generating. */
     fun interface OnText {
         fun onText(bytes: ByteArray): Boolean
@@ -22,9 +22,17 @@ class Aether private constructor(private var handle: Long) : AutoCloseable {
     /**
      * One message of a conversation for [chat]: its text, and the pictures it shows
      * ([images], user messages only, before the text; they need an LFM3-VL session from
-     * [openVision]).
+     * [openVision]) or the clips it holds ([audio], user messages only, before the text;
+     * they need an LFM3-Audio session from [openAudio]).
      */
-    data class Message(val role: Role, val content: String, val images: List<Image> = emptyList())
+    data class Message(val role: Role, val content: String, val images: List<Image> = emptyList(), val audio: List<Audio> = emptyList())
+
+    /** Mono PCM for [chat]: [samples] in [-1, 1] at [rate] Hz (LFM3-Audio takes 16000: resample first). */
+    class Audio(val samples: FloatArray, val rate: Int = 16000) {
+        init {
+            require(samples.isNotEmpty() && rate > 0) { "a clip needs samples and a positive rate" }
+        }
+    }
 
     /** Why a reply ended. The ordinals are the C ABI's `AETHER_FINISH_*`. */
     enum class Finish {
@@ -65,11 +73,17 @@ class Aether private constructor(private var handle: Long) : AutoCloseable {
      * conversation plus [maxTokens] must fit the context ([promptLength], [contextLength]).
      * Messages with [Message.images] need an LFM3-VL session from [openVision] on the CPU:
      * each picture is scaled to the session's token cap and encoded when its tokens run,
-     * not again in a next turn that keeps it.
+     * not again in a next turn that keeps it. Messages with [Message.audio] need an
+     * LFM3-Audio session from [openAudio], and its prompts: a system message
+     * "Perform ASR in English." transcribes a clip ([Transcriber.fromSession] does that for you).
      */
     fun chat(messages: List<Message>, temperature: Float, topP: Float, maxTokens: Int, seed: Long, onText: OnText): Stats {
         check(handle != 0L) { "session is closed" }
         val (roles, contents) = encode(messages)
+        if (messages.any { it.audio.isNotEmpty() }) {
+            val c = Clips(messages)
+            return stats(nativeChatAudio(handle, roles, contents, c.counts, c.rates, c.lengths, c.samples, temperature, topP, maxTokens, seed, onText))
+        }
         if (messages.all { it.images.isEmpty() }) {
             return stats(nativeChat(handle, roles, contents, temperature, topP, maxTokens, seed, onText))
         }
@@ -77,10 +91,31 @@ class Aether private constructor(private var handle: Long) : AutoCloseable {
         return stats(nativeChatVision(handle, roles, contents, p.counts, p.widths, p.heights, p.rgb, temperature, topP, maxTokens, seed, onText))
     }
 
-    /** The tokens [messages] take in the chat template, as [chat] would run them now (images included). */
+    /**
+     * A reply in text and speech from an LFM3-Audio session ([openAudio], its mmproj with the
+     * speech generator): the model card's voice chat, text and speech interleaved. [onText]
+     * gets the text's pieces, [onAudio] the speech (24 kHz) as it is made; either returning
+     * false stops it. Without a system message the card's is added. [temperature] (< 0:
+     * greedy), [topP] and [seed] sample the text, the speech as the card says; [maxTokens]
+     * caps text tokens and 80 ms frames together. The session's cache is replaced.
+     */
+    fun chatSpeech(
+        messages: List<Message>, temperature: Float, topP: Float, maxTokens: Int, seed: Long, onText: OnText, onAudio: Synthesizer.OnAudio,
+    ): Stats {
+        check(handle != 0L) { "session is closed" }
+        val (roles, contents) = encode(messages)
+        val c = Clips(messages)
+        return stats(nativeChatSpeech(handle, roles, contents, c.counts, c.rates, c.lengths, c.samples, temperature, topP, maxTokens, seed, onText, onAudio))
+    }
+
+    /** The tokens [messages] take in the chat template, as [chat] would run them now (images and audio included). */
     fun promptLength(messages: List<Message>): Int {
         check(handle != 0L) { "session is closed" }
         val (roles, contents) = encode(messages)
+        if (messages.any { it.audio.isNotEmpty() }) {
+            val c = Clips(messages)
+            return nativeChatAudioPromptLen(handle, roles, contents, c.counts, c.rates, c.lengths, c.samples)
+        }
         if (messages.all { it.images.isEmpty() }) return nativeChatPromptLen(handle, roles, contents)
         val p = Pixels(messages)
         return nativeChatVisionPromptLen(handle, roles, contents, p.counts, p.widths, p.heights, p.rgb)
@@ -93,6 +128,21 @@ class Aether private constructor(private var handle: Long) : AutoCloseable {
         val widths = IntArray(all.size) { all[it].width }
         val heights = IntArray(all.size) { all[it].height }
         val rgb = joined(all)
+    }
+
+    /** Every message's clips for the JNI shim: counts per message, then rates, lengths and samples in order. */
+    private class Clips(messages: List<Message>) {
+        val counts = IntArray(messages.size) { messages[it].audio.size }
+        private val all = messages.flatMap { it.audio }
+        val rates = IntArray(all.size) { all[it].rate }
+        val lengths = IntArray(all.size) { all[it].samples.size }
+        val samples = FloatArray(lengths.sum()).also { out ->
+            var at = 0
+            for (a in all) {
+                a.samples.copyInto(out, at)
+                at += a.samples.size
+            }
+        }
     }
 
     /** The context the session was opened with (maxSeq): prompt plus reply, in tokens. */
@@ -224,6 +274,13 @@ class Aether private constructor(private var handle: Long) : AutoCloseable {
             Aether(nativeOpenVision(path.toByteArray(), mmproj.toByteArray(), cores.toByteArray(), maxSeq, imageMaxTokens))
 
         /**
+         * [open] with LFM3-Audio's audio encoder ([mmproj], e.g. mmproj-LFM3-Audio-2B-Q8_0.gguf)
+         * for [chat] with [Message.audio] and [Transcriber.fromSession]. CPU.
+         */
+        fun openAudio(path: String, mmproj: String, cores: String, maxSeq: Int) =
+            Aether(nativeOpenAudio(path.toByteArray(), mmproj.toByteArray(), cores.toByteArray(), maxSeq))
+
+        /**
          * Loads a Q4_0 or Q4_K_M .gguf to decode on the GPU (Vulkan). With [cores] (like "2-7"),
          * a CPU copy of the model runs each prompt in one batch; with "" the GPU runs the
          * prompt, batched as well. Gemma 4 runs its prompt on the GPU either way
@@ -241,6 +298,22 @@ class Aether private constructor(private var handle: Long) : AutoCloseable {
         @JvmStatic private external fun nativeOpen(path: ByteArray, cores: ByteArray, maxSeq: Int): Long
 
         @JvmStatic private external fun nativeOpenVision(path: ByteArray, mmproj: ByteArray, cores: ByteArray, maxSeq: Int, imageMaxTokens: Int): Long
+
+        @JvmStatic private external fun nativeOpenAudio(path: ByteArray, mmproj: ByteArray, cores: ByteArray, maxSeq: Int): Long
+
+        @JvmStatic private external fun nativeChatAudio(
+            handle: Long, roles: IntArray, contents: Array<ByteArray>, counts: IntArray, rates: IntArray, lengths: IntArray, samples: FloatArray,
+            temperature: Float, topP: Float, maxTokens: Int, seed: Long, onText: OnText,
+        ): DoubleArray
+
+        @JvmStatic private external fun nativeChatSpeech(
+            handle: Long, roles: IntArray, contents: Array<ByteArray>, counts: IntArray, rates: IntArray, lengths: IntArray, samples: FloatArray,
+            temperature: Float, topP: Float, maxTokens: Int, seed: Long, onText: OnText, onAudio: Synthesizer.OnAudio,
+        ): DoubleArray
+
+        @JvmStatic private external fun nativeChatAudioPromptLen(
+            handle: Long, roles: IntArray, contents: Array<ByteArray>, counts: IntArray, rates: IntArray, lengths: IntArray, samples: FloatArray,
+        ): Int
 
         @JvmStatic private external fun nativeOpenGpu(path: ByteArray, cores: ByteArray, maxSeq: Int): Long
 

@@ -3,27 +3,35 @@
 //!
 //!   aether transcribe -m whisper-base/ -f clip.wav
 //!   aether transcribe -m whisper-small/ -f talk.wav -l de -tr
+//!   aether transcribe -m LFM3-Audio-2B-Q4_K_M.gguf --mmproj mmproj-LFM3-Audio-2B-Q8_0.gguf -f clip.wav -l en
 
 use crate::args::{Args, Device, Kind};
-use aether::{Audio, TranscribeOptions, Transcriber};
+use aether::{Audio, LoadOptions, Model, TranscribeOptions, Transcriber};
 use std::path::PathBuf;
 
-const HELP: &str = "usage: aether transcribe -m MODEL_DIR -f AUDIO.wav [flags]
+const HELP: &str = "usage: aether transcribe -m MODEL -f AUDIO.wav [flags]
 
-Transcribes speech with Whisper (a Hugging Face checkpoint directory:
-openai/whisper-tiny, -base, -small). The audio is a WAV file at 16 kHz,
+Transcribes speech with Whisper or Moonshine Streaming (a Hugging Face
+checkpoint directory: openai/whisper-tiny, -base, -small), or with
+LFM3-Audio (its GGUF and audio mmproj, --mmproj). The audio is a WAV file at 16 kHz,
 mono or more channels (averaged); convert anything else first, e.g.
 
   ffmpeg -i in.mp3 -ar 16000 -ac 1 out.wav
 
 Prints each segment with its times, as whisper.cpp does, or the text alone
-with -nt. Long audio is decoded 30 seconds at a time.
+with -nt. Whisper decodes long audio 30 seconds at a time; LFM3-Audio gives
+one segment over the clip, which must fit the context (12.5 tokens a
+second).
 
-  -m, --model DIR         the Whisper checkpoint directory
+  -m, --model PATH        the Whisper / Moonshine checkpoint directory, or
+                          the LFM3-Audio GGUF
+  --mmproj FILE           LFM3-Audio's audio mmproj GGUF
+  -c, --ctx-size N        LFM3-Audio's context in tokens (default 4096:
+                          about 5 minutes of audio)
   -f, --file FILE         the audio (a WAV file); may be repeated
   -l, --language LANG     the spoken language (en, de, ...; default auto:
-                          detected from the first 30 seconds)
-  -tr, --translate        translate into English
+                          Whisper detects it from the first 30 seconds)
+  -tr, --translate        translate into English (LFM3-Audio needs -l)
   -nt, --no-timestamps    print the text only
   -t, --threads N         CPU threads, one per core
   -C, --cpu-mask M        the cores, as a hex mask
@@ -41,6 +49,7 @@ pub fn main(items: Vec<String>) {
     let mut args = Args::new("transcribe", items);
     let mut dev = Device::default();
     let (mut model, mut files, mut language, mut translate, mut no_ts) = (None::<PathBuf>, Vec::<PathBuf>::new(), None::<String>, false, false);
+    let (mut mmproj, mut context) = (None::<PathBuf>, 4096usize);
     while let Some(flag) = args.next() {
         if dev.take(&flag, &mut args) {
             continue;
@@ -51,6 +60,8 @@ pub fn main(items: Vec<String>) {
                 return;
             }
             "-m" | "--model" => model = Some(args.value(&flag).into()),
+            "--mmproj" => mmproj = Some(args.value(&flag).into()),
+            "-c" | "--ctx-size" => context = args.parse(&flag),
             "-f" | "--file" => files.push(args.value(&flag).into()),
             "-l" | "--language" => language = Some(args.value(&flag)),
             "-tr" | "--translate" => translate = true,
@@ -61,12 +72,17 @@ pub fn main(items: Vec<String>) {
     if dev.kind != Kind::Cpu {
         args.fail("the CPU runs speech recognition for now");
     }
-    let model = model.unwrap_or_else(|| args.fail("-m MODEL_DIR is required"));
+    let model = model.unwrap_or_else(|| args.fail("-m MODEL is required"));
     if files.is_empty() {
         args.fail("-f AUDIO.wav is required");
     }
     let language = language.filter(|l| l != "auto");
-    let whisper = Transcriber::load(&model, &dev.backend()).unwrap_or_else(|e| crate::die(e));
+    let whisper = match mmproj {
+        None => Transcriber::load(&model, &dev.backend()),
+        Some(mm) => Model::load(&model, &LoadOptions { backend: dev.backend(), context, mmproj: Some(mm), ..Default::default() })
+            .and_then(|m| Transcriber::from_model(&m)),
+    }
+    .unwrap_or_else(|e| crate::die(e));
     if let Some(l) = &language
         && !whisper.languages().contains(l)
     {
@@ -77,7 +93,7 @@ pub fn main(items: Vec<String>) {
         let bytes = std::fs::read(file).unwrap_or_else(|e| args.fail(&format!("{}: {e}", file.display())));
         let wav = crate::wav::read(&bytes).unwrap_or_else(|e| args.fail(&format!("{}: {e}", file.display())));
         if wav.rate != 16000 {
-            args.fail(&format!("{}: {} Hz; Whisper takes 16 kHz (ffmpeg -i IN -ar 16000 -ac 1 OUT.wav)", file.display(), wav.rate));
+            args.fail(&format!("{}: {} Hz; the model takes 16 kHz (ffmpeg -i IN -ar 16000 -ac 1 OUT.wav)", file.display(), wav.rate));
         }
         let audio = Audio::new(wav.rate, wav.samples).unwrap_or_else(|e| args.fail(&format!("{}: {e}", file.display())));
         let t = whisper.transcribe(&audio, &opts).unwrap_or_else(|e| crate::die(e));

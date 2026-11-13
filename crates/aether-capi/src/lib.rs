@@ -14,8 +14,8 @@
 //!   and are only read during the call.
 
 use aether::{
-    Audio, Backend, Error, ErrorKind, Finish, Format, GenerateOptions, LoadOptions, Message, Model, Penalties, Role, Session, SpeakOptions, Stats, Synthesizer,
-    SynthesizerOptions, TranscribeOptions, Transcriber,
+    Audio, Backend, Error, ErrorKind, Finish, Format, GenerateOptions, LoadOptions, Message, Model, Penalties, Role, Session, SpeakOptions, SpeechEvent, Stats,
+    Synthesizer, SynthesizerOptions, TranscribeOptions, Transcriber,
 };
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -443,6 +443,25 @@ pub unsafe extern "C" fn aether_open_vision(
         // SAFETY: caller's contract.
         unsafe { open_with(path, out, max_seq, Backend::Cpu { cores }, None, Some((PathBuf::from(mmproj), n))) }
     })
+}
+
+/// [`aether_open`] with LFM3-Audio's audio mmproj (`mmproj`, e.g.
+/// `mmproj-LFM3-Audio-2B-Q8_0.gguf`): its chats take audio
+/// ([`aether_chat_audio`]) and [`aether_transcriber_from_session`]
+/// transcribes on its weights. CPU only.
+///
+/// # Safety
+/// As [`aether_open_vision`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_open_audio(
+    path: *const c_char,
+    mmproj: *const c_char,
+    cores: *const c_char,
+    max_seq: u32,
+    out: *mut *mut AetherSession,
+) -> c_int {
+    // SAFETY: caller's contract.
+    unsafe { aether_open_vision(path, mmproj, cores, max_seq, 0, out) }
 }
 
 /// Generates a reply to `prompt`, calling `on_text` with each piece as soon
@@ -1132,9 +1151,130 @@ unsafe fn vision_messages_arg(msgs: *const AetherVisionMessage, n: usize) -> Res
             let (role, content) = unsafe { message_arg(i, m.role, m.content) }?;
             // SAFETY: caller's contract.
             let images = unsafe { images_arg(m.images, m.n_images, &format!("message {i}'s ")) }?;
-            Ok(Message { role, content, images })
+            Ok(Message { role, content, images, audio: Vec::new() })
         })
         .collect()
+}
+
+/// One clip of mono PCM: `n` samples in [-1, 1] at `rate` Hz.
+#[repr(C)]
+pub struct AetherAudio {
+    pub samples: *const f32,
+    pub n: usize,
+    pub rate: u32,
+}
+
+/// One message of a conversation for [`aether_chat_audio`]: as
+/// [`AetherMessage`], plus the clips it holds (`audio[0..n_audio]`, null
+/// when `n_audio` is 0), which go before its text.
+#[repr(C)]
+pub struct AetherAudioMessage {
+    pub role: c_int,
+    pub content: *const c_char,
+    pub audio: *const AetherAudio,
+    pub n_audio: usize,
+}
+
+/// The conversation C passes to [`aether_chat_audio`], with its clips
+/// copied.
+///
+/// # Safety
+/// `msgs` null (with `n` = 0) or `n` messages as [`AetherAudioMessage`]
+/// describes, each clip's `samples` `n` readable floats.
+unsafe fn audio_messages_arg(msgs: *const AetherAudioMessage, n: usize) -> Result<Vec<Message>, c_int> {
+    if n == 0 {
+        set_error("a chat needs at least one message");
+        return Err(AETHER_ERR_ARGUMENT);
+    }
+    if msgs.is_null() {
+        set_error("messages is null");
+        return Err(AETHER_ERR_ARGUMENT);
+    }
+    // SAFETY: `n` readable messages (caller's contract).
+    let msgs = unsafe { std::slice::from_raw_parts(msgs, n) };
+    let mut out = Vec::with_capacity(n);
+    for (i, m) in msgs.iter().enumerate() {
+        // SAFETY: caller's contract.
+        let (role, content) = unsafe { message_arg(i, m.role, m.content) }?;
+        if m.n_audio > 0 && m.audio.is_null() {
+            set_error(format!("message {i}'s audio is null"));
+            return Err(AETHER_ERR_ARGUMENT);
+        }
+        let mut audio = Vec::with_capacity(m.n_audio);
+        for k in 0..m.n_audio {
+            // SAFETY: `audio` holds `n_audio` entries (caller's contract).
+            let a = unsafe { &*m.audio.add(k) };
+            if a.samples.is_null() || a.n == 0 {
+                set_error(format!("message {i}'s clip {}: no samples", k + 1));
+                return Err(AETHER_ERR_ARGUMENT);
+            }
+            // SAFETY: `samples` points to `n` readable floats (caller's contract).
+            let samples = unsafe { std::slice::from_raw_parts(a.samples, a.n) }.to_vec();
+            match Audio::new(a.rate, samples) {
+                Ok(clip) => audio.push(clip),
+                Err(e) => {
+                    set_error(format!("message {i}'s clip {}: {e}", k + 1));
+                    return Err(AETHER_ERR_ARGUMENT);
+                }
+            }
+        }
+        out.push(Message { role, content, images: Vec::new(), audio });
+    }
+    Ok(out)
+}
+
+/// [`aether_chat`] with audio, for an LFM3-Audio session from
+/// [`aether_open_audio`]: each clip (16 kHz) becomes the model's audio
+/// tokens, encoded when they run; a next turn that keeps the same clips
+/// does not encode them again. The samples are copied during the call. A
+/// session without an audio encoder is `AETHER_ERR_LOAD`; a bad
+/// clip or another rate `AETHER_ERR_ARGUMENT`.
+///
+/// # Safety
+/// As [`aether_chat`]; `msgs` `n` messages as [`AetherAudioMessage`]
+/// describes.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn aether_chat_audio(
+    session: *mut AetherSession,
+    msgs: *const AetherAudioMessage,
+    n: usize,
+    temperature: f32,
+    top_p: f32,
+    max_tokens: u32,
+    seed: u64,
+    on_text: AetherTokenCallback,
+    user: *mut c_void,
+    stats: *mut AetherStatsV2,
+) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let (s, messages) = match unsafe { (session_arg(session), audio_messages_arg(msgs, n)) } {
+            (Ok(s), Ok(m)) => (s, m),
+            (Err(code), _) | (_, Err(code)) => return code,
+        };
+        // SAFETY: caller's contract.
+        unsafe { chat_with(s, &messages, (temperature, top_p, max_tokens, seed), on_text, user, stats) }
+    })
+}
+
+/// [`aether_chat_prompt_len`] for [`aether_chat_audio`]'s messages: the
+/// clips' tokens included.
+///
+/// # Safety
+/// `session` as in `aether_generate`; `msgs` as in [`aether_chat_audio`];
+/// `len` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_chat_audio_prompt_len(session: *mut AetherSession, msgs: *const AetherAudioMessage, n: usize, len: *mut usize) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let (s, messages) = match unsafe { (session_arg(session), audio_messages_arg(msgs, n)) } {
+            (Ok(s), Ok(m)) => (s, m),
+            (Err(code), _) | (_, Err(code)) => return code,
+        };
+        // SAFETY: caller's contract.
+        unsafe { prompt_len_with(s, &messages, len) }
+    })
 }
 
 /// [`aether_decide`] with images (a session from [`aether_open_vision`]):
@@ -1163,7 +1303,7 @@ pub unsafe extern "C" fn aether_decide_images(
     })
 }
 
-/// A speech recognizer (Whisper) for C: the Rust API's [`Transcriber`] and
+/// A speech recognizer (Whisper, Moonshine, or LFM3-Audio) for C: the Rust API's [`Transcriber`] and
 /// the JSON of its last transcript.
 pub struct AetherTranscriber {
     transcriber: Transcriber,
@@ -1191,6 +1331,37 @@ pub unsafe extern "C" fn aether_transcriber_open(dir: *const c_char, cores: *con
             return AETHER_ERR_ARGUMENT;
         }
         match Transcriber::load(dir, &Backend::Cpu { cores }) {
+            Ok(transcriber) => {
+                // SAFETY: non-null and writable (caller's contract).
+                unsafe { *out = Box::into_raw(Box::new(AetherTranscriber { transcriber, json: CString::default() })) };
+                AETHER_OK
+            }
+            Err(e) => error_code(&e),
+        }
+    })
+}
+
+/// A transcriber on the weights of an LFM3-Audio session (from
+/// [`aether_open_audio`]): the Rust API's `Transcriber::from_model`. It
+/// outlives the session if need be (the weights are shared and freed with
+/// the last of them); each transcription runs in a KV cache of its own. A
+/// session without an audio encoder is `AETHER_ERR_LOAD`.
+///
+/// # Safety
+/// `session` as in `aether_generate`; `out` writable for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_transcriber_from_session(session: *mut AetherSession, out: *mut *mut AetherTranscriber) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let s = match unsafe { session_arg(session) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        if out.is_null() {
+            set_error("out is null");
+            return AETHER_ERR_ARGUMENT;
+        }
+        match Transcriber::from_model(&s.session.model()) {
             Ok(transcriber) => {
                 // SAFETY: non-null and writable (caller's contract).
                 unsafe { *out = Box::into_raw(Box::new(AetherTranscriber { transcriber, json: CString::default() })) };
@@ -1437,6 +1608,97 @@ pub unsafe extern "C" fn aether_speak(
         let r = s.synthesizer.speak(text, &opts, &mut |chunk| on_audio(chunk.as_ptr(), chunk.len(), user) != 0);
         match r {
             Ok(_) => AETHER_OK,
+            Err(e) => error_code(&e),
+        }
+    })
+}
+
+/// A synthesizer on the weights of an LFM3-Audio session (from
+/// [`aether_open_audio`], its mmproj with the speech generator): the Rust
+/// API's `Synthesizer::from_model`. Voices `female` and `male`; the model
+/// card's 19 languages (null: American English); the card's sampling
+/// (`temperature` < 0 in [`aether_speak`] is 1.0). It may outlive the
+/// session; each call runs in a KV cache of its own. A session that does
+/// not speak is `AETHER_ERR_LOAD`.
+///
+/// # Safety
+/// `session` as in `aether_generate`; `out` writable for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_synthesizer_from_session(session: *mut AetherSession, out: *mut *mut AetherSynthesizer) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let s = match unsafe { session_arg(session) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        if out.is_null() {
+            set_error("out is null");
+            return AETHER_ERR_ARGUMENT;
+        }
+        match Synthesizer::from_model(&s.session.model()) {
+            Ok(synthesizer) => {
+                // SAFETY: non-null and writable (caller's contract).
+                unsafe { *out = Box::into_raw(Box::new(AetherSynthesizer { synthesizer, json: CString::default() })) };
+                AETHER_OK
+            }
+            Err(e) => error_code(&e),
+        }
+    })
+}
+
+/// A reply in text and speech from an LFM3-Audio session
+/// ([`aether_open_audio`], its mmproj with the speech generator): the
+/// model card's voice chat, text and speech interleaved. `on_text` gets the
+/// text's pieces, `on_audio` the speech (24 kHz) as it is made, both with
+/// `user`; either returning 0 stops it (still `AETHER_OK`). Without a
+/// system message the card's is added. `temperature`, `top_p`, `seed` and
+/// `aether_set_sampling` sample the text (`temperature` < 0: greedy, the
+/// card's); the speech is sampled as the card says. `max_tokens` caps the
+/// reply's text tokens and 80 ms frames together. The session's cache is
+/// replaced. `stats` may be null.
+///
+/// # Safety
+/// As [`aether_chat_audio`]; `on_audio` a valid function.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn aether_chat_speech(
+    session: *mut AetherSession,
+    msgs: *const AetherAudioMessage,
+    n: usize,
+    temperature: f32,
+    top_p: f32,
+    max_tokens: u32,
+    seed: u64,
+    on_text: AetherTokenCallback,
+    on_audio: Option<AetherAudioCallback>,
+    user: *mut c_void,
+    stats: *mut AetherStatsV2,
+) -> c_int {
+    guard(|| {
+        let Some(on_audio) = on_audio else {
+            set_error("on_audio is null");
+            return AETHER_ERR_ARGUMENT;
+        };
+        // SAFETY: caller's contract.
+        let (s, messages) = match unsafe { (session_arg(session), audio_messages_arg(msgs, n)) } {
+            (Ok(s), Ok(m)) => (s, m),
+            (Err(code), _) | (_, Err(code)) => return code,
+        };
+        let mut opts = options(s, temperature, top_p, max_tokens, seed);
+        if temperature < 0.0 {
+            opts.temperature = Some(0.0);
+        }
+        let speech = SpeakOptions { seed: seed.max(1), ..Default::default() };
+        let r = s.session.chat_speech(&messages, &opts, &speech, &mut |e| match e {
+            SpeechEvent::Text(b) => on_text(b.as_ptr(), b.len(), user) != 0,
+            SpeechEvent::Audio(a) => on_audio(a.as_ptr(), a.len(), user) != 0,
+        });
+        match r {
+            Ok(st) => {
+                s.last = st;
+                // SAFETY: caller's contract.
+                unsafe { write_stats(&st, stats) }
+            }
             Err(e) => error_code(&e),
         }
     })
@@ -1715,6 +1977,116 @@ mod tests {
             assert!(CStr::from_ptr(aether_last_error()).to_str().unwrap().contains("vision encoder"));
             let text = [AetherVisionMessage { role: AETHER_ROLE_USER, content: q.as_ptr(), images: std::ptr::null(), n_images: 0 }];
             assert_eq!(aether_chat_vision_prompt_len(s, text.as_ptr(), 1, &mut n), AETHER_OK);
+            aether_close(s);
+        }
+    }
+
+    /// LFM3-Audio through C: a chat with a clip and the transcriber on the
+    /// session's weights give the reference's transcript (the Q8_0 LM and
+    /// mmproj answer as HF on this clip, `lfm3_audio_asr_quantized_*`), and
+    /// the refusals.
+    #[test]
+    fn c_abi_chat_audio() {
+        let (Some(model), Some(mmproj), Some(wav)) =
+            (host_golden("lfm3-audio/gguf/LFM3-Audio-2B-Q8_0.gguf"), host_golden("lfm3-audio/gguf/mmproj-LFM3-Audio-2B-Q8_0.gguf"), golden("audio/jfk.wav"))
+        else {
+            return;
+        };
+        let bytes = std::fs::read(wav).unwrap();
+        let at = bytes.windows(4).position(|w| w == b"data").unwrap();
+        let len = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+        let pcm: Vec<f32> = bytes[at + 8..at + 8 + len].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+        let want = "And so, my fellow Americans, ask not what your country can do for you. Ask what you can do for your country.";
+        let (path, mm, cores) = (CString::new(model.to_str().unwrap()).unwrap(), CString::new(mmproj.to_str().unwrap()).unwrap(), c"0-7");
+        let clip = AetherAudio { samples: pcm.as_ptr(), n: pcm.len(), rate: 16000 };
+        let (sys, empty) = (c"Perform ASR in English.", c"");
+        let msgs = [
+            AetherAudioMessage { role: AETHER_ROLE_SYSTEM, content: sys.as_ptr(), audio: std::ptr::null(), n_audio: 0 },
+            AetherAudioMessage { role: AETHER_ROLE_USER, content: empty.as_ptr(), audio: &clip, n_audio: 1 },
+        ];
+        let mut s: *mut AetherSession = std::ptr::null_mut();
+        let mut t: *mut AetherTranscriber = std::ptr::null_mut();
+        let mut json: *const c_char = std::ptr::null();
+        // SAFETY: valid strings and pointers; each handle is closed once.
+        unsafe {
+            assert_eq!(aether_open_audio(path.as_ptr(), mm.as_ptr(), cores.as_ptr(), 512, &mut s), AETHER_OK, "{:?}", CStr::from_ptr(aether_last_error()));
+            let mut n = 0usize;
+            assert_eq!(aether_chat_audio_prompt_len(s, msgs.as_ptr(), 2, &mut n), AETHER_OK);
+            assert_eq!(n, 158, "HF's prompt: 138 audio tokens and the text");
+            let (mut out, mut st) = (Vec::<u8>::new(), AetherStatsV2 { size: size_of::<AetherStatsV2>(), ..Default::default() });
+            let code = aether_chat_audio(s, msgs.as_ptr(), 2, 0.0, 1.0, 64, 1, collect, &mut out as *mut _ as *mut c_void, &mut st);
+            assert_eq!(code, AETHER_OK, "{:?}", CStr::from_ptr(aether_last_error()));
+            assert_eq!(String::from_utf8(out).unwrap(), want);
+            assert_eq!(st.prefill_tokens as usize, n);
+            // The transcriber on the session's weights, alive after it.
+            assert_eq!(aether_transcriber_from_session(s, &mut t), AETHER_OK);
+            aether_close(s);
+            assert_eq!(aether_transcribe(t, pcm.as_ptr(), pcm.len(), 16000, c"en".as_ptr(), 0, &mut json), AETHER_OK);
+            let got = CStr::from_ptr(json).to_str().unwrap();
+            assert!(got.starts_with(&format!("{{\"text\": \"{want}\", \"language\": \"en\"")), "{got}");
+            assert_eq!(aether_transcribe(t, pcm.as_ptr(), pcm.len(), 16000, c"xx".as_ptr(), 0, &mut json), AETHER_ERR_ARGUMENT);
+            aether_transcriber_close(t);
+            // Refusals: another rate, a clip without samples, audio from
+            // the assistant; without the audio encoder, no clips and no
+            // transcriber.
+            assert_eq!(aether_open_audio(path.as_ptr(), mm.as_ptr(), cores.as_ptr(), 512, &mut s), AETHER_OK);
+            // Speech out: the synthesizer on the session's weights, and an
+            // interleaved reply.
+            let mut syn: *mut AetherSynthesizer = std::ptr::null_mut();
+            assert_eq!(aether_synthesizer_from_session(s, &mut syn), AETHER_OK);
+            assert_eq!(aether_synthesizer_info(syn, &mut json), AETHER_OK);
+            assert!(CStr::from_ptr(json).to_str().unwrap().starts_with("{\"voices\": [\"female\", \"male\"]"));
+            extern "C" fn count(_: *const f32, n: usize, user: *mut c_void) -> c_int {
+                // SAFETY: `user` is the test's `usize`.
+                unsafe { *(user as *mut usize) += n };
+                1
+            }
+            let mut samples = 0usize;
+            let code =
+                aether_speak(syn, c"Hello there.".as_ptr(), c"male".as_ptr(), std::ptr::null(), -1.0, 7, Some(count), &mut samples as *mut _ as *mut c_void);
+            assert_eq!(code, AETHER_OK, "{:?}", CStr::from_ptr(aether_last_error()));
+            assert!(samples > 24000 / 2 && samples.is_multiple_of(1920), "{samples} samples");
+            aether_synthesizer_close(syn);
+            struct Both {
+                text: Vec<u8>,
+                samples: usize,
+            }
+            extern "C" fn both_text(b: *const u8, n: usize, user: *mut c_void) -> c_int {
+                // SAFETY: `user` is the test's `Both`, `b` `n` bytes.
+                unsafe { (*(user as *mut Both)).text.extend_from_slice(std::slice::from_raw_parts(b, n)) };
+                1
+            }
+            extern "C" fn both_audio(_: *const f32, n: usize, user: *mut c_void) -> c_int {
+                // SAFETY: `user` is the test's `Both`.
+                unsafe { (*(user as *mut Both)).samples += n };
+                1
+            }
+            let q = c"What is the capital of France?";
+            let ask = [AetherAudioMessage { role: AETHER_ROLE_USER, content: q.as_ptr(), audio: std::ptr::null(), n_audio: 0 }];
+            let mut both = Both { text: Vec::new(), samples: 0 };
+            let mut st = AetherStatsV2 { size: size_of::<AetherStatsV2>(), ..Default::default() };
+            let code = aether_chat_speech(s, ask.as_ptr(), 1, -1.0, 1.0, 400, 5, both_text, Some(both_audio), &mut both as *mut _ as *mut c_void, &mut st);
+            assert_eq!(code, AETHER_OK, "{:?}", CStr::from_ptr(aether_last_error()));
+            let text = String::from_utf8(both.text).unwrap();
+            assert!(text.starts_with("The capital of France is Paris"), "{text:?}");
+            assert!(both.samples > 24000, "{} samples", both.samples);
+            assert_eq!(st.finish, AETHER_FINISH_EOG);
+            let slow = AetherAudio { rate: 8000, ..clip };
+            let msgs_slow = [AetherAudioMessage { role: AETHER_ROLE_USER, content: empty.as_ptr(), audio: &slow, n_audio: 1 }];
+            let code =
+                aether_chat_audio(s, msgs_slow.as_ptr(), 1, 0.0, 1.0, 4, 1, collect, &mut Vec::<u8>::new() as *mut _ as *mut c_void, std::ptr::null_mut());
+            assert_eq!(code, AETHER_ERR_ARGUMENT);
+            let none = AetherAudio { samples: std::ptr::null(), n: 0, rate: 16000 };
+            let msgs_none = [AetherAudioMessage { role: AETHER_ROLE_USER, content: empty.as_ptr(), audio: &none, n_audio: 1 }];
+            assert_eq!(aether_chat_audio_prompt_len(s, msgs_none.as_ptr(), 1, &mut n), AETHER_ERR_ARGUMENT);
+            let assistant = [AetherAudioMessage { role: AETHER_ROLE_ASSISTANT, content: empty.as_ptr(), audio: &clip, n_audio: 1 }];
+            assert_eq!(aether_chat_audio_prompt_len(s, assistant.as_ptr(), 1, &mut n), AETHER_ERR_ARGUMENT);
+            aether_close(s);
+            assert_eq!(aether_open(path.as_ptr(), cores.as_ptr(), 512, &mut s), AETHER_OK);
+            assert_eq!(aether_chat_audio_prompt_len(s, msgs.as_ptr(), 2, &mut n), AETHER_ERR_LOAD);
+            assert_eq!(aether_transcriber_from_session(s, &mut t), AETHER_ERR_LOAD);
+            let mut syn: *mut AetherSynthesizer = std::ptr::null_mut();
+            assert_eq!(aether_synthesizer_from_session(s, &mut syn), AETHER_ERR_LOAD);
             aether_close(s);
         }
     }

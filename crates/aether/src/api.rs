@@ -49,6 +49,7 @@ pub use crate::image::Image;
 use crate::model::Transformer;
 use crate::model::codec12hz::Codec;
 use crate::model::config::Config;
+use crate::model::lfm3_audio::{Lfm3Audio, SpeechIds};
 use crate::model::moonshine::Moonshine;
 use crate::model::qwen3tts::{self, Qwen3Tts};
 pub use crate::model::sampler::{Penalties, Sampler};
@@ -286,6 +287,12 @@ struct Shared {
     cpu: Option<CpuParts>,
     /// The vision encoder from [`LoadOptions::mmproj`].
     vision: Option<Arc<Vision>>,
+    /// LFM3-Audio's audio encoder, depth decoder and codec, from an audio
+    /// [`LoadOptions::mmproj`].
+    audio: Option<Arc<Lfm3Audio>>,
+    /// Tokens a text reply never samples: LFM3-Audio's speech placeholders
+    /// and its switches to speech (`suppress_audio_out`, `suppress_mixed`).
+    suppress: Vec<usize>,
     /// The engine loaded with the model, or one a dropped session left,
     /// ready for the next session. The GPU and the DSP have only the one;
     /// on the CPU it saves allocating a KV cache again.
@@ -317,27 +324,53 @@ impl Model {
             return Err(Error::unsupported("a draft model runs on the cpu backend only"));
         }
         let engine = load_engine(path, opts)?;
-        let vision = match &opts.mmproj {
-            None => None,
+        let (vision, audio) = match &opts.mmproj {
+            None => (None, None),
             Some(p) => {
-                if opts.image_max_tokens == 0 {
-                    return Err(Error::invalid("image_max_tokens must be at least 1"));
-                }
-                let v = Vision::load(p, opts.image_max_tokens).map_err(|e| Error::load(p, e))?;
-                match v.kind {
-                    VisionKind::Qwen3Vl if engine.config().mrope == [0; 3] => {
-                        return Err(Error::unsupported("this model takes no images (no multimodal RoPE): a qwen3vl_merger mmproj goes with a Qwen3.5 model"));
+                let g = Gguf::open(p).map_err(|e| Error::load(p, e))?;
+                if Lfm3Audio::is_audio(&g) {
+                    if !engine.text().is_lfm3() {
+                        return Err(Error::invalid("an LFM3-Audio mmproj (lfm3a) goes with an LFM3-Audio model"));
                     }
-                    VisionKind::Lfm3Vl if !engine.text().is_lfm3() => {
-                        return Err(Error::invalid("an LFM3-VL mmproj (lfm3vl) goes with an LFM3-VL model"));
+                    let a = Lfm3Audio::load(&g).map_err(|e| Error::load(p, e))?;
+                    if a.encoder.lm_dim != engine.config().dim {
+                        return Err(Error::invalid(format!(
+                            "the audio encoder gives {}-wide tokens, the model takes {}",
+                            a.encoder.lm_dim,
+                            engine.config().dim
+                        )));
                     }
-                    _ => {}
+                    (None, Some(Arc::new(a)))
+                } else {
+                    drop(g);
+                    if opts.image_max_tokens == 0 {
+                        return Err(Error::invalid("image_max_tokens must be at least 1"));
+                    }
+                    let v = Vision::load(p, opts.image_max_tokens).map_err(|e| Error::load(p, e))?;
+                    match v.kind {
+                        VisionKind::Qwen3Vl if engine.config().mrope == [0; 3] => {
+                            return Err(Error::unsupported(
+                                "this model takes no images (no multimodal RoPE): a qwen3vl_merger mmproj goes with a Qwen3.5 model",
+                            ));
+                        }
+                        VisionKind::Lfm3Vl if !engine.text().is_lfm3() => {
+                            return Err(Error::invalid("an LFM3-VL mmproj (lfm3vl) goes with an LFM3-VL model"));
+                        }
+                        _ => {}
+                    }
+                    if v.out_dim != engine.config().dim {
+                        return Err(Error::invalid(format!("the vision encoder gives {}-wide tokens, the model takes {}", v.out_dim, engine.config().dim)));
+                    }
+                    (Some(Arc::new(v)), None)
                 }
-                if v.out_dim != engine.config().dim {
-                    return Err(Error::invalid(format!("the vision encoder gives {}-wide tokens, the model takes {}", v.out_dim, engine.config().dim)));
-                }
-                Some(Arc::new(v))
             }
+        };
+        let suppress = match &audio {
+            Some(_) => {
+                let ids = SpeechIds::find(&|t| engine.text().token_id(t)).map_err(Error::invalid)?;
+                vec![ids.audio, ids.audio_out, ids.audio_start, ids.mixed_start]
+            }
+            None => Vec::new(),
         };
         let draft = match &opts.draft {
             None => None,
@@ -365,6 +398,8 @@ impl Model {
             vocab_size: engine.vocab_size(),
             cpu,
             vision,
+            audio,
+            suppress,
             idle: Mutex::new(Some(Idle { engine, draft })),
         };
         Ok(Model { shared: Arc::new(shared) })
@@ -410,7 +445,7 @@ impl Model {
     /// ([`ErrorKind::Unsupported`]); no messages is
     /// [`ErrorKind::InvalidInput`].
     pub fn render_chat(&self, messages: &[Message], thinking: Option<bool>) -> Result<String, Error> {
-        render_chat(&self.shared.text, messages, thinking)
+        render_chat(&self.shared.text, self.shared.audio.is_some(), messages, thinking)
     }
 
     /// Whether `token` ends a generation: the family's end-of-text and
@@ -422,6 +457,14 @@ impl Model {
     /// Every token [`Model::is_eog`] accepts.
     pub fn eog_tokens(&self) -> Vec<u32> {
         self.shared.text.stop_tokens().into_iter().map(|t| t as u32).collect()
+    }
+
+    /// Whether the model was loaded with an audio encoder (LFM3-Audio with
+    /// its mmproj, [`LoadOptions::mmproj`]): its chats take audio
+    /// ([`Message::user_with_audio`]), and [`Transcriber::from_model`] and
+    /// [`Synthesizer::from_model`] run on it.
+    pub fn has_audio(&self) -> bool {
+        self.shared.audio.is_some()
     }
 
     /// A new session: a KV cache of its own over this model's weights.
@@ -565,6 +608,26 @@ pub struct SpeakOptions {
     pub chunk_ms: Option<u32>,
 }
 
+/// LFM3-Audio's speech sampling, per codebook: temperature, top-k, top-p,
+/// and the repetition penalty over the codebook's last 4096 frames.
+#[derive(Debug, Clone, Copy)]
+struct SpeechSampling {
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    penalty: f32,
+    seed: u64,
+}
+
+/// What [`Session::chat_speech`] streams.
+#[derive(Debug, Clone, Copy)]
+pub enum SpeechEvent<'a> {
+    /// A piece of the reply's text (UTF-8 bytes; a character may span two).
+    Text(&'a [u8]),
+    /// Samples of the reply's speech, 24 kHz mono in [-1, 1].
+    Audio(&'a [f32]),
+}
+
 /// ISO 639-1 codes for the languages Qwen3-TTS names in full.
 const LANGUAGE_CODES: [(&str, &str); 10] = [
     ("en", "english"),
@@ -608,8 +671,43 @@ const SPEAK_CONTEXT: usize = 2048;
 /// ```
 #[derive(Clone)]
 pub struct Synthesizer {
-    inner: Arc<SynthesizerInner>,
+    voice: Arc<Voice>,
 }
+
+/// The models a [`Synthesizer`] runs.
+enum Voice {
+    Qwen3(SynthesizerInner),
+    /// LFM3-Audio: a chat model with a speech generator, prompted to speak;
+    /// each call runs in a session of its own.
+    Lfm3(Model),
+}
+
+/// LFM3-Audio's speech languages and locales (its model card), lowercase;
+/// the prompt names them capitalized.
+const LFM3_SPEECH_LANGUAGES: [&str; 19] = [
+    "american english",
+    "arabic",
+    "british english",
+    "chinese",
+    "danish",
+    "dutch",
+    "finnish",
+    "french",
+    "german",
+    "greek",
+    "hebrew",
+    "italian",
+    "japanese",
+    "korean",
+    "polish",
+    "portuguese",
+    "spanish",
+    "swedish",
+    "turkish",
+];
+
+/// LFM3-Audio's voices: the prompt's gender.
+const LFM3_VOICES: [&str; 2] = ["female", "male"];
 
 /// How [`Synthesizer::load_with`] stores the model.
 #[derive(Debug, Clone)]
@@ -697,18 +795,61 @@ impl Synthesizer {
         }
         let (voices, languages) = (model.voices(), model.languages());
         let full_precision = !path.is_file() && format == Format::F32;
-        Ok(Synthesizer { inner: Arc::new(SynthesizerInner { model: Mutex::new(model), codec, tokenizer, voices, languages, full_precision }) })
+        let inner = SynthesizerInner { model: Mutex::new(model), codec, tokenizer, voices, languages, full_precision };
+        Ok(Synthesizer { voice: Arc::new(Voice::Qwen3(inner)) })
     }
 
-    /// The preset voices [`SpeakOptions::voice`] takes, sorted.
+    /// A synthesizer on a loaded chat model that speaks: LFM3-Audio with
+    /// its audio mmproj ([`LoadOptions::mmproj`]; LiquidAI's carries the
+    /// speech generator). It shares the model's weights, so an app that
+    /// chats, transcribes and speaks loads them once; each call runs in a
+    /// session of its own on the model's backend (the CPU) and cores, with
+    /// the model card's prompt (`Perform TTS in <language> using a <voice>
+    /// voice.`). The voices are `female` and `male`; the languages are the
+    /// card's 19 (`None`: American English); the sampling defaults are the
+    /// card's (temperature 1, top-k 128, a repetition penalty of 1.1 over
+    /// 4096 frames). A model without the speech generator is
+    /// [`ErrorKind::Unsupported`].
+    pub fn from_model(model: &Model) -> Result<Synthesizer, Error> {
+        match &model.shared.audio {
+            Some(a) if a.speech.is_some() => Ok(Synthesizer { voice: Arc::new(Voice::Lfm3(model.clone())) }),
+            Some(_) => Err(Error::unsupported("this mmproj has no speech generator (clip.has_gen_audio_encoder)")),
+            None => Err(Error::unsupported("this model does not speak (an LFM3-Audio model loaded with its audio mmproj)")),
+        }
+    }
+
+    /// The Qwen3-TTS model, if that is what this runs.
+    fn qwen(&self) -> Option<&SynthesizerInner> {
+        match &*self.voice {
+            Voice::Qwen3(inner) => Some(inner),
+            Voice::Lfm3(_) => None,
+        }
+    }
+
+    /// The voices [`SpeakOptions::voice`] takes, sorted: Qwen3-TTS's preset
+    /// speakers, LFM3-Audio's `female` and `male`.
     pub fn voices(&self) -> Vec<String> {
-        self.inner.voices.clone()
+        match &*self.voice {
+            Voice::Qwen3(inner) => inner.voices.clone(),
+            Voice::Lfm3(_) => LFM3_VOICES.map(String::from).to_vec(),
+        }
     }
 
     /// The languages [`SpeakOptions::language`] takes, sorted (their ISO
     /// 639-1 codes work too).
     pub fn languages(&self) -> Vec<String> {
-        self.inner.languages.clone()
+        match &*self.voice {
+            Voice::Qwen3(inner) => inner.languages.clone(),
+            Voice::Lfm3(_) => LFM3_SPEECH_LANGUAGES.map(String::from).to_vec(),
+        }
+    }
+
+    /// The output's sample rate (24 kHz for both models).
+    pub fn sample_rate(&self) -> u32 {
+        match &*self.voice {
+            Voice::Qwen3(inner) => inner.codec.sample_rate as u32,
+            Voice::Lfm3(_) => 24000,
+        }
     }
 
     /// As JSON: `{"voices": […], "languages": […], "sample_rate": 24000}`
@@ -724,10 +865,10 @@ impl Synthesizer {
             }
         };
         let mut o = String::from("{\"voices\": [");
-        list(&mut o, &self.inner.voices);
+        list(&mut o, &self.voices());
         o.push_str("], \"languages\": [");
-        list(&mut o, &self.inner.languages);
-        o.push_str(&format!("], \"sample_rate\": {}}}", self.inner.codec.sample_rate));
+        list(&mut o, &self.languages());
+        o.push_str(&format!("], \"sample_rate\": {}}}", self.sample_rate()));
         o
     }
 
@@ -736,7 +877,10 @@ impl Synthesizer {
     /// [`SpeakOptions::chunk_ms`] at a time) and may stop early by
     /// returning false. Returns all the audio made.
     pub fn speak(&self, text: &str, opts: &SpeakOptions, on_audio: &mut dyn FnMut(&[f32]) -> bool) -> Result<Audio, Error> {
-        let inner = &self.inner;
+        let inner = match &*self.voice {
+            Voice::Qwen3(inner) => inner,
+            Voice::Lfm3(model) => return Self::speak_lfm3(model, text, opts, on_audio),
+        };
         let mut m = inner.model.lock().unwrap_or_else(|p| p.into_inner());
         let (prompt, mo) = self.prepare(&m, text, opts)?;
         let frame_ms = 1000 * inner.codec.upsample_rate as u32 / inner.codec.sample_rate as u32;
@@ -768,9 +912,74 @@ impl Synthesizer {
         Audio::new(inner.codec.sample_rate as u32, all).map_err(Error::invalid)
     }
 
+    /// [`Synthesizer::speak`] on LFM3-Audio: the options checked and
+    /// mapped to the model card's prompt, then a session speaks.
+    fn speak_lfm3(model: &Model, text: &str, opts: &SpeakOptions, on_audio: &mut dyn FnMut(&[f32]) -> bool) -> Result<Audio, Error> {
+        if text.trim().is_empty() {
+            return Err(Error::invalid("no text to speak"));
+        }
+        let voice = match &opts.voice {
+            None => LFM3_VOICES[0].to_string(),
+            Some(v) => {
+                let v = v.to_lowercase();
+                if !LFM3_VOICES.contains(&v.as_str()) {
+                    return Err(Error::invalid(format!("unknown voice {v:?} (one of {})", LFM3_VOICES.join(", "))));
+                }
+                v
+            }
+        };
+        let language = match &opts.language {
+            None => LFM3_SPEECH_LANGUAGES[0].to_string(),
+            Some(l) => {
+                let l = l.to_lowercase();
+                let name = match l.as_str() {
+                    "en" | "en-us" => "american english".to_string(),
+                    "en-gb" => "british english".to_string(),
+                    "english" => "american english".to_string(),
+                    code => LFM3_AUDIO_LANGUAGES.iter().find(|(c, _)| *c == code).map_or(l.clone(), |(_, n)| n.to_lowercase()),
+                };
+                if !LFM3_SPEECH_LANGUAGES.contains(&name.as_str()) {
+                    return Err(Error::invalid(format!("unknown language {l:?} (one of {})", LFM3_SPEECH_LANGUAGES.join(", "))));
+                }
+                name
+            }
+        };
+        let capitalized: Vec<String> = language
+            .split(' ')
+            .map(|w| {
+                let mut c = w.chars();
+                c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+            })
+            .collect();
+        let system = format!("Perform TTS in {} using a {voice} voice.", capitalized.join(" "));
+        let seed = match opts.seed {
+            0 => SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1),
+            s => s,
+        };
+        let sampling = SpeechSampling {
+            temperature: opts.temperature.unwrap_or(1.0),
+            top_k: opts.top_k.unwrap_or(128),
+            top_p: opts.top_p.unwrap_or(1.0),
+            penalty: opts.repetition_penalty.unwrap_or(1.1),
+            seed,
+        };
+        if !(sampling.temperature >= 0.0 && sampling.top_p > 0.0 && sampling.top_p <= 1.0 && sampling.penalty > 0.0) {
+            return Err(Error::invalid("temperature must be ≥ 0, top_p in (0, 1] and the repetition penalty > 0"));
+        }
+        let max_frames = match opts.max_seconds {
+            None => usize::MAX,
+            Some(s) if s.is_finite() && s > 0.0 => (s * 12.5).ceil() as usize,
+            Some(s) => return Err(Error::invalid(format!("max_seconds must be positive, not {s}"))),
+        };
+        // One 80 ms frame first, then chunk_ms at a time.
+        let chunk = (opts.chunk_ms.unwrap_or(320) / 80).max(1) as usize;
+        let samples = model.session()?.speak_lfm3(&system, text, &sampling, max_frames, chunk, on_audio)?;
+        Audio::new(24000, samples).map_err(Error::invalid)
+    }
+
     /// `text`'s prompt rows and the model's options for `opts`.
     fn prepare(&self, m: &Qwen3Tts, text: &str, opts: &SpeakOptions) -> Result<(qwen3tts::Prompt, qwen3tts::SpeakOptions), Error> {
-        let inner = &self.inner;
+        let inner = self.qwen().expect("a Qwen3-TTS synthesizer");
         if text.trim().is_empty() {
             return Err(Error::invalid("no text to speak"));
         }
@@ -833,17 +1042,18 @@ impl Synthesizer {
     /// have preset voices. Returns the frames spoken.
     pub fn collect_imatrix(&self, texts: &[String], path: impl AsRef<Path>) -> Result<usize, Error> {
         let path = path.as_ref();
-        if !self.inner.full_precision {
+        let Some(inner) = self.qwen() else { return Err(Error::unsupported("an importance matrix is collected for Qwen3-TTS")) };
+        if !inner.full_precision {
             return Err(Error::invalid("an importance matrix is collected from the f32 checkpoint directory (Synthesizer::load), not a GGUF"));
         }
-        if self.inner.voices.is_empty() {
+        if inner.voices.is_empty() {
             return Err(Error::unsupported("this checkpoint has no preset voices to speak the calibration text with"));
         }
-        let mut m = self.inner.model.lock().unwrap_or_else(|p| p.into_inner());
+        let mut m = inner.model.lock().unwrap_or_else(|p| p.into_inner());
         let (mut talker, mut cp) = (Collector::default(), Collector::default());
         let (mut spoken, mut frames) = (0, 0);
         for (i, text) in texts.iter().map(|t| t.trim()).filter(|t| !t.is_empty()).enumerate() {
-            let voice = self.inner.voices[i % self.inner.voices.len()].clone();
+            let voice = inner.voices[i % inner.voices.len()].clone();
             let opts = SpeakOptions { voice: Some(voice), seed: i as u64 + 1, max_seconds: Some(30.0), ..Default::default() };
             let (prompt, mo) = self.prepare(&m, text, &opts)?;
             frames += m.generate_observed(&prompt, &mo, &mut |_, _| true, &mut talker, &mut cp)?.len() / qwen3tts::GROUPS;
@@ -890,7 +1100,33 @@ pub struct Transcriber {
 enum Speech {
     Whisper(Whisper, ByteLevel),
     Moonshine(Moonshine, SpmBpe),
+    /// A chat model with an audio encoder (LFM3-Audio), prompted to
+    /// transcribe; each call runs in a session of its own.
+    Chat(Model),
 }
+
+/// The languages LFM3-Audio's model card lists for speech, by ISO 639-1
+/// code, with the English names its prompts take.
+const LFM3_AUDIO_LANGUAGES: [(&str, &str); 18] = [
+    ("ar", "Arabic"),
+    ("da", "Danish"),
+    ("de", "German"),
+    ("el", "Greek"),
+    ("en", "English"),
+    ("es", "Spanish"),
+    ("fi", "Finnish"),
+    ("fr", "French"),
+    ("he", "Hebrew"),
+    ("it", "Italian"),
+    ("ja", "Japanese"),
+    ("ko", "Korean"),
+    ("nl", "Dutch"),
+    ("pl", "Polish"),
+    ("pt", "Portuguese"),
+    ("sv", "Swedish"),
+    ("tr", "Turkish"),
+    ("zh", "Chinese"),
+];
 
 struct TranscriberInner {
     speech: Speech,
@@ -936,12 +1172,28 @@ impl Transcriber {
         Ok(Transcriber { inner: Arc::new(TranscriberInner { speech, pool: Mutex::new(pool) }) })
     }
 
+    /// A transcriber on a loaded chat model that hears audio: LFM3-Audio
+    /// with its audio mmproj ([`LoadOptions::mmproj`]). It shares the
+    /// model's weights, so an app that chats and transcribes loads them
+    /// once; each transcription runs in a session of its own, on the
+    /// model's backend and cores, with the model card's prompt
+    /// (`Perform ASR in <language>.`, or `Perform ASR.` when no language
+    /// is given) and greedy decoding. A model without an audio encoder is
+    /// [`ErrorKind::Unsupported`].
+    pub fn from_model(model: &Model) -> Result<Transcriber, Error> {
+        if !model.has_audio() {
+            return Err(Error::unsupported("this model hears no audio (an LFM3-Audio model loaded with its audio mmproj)"));
+        }
+        Ok(Transcriber { inner: Arc::new(TranscriberInner { speech: Speech::Chat(model.clone()), pool: Mutex::new(None) }) })
+    }
+
     /// The language codes [`TranscribeOptions::language`] takes.
     pub fn languages(&self) -> Vec<String> {
         match &self.inner.speech {
             Speech::Whisper(w, _) => w.tokens.languages.iter().map(|(c, _)| c.clone()).collect(),
             // Moonshine Streaming is English-only.
             Speech::Moonshine(..) => vec!["en".to_string()],
+            Speech::Chat(_) => LFM3_AUDIO_LANGUAGES.iter().map(|(c, _)| c.to_string()).collect(),
         }
     }
 
@@ -953,7 +1205,48 @@ impl Transcriber {
         match &self.inner.speech {
             Speech::Whisper(w, tok) => self.transcribe_whisper(w, tok, audio, opts),
             Speech::Moonshine(m, tok) => self.transcribe_moonshine(m, tok, audio, opts),
+            Speech::Chat(model) => Self::transcribe_chat(model, audio, opts),
         }
+    }
+
+    /// LFM3-Audio: the transcript as one segment over the clip; the
+    /// language is the one given (the model names none), `"?"` otherwise.
+    /// Translation into English needs the spoken language, which the model
+    /// card's prompt names.
+    fn transcribe_chat(model: &Model, audio: &Audio, opts: &TranscribeOptions) -> Result<Transcript, Error> {
+        if audio.samples.is_empty() {
+            return Err(Error::invalid("no samples"));
+        }
+        let name = match &opts.language {
+            None => None,
+            Some(code) => {
+                let code = code.to_lowercase();
+                Some(LFM3_AUDIO_LANGUAGES.iter().find(|(c, _)| *c == code).map(|(_, n)| *n).ok_or_else(|| {
+                    Error::invalid(format!("language {code:?} is not one this model knows ({})", LFM3_AUDIO_LANGUAGES.map(|(c, _)| c).join(", ")))
+                })?)
+            }
+        };
+        let system = match (name, opts.translate) {
+            (None, false) => "Perform ASR.".to_string(),
+            (Some(n), false) => format!("Perform ASR in {n}."),
+            (Some(n), true) => format!("Translate the following speech from {n} to English in text form."),
+            (None, true) => return Err(Error::invalid("translation with this model needs the spoken language (TranscribeOptions::language)")),
+        };
+        let start = Instant::now();
+        let messages = [Message::system(system), Message::user_with_audio("", vec![audio.clone()])];
+        let greedy = GenerateOptions { temperature: Some(0.0), max_tokens: model.shared.seq_len, ..Default::default() };
+        let mut reply = Vec::new();
+        model.session()?.chat(&messages, &greedy, |b| {
+            reply.extend_from_slice(b);
+            true
+        })?;
+        let text = String::from_utf8_lossy(&reply).trim().to_string();
+        Ok(Transcript {
+            text: text.clone(),
+            language: opts.language.as_ref().map_or("?".to_string(), |l| l.to_lowercase()),
+            segments: vec![TranscriptSegment { start: 0.0, end: audio.seconds(), text }],
+            elapsed: start.elapsed(),
+        })
     }
 
     fn transcribe_whisper(&self, w: &Whisper, tok: &ByteLevel, audio: &Audio, opts: &TranscribeOptions) -> Result<Transcript, Error> {
@@ -1050,7 +1343,7 @@ impl Transcriber {
                 Self::check_moonshine(m, rate, 0, &opts)?;
                 Some(crate::model::moonshine::Stream::new())
             }
-            Speech::Whisper(..) => None,
+            Speech::Whisper(..) | Speech::Chat(_) => None,
         };
         Ok(TranscribeStream { transcriber: self.clone(), audio, opts, moonshine })
     }
@@ -1117,13 +1410,14 @@ pub struct Session {
     /// [`Session::generate`]. The next eval may start at most at its end; the
     /// next generate reuses the part its prompt shares.
     history: Vec<u32>,
-    /// The images among `history`'s tokens (LFM3-VL chats): a prompt
-    /// reuses the cache past one only if it holds the same image there.
+    /// The images and audio clips among `history`'s tokens (LFM3-VL and
+    /// LFM3-Audio chats): a prompt reuses the cache past one only if it
+    /// holds the same one there.
     images: Vec<ImageSpan>,
 }
 
-/// An image's tokens in a prompt: where they start, how many, and a hash
-/// of its pixels.
+/// An image's or a clip's tokens in a prompt: where they start, how many,
+/// and a hash of its pixels or samples.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ImageSpan {
     first: usize,
@@ -1131,10 +1425,25 @@ struct ImageSpan {
     key: u64,
 }
 
-/// An image of a chat prompt, to encode if its tokens have to run.
+/// An image or a clip of a chat prompt, to encode if its tokens have to
+/// run.
 struct PromptImage {
     span: ImageSpan,
-    patches: crate::image::Patches,
+    media: Media,
+}
+
+enum Media {
+    Image(crate::image::Patches),
+    /// 16 kHz samples.
+    Audio(Vec<f32>),
+}
+
+fn audio_key(a: &Audio) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    // A different seed from the images' (`image_key` hashes the size first).
+    (u64::MAX, a.rate, a.samples.iter().map(|s| s.to_bits()).collect::<Vec<u32>>()).hash(&mut h);
+    h.finish()
 }
 
 fn image_key(img: &Image) -> u64 {
@@ -1235,7 +1544,11 @@ impl Session {
     /// when to drop old ones. Errors as [`Model::render_chat`].
     pub fn chat_prompt_len(&self, messages: &[Message], opts: &GenerateOptions) -> Result<usize, Error> {
         let text = self.engine.text();
-        let n = text.encode(&render_chat(text, messages, opts.thinking)?).len();
+        let n = text.encode(&render_chat(text, self.shared.audio.is_some(), messages, opts.thinking)?).len();
+        if let Some(a) = self.chat_audio_model(messages)? {
+            // Each clip's one placeholder becomes a row per 80 ms.
+            return Ok(n + messages.iter().flat_map(|m| &m.audio).map(|c| a.tokens(c.samples.len()) - 1).sum::<usize>());
+        }
         if messages.iter().all(|m| m.images.is_empty()) {
             return Ok(n);
         }
@@ -1375,8 +1688,11 @@ impl Session {
     pub fn chat(&mut self, messages: &[Message], opts: &GenerateOptions, emit: impl FnMut(&[u8]) -> bool) -> Result<Stats, Error> {
         validate(opts)?;
         let text = Arc::clone(&self.shared.text);
-        let rendered = render_chat(&text, messages, opts.thinking)?;
+        let rendered = render_chat(&text, self.shared.audio.is_some(), messages, opts.thinking)?;
         let ids = text.encode(&rendered);
+        if let Some(a) = self.chat_audio_model(messages)? {
+            return self.chat_audio(&a, messages, &ids, opts, emit);
+        }
         if messages.iter().all(|m| m.images.is_empty()) {
             return self.run(&ids, &[], opts, emit);
         }
@@ -1396,9 +1712,285 @@ impl Session {
             .into_iter()
             .zip(firsts)
             .zip(counts)
-            .map(|(((key, patches), first), len)| PromptImage { span: ImageSpan { first, len, key }, patches })
+            .map(|(((key, patches), first), len)| PromptImage { span: ImageSpan { first, len, key }, media: Media::Image(patches) })
             .collect();
         self.run(&ids, &images, opts, emit)
+    }
+
+    /// [`Session::chat`] on LFM3-Audio: each clip's `<|audio|>` repeated
+    /// once per encoder row, the rows encoded when their tokens run.
+    fn chat_audio(
+        &mut self,
+        a: &Lfm3Audio,
+        messages: &[Message],
+        ids: &[usize],
+        opts: &GenerateOptions,
+        emit: impl FnMut(&[u8]) -> bool,
+    ) -> Result<Stats, Error> {
+        let clips: Vec<&Audio> = messages.iter().flat_map(|m| &m.audio).collect();
+        if clips.is_empty() {
+            return self.run(ids, &[], opts, emit);
+        }
+        if opts.lookup > 0 || self.draft.is_some() {
+            return Err(Error::unsupported("lookup and draft models do not take audio yet"));
+        }
+        let placeholder = self.shared.text.token_id(crate::chat::LFM3_AUDIO).ok_or_else(|| Error::unsupported("the tokenizer has no <|audio|> token"))?;
+        let counts: Vec<usize> = clips.iter().map(|c| a.tokens(c.samples.len())).collect();
+        let (ids, firsts) = crate::model::vision::expand_image_tokens(ids, placeholder, &counts).map_err(|e| Error::invalid(e.replace("image", "audio")))?;
+        let media: Vec<PromptImage> = clips
+            .iter()
+            .zip(firsts)
+            .zip(counts)
+            .map(|((c, first), len)| PromptImage { span: ImageSpan { first, len, key: audio_key(c) }, media: Media::Audio(c.samples.clone()) })
+            .collect();
+        self.run(&ids, &media, opts, emit)
+    }
+
+    /// LFM3-Audio's speech for `text` (the system prompt names the language
+    /// and the voice): the prompt prefilled with `<|audio_start|>`, then
+    /// frames until the end-of-audio code, at most `max_frames`, decoded by
+    /// the codec as they come (`on_audio` gets the first frame's samples,
+    /// then `chunk` frames' at a time, and may stop it). Returns all the
+    /// samples (24 kHz).
+    fn speak_lfm3(
+        &mut self,
+        system: &str,
+        text: &str,
+        sampling: &SpeechSampling,
+        max_frames: usize,
+        chunk: usize,
+        on_audio: &mut dyn FnMut(&[f32]) -> bool,
+    ) -> Result<Vec<f32>, Error> {
+        let messages = [Message::system(system), Message::user(text)];
+        let mut all = Vec::new();
+        let text_sampler = Sampler::unchecked(0.0, 0.0, 0, sampling.seed);
+        // Frames, plus the end-of-audio frame and the text slot after it.
+        let max = max_frames.saturating_add(2);
+        self.speech_reply(&messages, "<|audio_start|>", text_sampler, sampling, max, Some(max_frames), chunk, &mut |e| match e {
+            SpeechEvent::Audio(w) => {
+                all.extend_from_slice(w);
+                on_audio(w)
+            }
+            SpeechEvent::Text(_) => true,
+        })?;
+        Ok(all)
+    }
+
+    /// A reply in speech and text from LFM3-Audio ([`LoadOptions::mmproj`]
+    /// with the speech generator): the model card's voice chat, text and
+    /// speech interleaved (6 text tokens, then 12 frames of 80 ms, and so
+    /// on until the text is done, then the rest of the speech). `on` gets
+    /// [`SpeechEvent::Text`] pieces and [`SpeechEvent::Audio`] chunks
+    /// (24 kHz) as they are made, and returns false to stop.
+    ///
+    /// `messages` as for [`Session::chat`], clips (16 kHz) in user
+    /// messages; without a system message the card's (`Respond with
+    /// interleaved text and audio.`) is added. `opts` samples the text
+    /// (`temperature`, `top_p`, `top_k`, `seed`; `max_tokens` caps the
+    /// reply's slots, text tokens and frames together); `speech` samples
+    /// the frames (`temperature`, `top_k`, `top_p`, `repetition_penalty`
+    /// with the card's defaults) and sets the chunk size (`chunk_ms`); its
+    /// `voice`, `language` and `max_seconds` do not apply. The session's
+    /// cache is replaced (no reuse across calls yet). CPU only.
+    pub fn chat_speech(
+        &mut self,
+        messages: &[Message],
+        opts: &GenerateOptions,
+        speech: &SpeakOptions,
+        on: &mut dyn FnMut(SpeechEvent) -> bool,
+    ) -> Result<Stats, Error> {
+        validate(opts)?;
+        if speech.voice.is_some() || speech.language.is_some() || speech.max_seconds.is_some() {
+            return Err(Error::invalid("an interleaved reply takes no voice, language or max_seconds"));
+        }
+        if opts.lookup > 0 || self.draft.is_some() {
+            return Err(Error::unsupported("lookup and draft models do not speak"));
+        }
+        let mut talk: Vec<Message> = Vec::with_capacity(messages.len() + 1);
+        if messages.first().is_none_or(|m| m.role != Role::System) {
+            talk.push(Message::system("Respond with interleaved text and audio."));
+        }
+        talk.extend_from_slice(messages);
+        let text_sampler = sampler(&self.shared.text, &GenerateOptions { temperature: Some(opts.temperature.unwrap_or(0.0)), ..opts.clone() })?;
+        let seed = match speech.seed {
+            0 => opts.seed,
+            s => s,
+        };
+        let sampling = SpeechSampling {
+            temperature: speech.temperature.unwrap_or(1.0),
+            top_k: speech.top_k.unwrap_or(128),
+            top_p: speech.top_p.unwrap_or(1.0),
+            penalty: speech.repetition_penalty.unwrap_or(1.1),
+            seed: if seed == 0 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) } else { seed },
+        };
+        if !(sampling.temperature >= 0.0 && sampling.top_p > 0.0 && sampling.top_p <= 1.0 && sampling.penalty > 0.0) {
+            return Err(Error::invalid("the speech's temperature must be ≥ 0, top_p in (0, 1] and the repetition penalty > 0"));
+        }
+        let chunk = (speech.chunk_ms.unwrap_or(320) / 80).max(1) as usize;
+        self.speech_reply(&talk, "<|mixed_start|>", text_sampler, &sampling, opts.max_tokens, None, chunk, on)
+    }
+
+    /// The body of [`Session::speak_lfm3`] and [`Session::chat_speech`]:
+    /// the prompt (`messages` with `prefill`, clips encoded into it), then
+    /// [`crate::model::lfm3_audio::generate`] from the mode the prefill
+    /// starts, the frames decoded `chunk` at a time (the first alone). With
+    /// `frames_only`, the reply ends at the speech's end or after that many
+    /// frames.
+    #[allow(clippy::too_many_arguments)]
+    fn speech_reply(
+        &mut self,
+        messages: &[Message],
+        prefill: &str,
+        mut text_sampler: Sampler,
+        sampling: &SpeechSampling,
+        max_slots: usize,
+        frames_only: Option<usize>,
+        chunk: usize,
+        on: &mut dyn FnMut(SpeechEvent) -> bool,
+    ) -> Result<Stats, Error> {
+        use crate::model::lfm3_audio::{Mode, Slot, generate, random_order};
+        let a = self
+            .chat_audio_model(messages)?
+            .ok_or_else(|| Error::unsupported("this model does not speak (an LFM3-Audio model loaded with its audio mmproj)"))?;
+        let Some((depth, codec)) = &a.speech else { return Err(Error::unsupported("this mmproj has no speech generator (clip.has_gen_audio_encoder)")) };
+        let text = Arc::clone(&self.shared.text);
+        let ids = SpeechIds::find(&|t| text.token_id(t)).map_err(Error::invalid)?;
+        let prompt = text.encode(&crate::chat::lfm3_audio_messages(messages, prefill));
+        let clips: Vec<&Audio> = messages.iter().flat_map(|m| &m.audio).collect();
+        let counts: Vec<usize> = clips.iter().map(|c| a.tokens(c.samples.len())).collect();
+        let (prompt, firsts) =
+            crate::model::vision::expand_image_tokens(&prompt, ids.audio, &counts).map_err(|e| Error::invalid(e.replace("image", "audio")))?;
+        let seq_len = self.shared.seq_len;
+        if prompt.len() + 2 > seq_len {
+            return Err(Error::invalid(format!("the prompt takes {} tokens; the context holds {seq_len}", prompt.len())));
+        }
+        let mode = if prefill == "<|audio_start|>" { Mode::Audio } else { Mode::Interleaved };
+        self.history.clear();
+        self.images.clear();
+        // Only the CPU without the GPU and DSP features.
+        #[allow(irrefutable_let_patterns)]
+        let Engine::Cpu(cpu) = &mut *self.engine else { return Err(Error::unsupported("speech runs on the cpu backend only, for now")) };
+        let lm = &mut cpu.model;
+        let t0 = Instant::now();
+        let rows: Vec<Vec<f32>> = clips.iter().map(|c| a.encode(&c.samples, lm.pool())).collect();
+        let embeds: Vec<(usize, &[f32])> = firsts.iter().zip(&rows).map(|(&f, r)| (f, r.as_slice())).collect();
+        let logits = lm.forward_batch_with(&prompt, 0, &embeds).to_vec();
+        let prefill_time = t0.elapsed();
+        let nc = depth.codebooks;
+        let mut audio: Vec<Sampler> = (0..nc)
+            .map(|c| {
+                let mut s = Sampler::unchecked(sampling.temperature, sampling.top_p, sampling.top_k, sampling.seed.wrapping_add(c as u64 + 1));
+                s.set_penalties(Penalties { last_n: 4096, repeat: sampling.penalty, ..Penalties::default() }).map_err(|e| Error::invalid(e.to_string()))?;
+                Ok(s)
+            })
+            .collect::<Result<_, Error>>()?;
+        let mut rng = sampling.seed | 1;
+        let (mut stream, mut pending, mut frames) = (codec.stream(), Vec::new(), 0usize);
+        let (mut stopped, mut last, mut prev, mut slots) = (false, None::<usize>, ids.eos, 0usize);
+        let max_slots = max_slots.min(seq_len - prompt.len());
+        let t1 = Instant::now();
+        generate(
+            lm,
+            depth,
+            &ids,
+            logits,
+            prompt.len(),
+            mode,
+            max_slots,
+            &self.shared.suppress[..2],
+            &mut text_sampler,
+            &mut audio,
+            &mut || random_order(nc, &mut rng),
+            &mut |slot, pool| match slot {
+                Slot::Text(t) => {
+                    last = Some(t);
+                    if frames_only.is_some() {
+                        return false;
+                    }
+                    if [ids.eos, ids.text_end, ids.audio_start, ids.mixed_start].contains(&t) {
+                        return true;
+                    }
+                    slots += 1;
+                    let piece = text.piece(prev, t);
+                    prev = t;
+                    if !piece.is_empty() && !on(SpeechEvent::Text(&piece)) {
+                        stopped = true;
+                        return false;
+                    }
+                    true
+                }
+                Slot::Frame(codes) => {
+                    last = None;
+                    slots += 1;
+                    pending.extend_from_slice(codes);
+                    frames += 1;
+                    let want = if frames == 1 { 1 } else { chunk };
+                    if pending.len() / nc >= want {
+                        let w = codec.decode_next(&mut stream, &pending, pool);
+                        pending.clear();
+                        if !on(SpeechEvent::Audio(&w)) {
+                            stopped = true;
+                            return false;
+                        }
+                    }
+                    frames_only.is_none_or(|m| frames < m)
+                }
+            },
+        );
+        if !stopped {
+            let mut w = codec.decode_next(&mut stream, &pending, cpu.model.pool());
+            w.extend(codec.finish(&mut stream));
+            if !w.is_empty() {
+                on(SpeechEvent::Audio(&w));
+            }
+        }
+        let ended = last.is_some_and(|t| t == ids.eos || t == ids.text_end) || (frames_only.is_some() && last.is_some());
+        let finish = if stopped {
+            Finish::Stopped
+        } else if ended {
+            Finish::EndOfGeneration
+        } else {
+            Finish::Length
+        };
+        Ok(Stats {
+            prefill_tokens: prompt.len(),
+            prefill: prefill_time,
+            decode_tokens: slots,
+            decode: t1.elapsed(),
+            reply_tokens: slots,
+            finish,
+            ..Default::default()
+        })
+    }
+
+    /// The audio model of an LFM3-Audio session, `messages` checked for it
+    /// (no images, clips at 16 kHz in user messages, the CPU); `None` for
+    /// other models, which take no clips.
+    fn chat_audio_model(&self, messages: &[Message]) -> Result<Option<Arc<Lfm3Audio>>, Error> {
+        let Some(a) = &self.shared.audio else {
+            if messages.iter().any(|m| !m.audio.is_empty()) {
+                return Err(Error::unsupported("this model was loaded without an audio encoder (an LFM3-Audio model with its mmproj)"));
+            }
+            return Ok(None);
+        };
+        if messages.iter().any(|m| !m.images.is_empty()) {
+            return Err(Error::unsupported("LFM3-Audio takes no images"));
+        }
+        if messages.iter().any(|m| m.role != Role::User && !m.audio.is_empty()) {
+            return Err(Error::invalid("audio goes in user messages"));
+        }
+        for (k, c) in messages.iter().flat_map(|m| &m.audio).enumerate() {
+            if c.rate != 16000 {
+                return Err(Error::invalid(format!("clip {}: {} Hz; LFM3-Audio takes 16 kHz (resample it first)", k + 1, c.rate)));
+            }
+            if c.samples.is_empty() {
+                return Err(Error::invalid(format!("clip {}: no samples", k + 1)));
+            }
+        }
+        if messages.iter().any(|m| !m.audio.is_empty()) && !matches!(*self.engine, Engine::Cpu(_)) {
+            return Err(Error::unsupported("chat with audio runs on the cpu backend only, for now"));
+        }
+        Ok(Some(Arc::clone(a)))
     }
 
     /// The vision encoder a chat with `messages`' images runs on, or why
@@ -1638,12 +2230,18 @@ impl Session {
         let mut logits = if fresh.is_empty() {
             self.engine.prefill(&prompt[start..], start)?
         } else {
-            let v = Arc::clone(self.shared.vision.as_ref().expect("images need the vision encoder"));
+            let (vision, audio) = (self.shared.vision.clone(), self.shared.audio.clone());
             #[allow(irrefutable_let_patterns)]
             let Engine::Cpu(s) = &mut *self.engine else {
-                return Err(Error::unsupported("chat with images runs on the cpu backend only, for now"));
+                return Err(Error::unsupported("chat with images or audio runs on the cpu backend only, for now"));
             };
-            let rows: Vec<Vec<f32>> = fresh.iter().map(|i| v.encode(&i.patches, s.model.pool())).collect();
+            let rows: Vec<Vec<f32>> = fresh
+                .iter()
+                .map(|i| match &i.media {
+                    Media::Image(p) => vision.as_ref().expect("images need the vision encoder").encode(p, s.model.pool()),
+                    Media::Audio(x) => audio.as_ref().expect("audio needs the audio encoder").encode(x, s.model.pool()),
+                })
+                .collect();
             let embeds: Vec<(usize, &[f32])> = fresh.iter().zip(&rows).map(|(i, r)| (i.span.first, r.as_slice())).collect();
             s.model.forward_batch_with(&prompt[start..], start, &embeds).to_vec()
         };
@@ -1652,13 +2250,19 @@ impl Session {
         let mut stats = Stats { prefill_tokens: n - start, prefill: t0.elapsed(), reused_tokens: start, ..Stats::default() };
         // Greedy decoding without penalties takes the device's own argmax
         // (GPU, DSP) instead of reading the logits back.
-        let device_argmax = sampler.temperature == 0.0 && !sampler.shapes_logits() && self.engine.has_device_argmax();
+        let suppress = self.shared.suppress.clone();
+        let device_argmax = sampler.temperature == 0.0 && !sampler.shapes_logits() && suppress.is_empty() && self.engine.has_device_argmax();
         let t1 = Instant::now();
         let (mut token, mut pos, mut replied, mut next_known) = (prompt[n - 1], n, 0, None);
         loop {
             let next = match next_known.take() {
                 Some(t) => t,
-                None => sampler.pick(&mut logits),
+                None => {
+                    for &t in &suppress {
+                        logits[t] = f32::NEG_INFINITY;
+                    }
+                    sampler.pick(&mut logits)
+                }
             };
             sampler.accept(next);
             if text.is_stop(next) || !write(&text.piece(token, next)) {
@@ -2135,9 +2739,21 @@ fn sampler(text: &Text, opts: &GenerateOptions) -> Result<Sampler, Error> {
     Ok(s)
 }
 
-fn render_chat(text: &Text, messages: &[Message], thinking: Option<bool>) -> Result<String, Error> {
+/// `audio`: an LFM3-Audio model (loaded with its mmproj), whose template
+/// is its own: no think block, the clips as `<|audio|>`.
+fn render_chat(text: &Text, audio: bool, messages: &[Message], thinking: Option<bool>) -> Result<String, Error> {
     if messages.is_empty() {
         return Err(Error::invalid("a chat needs at least one message"));
+    }
+    if audio {
+        // The model card: `<think>` to reason first, `<think></think>` to
+        // answer directly, nothing by default.
+        let prefill = match thinking {
+            None => "",
+            Some(true) => "<think>",
+            Some(false) => "<think></think>",
+        };
+        return Ok(crate::chat::lfm3_audio_messages(messages, prefill));
     }
     text.render_chat(messages, thinking.unwrap_or(text.thinks_by_default())).ok_or_else(|| match text.chat_template() {
         Some(_) => Error::unsupported("this model's chat template is not one the engine renders (ChatML, Qwen3.5, LFM3, Gemma 3, Gemma 4)"),
@@ -3115,7 +3731,7 @@ mod tests {
         let stats = s.chat(&talk, &opts, |_| true).unwrap();
         assert_eq!(stats.reused_tokens, 0, "LFM3 cannot step back, so a changed image restarts at 0: {stats:?}");
         // Refusals.
-        let user_only = [Message::user("hi"), Message { role: Role::Assistant, content: "look".into(), images: vec![images[3].clone()] }];
+        let user_only = [Message::user("hi"), Message { role: Role::Assistant, content: "look".into(), images: vec![images[3].clone()], audio: Vec::new() }];
         assert_eq!(s.chat(&user_only, &opts, |_| true).unwrap_err().kind(), ErrorKind::InvalidInput);
         let lookup = GenerateOptions { lookup: 4, ..opts.clone() };
         assert_eq!(s.chat(&ask(&images[3]), &lookup, |_| true).unwrap_err().kind(), ErrorKind::Unsupported);
@@ -3134,5 +3750,230 @@ mod tests {
             let e = Model::load(&lm, &LoadOptions { context: 64, mmproj: Some(qmm), ..Default::default() }).err().unwrap();
             assert_eq!(e.kind(), ErrorKind::Unsupported, "{e}");
         }
+    }
+
+    /// LFM3-Audio H5: speech recognition through `Session::chat` (the
+    /// README's `Perform ASR in <language>.` with the clip in a user
+    /// message), against the HF greedy transcripts of the H0 dump, with the
+    /// checkpoint's numbers (the BF16 LM and the F16 mmproj); a next turn
+    /// reuses the clip's tokens; the refusals.
+    #[test]
+    fn lfm3_audio_chat_with_speech() {
+        let (Some(lm), Some(mm), Some(refp)) = (
+            host_golden("lfm3-audio/gguf/LFM3-Audio-2B-BF16.gguf"),
+            host_golden("lfm3-audio/gguf/mmproj-LFM3-Audio-2B-F16.gguf"),
+            golden("lfm3-audio/asr.safetensors"),
+        ) else {
+            return;
+        };
+        let st = crate::format::safetensors::SafeTensors::open(refp).unwrap();
+        let get = |name: &str| {
+            let v = st.get(name).unwrap();
+            let mut out = vec![0f32; v.numel()];
+            v.to_f32(&mut out);
+            out
+        };
+        let cores = Some((0..std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)).collect());
+        let load = LoadOptions { backend: Backend::Cpu { cores }, context: 1024, mmproj: Some(mm), ..Default::default() };
+        let model = Model::load(&lm, &load).unwrap();
+        let mut s = model.session().unwrap();
+        let opts = GenerateOptions { temperature: Some(0.0), max_tokens: 64, ..Default::default() };
+        let ask = |lang: &str, clip: &Audio| vec![Message::system(format!("Perform ASR in {lang}.")), Message::user_with_audio("", vec![clip.clone()])];
+        let clips: Vec<Audio> = (0..4).map(|i| Audio::new(16000, get(&format!("clip{i}.samples"))).unwrap()).collect();
+        for (i, (lang, clip)) in ["English", "English", "Chinese", "French"].iter().zip(&clips).enumerate() {
+            let ids = get(&format!("clip{i}.ids"));
+            assert_eq!(s.chat_prompt_len(&ask(lang, clip), &opts).unwrap(), ids.len(), "clip {i}: prompt length");
+            let mut reply = Vec::new();
+            s.clear();
+            let stats = s
+                .chat(&ask(lang, clip), &opts, |b| {
+                    reply.extend_from_slice(b);
+                    true
+                })
+                .unwrap();
+            let greedy = get(&format!("clip{i}.greedy"));
+            let hf: Vec<u8> = greedy.iter().filter(|&&t| t as u32 != 124900).flat_map(|&t| s.piece(0, t as u32).unwrap()).collect();
+            assert_eq!(String::from_utf8_lossy(&reply), String::from_utf8_lossy(&hf), "clip {i}");
+            assert_eq!(stats.prefill_tokens, ids.len());
+        }
+        // The next turn reuses the clip's tokens.
+        let mut talk = ask("English", &clips[0]);
+        let mut first = Vec::new();
+        s.clear();
+        s.chat(&talk, &opts, |b| {
+            first.extend_from_slice(b);
+            true
+        })
+        .unwrap();
+        talk.push(Message::assistant(String::from_utf8(first).unwrap()));
+        talk.push(Message::user("Who said that?"));
+        let stats = s.chat(&talk, &opts, |_| true).unwrap();
+        assert!(stats.reused_tokens > 130, "the clip's turn is reused: {stats:?}");
+        // Refusals: another rate, audio from the assistant, an image.
+        let loud = Audio::new(44100, vec![0.0; 44100]).unwrap();
+        assert_eq!(s.chat(&ask("English", &loud), &opts, |_| true).unwrap_err().kind(), ErrorKind::InvalidInput);
+        let from_assistant = [Message { role: Role::Assistant, content: String::new(), images: Vec::new(), audio: vec![clips[3].clone()] }];
+        assert_eq!(s.chat(&from_assistant, &opts, |_| true).unwrap_err().kind(), ErrorKind::InvalidInput);
+        let img = Image::new(2, 2, vec![0; 12]).unwrap();
+        assert_eq!(s.chat(&[Message::user_with_images("what is it", vec![img])], &opts, |_| true).unwrap_err().kind(), ErrorKind::Unsupported);
+        drop(s);
+        drop(model);
+        // The LM without its mmproj takes no audio.
+        let plain = Model::load(&lm, &LoadOptions { mmproj: None, context: 256, ..load.clone() }).unwrap();
+        assert_eq!(plain.session().unwrap().chat(&ask("French", &clips[3]), &opts, |_| true).unwrap_err().kind(), ErrorKind::Unsupported);
+        assert!(!plain.has_audio());
+        assert_eq!(Transcriber::from_model(&plain).err().map(|e| e.kind()), Some(ErrorKind::Unsupported));
+    }
+
+    /// H8 through the API: `Synthesizer::from_model` on LFM3-Audio (the Q8_0
+    /// LM and mmproj, sampled with the card's defaults and a fixed seed)
+    /// speaks words Whisper hears; the stream adds up to the result, the
+    /// first chunk comes after one frame; the refusals.
+    #[test]
+    fn lfm3_audio_synthesizer() {
+        let (Some(lm), Some(mm), Some(whisper)) = (
+            host_golden("lfm3-audio/gguf/LFM3-Audio-2B-Q8_0.gguf"),
+            host_golden("lfm3-audio/gguf/mmproj-LFM3-Audio-2B-Q8_0.gguf"),
+            golden("models/whisper-base"),
+        ) else {
+            return;
+        };
+        let model = Model::load(&lm, &LoadOptions { context: 1024, mmproj: Some(mm), ..Default::default() }).unwrap();
+        let tts = Synthesizer::from_model(&model).unwrap();
+        assert_eq!((tts.voices().len(), tts.languages().len(), tts.sample_rate()), (2, 19, 24000));
+        let whisper = Transcriber::load(&whisper, &Backend::Cpu { cores: None }).unwrap();
+        let cases = [
+            ("The quick brown fox jumps over the lazy dog.", "female", "en", ["quick brown fox", "lazy dog"]),
+            ("Please call me back after three o'clock.", "male", "en-gb", ["call me back", "o'clock"]),
+        ];
+        for (text, voice, lang, words) in cases {
+            let opts = SpeakOptions { voice: Some(voice.into()), language: Some(lang.into()), seed: 7, ..Default::default() };
+            let mut chunks: Vec<Vec<f32>> = Vec::new();
+            let audio = tts
+                .speak(text, &opts, &mut |c| {
+                    chunks.push(c.to_vec());
+                    true
+                })
+                .unwrap();
+            assert_eq!(audio.rate, 24000);
+            assert_eq!(chunks.concat(), audio.samples);
+            assert_eq!(chunks[0].len(), 1440, "the first chunk: one frame less the codec's trim");
+            assert_eq!(audio.samples.len() % 1920, 0);
+            let secs = audio.seconds();
+            assert!(secs > 1.0 && secs < 8.0, "{secs:.2} s for {text:?}");
+            // 24 kHz to 16 kHz for Whisper: linear interpolation suffices to hear words.
+            let n = audio.samples.len() * 2 / 3;
+            let pcm: Vec<f32> = (0..n)
+                .map(|i| {
+                    let x = i as f64 * 1.5;
+                    let (j, f) = (x as usize, (x - x.floor()) as f32);
+                    let b = audio.samples.get(j + 1).copied().unwrap_or(0.0);
+                    audio.samples[j] * (1.0 - f) + b * f
+                })
+                .collect();
+            let heard = whisper.transcribe(&Audio::new(16000, pcm).unwrap(), &TranscribeOptions { language: Some("en".into()), translate: false }).unwrap();
+            eprintln!("{voice} {lang}: {secs:.2} s, Whisper heard {:?}", heard.text);
+            let low = heard.text.to_lowercase();
+            for w in words {
+                assert!(low.contains(w), "{w:?} not in {:?}", heard.text);
+            }
+        }
+        // A stop from the callback ends it early.
+        let mut calls = 0;
+        let cut = tts
+            .speak("One two three four five six seven eight nine ten.", &SpeakOptions { seed: 3, chunk_ms: Some(80), ..Default::default() }, &mut |_| {
+                calls += 1;
+                calls < 3
+            })
+            .unwrap();
+        assert_eq!((calls, cut.samples.len()), (3, 1440 + 2 * 1920));
+        let max = tts
+            .speak("One two three four five six seven eight nine ten.", &SpeakOptions { seed: 3, max_seconds: Some(0.5), ..Default::default() }, &mut |_| true)
+            .unwrap();
+        assert_eq!(max.samples.len(), 7 * 1920, "0.5 s is 7 frames");
+        let bad = |opts: SpeakOptions| tts.speak("hello", &opts, &mut |_| true).unwrap_err().kind();
+        assert_eq!(bad(SpeakOptions { voice: Some("robot".into()), ..Default::default() }), ErrorKind::InvalidInput);
+        assert_eq!(bad(SpeakOptions { language: Some("xx".into()), ..Default::default() }), ErrorKind::InvalidInput);
+        assert_eq!(tts.speak(" ", &SpeakOptions::default(), &mut |_| true).unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert_eq!(tts.collect_imatrix(&["x".into()], "/nonexistent").unwrap_err().kind(), ErrorKind::Unsupported);
+
+        // Phase 3: an interleaved reply. Greedy text (the reference's starts
+        // "The capital of France is Paris."), sampled speech that Whisper
+        // hears saying it, both streamed.
+        let mut s = model.session().unwrap();
+        let (mut text, mut speech, mut order) = (Vec::new(), Vec::new(), String::new());
+        let opts = GenerateOptions { temperature: Some(0.0), max_tokens: 400, ..Default::default() };
+        let stats = s
+            .chat_speech(&[Message::user("What is the capital of France?")], &opts, &SpeakOptions { seed: 5, ..Default::default() }, &mut |e| {
+                match e {
+                    SpeechEvent::Text(b) => {
+                        text.extend_from_slice(b);
+                        order.push('t');
+                    }
+                    SpeechEvent::Audio(a) => {
+                        speech.extend_from_slice(a);
+                        order.push('a');
+                    }
+                }
+                true
+            })
+            .unwrap();
+        let text = String::from_utf8(text).unwrap();
+        eprintln!("interleaved: {text:?}, {:.2} s of speech, events {order}, {stats:?}", speech.len() as f64 / 24000.0);
+        assert!(text.starts_with("The capital of France is Paris"), "{text:?}");
+        assert_eq!(stats.finish, Finish::EndOfGeneration);
+        assert!(order.starts_with("tttttta"), "6 text tokens, then speech: {order}");
+        let n = speech.len() * 2 / 3;
+        let pcm: Vec<f32> = (0..n).map(|i| speech[(i as f64 * 1.5) as usize]).collect();
+        let heard = whisper.transcribe(&Audio::new(16000, pcm).unwrap(), &TranscribeOptions { language: Some("en".into()), translate: false }).unwrap();
+        eprintln!("Whisper heard {:?}", heard.text);
+        assert!(heard.text.to_lowercase().contains("paris"), "{:?}", heard.text);
+        let bad = SpeakOptions { voice: Some("female".into()), ..Default::default() };
+        assert_eq!(s.chat_speech(&[Message::user("hi")], &opts, &bad, &mut |_| true).unwrap_err().kind(), ErrorKind::InvalidInput);
+    }
+
+    /// H5: `Transcriber::from_model` on LFM3-Audio gives the H4 transcripts
+    /// (the language named), and the refusals.
+    #[test]
+    fn lfm3_audio_transcriber() {
+        let (Some(lm), Some(mm), Some(refp)) = (
+            host_golden("lfm3-audio/gguf/LFM3-Audio-2B-BF16.gguf"),
+            host_golden("lfm3-audio/gguf/mmproj-LFM3-Audio-2B-F16.gguf"),
+            golden("lfm3-audio/asr.safetensors"),
+        ) else {
+            return;
+        };
+        let st = crate::format::safetensors::SafeTensors::open(refp).unwrap();
+        let get = |name: &str| {
+            let v = st.get(name).unwrap();
+            let mut out = vec![0f32; v.numel()];
+            v.to_f32(&mut out);
+            out
+        };
+        let load = LoadOptions { context: 1024, mmproj: Some(mm), ..Default::default() };
+        let model = Model::load(&lm, &load).unwrap();
+        assert!(model.has_audio());
+        let t = Transcriber::from_model(&model).unwrap();
+        assert_eq!(t.languages().len(), 18);
+        for (i, lang) in ["en", "en", "zh", "fr"].iter().enumerate() {
+            let clip = Audio::new(16000, get(&format!("clip{i}.samples"))).unwrap();
+            let got = t.transcribe(&clip, &TranscribeOptions { language: Some(lang.to_string()), translate: false }).unwrap();
+            let greedy = get(&format!("clip{i}.greedy"));
+            let toks: Vec<u32> = greedy.iter().map(|&x| x as u32).filter(|&x| x != 124900).collect();
+            let hf = String::from_utf8(model.detokenize(&toks).unwrap()).unwrap();
+            assert_eq!(got.text, hf.trim(), "clip {i}");
+            assert_eq!((got.language.as_str(), got.segments.len()), (*lang, 1));
+        }
+        let clip = Audio::new(16000, get("clip3.samples")).unwrap();
+        let bad = |language: Option<&str>, translate: bool| {
+            t.transcribe(&clip, &TranscribeOptions { language: language.map(String::from), translate }).unwrap_err().kind()
+        };
+        assert_eq!(bad(Some("xx"), false), ErrorKind::InvalidInput);
+        assert_eq!(bad(None, true), ErrorKind::InvalidInput);
+        assert_eq!(t.transcribe(&Audio::new(8000, vec![0.0; 800]).unwrap(), &TranscribeOptions::default()).unwrap_err().kind(), ErrorKind::InvalidInput);
+        // With no language named the model still hears French.
+        let auto = t.transcribe(&clip, &TranscribeOptions::default()).unwrap();
+        eprintln!("no language named: {:?}", auto.text);
+        assert!(auto.text.contains("Paris"), "{:?}", auto.text);
     }
 }

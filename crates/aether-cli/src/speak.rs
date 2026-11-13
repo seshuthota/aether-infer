@@ -3,29 +3,36 @@
 //!
 //!   aether speak -m Qwen3-TTS-12Hz-0.6B-CustomVoice/ -p "Hello there." -o hello.wav
 //!   aether speak -m DIR -f story.txt --voice vivian -l zh -o story.wav
+//!   aether speak -m LFM3-Audio-2B-Q4_K_M.gguf --mmproj mmproj-LFM3-Audio-2B-Q8_0.gguf -p "Hello there." --voice male
 
 use crate::args::{Args, Device, Kind};
-use aether::{Format, SpeakOptions, Synthesizer, SynthesizerOptions};
+use aether::{Format, LoadOptions, Model, SpeakOptions, Synthesizer, SynthesizerOptions};
 use std::path::PathBuf;
 use std::time::Instant;
 
 const HELP: &str = "usage: aether speak -m MODEL (-p TEXT | -f FILE) [-o OUT.wav] [flags]
 
-Speaks text with Qwen3-TTS, and writes 24 kHz mono 16-bit WAV. MODEL is the
-GGUF aether quantize made from a checkpoint (what an app ships), or the
-checkpoint directory itself (Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice, with its
-speech_tokenizer/).
+Speaks text with Qwen3-TTS or LFM3-Audio, and writes 24 kHz mono 16-bit WAV.
+For Qwen3-TTS, MODEL is the GGUF aether quantize made from a checkpoint (what
+an app ships), or the checkpoint directory itself
+(Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice, with its speech_tokenizer/). For
+LFM3-Audio, MODEL is its GGUF and --mmproj its audio mmproj; the voices are
+female and male, the sampling defaults the model card's (temperature 1,
+top-k 128, repetition penalty 1.1).
 
-  -m, --model MODEL       the Qwen3-TTS GGUF or checkpoint directory
+  -m, --model MODEL       the Qwen3-TTS GGUF or checkpoint directory, or LFM3-Audio's GGUF
+  --mmproj FILE           LFM3-Audio's audio mmproj (with the speech generator)
   -p, --prompt TEXT       the text to speak
   -f, --file FILE         ... or read it from a file
   -o, --output FILE       the WAV file (default output.wav)
   --voice NAME            a preset voice (default: the first; --list-voices)
-  -l, --language LANG     english, chinese, ... or en, zh, ... (default auto)
-  --temp F                temperature, 0 = greedy (default 0.9)
-  --top-k N               top-k (default 50)
+  -l, --language LANG     english, chinese, ... or en, zh, ... (default auto; LFM3-Audio:
+                          american english)
+  --temp F                temperature, 0 = greedy (default 0.9; LFM3-Audio 1.0)
+  --top-k N               top-k (default 50; LFM3-Audio 128)
   --top-p F               top-p (default 1.0: off)
-  --repeat-penalty F      on the first code of each frame (default 1.05)
+  --repeat-penalty F      on the first code of each frame (default 1.05; LFM3-Audio: on
+                          every codebook, 1.1)
   -s, --seed N            random seed (default: from the clock)
   --max-seconds F         stop after this much audio
   -q FORMAT               a directory's talker and code predictor quantized at load time:
@@ -42,6 +49,7 @@ pub fn main(items: Vec<String>) {
     let mut args = Args::new("speak", items);
     let mut dev = Device::default();
     let (mut model, mut text, mut file, mut out, mut list) = (None::<PathBuf>, None::<String>, None::<PathBuf>, PathBuf::from("output.wav"), false);
+    let mut mmproj = None::<PathBuf>;
     let mut opts = SpeakOptions::default();
     let mut load = SynthesizerOptions::default();
     while let Some(flag) = args.next() {
@@ -54,6 +62,7 @@ pub fn main(items: Vec<String>) {
                 return;
             }
             "-m" | "--model" => model = Some(args.value(&flag).into()),
+            "--mmproj" => mmproj = Some(args.value(&flag).into()),
             "-p" | "--prompt" => text = Some(args.value(&flag)),
             "-f" | "--file" => file = Some(args.value(&flag).into()),
             "-o" | "--output" => out = args.value(&flag).into(),
@@ -82,7 +91,18 @@ pub fn main(items: Vec<String>) {
     }
     let model = model.unwrap_or_else(|| args.fail("-m MODEL is required"));
     let start = Instant::now();
-    let tts = Synthesizer::load_with(&model, &dev.backend(), &load).unwrap_or_else(|e| crate::die(e));
+    let tts = match mmproj {
+        None => Synthesizer::load_with(&model, &dev.backend(), &load),
+        Some(mm) => {
+            if load.format != Format::F32 || load.imatrix.is_some() {
+                args.fail("-q and --imatrix are Qwen3-TTS's; LFM3-Audio's GGUF is already quantized");
+            }
+            // The context holds the prompt and the frames (12.5 a second).
+            Model::load(&model, &LoadOptions { backend: dev.backend(), context: 4096, mmproj: Some(mm), ..Default::default() })
+                .and_then(|m| Synthesizer::from_model(&m))
+        }
+    }
+    .unwrap_or_else(|e| crate::die(e));
     if list {
         println!("voices: {}", tts.voices().join(", "));
         println!("languages: auto, {}", tts.languages().join(", "));
