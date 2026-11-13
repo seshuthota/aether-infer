@@ -21,12 +21,15 @@ computed in float64 from those exact float32 inputs, then stored as float32):
                          q [nt, nh, hs], k [pos0 + nt, nkv, hs], v [same], out [nt, nh, hs]
                          token i is at position pos0 + i and sees positions 0..=pos0 + i;
                          query head h reads the key/value head h // (nh // nkv)
+  f16kv_<n>/             x, bits, back: numpy's float16 store and load (the f16 KV cache)
+  (attention_*, window_attention_*: out_f16kv, the reference with k, v rounded to float16)
 
 Sizes include 1, values just around multiples of 4/8/16/32 (NEON width and
 unroll factors: tail bugs live there), and the real stories15M / SmolLM2 /
 Qwen2.5-0.5B layer shapes.
 """
 
+import re
 import sys
 from pathlib import Path
 
@@ -132,6 +135,56 @@ def attention_window_ref(q, k, v, pos, window):
     s = k64[start : pos + 1] @ q64 / np.sqrt(q.shape[-1])
     e = np.exp(s - s.max())
     return (e / e.sum()) @ v64[start : pos + 1]
+
+
+def f16_kv(root):
+    """The f16 KV cache (plans/kv-cache.md, C1 and C2), appended last so the
+    cases above keep their data.
+
+    f16kv_<n>/: x (f32), bits (numpy's float16 bit patterns, as f32 values
+    0..65535, exact), back (those float16 values widened to f32). x mixes
+    normal values, exact half-ulp ties between neighbouring f16 values (and
+    their f32 neighbours), subnormals, overflow and ±0, at lengths around
+    the vector widths.
+
+    Every attention_<n>x<hs>/ and window_attention_*/ case also gets
+    out_f16kv: its reference with k and v rounded to float16 first.
+    """
+    g = np.random.default_rng(1616)
+    fixed = np.array([0.0, -0.0, 1.0, -1.0, 1 + 2**-11, 1 + 3 * 2**-11, -(1 + 2**-11), 65504.0, 65519.996, 65520.0,
+                      -65520.0, 1e6, -1e6, np.inf, -np.inf, 2**-24, 2**-25, 3 * 2**-25, 2**-26, 2**-14, 2**-14 - 2**-25,
+                      1e-8, -1e-8, 6e-5, -6e-5], np.float32)
+    h = g.integers(0, 0x7BFF, 4000).astype(np.uint16)  # finite, below the largest
+    lo, hi = h.view(np.float16).astype(np.float64), (h + 1).view(np.float16).astype(np.float64)
+    ties = ((lo + hi) / 2).astype(np.float32)  # exact: 12 significant bits
+    near = np.concatenate([np.nextafter(ties, np.float32(np.inf)), np.nextafter(ties, np.float32(-np.inf))])
+    rest = np.concatenate([ties, -ties, near, (g.standard_normal(4000) * 3).astype(np.float32),
+                           (g.standard_normal(1000) * 1e-5).astype(np.float32)])
+    g.shuffle(rest)
+    pool = np.concatenate([fixed, rest])
+    at = 0
+    for n in (1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 64, 127, 4096):
+        x = pool[at:at + n] if at + n <= len(pool) else pool[:n]
+        at += n
+        hx = x.astype(np.float16)
+        save(root, f"f16kv_{n}", x=x, bits=hx.view(np.uint16).astype(np.float32), back=hx.astype(np.float32))
+    # The first cases hold the fixed values; a long one holds them all.
+    save(root, "f16kv_fixed", x=fixed, bits=fixed.astype(np.float16).view(np.uint16).astype(np.float32),
+         back=fixed.astype(np.float16).astype(np.float32))
+    for d in sorted(root.iterdir()):
+        name = d.name
+        if not ((name.startswith("attention_") and not name.startswith("attention_causal_")) or name.startswith("window_attention_")):
+            continue
+        q, k, v = (np.load(d / f"{a}.npy") for a in ("q", "k", "v"))
+        k16, v16 = (a.astype(np.float16).astype(np.float32) for a in (k, v))
+        if name.startswith("window_"):
+            m = re.fullmatch(r"window_attention_\d+_n\d+_p(\d+)_w(\d+)", name)
+            out = attention_window_ref(q, k16, v16, int(m[1]), int(m[2]))
+        else:
+            s_ = k16.astype(np.float64) @ q.astype(np.float64) / np.sqrt(q.shape[-1])
+            e = np.exp(s_ - s_.max())
+            out = (e / e.sum()) @ v16.astype(np.float64)
+        np.save(d / "out_f16kv.npy", np.ascontiguousarray(out, dtype=np.float32))
 
 
 def main():
@@ -278,6 +331,7 @@ def main():
         t64 = t.astype(np.float64)
         y = t64 / np.sqrt((t64 * t64).mean(axis=1, keepdims=True) + 1e-6) * w.astype(np.float64)
         save(root, f"normadd_{n}", x=x, t=t, w=w, scale=np.array([0.7], np.float32), out=(x.astype(np.float64) + y) * 0.7)
+    f16_kv(root)
     print(f"wrote {len(list(root.iterdir()))} cases to {root}")
 
 

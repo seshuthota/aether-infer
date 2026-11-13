@@ -29,6 +29,8 @@
 
 use std::arch::aarch64::*;
 
+use super::kv::KvRow;
+
 fn check(out: &[f32], x: &[f32], w: &[f32]) -> usize {
     assert_eq!(w.len(), out.len() * x.len(), "W must be out.len() x x.len()");
     x.len()
@@ -77,6 +79,34 @@ unsafe fn dot_row(row: *const f32, x: *const f32, n: usize) -> f32 {
         let mut s = vaddvq_f32(vaddq_f32(vaddq_f32(a[0], a[1]), vaddq_f32(a[2], a[3])));
         for j in n4..n {
             s += *row.add(j) * *x.add(j);
+        }
+        s
+    }
+}
+
+/// [`dot_row`] with the row read through [`KvRow`] (a cached key, f32 or
+/// f16): the same accumulators and order, so an f32 row gives the same
+/// bits.
+///
+/// # Safety
+/// `row` must hold `n` elements and `x` `n` floats.
+#[inline(always)]
+unsafe fn dot_kv<R: KvRow>(row: R, x: *const f32, n: usize) -> f32 {
+    unsafe {
+        let mut a = [vdupq_n_f32(0.0); 4];
+        let n16 = n / 16 * 16;
+        for j in (0..n16).step_by(16) {
+            for (k, acc) in a.iter_mut().enumerate() {
+                *acc = vfmaq_f32(*acc, row.load4(j + 4 * k), vld1q_f32(x.add(j + 4 * k)));
+            }
+        }
+        let n4 = n / 4 * 4;
+        for j in (n16..n4).step_by(4) {
+            a[0] = vfmaq_f32(a[0], row.load4(j), vld1q_f32(x.add(j)));
+        }
+        let mut s = vaddvq_f32(vaddq_f32(vaddq_f32(a[0], a[1]), vaddq_f32(a[2], a[3])));
+        for j in n4..n {
+            s += row.at(j) * *x.add(j);
         }
         s
     }
@@ -224,7 +254,7 @@ pub unsafe fn gemm_rows(out: *mut f32, d: usize, rows: std::ops::Range<usize>, x
 /// [`super::scalar::attention_head`]. It is [`attention_group`] with one
 /// head, so the two give the same bits.
 #[inline(never)] // keep a separate symbol so profiles attribute time per kernel
-pub fn attention_head<'a>(out: &mut [f32], q: &[f32], keys: impl Fn(usize) -> &'a [f32], values: impl Fn(usize) -> &'a [f32], pos: usize, scores: &mut [f32]) {
+pub fn attention_head<R: KvRow>(out: &mut [f32], q: &[f32], keys: impl Fn(usize) -> R, values: impl Fn(usize) -> R, pos: usize, scores: &mut [f32]) {
     attention_group(out, q, q.len(), keys, values, pos, scores)
 }
 
@@ -243,11 +273,11 @@ const POS_BLOCK: usize = 32;
 /// `q` and `out` must hold g·4V floats, `scores` g·(pos + 1), and every
 /// `keys(t)` / `values(t)` 4V floats (checked by the caller).
 #[inline(always)]
-unsafe fn group_fixed<'a, const V: usize>(
+unsafe fn group_fixed<R: KvRow, const V: usize>(
     out: &mut [f32],
     q: &[f32],
-    keys: &impl Fn(usize) -> &'a [f32],
-    values: &impl Fn(usize) -> &'a [f32],
+    keys: &impl Fn(usize) -> R,
+    values: &impl Fn(usize) -> R,
     n: usize,
     scores: &mut [f32],
     ms: Option<&mut [f32]>,
@@ -268,9 +298,9 @@ unsafe fn group_fixed<'a, const V: usize>(
                 while t + 4 <= te {
                     let mut acc = [[vdupq_n_f32(0.0); 2]; 4];
                     for (p, a) in acc.iter_mut().enumerate() {
-                        let k = keys(t + p).as_ptr();
+                        let k = keys(t + p);
                         for j in 0..V {
-                            a[j % 2] = vfmaq_f32(a[j % 2], vld1q_f32(k.add(4 * j)), qv[j]);
+                            a[j % 2] = vfmaq_f32(a[j % 2], k.load4(4 * j), qv[j]);
                         }
                     }
                     let s = acc.map(|a| vaddq_f32(a[0], a[1]));
@@ -279,10 +309,10 @@ unsafe fn group_fixed<'a, const V: usize>(
                     t += 4;
                 }
                 for t in t..te {
-                    let k = keys(t).as_ptr();
+                    let k = keys(t);
                     let mut a = [vdupq_n_f32(0.0); 2];
                     for j in 0..V {
-                        a[j % 2] = vfmaq_f32(a[j % 2], vld1q_f32(k.add(4 * j)), qv[j]);
+                        a[j % 2] = vfmaq_f32(a[j % 2], k.load4(4 * j), qv[j]);
                     }
                     *sh.add(t) = vaddvq_f32(vaddq_f32(a[0], a[1])) * scale;
                 }
@@ -304,9 +334,9 @@ unsafe fn group_fixed<'a, const V: usize>(
                 let op = out.as_mut_ptr().add(h * hs);
                 let mut o = if tb == 0 { [vdupq_n_f32(0.0); V] } else { load(op) };
                 for t in tb..te {
-                    let (a, v) = (*scores.get_unchecked(h * n + t), values(t).as_ptr());
+                    let (a, v) = (*scores.get_unchecked(h * n + t), values(t));
                     for (j, oj) in o.iter_mut().enumerate() {
-                        *oj = vfmaq_n_f32(*oj, vld1q_f32(v.add(4 * j)), a);
+                        *oj = vfmaq_n_f32(*oj, v.load4(4 * j), a);
                     }
                 }
                 for (j, oj) in o.iter().enumerate() {
@@ -319,7 +349,7 @@ unsafe fn group_fixed<'a, const V: usize>(
 
 /// `row`, after checking it holds `hs` floats.
 #[inline(always)]
-fn checked(row: &[f32], hs: usize) -> &[f32] {
+fn checked<R: KvRow>(row: R, hs: usize) -> R {
     assert_eq!(row.len(), hs);
     row
 }
@@ -334,12 +364,12 @@ fn checked(row: &[f32], hs: usize) -> &[f32] {
 /// does not depend on the other heads of its group, so it matches
 /// [`attention_head`] bit for bit.
 #[inline(never)] // keep a separate symbol so profiles attribute time per kernel
-pub fn attention_group<'a>(
+pub fn attention_group<R: KvRow>(
     out: &mut [f32],
     q: &[f32],
     hs: usize,
-    keys: impl Fn(usize) -> &'a [f32],
-    values: impl Fn(usize) -> &'a [f32],
+    keys: impl Fn(usize) -> R,
+    values: impl Fn(usize) -> R,
     pos: usize,
     scores: &mut [f32],
 ) {
@@ -352,11 +382,11 @@ pub fn attention_group<'a>(
         // SAFETY: lengths checked above and in `checked`.
         unsafe {
             if hs == 64 {
-                group_fixed::<16>(out, q, &k, &v, n, scores, None)
+                group_fixed::<R, 16>(out, q, &k, &v, n, scores, None)
             } else if hs == 48 {
-                group_fixed::<12>(out, q, &k, &v, n, scores, None)
+                group_fixed::<R, 12>(out, q, &k, &v, n, scores, None)
             } else {
-                group_fixed::<32>(out, q, &k, &v, n, scores, None)
+                group_fixed::<R, 32>(out, q, &k, &v, n, scores, None)
             }
         }
         return;
@@ -369,7 +399,7 @@ pub fn attention_group<'a>(
         for h in 0..g {
             // SAFETY: k holds hs floats (checked) and q holds g·hs, so head
             // h's query q[h·hs..(h+1)·hs] is in bounds.
-            scores[h * n + t] = unsafe { dot_row(k.as_ptr(), q.as_ptr().add(h * hs), hs) } * scale;
+            scores[h * n + t] = unsafe { dot_kv(k, q.as_ptr().add(h * hs), hs) } * scale;
         }
     }
     for s in scores.chunks_exact_mut(n) {
@@ -388,11 +418,11 @@ pub fn attention_group<'a>(
             unsafe {
                 let av = vdupq_n_f32(a);
                 for j in (0..hs4).step_by(4) {
-                    vst1q_f32(op.add(j), vfmaq_f32(vld1q_f32(op.add(j)), av, vld1q_f32(v.as_ptr().add(j))));
+                    vst1q_f32(op.add(j), vfmaq_f32(vld1q_f32(op.add(j)), av, v.load4(j)));
                 }
             }
             for j in hs4..hs {
-                oh[j] += a * v[j];
+                oh[j] += a * v.at(j);
             }
         }
     }
@@ -404,12 +434,12 @@ pub fn attention_group<'a>(
 /// then each head's (m, Σ e^(s − m)) (2g floats), m the head's largest score
 /// in the chunk. Parts are merged by [`merge_parts`]. Head sizes 64 and 48
 /// only.
-pub fn attention_group_part<'a>(
+pub fn attention_group_part<R: KvRow>(
     part: &mut [f32],
     q: &[f32],
     hs: usize,
-    keys: impl Fn(usize) -> &'a [f32],
-    values: impl Fn(usize) -> &'a [f32],
+    keys: impl Fn(usize) -> R,
+    values: impl Fn(usize) -> R,
     n: usize,
     scores: &mut [f32],
 ) {
@@ -421,11 +451,11 @@ pub fn attention_group_part<'a>(
     // SAFETY: lengths checked above and in `checked`.
     unsafe {
         if hs == 64 {
-            group_fixed::<16>(acc, q, &k, &v, n, scores, Some(ms))
+            group_fixed::<R, 16>(acc, q, &k, &v, n, scores, Some(ms))
         } else if hs == 48 {
-            group_fixed::<12>(acc, q, &k, &v, n, scores, Some(ms))
+            group_fixed::<R, 12>(acc, q, &k, &v, n, scores, Some(ms))
         } else {
-            group_fixed::<32>(acc, q, &k, &v, n, scores, Some(ms))
+            group_fixed::<R, 32>(acc, q, &k, &v, n, scores, Some(ms))
         }
     }
 }

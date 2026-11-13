@@ -11,6 +11,8 @@
 //! most activations bit-identical on the host, which makes real bugs stand
 //! out against a zero background.
 
+use super::kv::KvRow;
+
 /// Matrix-vector product: `out = W · x`, with `W` stored row-major as
 /// `out.len()` rows of `x.len()` columns.
 ///
@@ -214,23 +216,26 @@ pub fn add_inplace(x: &mut [f32], y: &[f32]) {
 /// score_t = q·k_t / sqrt(head_size); weights = softmax(scores);
 /// out = Σ weight_t · v_t.
 #[inline(never)] // keep a separate symbol so profiles attribute time per kernel
-pub fn attention_head<'a>(out: &mut [f32], q: &[f32], keys: impl Fn(usize) -> &'a [f32], values: impl Fn(usize) -> &'a [f32], pos: usize, scores: &mut [f32]) {
+pub fn attention_head<R: KvRow>(out: &mut [f32], q: &[f32], keys: impl Fn(usize) -> R, values: impl Fn(usize) -> R, pos: usize, scores: &mut [f32]) {
     let head_size = q.len();
     let scores = &mut scores[..=pos];
     let norm = (head_size as f32).sqrt();
     for (t, s) in scores.iter_mut().enumerate() {
         let k = keys(t);
+        assert_eq!(k.len(), head_size);
         let mut dot = 0.0f32;
-        for (&a, &b) in q.iter().zip(k) {
-            dot += a * b;
+        for (j, &a) in q.iter().enumerate() {
+            dot += a * k.at(j);
         }
         *s = dot / norm;
     }
     softmax(scores);
     out.fill(0.0);
     for (t, &a) in scores.iter().enumerate() {
-        for (o, &v) in out.iter_mut().zip(values(t)) {
-            *o += a * v;
+        let v = values(t);
+        assert_eq!(v.len(), out.len());
+        for (j, o) in out.iter_mut().enumerate() {
+            *o += a * v.at(j);
         }
     }
 }
