@@ -278,6 +278,25 @@ From `config.json` (re-read 2026-11-13) and `modeling_lfm3_vl.py`
 | V7 | Phone: encode time per image (256 and 64 token caps), prompt and decode speed with an image in the prompt, peak RSS, on cores 2–7 | numbers recorded with conditions; the AAR test for chat with a bitmap passes on the phone |
 | V8 (optional) | GPU / DSP: encoder on the CPU, rows fed to the device LM | the device's greedy text equals the CPU's on V4's images (Q8_0), else an explained difference |
 
+**Progress (2026-11-13):** V0–V6 done on branch `lfm3-vl`, docs written
+(`docs/vision.md`, `c-api.md`, `serve.md`, `android/README.md`); results in
+`../Aether/results/next-six/t1-lfm3-vl/`.
+- V1: pixels equal HF's exactly. V3: every encoder layer and the projector
+  within 2.3e-5 (f32 and F16 mmproj).
+- V4: bf16 LM + f32 mmproj: last logits within 3e-6, 32 greedy tokens equal
+  on 4 of 4. Q8_0 + F16: 3 of 4; the strip leaves HF at step 17, gap 0.31.
+- V5: `Session::chat` with `Message::user_with_images`; the session tracks
+  which image is where in its cache (a pixel hash) so a next turn reuses
+  it; C ABI `aether_chat_vision` (+ `_prompt_len`, `AetherVisionMessage`);
+  `aether run --mmproj --image`; `image_url` data URLs in the server
+  (`tools/serve_vision_check.py` with the `openai` package); the AAR's
+  `Message.images` (built; its instrumented test `VisionChatTest` waits for
+  the phone).
+- V6: llama-mtmd-cli cannot turn reasoning off, so llama-server (same mtmd)
+  was the reference: it leaves HF only at near-ties (0.10–0.31 in HF's
+  logits), including the strip's, where it gives Aether's text.
+- V7 waits for the phone (not connected on 2026-11-13).
+
 **Done when** V0–V7 pass and the docs say how to ship image chat: a new
 `docs/vision.md` (or a section in `getting-started.md`), plus
 `docs/c-api.md`, `docs/serve.md` and the Kotlin docs.
@@ -700,7 +719,7 @@ Update this table as tasks finish.
 
 | Task | State |
 | --- | --- |
-| T1 | not started |
+| T1 | V0–V6 done, docs written; V7 (phone) waiting for the phone |
 | T2 | not started |
 | T3 | not started (method in `plans/kv-cache.md`) |
 | T4 | not started |
