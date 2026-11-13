@@ -1230,7 +1230,7 @@ pub unsafe extern "C" fn aether_synthesizer_open(
             set_error("out is null");
             return AETHER_ERR_ARGUMENT;
         }
-        match Synthesizer::load_with(dir, &Backend::Cpu { cores }, &SynthesizerOptions { format, imatrix }) {
+        match Synthesizer::load_with(dir, &Backend::Cpu { cores }, &SynthesizerOptions { format, imatrix, ..SynthesizerOptions::default() }) {
             Ok(synthesizer) => {
                 // SAFETY: non-null and writable (caller's contract).
                 unsafe { *out = Box::into_raw(Box::new(AetherSynthesizer { synthesizer, json: CString::default() })) };

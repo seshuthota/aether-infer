@@ -626,11 +626,14 @@ pub struct SynthesizerOptions {
     /// An importance matrix for the quantization, from
     /// [`Synthesizer::collect_imatrix`] (ignored for `F32`).
     pub imatrix: Option<PathBuf>,
+    /// The talker's and the code predictor's KV caches, as
+    /// [`LoadOptions::kv_cache`]: `F32` (the default) or `F16`.
+    pub kv_cache: KvCache,
 }
 
 impl Default for SynthesizerOptions {
     fn default() -> SynthesizerOptions {
-        SynthesizerOptions { format: Format::F32, imatrix: None }
+        SynthesizerOptions { format: Format::F32, imatrix: None, kv_cache: KvCache::F32 }
     }
 }
 
@@ -660,7 +663,7 @@ impl Synthesizer {
     /// [`Synthesizer::load`] with the talker's and the code predictor's
     /// matrices stored as `format` ([`SynthesizerOptions::format`]).
     pub fn load_as(path: impl AsRef<Path>, backend: &Backend, format: Format) -> Result<Synthesizer, Error> {
-        Synthesizer::load_with(path, backend, &SynthesizerOptions { format, imatrix: None })
+        Synthesizer::load_with(path, backend, &SynthesizerOptions { format, ..SynthesizerOptions::default() })
     }
 
     /// [`Synthesizer::load`] as `opts` says; a format or an importance
@@ -699,7 +702,8 @@ impl Synthesizer {
             model.set_pool(ThreadPool::new(&cores).map_err(|e| Error::load(path, e))?);
         }
         let (voices, languages) = (model.voices(), model.languages());
-        let full_precision = !path.is_file() && format == Format::F32;
+        model.set_kv_type(opts.kv_cache);
+        let full_precision = !path.is_file() && format == Format::F32 && opts.kv_cache == KvCache::F32;
         Ok(Synthesizer { inner: Arc::new(SynthesizerInner { model: Mutex::new(model), codec, tokenizer, voices, languages, full_precision }) })
     }
 
@@ -2299,7 +2303,10 @@ mod tests {
         assert_eq!(tts.collect_imatrix(&["Hi.".to_string()], &im).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
         assert!(!im.exists());
         drop(tts);
-        for opts in [SynthesizerOptions { format: Format::Q4_K_M, imatrix: None }, SynthesizerOptions { format: Format::F32, imatrix: Some(path.clone()) }] {
+        for opts in [
+            SynthesizerOptions { format: Format::Q4_K_M, ..SynthesizerOptions::default() },
+            SynthesizerOptions { format: Format::F32, imatrix: Some(path.clone()), ..SynthesizerOptions::default() },
+        ] {
             assert_eq!(Synthesizer::load_with(&path, &cpu, &opts).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
         }
         std::fs::remove_file(&path).unwrap();

@@ -4,8 +4,8 @@
 //!   aether speak -m Qwen3-TTS-12Hz-0.6B-CustomVoice/ -p "Hello there." -o hello.wav
 //!   aether speak -m DIR -f story.txt --voice vivian -l zh -o story.wav
 
-use crate::args::{Args, Device, Kind};
-use aether::{Format, SpeakOptions, Synthesizer, SynthesizerOptions};
+use crate::args::{Args, CacheType, Device, Kind};
+use aether::{Format, KvCache, SpeakOptions, Synthesizer, SynthesizerOptions};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -31,6 +31,7 @@ speech_tokenizer/).
   -q FORMAT               a directory's talker and code predictor quantized at load time:
                           f32 (default), q8_0, q5_0, q4_0 or q4_k_m (a GGUF is already quantized)
   --imatrix FILE          quantize -q with this importance matrix (aether imatrix -m DIR)
+  -ctk, -ctv T            KV cache format: f32 (default) or f16 (one for both)
   --list-voices           print the voices and languages, then exit
   -t, --threads N         CPU threads, one per core
   -C, --cpu-mask M        the cores, as a hex mask
@@ -44,8 +45,9 @@ pub fn main(items: Vec<String>) {
     let (mut model, mut text, mut file, mut out, mut list) = (None::<PathBuf>, None::<String>, None::<PathBuf>, PathBuf::from("output.wav"), false);
     let mut opts = SpeakOptions::default();
     let mut load = SynthesizerOptions::default();
+    let mut cache = CacheType::default();
     while let Some(flag) = args.next() {
-        if dev.take(&flag, &mut args) {
+        if dev.take(&flag, &mut args) || cache.take(&flag, &mut args) {
             continue;
         }
         match flag.as_str() {
@@ -81,6 +83,7 @@ pub fn main(items: Vec<String>) {
         args.fail("the CPU runs speech synthesis for now");
     }
     let model = model.unwrap_or_else(|| args.fail("-m MODEL is required"));
+    load.kv_cache = cache.get(&args, KvCache::F32);
     let start = Instant::now();
     let tts = Synthesizer::load_with(&model, &dev.backend(), &load).unwrap_or_else(|e| crate::die(e));
     if list {

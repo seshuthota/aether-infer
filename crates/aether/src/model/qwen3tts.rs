@@ -555,6 +555,12 @@ impl Qwen3Tts {
     pub fn set_pool(&mut self, pool: ThreadPool) {
         self.talker.set_pool(pool);
     }
+
+    /// The talker's and the code predictor's KV cache format.
+    pub fn set_kv_type(&mut self, kv: crate::model::kvcache::KvCache) {
+        self.talker.set_kv_type(kv);
+        self.cp.set_kv_type(kv);
+    }
 }
 
 /// GGUF metadata keys of a Qwen3-TTS file ([`write_gguf`]): the
@@ -838,6 +844,7 @@ impl TtsImatrix {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::kvcache::KvCache;
     use crate::model::transformer::Observer;
     use crate::testutil::{host_golden, max_errors};
 
@@ -1077,6 +1084,17 @@ mod tests {
         drift(Format::Q8_0, None, 90, 90);
     }
 
+    /// T3 (`plans/kv-cache.md`, C3): the f32 model with f16 KV caches in the
+    /// talker and the code predictor, against the f32 reference, held to
+    /// Q8_0's bounds; and the shipped Q4_K_M mix with f16 caches, held to
+    /// its own. Free-running greedy may leave the reference at a near tie;
+    /// the frames before that are printed.
+    #[test]
+    fn f16_kv_drift_against_qwen_tts() {
+        drift_kv(Format::F32, None, KvCache::F16, 90, 90);
+        drift_kv(Format::Q4_K_M, None, KvCache::F16, 80, 50);
+    }
+
     /// G6: Q4_0 layers (Q8_0 heads) against the f32 reference. The code
     /// predictor's greedy codes leave the reference's far more often than
     /// at Q8_0 (43%, not 91%); the speech stays intelligible
@@ -1115,9 +1133,15 @@ mod tests {
     /// percent of the first codes, `cp_pct` of the predictor's); then free-running greedy, the frames before
     /// the first different code.
     fn drift(format: Format, imatrix: Option<&TtsImatrix>, talker_pct: usize, cp_pct: usize) {
+        drift_kv(format, imatrix, KvCache::F32, talker_pct, cp_pct)
+    }
+
+    /// [`drift`] with the talker's and the code predictor's KV caches in `kv`.
+    fn drift_kv(format: Format, imatrix: Option<&TtsImatrix>, kv: KvCache, talker_pct: usize, cp_pct: usize) {
         let Some(dir) = host_golden(DIR) else { return };
         let Some(refp) = host_golden(&format!("{DIR}/ref.safetensors")) else { return };
         let mut m = Qwen3Tts::load_with(&dir, 512, format, imatrix).unwrap();
+        m.set_kv_type(kv);
         m.set_pool(pool());
         let st = SafeTensors::open(refp).unwrap();
         let d = m.dim;
@@ -1166,17 +1190,17 @@ mod tests {
             let ms = start.elapsed().as_secs_f64() * 1e3 / (free.len() / GROUPS) as f64;
             let same = free.chunks(GROUPS).zip(codes.chunks(GROUPS)).take_while(|(a, b)| a == b).count();
             eprintln!(
-                "qwen3-tts {format:?} case {i}: talker logits worst relative {worst:.2e}; free-running greedy: {same} of {frames} frames equal, {} frames made, {ms:.0} ms/frame",
+                "qwen3-tts {format:?} {kv:?} cache, case {i}: talker logits worst relative {worst:.2e}; free-running greedy: {same} of {frames} frames equal, {} frames made, {ms:.0} ms/frame",
                 free.len() / GROUPS
             );
         }
         eprintln!(
-            "qwen3-tts {format:?}: teacher-forced per frame: talker {:.1} ms, predictor {:.1} ms",
+            "qwen3-tts {format:?} {kv:?} cache: teacher-forced per frame: talker {:.1} ms, predictor {:.1} ms",
             t_talk * 1e3 / total as f64,
             t_cp * 1e3 / total as f64
         );
         eprintln!(
-            "qwen3-tts {format:?} (imatrix {}): teacher-forced greedy agrees on {agree}/{total} first codes and {cp_agree}/{cp_total} predictor codes",
+            "qwen3-tts {format:?} {kv:?} cache (imatrix {}): teacher-forced greedy agrees on {agree}/{total} first codes and {cp_agree}/{cp_total} predictor codes",
             imatrix.is_some()
         );
         assert!(agree * 100 >= total * talker_pct && cp_agree * 100 >= cp_total * cp_pct);
