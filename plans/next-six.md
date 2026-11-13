@@ -721,7 +721,7 @@ Update this table as tasks finish.
 | --- | --- |
 | T1 | V0–V6 done, docs written; V7 (phone) waiting for the phone |
 | T2 | not started |
-| T3 | C0–C4 done 2026-11-13 (`kv-f16-cache` worktree); f16 is neutral on speed and saves ~50 MB at 4 k, so f32 stays the default; phone PPL/KL vs llama.cpp recorded. C5 open (method in `plans/kv-cache.md`) |
+| T3 | C0–C4 done 2026-11-13 (`kv-f16-cache` worktree); f16 is neutral on decode, 2–5 % slower for Qwen prefill (faster on LFM3) and saves ~50 MB at 4 k, so f32 stays the default; phone PPL/KL vs llama.cpp recorded. C5 open (method in `plans/kv-cache.md`) |
 | T4 | not started |
 | T5 | not started |
 | T6 | done (Open WebUI STT needs MP3, open) |

@@ -136,8 +136,20 @@ C1 and C2 are in, on branch `kv-f16-cache` (a worktree):
   `llama-bench` (same cores, its CPU): Qwen f16 178.5/122.1/75.1/45.8
   tok/s at d0/512/2048/4096, q8_0 with `-fa on` 173.8/130.3/84.0/51.8;
   LFM3 f16 43.8/39.8/35.3/25.2, q8_0 43.9/41.7/36.6/29.3.
-- **C3 (phone, `wiki.test.raw`, 8 chunks × 512):** ours f32 / f16, then
-  llama.cpp on the same chunks:
+- **C4, prompt processing (same phone, matched temperatures, `--tg 1`,
+  pp 512/1024/2048/4096):** not a win across the board. Qwen (f16 first,
+  then f32, 46.5/45.7 °C start, 5 reps): 578.3 / 468.7 / 359.9 / 217.0
+  against 589.8 / 485.9 / 373.0 / 228.2 tok/s — f16 is 2–5 % slower.
+  LFM3 (f32 then f16, both 45.3 °C start, 3 reps): 130.6 / 126.2 / 120.3 /
+  88.5 against 147.6 / 140.7 / 121.1 / 96.9 — f16 is 9–13 % faster at
+  512/1024, even at 2048, and 9 % faster at 4096. Prefill is compute-bound
+  in the attention kernels, so halving the cache only pays where the extra
+  bytes were the constraint; the widening itself costs Qwen 2–5 %. An
+  earlier LFM3 f16 run that started at 51.7 °C looked 6–13 % slower and was
+  discarded as thermally biased.
+
+- **C3 (phone, `wiki.test.raw`, 8 chunks × 512):** ours f32 / f16 on the
+  same text, then llama.cpp on the same chunks:
 
   | model | ours f32 | ours f16 | llama.cpp f16 | llama.cpp q8_0 | KL f32 / f16 vs llama.cpp f16 | same top-p f32 / f16 |
   | --- | --- | --- | --- | --- | --- | --- |
@@ -149,20 +161,20 @@ C1 and C2 are in, on branch `kv-f16-cache` (a worktree):
   Most of the gap to `PPL(base)` is already in f32 (our kernels' order
   differs from llama.cpp's). llama.cpp's q8_0 cache costs more accuracy
   than our f16 does (+0.33 PPL on Qwen), before any of our own q8_0 work.
-- **Decision, per C4's rule:** f16 is not faster from d512 up, so the
-  **default stays f32**. f16 is selectable and buys ~50 MB (Qwen) / ~55 MB
-  (LFM3) at 4 k positions for +0.008 / +0.026 PPL. The plan's rule is
-  speed-based; if memory later matters more than bit-identical outputs, the
-  measurement above supports flipping the default (well inside the 0.1
-  bound).
+- **Decision, per C4's rule:** f16 is not faster for decode and is 2–5 %
+  slower for Qwen's prompt processing (LFM3's is faster), so the **default
+  stays f32**. f16 is selectable and buys ~50 MB (Qwen) / ~55 MB (LFM3) at
+  4 k positions for +0.008 / +0.026 PPL. The plan's rule is speed-based;
+  if memory later matters more than bit-identical outputs, the measurement
+  above supports flipping the default (well inside the 0.1 bound).
 - **C5:** llama.cpp's q8_0 cache is faster than its own f16 at depth
   (Qwen 51.8 vs 45.8 tok/s at d4096, LFM3 29.3 vs 25.2), so Q8_0 K/V may
   still be worth implementing and measuring against our f16. Our f16 is
   already faster in absolute terms than llama.cpp's q8_0 on this phone
   (Qwen 81.5 vs 51.8, LFM3 30.3 vs 29.3), so the bar is a gain over f16,
   not over llama.cpp.
-- **Out of scope, as planned:** Q8_0 (C5), the Vulkan cache and the DSP
-  (already f16). Whisper and Moonshine keep their own f32 caches.
+- **Out of scope, as planned:** the Vulkan cache and the DSP (already f16).
+  Whisper and Moonshine keep their own f32 caches; C5 (Q8_0) is open.
 
 ## 5. References
 
