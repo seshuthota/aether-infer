@@ -124,8 +124,9 @@ From `config.json` (re-read 2026-11-13) and `modeling_lfm3_vl.py`
 - **Model:** `lfm3_vl`. Licence: LFM Open License v1.0. 1.92B parameters:
   the 1.73B LM, a 164M encoder and a 25M projector.
   - `text_config`: 24 layers, hidden 2048, vocab 128000, and the same
-    `layer_types` as LFM3-1.7B. *Unverified:* whether it is byte for byte
-    LFM3-1.7B's config (the weights are fine-tuned, so they differ).
+    `layer_types` as LFM3-1.7B. V0: the same config as LFM3-1.7B's except
+    `max_position_embeddings` (128000 against 262144) and an added
+    `initializer_range`; the weights are fine-tuned, so they differ.
 - **Preprocessing** (`Lfm3VlImageProcessor`; `processor_config.json`):
   - Patch 16, merge 2, temporal 2. `resample: 3` (bicubic). Mean and std
     0.5; rescale by 1/255.
@@ -161,11 +162,70 @@ From `config.json` (re-read 2026-11-13) and `modeling_lfm3_vl.py`
   - `LiquidAI/LFM3-VL-2B` (safetensors, remote code).
   - `LiquidAI/LFM3-VL-2B-GGUF`: BF16, F16, Q8_0, Q6_K, Q5_K_M, Q4_K_M,
     QAD-Q4_0, NVFP4, and `mmproj-LFM3-VL-2B-{BF16,F16,Q8_0}.gguf`.
-  - *Unverified:* the mmproj's `clip.projector_type` string and tensor
-    names. Read them in V0.
+  - V0: the mmproj's `clip.projector_type` is `lfm3vl` (see "V0
+    findings" below for its keys and tensors).
 - **Cost** (*calculated*): a 512×512 image is a 32×32 patch grid: 1024
   patches, 256 LM tokens, about 0.33 TFLOP in the encoder. It is
   matmul-bound, like a prompt pass.
+
+### V0 findings (2026-11-13)
+
+- **Pins:** HF `LiquidAI/LFM3-VL-2B` at `23387be`, GGUF repo at `1add221`,
+  in `hostdata/lfm3-vl/{hf,gguf}/`. Sizes: checkpoint 3,836,417,920 B;
+  Q4_K_M 1,099,627,808 B; Q8_0 1,846,238,496 B; mmproj F16 378,996,032 B;
+  mmproj Q8_0 203,031,872 B. So an app ships about 1.3 GB (Q4_K_M + Q8_0
+  mmproj) or 1.48 GB (with the F16 mmproj).
+- **LM GGUF:** architecture `lfm3`, 287 tensors: LFM3's own loader.
+- **mmproj** (`clip`, 139 tensors): `clip.vision.projector_type` `lfm3vl`;
+  `embedding_length` 1024, `feed_forward_length` 2560, `block_count` 14,
+  `head_count` 16, `head_count_kv` 8, `layer_norm_epsilon` 1e-5,
+  `spatial_merge_size` 2, `patch_size` 16, `projection_dim` 2048,
+  `image_min_pixels` 65536, `image_max_pixels` 16777216, mean and std 0.5.
+  No key says which layers attend: a layer is attention when it has
+  `attn_q` (layers 2, 4, …, 12), conv otherwise. Tensors:
+  - `v.patch_embd.weight` and `.weight.1`: the patchifier's 1536 columns
+    split into its two temporal halves (each `[1024, 3, 16, 16]`), summed
+    at load for a still image, as the Qwen3.5 mmproj's;
+  - `v.embedding_norm.weight` (RMSNorm);
+  - per layer: `ln1` (operator norm), `ln2` (FFN norm), `ffn_gate` (w1),
+    `ffn_up` (w3), `ffn_down` (w2); attention layers `attn_{q,k,v,out}`
+    and `attn_{q,k}_norm` (64); conv layers `conv2d_in_proj` (1024 →
+    3072), `conv2d_spatial` (`[1024, 1, 3, 3]`, F32), `conv2d_out_proj`;
+  - projector `mm.input_norm.{weight,bias}`, `mm.0` (4096 → 4096, bias),
+    `mm.2` (4096 → 2048, bias).
+- **The projector is Qwen3.5's merger** under other names (LayerNorm per
+  patch, 2×2 concat, linear, erf GELU, linear), and the axial RoPE is the
+  Qwen3-VL encoder's (16 frequencies `θ^(-2j/32)`, the first 16 pairs with
+  the patch row, the next 16 with its column, rotate-half), with θ 1e6.
+  The new parts are the blocks: RMSNorm (`w · x`), SwiGLU, GQA with
+  QK-norm, the gated depthwise 3×3 conv.
+- **Pixels:** `Lfm3VlImageProcessor` is Qwen2-VL's pipeline (same
+  `smart_resize`, bicubic, merge-block patch order), with `pixel_values`
+  flattened `[c, t, y, x]` (the frame twice).
+- **Goldens** (`tools/hf_dump_lfm3_vl.py` → `testdata/lfm3-vl/`): the
+  prompt "Describe the image in one sentence." with each image, the
+  template rendered with `enable_thinking=False`:
+  `<|startoftext|><|im_start|>user\n<|vision_start|><|image|>…<|vision_end|>`
+  text `<|im_end|>\n<|im_start|>assistant\n<think></think>` (the image
+  before the text).
+
+  | image | size | grid | patches | image tokens | prompt ids |
+  | --- | --- | --- | --- | --- | --- |
+  | scene | 512×512 | 32×32 | 1024 | 256 | 276 |
+  | chart | 512×512 | 32×32 | 1024 | 256 | 276 |
+  | strip | 1024×128 | 8×64 | 512 | 128 | 148 |
+  | icon | 40×40 (to 256×256) | 16×16 | 256 | 64 | 84 |
+
+  Greedy is 32 tokens with `min_new_tokens=32`, so HF suppresses the end
+  tokens until then: the chart's answer runs past where it would stop
+  ("…at 100%.\n\n\nThe bar chart shows"). The engine's check masks the
+  same token (`eos_token_id` 124900, the only one configured) for the
+  32 steps.
+- **Code decision:** the merger and the geometry stay in `vision.rs`,
+  shared; the encoder blocks become an enum there (Qwen3-VL's, and
+  LFM3-VL's in a new `model/vision_lfm3.rs`). The LM side is a chunked
+  batch pass with given embedding rows and plain 1D positions (the
+  `Multimodal` struct with no positions already does this per chunk).
 
 ### Design
 
@@ -217,6 +277,33 @@ From `config.json` (re-read 2026-11-13) and `modeling_lfm3_vl.py`
 | V6 | Second reference: `llama-mtmd-cli` with the same GGUF and mmproj (build it if missing) | the same greedy text on the 4 images, or a recorded explanation |
 | V7 | Phone: encode time per image (256 and 64 token caps), prompt and decode speed with an image in the prompt, peak RSS, on cores 2–7 | numbers recorded with conditions; the AAR test for chat with a bitmap passes on the phone |
 | V8 (optional) | GPU / DSP: encoder on the CPU, rows fed to the device LM | the device's greedy text equals the CPU's on V4's images (Q8_0), else an explained difference |
+
+**Progress (2026-11-13):** V0–V6 done on branch `lfm3-vl`, docs written
+(`docs/vision.md`, `c-api.md`, `serve.md`, `android/README.md`); results in
+`../Aether/results/next-six/t1-lfm3-vl/`.
+- V1: pixels equal HF's exactly. V3: every encoder layer and the projector
+  within 2.3e-5 (f32 and F16 mmproj).
+- V4: bf16 LM + f32 mmproj: last logits within 3e-6, 32 greedy tokens equal
+  on 4 of 4. Q8_0 + F16: 3 of 4; the strip leaves HF at step 17, gap 0.31.
+- V5: `Session::chat` with `Message::user_with_images`; the session tracks
+  which image is where in its cache (a pixel hash) so a next turn reuses
+  it; C ABI `aether_chat_vision` (+ `_prompt_len`, `AetherVisionMessage`);
+  `aether run --mmproj --image`; `image_url` data URLs in the server
+  (`tools/serve_vision_check.py` with the `openai` package); the AAR's
+  `Message.images` (built; its instrumented test `VisionChatTest` waits for
+  the phone).
+- V6: llama-mtmd-cli cannot turn reasoning off, so llama-server (same mtmd)
+  was the reference: it leaves HF only at near-ties (0.10–0.31 in HF's
+  logits), including the strip's, where it gives Aether's text.
+- V7 (2026-11-14, iQOO 13, cores 2–7, Q4_K_M LM + Q8_0 mmproj, on the
+  charger, 46–62 °C): a 256-token image's prompt 3.65–3.80 s (276 tokens;
+  the encoding about 1.2–1.4 s of it, against `aether bench`'s text pp276
+  at 113 tok/s), 64 tokens 0.96–1.10 s; decode 43–46 tok/s with the image
+  (44 without); peak RSS 1.53–1.55 GB (1.32 GB text only). Q4_K_M's icon
+  answer is transformers' greedy one. The AAR's `VisionChatTest` passes
+  (4.5 s and 3.0 s), split in two because the phone's vendor freezer
+  freezes an instrumentation process about 10 s after it starts. Numbers
+  in `docs/vision.md`; raw output in `../Aether/results/next-six/t1-lfm3-vl/`.
 
 **Done when** V0–V7 pass and the docs say how to ship image chat: a new
 `docs/vision.md` (or a section in `getting-started.md`), plus
@@ -640,7 +727,7 @@ Update this table as tasks finish.
 
 | Task | State |
 | --- | --- |
-| T1 | not started |
+| T1 | V0–V7 done (draft PR #8) |
 | T2 | not started |
 | T3 | not started (method in `plans/kv-cache.md`) |
 | T4 | not started |

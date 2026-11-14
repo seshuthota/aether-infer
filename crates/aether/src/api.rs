@@ -53,7 +53,7 @@ use crate::model::moonshine::Moonshine;
 use crate::model::qwen3tts::{self, Qwen3Tts};
 pub use crate::model::sampler::{Penalties, Sampler};
 use crate::model::transformer::Weights;
-use crate::model::vision::Vision;
+use crate::model::vision::{Kind as VisionKind, Vision};
 use crate::model::whisper::{Task, Whisper};
 use crate::pool::ThreadPool;
 #[cfg(feature = "hexagon")]
@@ -323,10 +323,16 @@ impl Model {
                 if opts.image_max_tokens == 0 {
                     return Err(Error::invalid("image_max_tokens must be at least 1"));
                 }
-                if engine.config().mrope == [0; 3] {
-                    return Err(Error::unsupported("this model takes no images (no multimodal RoPE): an mmproj goes with a Qwen3.5 model"));
-                }
                 let v = Vision::load(p, opts.image_max_tokens).map_err(|e| Error::load(p, e))?;
+                match v.kind {
+                    VisionKind::Qwen3Vl if engine.config().mrope == [0; 3] => {
+                        return Err(Error::unsupported("this model takes no images (no multimodal RoPE): a qwen3vl_merger mmproj goes with a Qwen3.5 model"));
+                    }
+                    VisionKind::Lfm3Vl if !engine.text().is_lfm3() => {
+                        return Err(Error::invalid("an LFM3-VL mmproj (lfm3vl) goes with an LFM3-VL model"));
+                    }
+                    _ => {}
+                }
                 if v.out_dim != engine.config().dim {
                     return Err(Error::invalid(format!("the vision encoder gives {}-wide tokens, the model takes {}", v.out_dim, engine.config().dim)));
                 }
@@ -473,7 +479,7 @@ impl Model {
         if let (Some(p), Engine::Cpu(s)) = (own, &mut engine) {
             s.model.set_pool(p);
         }
-        Ok(Session { shared: Arc::clone(&self.shared), engine: ManuallyDrop::new(engine), draft, history: Vec::new() })
+        Ok(Session { shared: Arc::clone(&self.shared), engine: ManuallyDrop::new(engine), draft, history: Vec::new(), images: Vec::new() })
     }
 }
 
@@ -1111,6 +1117,31 @@ pub struct Session {
     /// [`Session::generate`]. The next eval may start at most at its end; the
     /// next generate reuses the part its prompt shares.
     history: Vec<u32>,
+    /// The images among `history`'s tokens (LFM3-VL chats): a prompt
+    /// reuses the cache past one only if it holds the same image there.
+    images: Vec<ImageSpan>,
+}
+
+/// An image's tokens in a prompt: where they start, how many, and a hash
+/// of its pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ImageSpan {
+    first: usize,
+    len: usize,
+    key: u64,
+}
+
+/// An image of a chat prompt, to encode if its tokens have to run.
+struct PromptImage {
+    span: ImageSpan,
+    patches: crate::image::Patches,
+}
+
+fn image_key(img: &Image) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (img.width, img.height, &img.rgb).hash(&mut h);
+    h.finish()
 }
 
 impl Drop for Session {
@@ -1125,6 +1156,13 @@ impl Drop for Session {
 }
 
 impl Session {
+    /// Drops what the cache holds from position `pos` on: the tokens, and
+    /// the images among them.
+    fn forget_from(&mut self, pos: usize) {
+        self.history.truncate(pos);
+        self.images.retain(|i| i.first + i.len <= pos);
+    }
+
     /// As [`Model::tokenize`].
     pub fn tokenize(&self, text: &str) -> Vec<u32> {
         tokenize(self.engine.text(), text)
@@ -1197,7 +1235,16 @@ impl Session {
     /// when to drop old ones. Errors as [`Model::render_chat`].
     pub fn chat_prompt_len(&self, messages: &[Message], opts: &GenerateOptions) -> Result<usize, Error> {
         let text = self.engine.text();
-        Ok(text.encode(&render_chat(text, messages, opts.thinking)?).len())
+        let n = text.encode(&render_chat(text, messages, opts.thinking)?).len();
+        if messages.iter().all(|m| m.images.is_empty()) {
+            return Ok(n);
+        }
+        let v = self.chat_vision(messages)?;
+        let mut extra = 0;
+        for (k, img) in messages.iter().flat_map(|m| &m.images).enumerate() {
+            extra += v.tokens_for(img).map_err(|e| Error::invalid(format!("image {}: {e}", k + 1)))? - 1;
+        }
+        Ok(n + extra)
     }
 
     /// The bytes token `next` adds after token `prev`, which is what
@@ -1263,7 +1310,7 @@ impl Session {
             )));
         }
         // Until the pass succeeds, nothing past `pos` is trusted.
-        self.history.truncate(pos);
+        self.forget_from(pos);
         let ids: Vec<usize> = tokens.iter().map(|&t| t as usize).collect();
         // One token takes the decode step, as `generate` does after the
         // prompt: on the GPU and the DSP the batch path for one token is much
@@ -1309,7 +1356,7 @@ impl Session {
         validate(opts)?;
         let text = Arc::clone(&self.shared.text);
         let rendered = render(&text, prompt, opts);
-        self.run(&text.encode(&rendered), opts, emit)
+        self.run(&text.encode(&rendered), &[], opts, emit)
     }
 
     /// Generates the assistant's next message of a conversation, rendered
@@ -1317,11 +1364,57 @@ impl Session {
     /// [`Session::generate`] does for one prompt; [`GenerateOptions::chat`]
     /// and [`GenerateOptions::system`] are not used. Successive calls with
     /// the conversation so far reuse the KV cache of the turns before.
+    ///
+    /// Images ([`Message::images`], user messages only) need a model loaded
+    /// with an LFM3-VL vision encoder ([`LoadOptions::mmproj`]), on the CPU
+    /// backend, without lookup or a draft model ([`ErrorKind::Unsupported`]
+    /// otherwise). Each is scaled to fit [`LoadOptions::image_max_tokens`]
+    /// and encoded on the session's threads when its tokens run (not again
+    /// for an earlier turn the cache still holds); [`Stats::prefill`]
+    /// includes the encoding.
     pub fn chat(&mut self, messages: &[Message], opts: &GenerateOptions, emit: impl FnMut(&[u8]) -> bool) -> Result<Stats, Error> {
         validate(opts)?;
         let text = Arc::clone(&self.shared.text);
         let rendered = render_chat(&text, messages, opts.thinking)?;
-        self.run(&text.encode(&rendered), opts, emit)
+        let ids = text.encode(&rendered);
+        if messages.iter().all(|m| m.images.is_empty()) {
+            return self.run(&ids, &[], opts, emit);
+        }
+        let v = Arc::clone(self.chat_vision(messages)?);
+        if opts.lookup > 0 || self.draft.is_some() {
+            return Err(Error::unsupported("lookup and draft models do not take images yet"));
+        }
+        let image = text.token_id("<|image|>").ok_or_else(|| Error::unsupported("the tokenizer has no <|image|> token"))?;
+        let mut patches = Vec::new();
+        for (k, img) in messages.iter().flat_map(|m| &m.images).enumerate() {
+            let p = crate::image::patches(img, &v.geometry).map_err(|e| Error::invalid(format!("image {}: {e}", k + 1)))?;
+            patches.push((image_key(img), p));
+        }
+        let counts: Vec<usize> = patches.iter().map(|(_, p)| v.tokens(p)).collect();
+        let (ids, firsts) = crate::model::vision::expand_image_tokens(&ids, image, &counts).map_err(Error::invalid)?;
+        let images: Vec<PromptImage> = patches
+            .into_iter()
+            .zip(firsts)
+            .zip(counts)
+            .map(|(((key, patches), first), len)| PromptImage { span: ImageSpan { first, len, key }, patches })
+            .collect();
+        self.run(&ids, &images, opts, emit)
+    }
+
+    /// The vision encoder a chat with `messages`' images runs on, or why
+    /// there is none.
+    fn chat_vision(&self, messages: &[Message]) -> Result<&Arc<Vision>, Error> {
+        if messages.iter().any(|m| m.role != Role::User && !m.images.is_empty()) {
+            return Err(Error::invalid("images go in user messages"));
+        }
+        let v = self.shared.vision.as_ref().ok_or_else(|| Error::unsupported("this model was loaded without a vision encoder (LoadOptions::mmproj)"))?;
+        if v.kind != VisionKind::Lfm3Vl {
+            return Err(Error::unsupported("chat with images needs an LFM3-VL model; Qwen3.5's vision encoder answers decide_images"));
+        }
+        if !matches!(*self.engine, Engine::Cpu(_)) {
+            return Err(Error::unsupported("chat with images runs on the cpu backend only, for now"));
+        }
+        Ok(v)
     }
 
     /// Whether the model answers decision requests ([`Session::decide`]).
@@ -1381,7 +1474,7 @@ impl Session {
         };
         let vocab = self.engine.vocab_size();
         let limit = self.engine.seq_len();
-        self.history.clear();
+        self.forget_from(0);
         // The only engine of a CPU-only build.
         #[allow(irrefutable_let_patterns)]
         let Engine::Cpu(s) = &mut *self.engine else {
@@ -1432,7 +1525,7 @@ impl Session {
     /// which can differ from one whole prefill in the last bits and so turn
     /// a greedy near-tie; a fresh run is the same for every cache state.
     pub fn clear(&mut self) {
-        self.history.clear();
+        self.forget_from(0);
     }
 
     /// Whether `token` ends a generation: the family's end-of-text and
@@ -1442,7 +1535,7 @@ impl Session {
     }
 
     /// The generation itself, for a prompt already in tokens.
-    fn run(&mut self, prompt_ids: &[usize], opts: &GenerateOptions, mut emit: impl FnMut(&[u8]) -> bool) -> Result<Stats, Error> {
+    fn run(&mut self, prompt_ids: &[usize], images: &[PromptImage], opts: &GenerateOptions, mut emit: impl FnMut(&[u8]) -> bool) -> Result<Stats, Error> {
         if opts.lookup > 0 && self.draft.is_some() {
             return Err(Error::invalid("lookup and a draft model cannot be used together"));
         }
@@ -1501,10 +1594,10 @@ impl Session {
             let prompt = detokenize(&text, &ids32)?;
             // Their loops encode text; the ids round-trip through it.
             let prompt = String::from_utf8_lossy(&prompt).into_owned();
-            self.history.clear();
+            self.forget_from(0);
             self.speculative(&prompt, &mut sampler, positions, opts, &mut write)?
         } else {
-            self.plain(prompt_ids, &mut sampler, opts.max_tokens, &mut write)?
+            self.plain(prompt_ids, images, &mut sampler, opts.max_tokens, &mut write)?
         };
         drop(write);
         let mut tail = stops.finish();
@@ -1522,19 +1615,40 @@ impl Session {
 
     /// Plain decoding: the prompt from the first position the cache does not
     /// already hold, then one decode step per reply token.
-    fn plain(&mut self, prompt: &[usize], sampler: &mut Sampler, max_tokens: usize, write: &mut impl FnMut(&[u8]) -> bool) -> Result<Stats, Error> {
+    fn plain(
+        &mut self,
+        prompt: &[usize],
+        images: &[PromptImage],
+        sampler: &mut Sampler,
+        max_tokens: usize,
+        write: &mut impl FnMut(&[u8]) -> bool,
+    ) -> Result<Stats, Error> {
         let n = prompt.len();
         let limit = self.engine.seq_len();
-        let start = self.reusable(prompt);
-        self.history.truncate(start);
+        let start = self.reusable(prompt, images);
+        self.forget_from(start);
         // The penalties count the whole prompt, as llama-server's do.
         for &t in prompt {
             sampler.accept(t);
         }
         let text = Arc::clone(&self.shared.text);
         let t0 = Instant::now();
-        let mut logits = self.engine.prefill(&prompt[start..], start)?;
+        // The images whose tokens run now: encoded, then given as rows.
+        let fresh: Vec<&PromptImage> = images.iter().filter(|i| i.span.first >= start).collect();
+        let mut logits = if fresh.is_empty() {
+            self.engine.prefill(&prompt[start..], start)?
+        } else {
+            let v = Arc::clone(self.shared.vision.as_ref().expect("images need the vision encoder"));
+            #[allow(irrefutable_let_patterns)]
+            let Engine::Cpu(s) = &mut *self.engine else {
+                return Err(Error::unsupported("chat with images runs on the cpu backend only, for now"));
+            };
+            let rows: Vec<Vec<f32>> = fresh.iter().map(|i| v.encode(&i.patches, s.model.pool())).collect();
+            let embeds: Vec<(usize, &[f32])> = fresh.iter().zip(&rows).map(|(i, r)| (i.span.first, r.as_slice())).collect();
+            s.model.forward_batch_with(&prompt[start..], start, &embeds).to_vec()
+        };
         self.history.extend(prompt[start..].iter().map(|&t| t as u32));
+        self.images.extend(fresh.iter().map(|i| i.span));
         let mut stats = Stats { prefill_tokens: n - start, prefill: t0.elapsed(), reused_tokens: start, ..Stats::default() };
         // Greedy decoding without penalties takes the device's own argmax
         // (GPU, DSP) instead of reading the logits back.
@@ -1567,9 +1681,18 @@ impl Session {
 
     /// The first position `prompt` has to run from: past the part the cache
     /// already holds, where the model allows it.
-    fn reusable(&self, prompt: &[usize]) -> usize {
+    fn reusable(&self, prompt: &[usize], images: &[PromptImage]) -> usize {
         let held = &self.history;
-        let common = held.iter().zip(prompt).take_while(|(a, b)| **a as usize == **b).count();
+        let mut common = held.iter().zip(prompt).take_while(|(a, b)| **a as usize == **b).count();
+        // Image tokens are all the same id: the cache holds an image's part
+        // of the prompt only if the same image is there (and runs again from
+        // its first token otherwise).
+        let new: Vec<ImageSpan> = images.iter().map(|i| i.span).collect();
+        for (a, b) in [(&self.images, &new), (&new, &self.images)] {
+            for span in a.iter().filter(|x| !b.contains(x)) {
+                common = common.min(span.first);
+            }
+        }
         // The last prompt token always runs: its logits pick the first reply
         // token.
         let start = common.min(prompt.len() - 1);
@@ -2736,7 +2859,7 @@ mod tests {
             // The conversation's length is what the turn runs.
             assert_eq!(session.chat_prompt_len(&chat, &opts).unwrap(), p2.len(), "{file}");
             let ids: Vec<usize> = p2.iter().map(|&t| t as usize).collect();
-            let start = session.reusable(&ids);
+            let start = session.reusable(&ids, &[]);
             let held = session.history.len();
 
             // The cache after the first turn, then the new part.
@@ -2907,5 +3030,109 @@ mod tests {
         );
         let text = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         assert_eq!(Model::load(&text, &LoadOptions::default()).err().map(|e| e.kind()), Some(ErrorKind::Load));
+    }
+
+    /// LFM3-VL V5: chat with an image through the API, against the HF
+    /// greedy of the V0 dump (the checkpoint's numbers: the bf16 LM and the
+    /// f32 mmproj); a next turn reuses the cache without encoding the image
+    /// again, a changed image runs again from it; the refusals.
+    #[test]
+    fn lfm3_vl_chat_with_images() {
+        let (Some(lm), Some(mm), Some(refp), Some(q8)) = (
+            host_golden("lfm3-vl/gguf/LFM3-VL-2B-bf16.gguf"),
+            host_golden("lfm3-vl/gguf/mmproj-LFM3-VL-2B-f32.gguf"),
+            golden("lfm3-vl/ref.safetensors"),
+            host_golden("lfm3-vl/gguf/mmproj-LFM3-VL-2B-F16.gguf"),
+        ) else {
+            return;
+        };
+        let st = crate::format::safetensors::SafeTensors::open(refp).unwrap();
+        let get = |name: &str| {
+            let v = st.get(name).unwrap();
+            let mut out = vec![0f32; v.numel()];
+            v.to_f32(&mut out);
+            (v.shape.to_vec(), out)
+        };
+        let images: Vec<Image> = (0..4)
+            .map(|i| {
+                let (shape, rgb) = get(&format!("img{i}.rgb"));
+                Image::new(shape[1], shape[0], rgb.iter().map(|&x| x as u8).collect()).unwrap()
+            })
+            .collect();
+        let cores = Some((0..std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)).collect());
+        let load = LoadOptions { backend: Backend::Cpu { cores }, context: 1024, mmproj: Some(mm), ..Default::default() };
+        let model = Model::load(&lm, &load).unwrap();
+        let mut s = model.session().unwrap();
+        assert!(s.has_vision());
+        let opts = GenerateOptions { thinking: Some(false), temperature: Some(0.0), max_tokens: 32, ..Default::default() };
+        let ask = |img: &Image| vec![Message::user_with_images("Describe the image in one sentence.", vec![img.clone()])];
+        for (i, img) in images.iter().enumerate() {
+            let (_, ids) = get(&format!("img{i}.ids"));
+            assert_eq!(s.chat_prompt_len(&ask(img), &opts).unwrap(), ids.len(), "image {i}: prompt length");
+            let mut reply = Vec::new();
+            s.clear();
+            let stats = s
+                .chat(&ask(img), &opts, |b| {
+                    reply.extend_from_slice(b);
+                    true
+                })
+                .unwrap();
+            // HF's dump masked the end token for 32 steps: ours, which may
+            // stop, is a prefix of it.
+            let (_, greedy) = get(&format!("img{i}.greedy"));
+            let hf: Vec<u8> = greedy.iter().flat_map(|&t| s.piece(0, t as u32).unwrap()).collect();
+            assert!(
+                hf.starts_with(&reply) && reply.len() > 40,
+                "image {i}: {:?} is not a prefix of HF's {:?}",
+                String::from_utf8_lossy(&reply),
+                String::from_utf8_lossy(&hf)
+            );
+            assert_eq!(stats.prefill_tokens, ids.len());
+        }
+        // The next turn: the image is not encoded again, the cache runs on.
+        let mut talk = ask(&images[0]);
+        let mut first = Vec::new();
+        s.clear();
+        s.chat(&talk, &opts, |b| {
+            first.extend_from_slice(b);
+            true
+        })
+        .unwrap();
+        talk.push(Message::assistant(String::from_utf8(first).unwrap()));
+        talk.push(Message::user("What colour is the sun?"));
+        let mut second = Vec::new();
+        let stats = s
+            .chat(&talk, &opts, |b| {
+                second.extend_from_slice(b);
+                true
+            })
+            .unwrap();
+        assert!(stats.reused_tokens > 256, "the image's turn is reused: {stats:?}");
+        assert!(String::from_utf8_lossy(&second).to_lowercase().contains("yellow"), "{:?}", String::from_utf8_lossy(&second));
+        // The same conversation with another picture of the same size in
+        // turn one runs from that picture's first token.
+        talk[0] = Message::user_with_images("Describe the image in one sentence.", vec![images[1].clone()]);
+        let stats = s.chat(&talk, &opts, |_| true).unwrap();
+        assert_eq!(stats.reused_tokens, 0, "LFM3 cannot step back, so a changed image restarts at 0: {stats:?}");
+        // Refusals.
+        let user_only = [Message::user("hi"), Message { role: Role::Assistant, content: "look".into(), images: vec![images[3].clone()] }];
+        assert_eq!(s.chat(&user_only, &opts, |_| true).unwrap_err().kind(), ErrorKind::InvalidInput);
+        let lookup = GenerateOptions { lookup: 4, ..opts.clone() };
+        assert_eq!(s.chat(&ask(&images[3]), &lookup, |_| true).unwrap_err().kind(), ErrorKind::Unsupported);
+        drop(s);
+        drop(model);
+        let plain = Model::load(&lm, &LoadOptions { mmproj: None, ..load.clone() }).unwrap();
+        assert_eq!(plain.session().unwrap().chat(&ask(&images[3]), &opts, |_| true).unwrap_err().kind(), ErrorKind::Unsupported);
+        drop(plain);
+        // An LFM3-VL mmproj with a model that is not LFM3, and Qwen3.5's
+        // mmproj with LFM3-VL.
+        if let Some(qwen) = golden("gguf/Intern-Decision-0.8B-q8_0.gguf") {
+            let e = Model::load(&qwen, &LoadOptions { mmproj: Some(q8.clone()), ..Default::default() }).err().unwrap();
+            assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e}");
+        }
+        if let Some(qmm) = golden("gguf/mmproj-Intern-Decision-0.8B-f16.gguf") {
+            let e = Model::load(&lm, &LoadOptions { context: 64, mmproj: Some(qmm), ..Default::default() }).err().unwrap();
+            assert_eq!(e.kind(), ErrorKind::Unsupported, "{e}");
+        }
     }
 }

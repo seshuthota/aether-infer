@@ -22,7 +22,7 @@ print(r.choices[0].message.content)
 
 | Endpoint | What it takes |
 | --- | --- |
-| `POST /v1/chat/completions` | `messages` (system / developer, user, assistant; text, or a list of text parts), `stream`, `stream_options.include_usage`, `max_tokens` / `max_completion_tokens` / `n_predict`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `repeat_last_n`, `chat_template_kwargs.enable_thinking`, `cache_prompt` (`false`: run the whole prompt fresh) |
+| `POST /v1/chat/completions` | `messages` (system / developer, user, assistant; text, or a list of text parts and, with an LFM3-VL `--mmproj`, `image_url` parts as data URLs: [vision.md](vision.md)), `stream`, `stream_options.include_usage`, `max_tokens` / `max_completion_tokens` / `n_predict`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `repeat_last_n`, `chat_template_kwargs.enable_thinking`, `cache_prompt` (`false`: run the whole prompt fresh) |
 | `POST /v1/completions` | `prompt` (a string), and the same parameters |
 | `GET /v1/models` | The one loaded model (its name: `-a`, else the file's) |
 | `GET /health` | `{"status":"ok"}`; the server listens once the model is loaded |
@@ -45,7 +45,8 @@ Unknown request fields are ignored. Known fields that are not supported
 yet are a 400 that names them, so a client never gets silently different
 output: `n` > 1, `best_of`, `tools` / `functions`, `response_format` other
 than text, `logprobs` / `top_logprobs`, `echo`, `suffix`; also content parts
-other than text (images) and the `tool` role. The `model` field is not
+other than text and images (`input_audio`, files), images given as remote
+URLs (the server fetches nothing: send a data URL), and the `tool` role. The `model` field is not
 checked: there is one model.
 
 Sampling a request does not set comes from the server's flags (`--temp`,
@@ -65,7 +66,8 @@ defaults, as `aether run` does. `llama-server`'s defaults differ (0.8 /
 --api-key-file FILE     the keys, one per line
 -np, --parallel N       slots: conversations served at once (default 1)
 -c, --ctx-size N        positions of each slot's KV cache (default 4096; 0 = the model's own)
---mmproj FILE           a vision encoder: /v1/decide then takes images
+--mmproj FILE           a vision encoder: /v1/chat/completions (LFM3-VL) or /v1/decide
+                        (Intern-Decision) then takes images
 --image-max-tokens N    the most tokens one image becomes (default 256)
 -n, --n-predict N       a request's default max_tokens (default -1: until the context is full)
 -t, -C, --cores         the CPU cores, as for aether run
@@ -214,7 +216,7 @@ OpenAI connection pointed at `aether serve` (Qwen2.5-0.5B Q4_0, `-np 2
 | Title generation | titles generated ("Hello", "COLORS", …) |
 | Text to speech | `/v1/audio/speech` through Open WebUI: 200, 18,668 bytes of MP3 (it transcodes Aether's 24 kHz WAV before playing) |
 | Speech to text | **fails**: Open WebUI converts the uploaded WAV to MP3 before calling `/v1/audio/transcriptions`, and Aether accepts a 16 kHz WAV only (`Error transcribing chunk: not a WAV file`). See the open item below |
-| An image in a chat | after T1 |
+| An image in a chat | not checked in Open WebUI yet; the same request through the `openai` package passes `tools/serve_vision_check.py` (T1) |
 
 Open item from this check: Open WebUI's speech-to-text cannot use
 `aether serve --whisper` until Aether decodes MP3 (or Open WebUI keeps the

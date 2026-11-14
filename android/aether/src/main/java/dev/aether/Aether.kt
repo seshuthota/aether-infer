@@ -19,8 +19,12 @@ class Aether private constructor(private var handle: Long) : AutoCloseable {
     /** Who wrote a [Message]. The ordinals are the C ABI's `AETHER_ROLE_*`. */
     enum class Role { SYSTEM, USER, ASSISTANT }
 
-    /** One message of a conversation for [chat]. */
-    data class Message(val role: Role, val content: String)
+    /**
+     * One message of a conversation for [chat]: its text, and the pictures it shows
+     * ([images], user messages only, before the text; they need an LFM3-VL session from
+     * [openVision]).
+     */
+    data class Message(val role: Role, val content: String, val images: List<Image> = emptyList())
 
     /** Why a reply ended. The ordinals are the C ABI's `AETHER_FINISH_*`. */
     enum class Finish {
@@ -59,18 +63,36 @@ class Aether private constructor(private var handle: Long) : AutoCloseable {
      * The session keeps its KV cache, so the same conversation sent again with the reply and a
      * new user message appended runs only its new tokens ([Stats.reusedTokens]). The
      * conversation plus [maxTokens] must fit the context ([promptLength], [contextLength]).
+     * Messages with [Message.images] need an LFM3-VL session from [openVision] on the CPU:
+     * each picture is scaled to the session's token cap and encoded when its tokens run,
+     * not again in a next turn that keeps it.
      */
     fun chat(messages: List<Message>, temperature: Float, topP: Float, maxTokens: Int, seed: Long, onText: OnText): Stats {
         check(handle != 0L) { "session is closed" }
         val (roles, contents) = encode(messages)
-        return stats(nativeChat(handle, roles, contents, temperature, topP, maxTokens, seed, onText))
+        if (messages.all { it.images.isEmpty() }) {
+            return stats(nativeChat(handle, roles, contents, temperature, topP, maxTokens, seed, onText))
+        }
+        val p = Pixels(messages)
+        return stats(nativeChatVision(handle, roles, contents, p.counts, p.widths, p.heights, p.rgb, temperature, topP, maxTokens, seed, onText))
     }
 
-    /** The tokens [messages] take in the chat template, as [chat] would run them now. */
+    /** The tokens [messages] take in the chat template, as [chat] would run them now (images included). */
     fun promptLength(messages: List<Message>): Int {
         check(handle != 0L) { "session is closed" }
         val (roles, contents) = encode(messages)
-        return nativeChatPromptLen(handle, roles, contents)
+        if (messages.all { it.images.isEmpty() }) return nativeChatPromptLen(handle, roles, contents)
+        val p = Pixels(messages)
+        return nativeChatVisionPromptLen(handle, roles, contents, p.counts, p.widths, p.heights, p.rgb)
+    }
+
+    /** Every message's images for the JNI shim: counts per message, then sizes and pixels in order. */
+    private class Pixels(messages: List<Message>) {
+        val counts = IntArray(messages.size) { messages[it].images.size }
+        private val all = messages.flatMap { it.images }
+        val widths = IntArray(all.size) { all[it].width }
+        val heights = IntArray(all.size) { all[it].height }
+        val rgb = joined(all)
     }
 
     /** The context the session was opened with (maxSeq): prompt plus reply, in tokens. */
@@ -148,18 +170,13 @@ class Aether private constructor(private var handle: Long) : AutoCloseable {
      */
     fun decide(request: String, images: List<Image>): String {
         check(handle != 0L) { "session is closed" }
-        val rgb = ByteArray(images.sumOf { it.rgb.size })
-        var off = 0
-        for (im in images) {
-            im.rgb.copyInto(rgb, off)
-            off += im.rgb.size
-        }
+        val rgb = joined(images)
         val widths = IntArray(images.size) { images[it].width }
         val heights = IntArray(images.size) { images[it].height }
         return String(nativeDecideImages(handle, request.toByteArray(), widths, heights, rgb), Charsets.UTF_8)
     }
 
-    /** Decoded pixels for [decide]: [width] × [height], RGB, 3 bytes a pixel, row by row. */
+    /** Decoded pixels for [decide] and [chat]: [width] × [height], RGB, 3 bytes a pixel, row by row. */
     class Image(val width: Int, val height: Int, val rgb: ByteArray) {
         init {
             require(width > 0 && height > 0 && rgb.size == width * height * 3) { "$width x $height RGB needs ${width * height * 3} bytes, not ${rgb.size}" }
@@ -197,8 +214,10 @@ class Aether private constructor(private var handle: Long) : AutoCloseable {
         fun open(path: String, cores: String, maxSeq: Int) = Aether(nativeOpen(path.toByteArray(), cores.toByteArray(), maxSeq))
 
         /**
-         * [open] with a vision encoder ([mmproj], e.g. mmproj-Intern-Decision-0.8B-f16.gguf) for
-         * [decide] with images. [imageMaxTokens]: the most tokens one image becomes, each 32 × 32
+         * [open] with a vision encoder ([mmproj], llama.cpp's mmproj GGUF): Intern-Decision's
+         * (mmproj-Intern-Decision-0.8B-f16.gguf) for [decide] with images, LFM3-VL's
+         * (mmproj-LFM3-VL-2B-F16.gguf or -Q8_0) for [chat] with [Message.images].
+         * [imageMaxTokens]: the most tokens one image becomes, each 32 × 32
          * pixels (0: the default, 256). CPU.
          */
         fun openVision(path: String, mmproj: String, cores: String, maxSeq: Int, imageMaxTokens: Int = 0) =
@@ -238,6 +257,26 @@ class Aether private constructor(private var handle: Long) : AutoCloseable {
         ): DoubleArray
 
         @JvmStatic private external fun nativeChatPromptLen(handle: Long, roles: IntArray, contents: Array<ByteArray>): Int
+
+        @JvmStatic private external fun nativeChatVision(
+            handle: Long, roles: IntArray, contents: Array<ByteArray>, counts: IntArray, widths: IntArray, heights: IntArray, rgb: ByteArray,
+            temperature: Float, topP: Float, maxTokens: Int, seed: Long, onText: OnText,
+        ): DoubleArray
+
+        @JvmStatic private external fun nativeChatVisionPromptLen(
+            handle: Long, roles: IntArray, contents: Array<ByteArray>, counts: IntArray, widths: IntArray, heights: IntArray, rgb: ByteArray,
+        ): Int
+
+        /** The images' pixels one after another. */
+        private fun joined(images: List<Image>): ByteArray {
+            val rgb = ByteArray(images.sumOf { it.rgb.size })
+            var off = 0
+            for (im in images) {
+                im.rgb.copyInto(rgb, off)
+                off += im.rgb.size
+            }
+            return rgb
+        }
 
         @JvmStatic private external fun nativeContext(handle: Long): Int
 

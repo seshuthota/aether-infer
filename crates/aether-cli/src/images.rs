@@ -1,5 +1,6 @@
-//! Image decoding for decision requests: the library takes RGB pixels
-//! (`aether::Image`); the tools decode PNG, JPEG and WebP here.
+//! Image decoding for decision requests and chat with images: the library
+//! takes RGB pixels (`aether::Image`); the tools decode PNG, JPEG and WebP
+//! here.
 
 use aether::Image;
 use base64::Engine as _;
@@ -38,6 +39,15 @@ pub fn named(request: &str) -> Result<Vec<String>, String> {
         }
         Some(_) => Err("\"images\" must be a list of strings".into()),
     }
+}
+
+/// A 3 × 2 PNG as a data URL, for the server's tests.
+#[cfg(test)]
+pub fn tests_png_data_url() -> String {
+    let mut png = Vec::new();
+    let rgb: Vec<u8> = (0..3 * 2 * 3).map(|i| (i * 11) as u8).collect();
+    image::RgbImage::from_raw(3, 2, rgb).unwrap().write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&png))
 }
 
 #[cfg(test)]

@@ -59,7 +59,8 @@ llama-server's flags:
   -np, --parallel N         slots: conversations served at once (default 1). On the CPU
                             the cores are dealt out among the slots, each its own
   -c, --ctx-size N          context positions of each slot (default 4096; 0 = the model's own)
-  --mmproj FILE             a vision encoder: /v1/decide then takes images (data URLs)
+  --mmproj FILE             a vision encoder: /v1/chat/completions (LFM3-VL) or /v1/decide
+                            (Intern-Decision) then takes images, as data URLs
   --image-max-tokens N      the most tokens one image becomes (default 256)
   -n, --n-predict N         a request's default max_tokens (default -1: until the context is full)
   -t, --threads N           CPU threads, one per core (default: one per physical core)
@@ -1049,7 +1050,9 @@ fn parse(app: &App, b: &Map<String, Value>, chat: bool) -> Result<Ask, ApiError>
 }
 
 /// OpenAI's `messages`: a role and a content that is a string, null, or a
-/// list of text parts.
+/// list of text and `image_url` parts. An image is a data URL (the server
+/// fetches nothing); a message's images go before its text, whatever the
+/// parts' order.
 fn messages(v: Option<&Value>) -> Result<Vec<Message>, ApiError> {
     let list = v.and_then(Value::as_array).ok_or_else(|| ApiError::bad("\"messages\" must be an array"))?;
     if list.is_empty() {
@@ -1065,6 +1068,7 @@ fn messages(v: Option<&Value>) -> Result<Vec<Message>, ApiError> {
                 Some(r) => return Err(ApiError::bad(format!("messages[{i}]: the role {r:?} is not supported (system, user, assistant)"))),
                 None => return Err(ApiError::bad(format!("messages[{i}] has no \"role\""))),
             };
+            let mut images = Vec::new();
             let content = match m.get("content") {
                 None | Some(Value::Null) => String::new(),
                 Some(Value::String(s)) => s.clone(),
@@ -1073,7 +1077,19 @@ fn messages(v: Option<&Value>) -> Result<Vec<Message>, ApiError> {
                     for p in parts {
                         match (p.get("type").and_then(Value::as_str), p.get("text").and_then(Value::as_str)) {
                             (Some("text"), Some(t)) => text.push_str(t),
-                            (t, _) => return Err(ApiError::bad(format!("messages[{i}]: content parts of type {t:?} are not supported (text only)"))),
+                            (Some("image_url"), _) => {
+                                // `{"url": ...}`, or the bare string some clients send.
+                                let url = p.get("image_url").and_then(|u| u.get("url").and_then(Value::as_str).or_else(|| u.as_str()));
+                                let url = url.ok_or_else(|| ApiError::bad(format!("messages[{i}]: an image_url part has no \"url\"")))?;
+                                if !url.starts_with("data:") {
+                                    return Err(ApiError::bad(format!(
+                                        "messages[{i}]: images are data URLs (data:image/png;base64,...); the server does not fetch remote URLs"
+                                    )));
+                                }
+                                let k = images.len() + 1;
+                                images.push(crate::images::from_data_url(url).map_err(|e| ApiError::bad(format!("messages[{i}]: image {k}: {e}")))?);
+                            }
+                            (t, _) => return Err(ApiError::bad(format!("messages[{i}]: content parts of type {t:?} are not supported (text, image_url)"))),
                         }
                     }
                     text
@@ -1083,7 +1099,7 @@ fn messages(v: Option<&Value>) -> Result<Vec<Message>, ApiError> {
             if m.get("tool_calls").and_then(Value::as_array).is_some_and(|t| !t.is_empty()) {
                 return Err(ApiError::bad(format!("messages[{i}]: tool calls are not supported yet")));
             }
-            Ok(Message::new(role, content))
+            Ok(Message { role, content, images })
         })
         .collect()
 }
@@ -1320,6 +1336,18 @@ mod tests {
         assert_eq!(m, vec![Message::system("Be brief."), Message::user("Hi there"), Message::assistant("")]);
         assert!(messages(Some(&json!([{"role": "tool", "content": "x"}]))).is_err());
         assert!(messages(Some(&json!([{"role": "user", "content": [{"type": "image_url"}]}]))).is_err());
+        assert!(messages(Some(&json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}]))).is_err());
+        assert!(messages(Some(&json!([{"role": "user", "content": [{"type": "input_audio"}]}]))).is_err());
+        // A data URL, in either spelling, before the text whatever the order.
+        let png = crate::images::tests_png_data_url();
+        let v = json!([{"role": "user", "content": [
+            {"type": "text", "text": "What is it?"},
+            {"type": "image_url", "image_url": {"url": png, "detail": "auto"}},
+            {"type": "image_url", "image_url": png},
+        ]}]);
+        let m = messages(Some(&v)).ok().unwrap();
+        assert_eq!((m[0].content.as_str(), m[0].images.len()), ("What is it?", 2));
+        assert_eq!((m[0].images[0].width, m[0].images[0].height), (3, 2));
         assert!(messages(Some(&json!([]))).is_err());
     }
 

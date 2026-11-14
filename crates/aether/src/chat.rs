@@ -11,6 +11,8 @@
 //! first when the conversation has none, which the GGUF's
 //! `tokenizer.chat_template` names ([`ChatTemplate::detect`]).
 
+use crate::image::Image;
+
 /// The system message Qwen2.5's template uses when none is given.
 pub const QWEN_DEFAULT_SYSTEM: &str = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
 
@@ -124,16 +126,23 @@ impl Role {
 }
 
 /// One message of a conversation, as the OpenAI API's `messages` carry
-/// them (text only).
+/// them: its text, and the pictures it shows (decoded RGB; only a model
+/// loaded with a vision encoder takes them, see [`crate::api::Session::chat`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
     pub role: Role,
     pub content: String,
+    /// The images, in order; the template puts them before the text.
+    pub images: Vec<Image>,
 }
 
 impl Message {
     pub fn new(role: Role, content: impl Into<String>) -> Message {
-        Message { role, content: content.into() }
+        Message { role, content: content.into(), images: Vec::new() }
+    }
+    /// A user message with pictures, which come before its text.
+    pub fn user_with_images(content: impl Into<String>, images: Vec<Image>) -> Message {
+        Message { role: Role::User, content: content.into(), images }
     }
     pub fn system(content: impl Into<String>) -> Message {
         Message::new(Role::System, content)
@@ -254,7 +263,10 @@ pub fn qwen35_messages(messages: &[Message], thinking: bool) -> String {
     s
 }
 
-/// LFM3's template (text only): a BOS, the first message as the system
+/// One image in LFM3-VL's template, before the processor expands it.
+pub const LFM3_IMAGE: &str = "<|vision_start|><|image|><|vision_end|>";
+
+/// LFM3's template: a BOS, the first message as the system
 /// turn if it is a non-empty system message, then ChatML turns. An
 /// assistant message before the last user message loses its reasoning:
 /// only what follows its last `</think>` is kept (trimmed), after an empty
@@ -292,6 +304,11 @@ pub fn lfm3_messages(messages: &[Message], thinking: bool) -> String {
                 s.push_str(answer);
             }
         } else {
+            // LFM3-VL's template writes an image part as one placeholder;
+            // the processor then repeats `<|image|>` once per image token.
+            for _ in &m.images {
+                s.push_str(LFM3_IMAGE);
+            }
             s.push_str(&m.content);
         }
         s.push_str("<|im_end|>\n");

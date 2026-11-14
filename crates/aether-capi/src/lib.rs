@@ -166,6 +166,25 @@ fn options(s: &AetherSession, temperature: f32, top_p: f32, max_tokens: u32, see
     }
 }
 
+/// Message `i`'s role and text.
+///
+/// # Safety
+/// `content` null or NUL-terminated.
+unsafe fn message_arg(i: usize, role: c_int, content: *const c_char) -> Result<(Role, String), c_int> {
+    let role = match role {
+        AETHER_ROLE_SYSTEM => Role::System,
+        AETHER_ROLE_USER => Role::User,
+        AETHER_ROLE_ASSISTANT => Role::Assistant,
+        r => {
+            set_error(format!("message {i}: role {r} is not an AETHER_ROLE_*"));
+            return Err(AETHER_ERR_ARGUMENT);
+        }
+    };
+    // SAFETY: caller's contract.
+    let content = unsafe { str_arg(content, &format!("message {i}'s content")) }?;
+    Ok((role, content.to_string()))
+}
+
 /// The conversation C passes to `aether_chat`, as the Rust API's messages.
 ///
 /// # Safety
@@ -185,17 +204,8 @@ unsafe fn messages_arg(msgs: *const AetherMessage, n: usize) -> Result<Vec<Messa
     msgs.iter()
         .enumerate()
         .map(|(i, m)| {
-            let role = match m.role {
-                AETHER_ROLE_SYSTEM => Role::System,
-                AETHER_ROLE_USER => Role::User,
-                AETHER_ROLE_ASSISTANT => Role::Assistant,
-                r => {
-                    set_error(format!("message {i}: role {r} is not an AETHER_ROLE_*"));
-                    return Err(AETHER_ERR_ARGUMENT);
-                }
-            };
             // SAFETY: caller's contract.
-            let content = unsafe { str_arg(m.content, &format!("message {i}'s content")) }?;
+            let (role, content) = unsafe { message_arg(i, m.role, m.content) }?;
             Ok(Message::new(role, content))
         })
         .collect()
@@ -407,7 +417,8 @@ pub unsafe extern "C" fn aether_open(path: *const c_char, cores: *const c_char, 
 }
 
 /// [`aether_open`] with a vision encoder (`mmproj`, llama.cpp's mmproj GGUF)
-/// for [`aether_decide_images`]. `image_max_tokens`: the most tokens one
+/// for [`aether_decide_images`] (Intern-Decision) or [`aether_chat_vision`]
+/// (LFM3-VL). `image_max_tokens`: the most tokens one
 /// image becomes (0: the default, 256). CPU only.
 ///
 /// # Safety
@@ -532,24 +543,114 @@ pub unsafe extern "C" fn aether_chat(
             (Ok(s), Ok(m)) => (s, m),
             (Err(code), _) | (_, Err(code)) => return code,
         };
-        let opts = options(s, temperature, top_p, max_tokens, seed);
-        let prompt_len = match s.session.chat_prompt_len(&messages, &opts) {
-            Ok(n) => n,
-            Err(e) => return error_code(&e),
-        };
-        let context = s.session.context();
-        if prompt_len + max_tokens as usize > context {
-            set_error(format!("conversation ({prompt_len} tokens) + max_tokens ({max_tokens}) exceeds the context ({context})"));
-            return AETHER_ERR_ARGUMENT;
-        }
-        let st = match s.session.chat(&messages, &opts, |piece| on_text(piece.as_ptr(), piece.len(), user) != 0) {
-            Ok(st) => st,
-            Err(e) => return error_code(&e),
-        };
-        s.last = st;
         // SAFETY: caller's contract.
-        unsafe { write_stats(&st, stats) }
+        unsafe { chat_with(s, &messages, (temperature, top_p, max_tokens, seed), on_text, user, stats) }
     })
+}
+
+/// The body of [`aether_chat`] and [`aether_chat_vision`].
+///
+/// # Safety
+/// `stats` null or writable for `stats.size` bytes.
+unsafe fn chat_with(
+    s: &mut AetherSession,
+    messages: &[Message],
+    (temperature, top_p, max_tokens, seed): (f32, f32, u32, u64),
+    on_text: AetherTokenCallback,
+    user: *mut c_void,
+    stats: *mut AetherStatsV2,
+) -> c_int {
+    let opts = options(s, temperature, top_p, max_tokens, seed);
+    let prompt_len = match s.session.chat_prompt_len(messages, &opts) {
+        Ok(n) => n,
+        Err(e) => return error_code(&e),
+    };
+    let context = s.session.context();
+    if prompt_len + max_tokens as usize > context {
+        set_error(format!("conversation ({prompt_len} tokens) + max_tokens ({max_tokens}) exceeds the context ({context})"));
+        return AETHER_ERR_ARGUMENT;
+    }
+    let st = match s.session.chat(messages, &opts, |piece| on_text(piece.as_ptr(), piece.len(), user) != 0) {
+        Ok(st) => st,
+        Err(e) => return error_code(&e),
+    };
+    s.last = st;
+    // SAFETY: caller's contract.
+    unsafe { write_stats(&st, stats) }
+}
+
+/// [`aether_chat`] with images, for an LFM3-VL session from
+/// [`aether_open_vision`]: each message's images go before its text (user
+/// messages only). The pixels are copied during the call. Each image is
+/// scaled to the session's image token cap and encoded when its tokens run;
+/// a next turn that keeps the same pictures does not encode them again. A
+/// session without an LFM3-VL vision encoder, or a GPU or DSP one, is
+/// `AETHER_ERR_LOAD`; a bad image `AETHER_ERR_ARGUMENT`.
+///
+/// # Safety
+/// As [`aether_chat`]; `msgs` `n` messages as [`AetherVisionMessage`]
+/// describes.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn aether_chat_vision(
+    session: *mut AetherSession,
+    msgs: *const AetherVisionMessage,
+    n: usize,
+    temperature: f32,
+    top_p: f32,
+    max_tokens: u32,
+    seed: u64,
+    on_text: AetherTokenCallback,
+    user: *mut c_void,
+    stats: *mut AetherStatsV2,
+) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let (s, messages) = match unsafe { (session_arg(session), vision_messages_arg(msgs, n)) } {
+            (Ok(s), Ok(m)) => (s, m),
+            (Err(code), _) | (_, Err(code)) => return code,
+        };
+        // SAFETY: caller's contract.
+        unsafe { chat_with(s, &messages, (temperature, top_p, max_tokens, seed), on_text, user, stats) }
+    })
+}
+
+/// [`aether_chat_prompt_len`] for [`aether_chat_vision`]'s messages: the
+/// images' tokens included.
+///
+/// # Safety
+/// `session` as in `aether_generate`; `msgs` as in [`aether_chat_vision`];
+/// `len` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_chat_vision_prompt_len(session: *mut AetherSession, msgs: *const AetherVisionMessage, n: usize, len: *mut usize) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let (s, messages) = match unsafe { (session_arg(session), vision_messages_arg(msgs, n)) } {
+            (Ok(s), Ok(m)) => (s, m),
+            (Err(code), _) | (_, Err(code)) => return code,
+        };
+        // SAFETY: caller's contract.
+        unsafe { prompt_len_with(s, &messages, len) }
+    })
+}
+
+/// The body of the two prompt-length calls.
+///
+/// # Safety
+/// `len` null or writable.
+unsafe fn prompt_len_with(s: &mut AetherSession, messages: &[Message], len: *mut usize) -> c_int {
+    if len.is_null() {
+        set_error("len is null");
+        return AETHER_ERR_ARGUMENT;
+    }
+    match s.session.chat_prompt_len(messages, &options(s, 0.0, 1.0, 1, 1)) {
+        Ok(n) => {
+            // SAFETY: non-null and writable (caller's contract).
+            unsafe { *len = n };
+            AETHER_OK
+        }
+        Err(e) => error_code(&e),
+    }
 }
 
 /// The tokens the conversation `msgs[0..n]` takes in the chat template, as
@@ -568,18 +669,8 @@ pub unsafe extern "C" fn aether_chat_prompt_len(session: *mut AetherSession, msg
             (Ok(s), Ok(m)) => (s, m),
             (Err(code), _) | (_, Err(code)) => return code,
         };
-        if len.is_null() {
-            set_error("len is null");
-            return AETHER_ERR_ARGUMENT;
-        }
-        match s.session.chat_prompt_len(&messages, &options(s, 0.0, 1.0, 1, 1)) {
-            Ok(n) => {
-                // SAFETY: non-null and writable (caller's contract).
-                unsafe { *len = n };
-                AETHER_OK
-            }
-            Err(e) => error_code(&e),
-        }
+        // SAFETY: caller's contract.
+        unsafe { prompt_len_with(s, &messages, len) }
     })
 }
 
@@ -973,6 +1064,79 @@ pub struct AetherImage {
     pub rgb: *const u8,
 }
 
+/// `images[0..n]` copied into the Rust API's images; `what` prefixes the
+/// errors ("message 2's " or nothing).
+///
+/// # Safety
+/// `images` points to `n` valid `AetherImage`s (null if `n` is 0), each
+/// `rgb` to `3 · width · height` readable bytes.
+unsafe fn images_arg(images: *const AetherImage, n: usize, what: &str) -> Result<Vec<aether::Image>, c_int> {
+    if n > 0 && images.is_null() {
+        set_error(format!("{what}images is null"));
+        return Err(AETHER_ERR_ARGUMENT);
+    }
+    let mut owned = Vec::with_capacity(n);
+    for k in 0..n {
+        // SAFETY: `images` holds `n` entries (caller's contract).
+        let im = unsafe { &*images.add(k) };
+        let len = (im.width as usize).saturating_mul(im.height as usize).saturating_mul(3);
+        if im.rgb.is_null() || len == 0 {
+            set_error(format!("{what}image {}: no pixels", k + 1));
+            return Err(AETHER_ERR_ARGUMENT);
+        }
+        // SAFETY: `rgb` points to `len` readable bytes (caller's contract).
+        let rgb = unsafe { std::slice::from_raw_parts(im.rgb, len) }.to_vec();
+        match aether::Image::new(im.width as usize, im.height as usize, rgb) {
+            Ok(i) => owned.push(i),
+            Err(e) => {
+                set_error(format!("{what}image {}: {e}", k + 1));
+                return Err(AETHER_ERR_ARGUMENT);
+            }
+        }
+    }
+    Ok(owned)
+}
+
+/// One message of a conversation for [`aether_chat_vision`]: as
+/// [`AetherMessage`], plus the images it shows (`images[0..n_images]`,
+/// null when `n_images` is 0), which go before its text.
+#[repr(C)]
+pub struct AetherVisionMessage {
+    pub role: c_int,
+    pub content: *const c_char,
+    pub images: *const AetherImage,
+    pub n_images: usize,
+}
+
+/// The conversation C passes to [`aether_chat_vision`], with its images
+/// copied.
+///
+/// # Safety
+/// `msgs` null (with `n` = 0) or `n` messages as [`AetherVisionMessage`]
+/// describes.
+unsafe fn vision_messages_arg(msgs: *const AetherVisionMessage, n: usize) -> Result<Vec<Message>, c_int> {
+    if n == 0 {
+        set_error("a chat needs at least one message");
+        return Err(AETHER_ERR_ARGUMENT);
+    }
+    if msgs.is_null() {
+        set_error("messages is null");
+        return Err(AETHER_ERR_ARGUMENT);
+    }
+    // SAFETY: `n` readable messages (caller's contract).
+    let msgs = unsafe { std::slice::from_raw_parts(msgs, n) };
+    msgs.iter()
+        .enumerate()
+        .map(|(i, m)| {
+            // SAFETY: caller's contract.
+            let (role, content) = unsafe { message_arg(i, m.role, m.content) }?;
+            // SAFETY: caller's contract.
+            let images = unsafe { images_arg(m.images, m.n_images, &format!("message {i}'s ")) }?;
+            Ok(Message { role, content, images })
+        })
+        .collect()
+}
+
 /// [`aether_decide`] with images (a session from [`aether_open_vision`]):
 /// `images[0..n]` become "Picture 1", "Picture 2", … of the request. The
 /// pixels are copied; the caller keeps them.
@@ -989,29 +1153,11 @@ pub unsafe extern "C" fn aether_decide_images(
     json: *mut *const c_char,
 ) -> c_int {
     guard(|| {
-        if n > 0 && images.is_null() {
-            set_error("images is null");
-            return AETHER_ERR_ARGUMENT;
-        }
-        let mut owned = Vec::with_capacity(n);
-        for k in 0..n {
-            // SAFETY: `images` holds `n` entries (caller's contract).
-            let im = unsafe { &*images.add(k) };
-            let len = (im.width as usize).saturating_mul(im.height as usize).saturating_mul(3);
-            if im.rgb.is_null() || len == 0 {
-                set_error(format!("image {}: no pixels", k + 1));
-                return AETHER_ERR_ARGUMENT;
-            }
-            // SAFETY: `rgb` points to `len` readable bytes (caller's contract).
-            let rgb = unsafe { std::slice::from_raw_parts(im.rgb, len) }.to_vec();
-            match aether::Image::new(im.width as usize, im.height as usize, rgb) {
-                Ok(i) => owned.push(i),
-                Err(e) => {
-                    set_error(format!("image {}: {e}", k + 1));
-                    return AETHER_ERR_ARGUMENT;
-                }
-            }
-        }
+        // SAFETY: caller's contract.
+        let owned = match unsafe { images_arg(images, n, "") } {
+            Ok(i) => i,
+            Err(code) => return code,
+        };
         // SAFETY: caller's contract.
         unsafe { decide_with(session, request, &owned, json) }
     })
@@ -1506,6 +1652,73 @@ mod tests {
     /// The probabilities are checked against the reference in the
     /// library's tests; this checks the calls, the image passing and the
     /// errors.
+    /// The icon of the LFM3-VL V0 dump as RGB bytes: `img3.rgb` of
+    /// `ref.safetensors` (f32 [40, 40, 3]), read from its JSON header.
+    fn lfm3_vl_icon(path: &std::path::Path) -> Vec<u8> {
+        let b = std::fs::read(path).unwrap();
+        let n = u64::from_le_bytes(b[..8].try_into().unwrap()) as usize;
+        let header = std::str::from_utf8(&b[8..8 + n]).unwrap();
+        let entry = &header[header.find("\"img3.rgb\"").unwrap()..];
+        let offs = &entry[entry.find("data_offsets").unwrap()..];
+        let nums: Vec<usize> = offs[offs.find('[').unwrap() + 1..offs.find(']').unwrap()].split(',').map(|x| x.trim().parse().unwrap()).collect();
+        b[8 + n + nums[0]..8 + n + nums[1]].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap()) as u8).collect()
+    }
+
+    /// LFM3-VL V5: chat with a picture through the C ABI (the Q8_0 GGUF and
+    /// F16 mmproj an app ships): HF's greedy answer for the V0 icon, the
+    /// image's tokens in the prompt length, and the refusals.
+    #[test]
+    fn c_abi_chat_vision() {
+        let (Some(model), Some(mmproj), Some(refp), Some(prompts)) = (
+            host_golden("lfm3-vl/gguf/LFM3-VL-2B-Q8_0.gguf"),
+            host_golden("lfm3-vl/gguf/mmproj-LFM3-VL-2B-F16.gguf"),
+            golden("lfm3-vl/ref.safetensors"),
+            golden("lfm3-vl/prompts.json"),
+        ) else {
+            return;
+        };
+        let rgb = lfm3_vl_icon(&refp);
+        assert_eq!(rgb.len(), 40 * 40 * 3);
+        // HF's greedy text for the icon (the last entry of prompts.json).
+        let json = std::fs::read_to_string(prompts).unwrap();
+        let tail = &json[json.rfind("\"greedy_text\": \"").unwrap() + 16..];
+        let want = tail[..tail.find("\"\n").unwrap()].to_string();
+        let (path, mm) = (CString::new(model.to_str().unwrap()).unwrap(), CString::new(mmproj.to_str().unwrap()).unwrap());
+        let img = AetherImage { width: 40, height: 40, rgb: rgb.as_ptr() };
+        let q = c"Describe the image in one sentence.";
+        let msgs = [AetherVisionMessage { role: AETHER_ROLE_USER, content: q.as_ptr(), images: &img, n_images: 1 }];
+        let mut s: *mut AetherSession = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(aether_open_vision(path.as_ptr(), mm.as_ptr(), std::ptr::null(), 512, 0, &mut s), AETHER_OK);
+            aether_set_thinking(s, 0);
+            let mut n = 0usize;
+            assert_eq!(aether_chat_vision_prompt_len(s, msgs.as_ptr(), 1, &mut n), AETHER_OK);
+            assert_eq!(n, 84, "HF's prompt: 64 image tokens and the text");
+            let (mut out, mut st) = (Vec::<u8>::new(), AetherStatsV2 { size: size_of::<AetherStatsV2>(), ..Default::default() });
+            let code = aether_chat_vision(s, msgs.as_ptr(), 1, 0.0, 1.0, 32, 1, collect, &mut out as *mut _ as *mut c_void, &mut st);
+            assert_eq!(code, AETHER_OK, "{:?}", CStr::from_ptr(aether_last_error()));
+            let got = String::from_utf8(out).unwrap();
+            assert!(!got.is_empty() && want.starts_with(&got), "{got:?} is not a prefix of HF's {want:?}");
+            assert_eq!(st.prefill_tokens as usize, n);
+            // A message without pixels, and pictures in an assistant message.
+            let bad = AetherImage { width: 40, height: 40, rgb: std::ptr::null() };
+            let msgs_bad = [AetherVisionMessage { role: AETHER_ROLE_USER, content: q.as_ptr(), images: &bad, n_images: 1 }];
+            assert_eq!(aether_chat_vision_prompt_len(s, msgs_bad.as_ptr(), 1, &mut n), AETHER_ERR_ARGUMENT);
+            let msgs_null = [AetherVisionMessage { role: AETHER_ROLE_USER, content: q.as_ptr(), images: std::ptr::null(), n_images: 2 }];
+            assert_eq!(aether_chat_vision_prompt_len(s, msgs_null.as_ptr(), 1, &mut n), AETHER_ERR_ARGUMENT);
+            let assistant = [AetherVisionMessage { role: AETHER_ROLE_ASSISTANT, content: q.as_ptr(), images: &img, n_images: 1 }];
+            assert_eq!(aether_chat_vision_prompt_len(s, assistant.as_ptr(), 1, &mut n), AETHER_ERR_ARGUMENT);
+            aether_close(s);
+            // Without a vision encoder, pictures are refused; text alone works.
+            assert_eq!(aether_open(path.as_ptr(), std::ptr::null(), 512, &mut s), AETHER_OK);
+            assert_eq!(aether_chat_vision_prompt_len(s, msgs.as_ptr(), 1, &mut n), AETHER_ERR_LOAD);
+            assert!(CStr::from_ptr(aether_last_error()).to_str().unwrap().contains("vision encoder"));
+            let text = [AetherVisionMessage { role: AETHER_ROLE_USER, content: q.as_ptr(), images: std::ptr::null(), n_images: 0 }];
+            assert_eq!(aether_chat_vision_prompt_len(s, text.as_ptr(), 1, &mut n), AETHER_OK);
+            aether_close(s);
+        }
+    }
+
     #[test]
     fn c_abi_decide_images() {
         let (Some(model), Some(mmproj)) = (golden("gguf/Intern-Decision-0.8B-q8_0.gguf"), golden("gguf/mmproj-Intern-Decision-0.8B-f16.gguf")) else { return };

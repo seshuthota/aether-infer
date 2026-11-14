@@ -164,6 +164,15 @@ impl Text {
         }
     }
 
+    /// The id of a special or plain token written exactly as `token`.
+    pub fn token_id(&self, token: &str) -> Option<usize> {
+        match self {
+            Text::Llama2c(_) => None,
+            Text::Hf { tok, .. } => tok.token_id(token),
+            Text::Spm { tok, .. } => tok.token_id(token),
+        }
+    }
+
     pub fn is_lfm3(&self) -> bool {
         matches!(self, Text::Hf { chat: ChatTemplate::Lfm3, .. })
     }
