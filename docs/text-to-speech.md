@@ -219,6 +219,7 @@ seeded run, and the engine takes them in the test.
 | Speech, greedy | three prompts (English female and male, Chinese): every frame's codes, BF16 LM | identical |
 | Interleaved, greedy | two questions: every text token and every frame's codes | identical |
 | Through the API | sampled speech (Q8_0), transcribed by Whisper base | the words of the text |
+| Intelligibility | 24 sampled clips (`tools/tts_quality.py`, the texts and seeds below, voices as genders), Whisper small: the reference (f32, the card's sampling, 110 s) against the engine (Q4_K_M LM, Q8_0 mmproj, on the phone, 108 s) | English letter errors 0.18% and 0%; Chinese character errors 1.11% for both |
 
 ## How it is checked
 

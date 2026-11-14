@@ -478,7 +478,7 @@ Read 2026-11-13 from `config.json`, `audio_tokenizer/config.json`,
 | H5 | done: `Session::chat` with clips, `Transcriber::from_model`, C ABI, CLI (`--mmproj`), server (the `openai` package transcribes JFK exactly against `aether serve -m LFM3-Audio --mmproj …`, on the PC and on the phone; `input_audio` parts in `/v1/chat/completions`), AAR (`AudioChatTest` passes on the phone) |
 | H6 | done: depth logits ≤ 9.6e-7; Q8_0 tables read in place |
 | H7 | done: SNR 114–118 dB; streamed = whole ≤ 1e-6 |
-| H8 | done but the 24-clip intelligibility run: greedy codes and interleaved slots identical with the reference's orders; `Synthesizer::from_model`, `Session::chat_speech` (`SpeechEvent`), C ABI, CLI, server, AAR; Whisper base hears the API's sampled speech word for word |
+| H8 | done: Whisper small on 24 sampled clips (6 English and 2 Chinese texts, 3 seeds), English letter errors 0.18% for the reference (f32) and 0% for the engine (Q4_K_M on the phone), Chinese character errors 1.11% for both (one character each); greedy codes and interleaved slots identical with the reference's orders; `Synthesizer::from_model`, `Session::chat_speech` (`SpeechEvent`), C ABI, CLI, server, AAR; Whisper base hears the API's sampled speech word for word |
 | H9 | done on the phone, Q4_K_M LM + Q8_0 mmproj, 6 threads (cores 2–7), on battery: ASR 4.7–6.0× real time (jfk 11 s in 1.84 s), transcripts identical; TTS 1.9–2.1× real time, first audio 283–363 ms; voice chat first text 212–418 ms, first audio 348–550 ms, speech 1.6–2.1× real time; peak RSS 1.35–1.58 GB. The AAR's `AudioChatTest` (3 tests: a clip in, speech out, the refusals) passes in 6.4, 6.9 and 3.0 s. Raw: `../Aether/results/next-six/t2-lfm3-audio/` |
 
 Decisions taken here (open to change): LFM3-Audio is reached from a loaded
@@ -804,7 +804,7 @@ Update this table as tasks finish.
 | Task | State |
 | --- | --- |
 | T1 | V0–V6 done, docs written; V7 (phone) waiting for the phone |
-| T2 | H0–H8 done on `lfm3-audio` (the 24-clip intelligibility run pending); H9 waits for the phone |
+| T2 | H0–H9 done on `lfm3-audio` (draft PR); H10 (streaming input) and llama.cpp's mtmd as a second reference not done |
 | T3 | not started (method in `plans/kv-cache.md`) |
 | T4 | not started |
 | T5 | not started |
