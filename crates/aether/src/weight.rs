@@ -147,6 +147,8 @@ pub enum Rows {
     Q6_K(Mapped<BlockQ6_K>),
     /// bf16 bits (the top half of an f32).
     BF16(Mapped<u16>),
+    /// IEEE half bits (an F16 mmproj's tables).
+    F16(Mapped<u16>),
     F32(Mapped<f32>),
 }
 
@@ -165,6 +167,11 @@ impl Rows {
                     *o = f32::from_bits((h as u32) << 16);
                 }
             }
+            Rows::F16(b) => {
+                for (o, &h) in out.iter_mut().zip(&b[i * cols..(i + 1) * cols]) {
+                    *o = crate::format::safetensors::f16_to_f32(h);
+                }
+            }
             Rows::F32(f) => out.copy_from_slice(&f[i * cols..(i + 1) * cols]),
         }
     }
@@ -177,6 +184,7 @@ impl Rows {
             Rows::Q5_K(_) => "q5_k",
             Rows::Q6_K(_) => "q6_k",
             Rows::BF16(_) => "bf16",
+            Rows::F16(_) => "f16",
             Rows::F32(_) => "f32",
         }
     }

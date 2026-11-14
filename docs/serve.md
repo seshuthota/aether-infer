@@ -22,16 +22,16 @@ print(r.choices[0].message.content)
 
 | Endpoint | What it takes |
 | --- | --- |
-| `POST /v1/chat/completions` | `messages` (system / developer, user, assistant; text, or a list of text parts and, with an LFM3-VL `--mmproj`, `image_url` parts as data URLs: [vision.md](vision.md)), `stream`, `stream_options.include_usage`, `max_tokens` / `max_completion_tokens` / `n_predict`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `repeat_last_n`, `chat_template_kwargs.enable_thinking`, `cache_prompt` (`false`: run the whole prompt fresh) |
+| `POST /v1/chat/completions` | `messages` (system / developer, user, assistant; text, or a list of text parts and, with an LFM3-VL `--mmproj`, `image_url` parts as data URLs: [vision.md](vision.md); with an LFM3-Audio `--mmproj`, `input_audio` parts, base64 16 kHz WAV: [speech.md](speech.md)), `stream`, `stream_options.include_usage`, `max_tokens` / `max_completion_tokens` / `n_predict`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `repeat_last_n`, `chat_template_kwargs.enable_thinking`, `cache_prompt` (`false`: run the whole prompt fresh) |
 | `POST /v1/completions` | `prompt` (a string), and the same parameters |
 | `GET /v1/models` | The one loaded model (its name: `-a`, else the file's) |
 | `GET /health` | `{"status":"ok"}`; the server listens once the model is loaded |
 | `POST /tokenize` | `content`, `add_special`, `with_pieces` |
 | `POST /detokenize` | `tokens` |
 | `POST /v1/decide` | a decision request (decision models only; [decision.md](decision.md)); the answer's JSON. With `--mmproj`, its `"images"` are data URLs |
-| `POST /v1/audio/transcriptions` | with `--whisper DIR`: OpenAI's multipart form, `file` (a 16 kHz WAV), `language`, `response_format` (`json`, `text`, `verbose_json`, `srt`, `vtt`); [speech.md](speech.md) |
-| `POST /v1/audio/translations` | the same, translated into English |
-| `POST /v1/audio/speech` | with `--tts MODEL` (the GGUF `aether quantize` makes, or a checkpoint directory): OpenAI's JSON, `input`, `voice` (the model's: `ryan`, `serena`, …), `response_format` (`wav`, or `pcm`: 24 kHz 16-bit mono, streamed as it is made); Aether's `language`, `seed` (-1 or none: random), `temperature`, `top_k`, `top_p`, `repetition_penalty`, `max_seconds`; one request at a time, `--queue` more may wait (then 503); [text-to-speech.md](text-to-speech.md) |
+| `POST /v1/audio/transcriptions` | with `--whisper DIR`, or an LFM3-Audio model with its `--mmproj` (the model transcribes): OpenAI's multipart form, `file` (a 16 kHz WAV), `language`, `response_format` (`json`, `text`, `verbose_json`, `srt`, `vtt`); [speech.md](speech.md) |
+| `POST /v1/audio/translations` | the same, translated into English (LFM3-Audio needs `language`, the spoken one) |
+| `POST /v1/audio/speech` | with `--tts MODEL` (the GGUF `aether quantize` makes, or a checkpoint directory), or an LFM3-Audio model with its `--mmproj` (voices `female` and `male`): OpenAI's JSON, `input`, `voice` (the model's: `ryan`, `serena`, …), `response_format` (`wav`, or `pcm`: 24 kHz 16-bit mono, streamed as it is made); Aether's `language`, `seed` (-1 or none: random), `temperature`, `top_k`, `top_p`, `repetition_penalty`, `max_seconds`; one request at a time, `--queue` more may wait (then 503); [text-to-speech.md](text-to-speech.md) |
 
 The `/v1` prefix is optional, as in `llama-server`. Responses carry
 `usage` (with `prompt_tokens_details.cached_tokens`: the prompt tokens the
@@ -45,7 +45,7 @@ Unknown request fields are ignored. Known fields that are not supported
 yet are a 400 that names them, so a client never gets silently different
 output: `n` > 1, `best_of`, `tools` / `functions`, `response_format` other
 than text, `logprobs` / `top_logprobs`, `echo`, `suffix`; also content parts
-other than text and images (`input_audio`, files), images given as remote
+other than text, images and audio (files), audio other than a 16 kHz WAV, images given as remote
 URLs (the server fetches nothing: send a data URL), and the `tool` role. The `model` field is not
 checked: there is one model.
 
@@ -67,7 +67,8 @@ defaults, as `aether run` does. `llama-server`'s defaults differ (0.8 /
 -np, --parallel N       slots: conversations served at once (default 1)
 -c, --ctx-size N        positions of each slot's KV cache (default 4096; 0 = the model's own)
 --mmproj FILE           a vision encoder: /v1/chat/completions (LFM3-VL) or /v1/decide
-                        (Intern-Decision) then takes images
+                        (Intern-Decision) then takes images; or LFM3-Audio's audio
+                        mmproj: the audio endpoints run on the model itself
 --image-max-tokens N    the most tokens one image becomes (default 256)
 -n, --n-predict N       a request's default max_tokens (default -1: until the context is full)
 -t, -C, --cores         the CPU cores, as for aether run

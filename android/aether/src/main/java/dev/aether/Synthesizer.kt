@@ -1,11 +1,12 @@
 package dev.aether
 
 /**
- * Text to speech with Qwen3-TTS 12 Hz 0.6B CustomVoice (docs/text-to-speech.md): the
- * GGUF `aether quantize` makes from its checkpoint (what an app ships), or the
- * Hugging Face checkpoint directory itself, on the CPU, through the C
- * interface's `aether_synthesizer_*` and `aether_speak`. The audio is 24 kHz mono f32
- * in [-1, 1]. One call at a time per instance.
+ * Text to speech (docs/text-to-speech.md) with Qwen3-TTS 12 Hz 0.6B CustomVoice ([open]: the
+ * GGUF `aether quantize` makes from its checkpoint, what an app ships, or the
+ * Hugging Face checkpoint directory itself), or with LFM3-Audio on the weights of a
+ * session ([fromSession]), on the CPU, through the C interface's `aether_synthesizer_*`
+ * and `aether_speak`. The audio is 24 kHz mono f32 in [-1, 1]. One call at a time per
+ * instance.
  */
 class Synthesizer private constructor(private var handle: Long) : AutoCloseable {
     /** Receives audio as it is made; returning false stops synthesis. */
@@ -24,7 +25,7 @@ class Synthesizer private constructor(private var handle: Long) : AutoCloseable 
      * one 80 ms frame, then 320 ms at a time; play them with an AudioTrack at 24000 Hz,
      * ENCODING_PCM_FLOAT). [voice]: one of the info's voices, or null for the first;
      * [language]: a name or ISO code ("en"), or null to let the model tell;
-     * [temperature] < 0 is the model's default (0.9), 0 greedy; [seed] 0 takes one from
+     * [temperature] < 0 is the model's default (Qwen3-TTS 0.9, LFM3-Audio 1.0), 0 greedy; [seed] 0 takes one from
      * the clock. Empty text or an unknown voice or language throws IOException.
      */
     fun speak(text: String, voice: String? = null, language: String? = null, temperature: Float = -1f, seed: Long = 0, onAudio: OnAudio) {
@@ -55,7 +56,19 @@ class Synthesizer private constructor(private var handle: Long) : AutoCloseable 
         fun open(dir: String, cores: String = "", format: String = "f32", imatrix: String = "") =
             Synthesizer(nativeOpen(dir.toByteArray(), cores.toByteArray(), format.toByteArray(), imatrix.toByteArray()))
 
+        /**
+         * A synthesizer on an LFM3-Audio session's weights (from [Aether.openAudio], its
+         * mmproj with the speech generator), shared: it may outlive the session. Voices
+         * "female" and "male"; the model card's languages (null: American English).
+         */
+        fun fromSession(session: Aether): Synthesizer {
+            check(session.handle != 0L) { "session is closed" }
+            return Synthesizer(nativeFromSession(session.handle))
+        }
+
         @JvmStatic private external fun nativeOpen(dir: ByteArray, cores: ByteArray, format: ByteArray, imatrix: ByteArray): Long
+
+        @JvmStatic private external fun nativeFromSession(session: Long): Long
 
         @JvmStatic private external fun nativeInfo(handle: Long): ByteArray
 

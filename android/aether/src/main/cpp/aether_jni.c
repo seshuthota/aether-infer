@@ -314,6 +314,130 @@ Java_dev_aether_Aether_nativeChatVisionPromptLen(JNIEnv *env, jclass cls, jlong 
     return (jint)len;
 }
 
+/* aether_open_audio. */
+JNIEXPORT jlong JNICALL
+Java_dev_aether_Aether_nativeOpenAudio(JNIEnv *env, jclass cls, jbyteArray path, jbyteArray mmproj, jbyteArray cores, jint max_seq) {
+    (void)cls;
+    char *p = cstr(env, path), *m = cstr(env, mmproj), *c = cstr(env, cores);
+    AetherSession *s = NULL;
+    int code = aether_open_audio(p, m, c, (uint32_t)max_seq, &s);
+    free(p);
+    free(m);
+    free(c);
+    if (code != AETHER_OK) {
+        throw_error(env);
+        return 0;
+    }
+    return (jlong)(intptr_t)s;
+}
+
+/* A conversation with audio from Kotlin: the messages as messages() reads
+ * them, counts[i] clips for message i, and every clip's rate, length and
+ * samples, one after another in samples. clips_free releases it. */
+struct clips {
+    AetherMessage *plain;
+    AetherAudioMessage *m;
+    AetherAudio *audio;
+    jsize n;
+    jint *counts, *rates, *lengths;
+    jfloat *pcm;
+    jintArray counts_a, rates_a, lengths_a;
+    jfloatArray samples_a;
+};
+
+static void clips_free(JNIEnv *env, struct clips *v) {
+    if (v->plain) free_messages(v->plain, v->n);
+    free(v->m);
+    free(v->audio);
+    if (v->pcm) (*env)->ReleaseFloatArrayElements(env, v->samples_a, v->pcm, JNI_ABORT);
+    if (v->lengths) (*env)->ReleaseIntArrayElements(env, v->lengths_a, v->lengths, JNI_ABORT);
+    if (v->rates) (*env)->ReleaseIntArrayElements(env, v->rates_a, v->rates, JNI_ABORT);
+    if (v->counts) (*env)->ReleaseIntArrayElements(env, v->counts_a, v->counts, JNI_ABORT);
+}
+
+/* Fills v; on failure throws (IllegalArgumentException for lengths that do
+ * not match, OutOfMemoryError) and returns 0 after freeing what it took. */
+static int audio_messages(JNIEnv *env, jintArray roles, jobjectArray contents, jintArray counts, jintArray rates, jintArray lengths,
+                          jfloatArray samples, struct clips *v) {
+    *v = (struct clips){.counts_a = counts, .rates_a = rates, .lengths_a = lengths, .samples_a = samples};
+    v->plain = messages(env, roles, contents, &v->n);
+    jsize k = (*env)->GetArrayLength(env, lengths);
+    v->m = calloc((size_t)v->n + 1, sizeof *v->m);
+    v->audio = calloc((size_t)k + 1, sizeof *v->audio);
+    if (!v->plain || !v->m || !v->audio) {
+        clips_free(env, v);
+        (*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/OutOfMemoryError"), "messages");
+        return 0;
+    }
+    v->counts = (*env)->GetIntArrayElements(env, counts, NULL);
+    v->rates = (*env)->GetIntArrayElements(env, rates, NULL);
+    v->lengths = (*env)->GetIntArrayElements(env, lengths, NULL);
+    v->pcm = (*env)->GetFloatArrayElements(env, samples, NULL);
+    jsize total = (*env)->GetArrayLength(env, samples);
+    int ok = (*env)->GetArrayLength(env, counts) == v->n && (*env)->GetArrayLength(env, rates) == k;
+    size_t off = 0;
+    for (jsize j = 0; ok && j < k; j++) {
+        if (v->lengths[j] <= 0 || v->rates[j] <= 0 || off + (size_t)v->lengths[j] > (size_t)total) {
+            ok = 0;
+            break;
+        }
+        v->audio[j] = (AetherAudio){(const float *)v->pcm + off, (size_t)v->lengths[j], (uint32_t)v->rates[j]};
+        off += (size_t)v->lengths[j];
+    }
+    jsize first = 0;
+    for (jsize i = 0; ok && i < v->n; i++) {
+        if (v->counts[i] < 0 || first + v->counts[i] > k) {
+            ok = 0;
+            break;
+        }
+        v->m[i] = (AetherAudioMessage){v->plain[i].role, v->plain[i].content, v->counts[i] ? v->audio + first : NULL, (size_t)v->counts[i]};
+        first += v->counts[i];
+    }
+    if (!ok || first != k) {
+        clips_free(env, v);
+        (*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/IllegalArgumentException"), "the clips' lengths do not match their samples");
+        return 0;
+    }
+    return 1;
+}
+
+/* aether_chat_audio; returns the stats as stats_array does. */
+JNIEXPORT jdoubleArray JNICALL
+Java_dev_aether_Aether_nativeChatAudio(JNIEnv *env, jclass cls, jlong handle, jintArray roles, jobjectArray contents, jintArray counts,
+                                       jintArray rates, jintArray lengths, jfloatArray samples, jfloat temperature, jfloat top_p,
+                                       jint max_tokens, jlong seed, jobject target) {
+    (void)cls;
+    jclass tc = (*env)->GetObjectClass(env, target);
+    struct callback cb = {env, target, (*env)->GetMethodID(env, tc, "onText", "([B)Z")};
+    struct clips v;
+    if (!audio_messages(env, roles, contents, counts, rates, lengths, samples, &v)) return NULL;
+    AetherSession *s = (AetherSession *)(intptr_t)handle;
+    int code = aether_chat_audio(s, v.m, (size_t)v.n, temperature, top_p, (uint32_t)max_tokens, (uint64_t)seed, on_text, &cb, NULL);
+    clips_free(env, &v);
+    if ((*env)->ExceptionCheck(env)) return NULL;
+    if (code != AETHER_OK) {
+        throw_error(env);
+        return NULL;
+    }
+    return stats_array(env, s);
+}
+
+JNIEXPORT jint JNICALL
+Java_dev_aether_Aether_nativeChatAudioPromptLen(JNIEnv *env, jclass cls, jlong handle, jintArray roles, jobjectArray contents,
+                                                jintArray counts, jintArray rates, jintArray lengths, jfloatArray samples) {
+    (void)cls;
+    struct clips v;
+    if (!audio_messages(env, roles, contents, counts, rates, lengths, samples, &v)) return 0;
+    size_t len = 0;
+    int code = aether_chat_audio_prompt_len((AetherSession *)(intptr_t)handle, v.m, (size_t)v.n, &len);
+    clips_free(env, &v);
+    if (code != AETHER_OK) {
+        throw_error(env);
+        return 0;
+    }
+    return (jint)len;
+}
+
 JNIEXPORT jint JNICALL
 Java_dev_aether_Aether_nativeContext(JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
@@ -433,7 +557,7 @@ Java_dev_aether_Aether_nativeClose(JNIEnv *env, jclass cls, jlong handle) {
     aether_close((AetherSession *)(intptr_t)handle);
 }
 
-/* Whisper: dev.aether.Transcriber. */
+/* Speech to text: dev.aether.Transcriber. */
 
 JNIEXPORT jlong JNICALL
 Java_dev_aether_Transcriber_nativeOpen(JNIEnv *env, jclass cls, jbyteArray dir, jbyteArray cores) {
@@ -444,6 +568,18 @@ Java_dev_aether_Transcriber_nativeOpen(JNIEnv *env, jclass cls, jbyteArray dir, 
     free(d);
     free(c);
     if (code != AETHER_OK) {
+        throw_error(env);
+        return 0;
+    }
+    return (jlong)(intptr_t)t;
+}
+
+/* aether_transcriber_from_session: LFM3-Audio on a session's weights. */
+JNIEXPORT jlong JNICALL
+Java_dev_aether_Transcriber_nativeFromSession(JNIEnv *env, jclass cls, jlong session) {
+    (void)cls;
+    AetherTranscriber *t = NULL;
+    if (aether_transcriber_from_session((AetherSession *)(intptr_t)session, &t) != AETHER_OK) {
         throw_error(env);
         return 0;
     }
@@ -547,6 +683,56 @@ Java_dev_aether_Synthesizer_nativeSpeak(JNIEnv *env, jclass cls, jlong handle, j
     free(v);
     free(l);
     if (code != AETHER_OK && !(*env)->ExceptionCheck(env)) throw_error(env);
+}
+
+/* aether_synthesizer_from_session: LFM3-Audio on a session's weights. */
+JNIEXPORT jlong JNICALL
+Java_dev_aether_Synthesizer_nativeFromSession(JNIEnv *env, jclass cls, jlong session) {
+    (void)cls;
+    AetherSynthesizer *s = NULL;
+    if (aether_synthesizer_from_session((AetherSession *)(intptr_t)session, &s) != AETHER_OK) {
+        throw_error(env);
+        return 0;
+    }
+    return (jlong)(intptr_t)s;
+}
+
+/* Both callbacks of aether_chat_speech behind its one user pointer. */
+struct speech_callbacks {
+    struct callback text;
+    struct audio_callback audio;
+};
+
+static int speech_text(const uint8_t *bytes, size_t len, void *user) {
+    return on_text(bytes, len, &((struct speech_callbacks *)user)->text);
+}
+
+static int speech_audio(const float *samples, size_t n, void *user) {
+    return on_audio(samples, n, &((struct speech_callbacks *)user)->audio);
+}
+
+/* aether_chat_speech; the messages as nativeChatAudio takes them; returns
+ * the stats as stats_array does. */
+JNIEXPORT jdoubleArray JNICALL
+Java_dev_aether_Aether_nativeChatSpeech(JNIEnv *env, jclass cls, jlong handle, jintArray roles, jobjectArray contents, jintArray counts,
+                                        jintArray rates, jintArray lengths, jfloatArray samples, jfloat temperature, jfloat top_p,
+                                        jint max_tokens, jlong seed, jobject text_target, jobject audio_target) {
+    (void)cls;
+    struct speech_callbacks cb = {
+        {env, text_target, (*env)->GetMethodID(env, (*env)->GetObjectClass(env, text_target), "onText", "([B)Z")},
+        {env, audio_target, (*env)->GetMethodID(env, (*env)->GetObjectClass(env, audio_target), "onAudio", "([F)Z")},
+    };
+    struct clips v;
+    if (!audio_messages(env, roles, contents, counts, rates, lengths, samples, &v)) return NULL;
+    AetherSession *s = (AetherSession *)(intptr_t)handle;
+    int code = aether_chat_speech(s, v.m, (size_t)v.n, temperature, top_p, (uint32_t)max_tokens, (uint64_t)seed, speech_text, speech_audio, &cb, NULL);
+    clips_free(env, &v);
+    if ((*env)->ExceptionCheck(env)) return NULL;
+    if (code != AETHER_OK) {
+        throw_error(env);
+        return NULL;
+    }
+    return stats_array(env, s);
 }
 
 JNIEXPORT void JNICALL

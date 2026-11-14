@@ -240,14 +240,60 @@ int aether_chat_vision(AetherSession *session, const AetherVisionMessage *msgs, 
  * tokens included. */
 int aether_chat_vision_prompt_len(AetherSession *session, const AetherVisionMessage *msgs, size_t n, size_t *len);
 
-/* Speech to text (Whisper). An opaque handle of its own: a speech model
- * has no sessions or KV cache. */
+/* aether_open with LFM3-Audio's audio mmproj (e.g.
+ * mmproj-LFM3-Audio-2B-Q8_0.gguf): its chats take audio
+ * (aether_chat_audio), and aether_transcriber_from_session transcribes on
+ * its weights. CPU only. */
+int aether_open_audio(const char *path, const char *mmproj, const char *cores, uint32_t max_seq, AetherSession **out);
+
+/* One clip of mono PCM: n samples in [-1, 1] at rate Hz. */
+typedef struct {
+    const float *samples;
+    size_t n;
+    uint32_t rate;
+} AetherAudio;
+
+/* One message of a conversation with audio, for aether_chat_audio: as
+ * AetherMessage, plus audio[0..n_audio] (NULL when n_audio is 0), which go
+ * before its text. Only user messages take audio. */
+typedef struct {
+    int role;
+    const char *content;
+    const AetherAudio *audio;
+    size_t n_audio;
+} AetherAudioMessage;
+
+/* aether_chat with audio, for an LFM3-Audio session from aether_open_audio.
+ * Clips are 16 kHz (resample first) and copied during the call; each is
+ * encoded when its tokens run, and a next turn that keeps the same clips
+ * does not encode them again. LFM3-Audio's model card prompts: a system
+ * message "Perform ASR in English." transcribes a clip; "Translate the
+ * following speech from French to English in text form." translates it.
+ * A session without an audio encoder is AETHER_ERR_LOAD; a bad clip or
+ * another rate AETHER_ERR_ARGUMENT. */
+int aether_chat_audio(AetherSession *session, const AetherAudioMessage *msgs, size_t n,
+                      float temperature, float top_p, uint32_t max_tokens, uint64_t seed,
+                      AetherTokenCallback on_text, void *user, AetherStatsV2 *stats);
+
+/* aether_chat_prompt_len for aether_chat_audio's messages, the clips'
+ * tokens included. */
+int aether_chat_audio_prompt_len(AetherSession *session, const AetherAudioMessage *msgs, size_t n, size_t *len);
+
+/* Speech to text (Whisper, Moonshine Streaming, LFM3-Audio). An opaque
+ * handle of its own: Whisper and Moonshine have no sessions or KV cache. */
 typedef struct AetherTranscriber AetherTranscriber;
 
 /* Loads a Whisper checkpoint directory (config.json, generation_config.json,
  * model.safetensors, tokenizer.json) on the CPU. cores as for aether_open
  * (NULL or "" for every core). */
 int aether_transcriber_open(const char *dir, const char *cores, AetherTranscriber **out);
+
+/* A transcriber on the weights of an LFM3-Audio session (from
+ * aether_open_audio), shared: it may outlive the session, and each
+ * transcription runs in a KV cache of its own. language takes the model
+ * card's 18 codes; translation into English needs the language. A session
+ * without an audio encoder is AETHER_ERR_LOAD. */
+int aether_transcriber_from_session(AetherSession *session, AetherTranscriber **out);
 
 /* Transcribes n samples of mono PCM in [-1, 1] at rate Hz (16000: resample
  * first). language: "en", "de", ... or NULL / "" to detect it; translate
@@ -291,6 +337,26 @@ int aether_synthesizer_info(AetherSynthesizer *s, const char **json);
  * handle. */
 int aether_speak(AetherSynthesizer *s, const char *text, const char *voice, const char *language, float temperature, uint64_t seed,
                  AetherAudioCallback on_audio, void *user);
+
+/* A synthesizer on the weights of an LFM3-Audio session (aether_open_audio,
+ * its mmproj with the speech generator), shared: it may outlive the
+ * session. Voices "female" and "male"; the model card's 19 languages
+ * (NULL: American English); temperature < 0 in aether_speak is the card's
+ * 1.0. A session that does not speak is AETHER_ERR_LOAD. */
+int aether_synthesizer_from_session(AetherSession *session, AetherSynthesizer **out);
+
+/* A reply in text and speech from an LFM3-Audio session: the model card's
+ * voice chat, text and speech interleaved. on_text gets the text's pieces,
+ * on_audio the speech (24 kHz mono) as it is made, both with user; either
+ * returning 0 stops it (still AETHER_OK). Without a system message the
+ * card's ("Respond with interleaved text and audio.") is added. temperature
+ * (< 0: greedy, the card's), top_p, seed and aether_set_sampling sample the
+ * text; the speech is sampled as the card says. max_tokens caps text tokens
+ * and 80 ms frames together. The session's cache is replaced. stats may be
+ * NULL. */
+int aether_chat_speech(AetherSession *session, const AetherAudioMessage *msgs, size_t n,
+                       float temperature, float top_p, uint32_t max_tokens, uint64_t seed,
+                       AetherTokenCallback on_text, AetherAudioCallback on_audio, void *user, AetherStatsV2 *stats);
 
 /* Frees a synthesizer (NULL allowed). */
 void aether_synthesizer_close(AetherSynthesizer *s);

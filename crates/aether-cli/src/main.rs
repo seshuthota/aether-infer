@@ -146,8 +146,8 @@ fn help() {
   aether perplexity -m MODEL -f TEXT [flags]    perplexity, KL (llama-perplexity's flags)
   aether quantize [--imatrix F] IN OUT TYPE     quantize a GGUF (llama-quantize's)
   aether decide -m MODEL -f REQUEST.json        typed answers from a decision model (JSON)
-  aether transcribe -m WHISPER_DIR -f AUDIO.wav  speech to text (whisper.cpp's flags)
-  aether speak -m TTS_DIR -p TEXT -o OUT.wav    text to speech (Qwen3-TTS)
+  aether transcribe -m MODEL -f AUDIO.wav       speech to text (whisper.cpp's flags; Whisper, Moonshine, LFM3-Audio)
+  aether speak -m TTS -p TEXT -o OUT.wav        text to speech (Qwen3-TTS, LFM3-Audio)
   aether imatrix -m MODEL -f TEXT -o OUT        importance matrix (llama-imatrix's)
   aether MODEL [-i PROMPT] [-t temp] ...        the llama2.c-style form (its flags: see main.rs)
 

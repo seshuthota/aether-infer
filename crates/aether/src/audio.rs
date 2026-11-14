@@ -19,6 +19,12 @@
 //!
 //! The arithmetic is f64 up to the logarithm (the reference's torch path is
 //! f32, so the two agree to f32 rounding, not bit for bit).
+//!
+//! LFM3-Audio's features ([`LogMel::features_clip`], [`MelStyle::Floor`])
+//! use the same filter bank and frames at 128 bins, with three differences:
+//! the whole clip, right-padded to whole hops; no centring (frame `t` starts
+//! at sample `160 t`); and `log10` clamped at a fixed −12 instead of the
+//! maximum − 8.
 
 use crate::pool::{ThreadPool, par_chunks_mut};
 use std::f64::consts::PI;
@@ -180,15 +186,28 @@ pub fn mel_filters(mels: usize, n_fft: usize, rate: u32, max_hz: f64) -> Vec<f64
     out
 }
 
-/// Whisper's log-mel front end for one model: the filter bank and the FFT,
-/// built once.
+/// How the log energies are bounded and where the frames sit: the two
+/// front ends differ only here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MelStyle {
+    /// Whisper's: frames centred (the signal reflected by `n_fft / 2` at
+    /// each end), `log10` floored at 1e-10 and clamped to the maximum − 8.
+    Whisper,
+    /// LFM3-Audio's (`Lfm3AudioFeatureExtractor`): frames from sample 0 with
+    /// no padding in front, `log10` clamped below at `floor` (−12).
+    Floor(f32),
+}
+
+/// A log-mel front end for one model: the filter bank and the FFT, built
+/// once.
 pub struct LogMel {
     pub mels: usize,
     pub n_fft: usize,
     pub hop: usize,
     pub rate: u32,
-    /// Samples of one window (30 s).
+    /// Samples of one window (30 s; Whisper's only).
     pub window_samples: usize,
+    pub style: MelStyle,
     filters: Vec<f64>,
     hann: Vec<f64>,
     fft: Fft,
@@ -198,6 +217,17 @@ impl LogMel {
     /// Whisper's: 16 kHz, a 400-point FFT every 160 samples, `mels` bins
     /// (80, or 128 for large-v3), 30-second windows.
     pub fn whisper(mels: usize) -> LogMel {
+        LogMel::new(mels, MelStyle::Whisper)
+    }
+
+    /// LFM3-Audio's: Whisper's filter bank at 128 bins, 400-point frames every
+    /// 160 samples, but no centring and a fixed floor (see
+    /// [`LogMel::features_clip`]).
+    pub fn lfm3_audio() -> LogMel {
+        LogMel::new(128, MelStyle::Floor(-12.0))
+    }
+
+    fn new(mels: usize, style: MelStyle) -> LogMel {
         let n_fft = 400;
         LogMel {
             mels,
@@ -205,11 +235,28 @@ impl LogMel {
             hop: 160,
             rate: 16000,
             window_samples: 30 * 16000,
+            style,
             filters: mel_filters(mels, n_fft, 16000, 8000.0),
             // Periodic Hann: torch.hann_window's default.
             hann: (0..n_fft).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f64 / n_fft as f64).cos()).collect(),
             fft: Fft::new(n_fft),
         }
+    }
+
+    /// LFM3-Audio's frame count for a clip of `samples`: the clip is
+    /// right-padded with zeros to `n_fft` plus a whole number of hops (at
+    /// least `n_fft`), so no sample is dropped.
+    pub fn clip_frames(&self, samples: usize) -> usize {
+        let padded = if samples < self.n_fft { self.n_fft } else { samples + (self.hop - (samples - self.n_fft) % self.hop) % self.hop };
+        1 + (padded - self.n_fft) / self.hop
+    }
+
+    /// The features of a whole clip under [`MelStyle::Floor`]:
+    /// [`LogMel::clip_frames`] frames, frame `t` over samples `t · hop ..
+    /// t · hop + n_fft` (zeros past the end), frame-major `[frames][mels]`.
+    pub fn features_clip(&self, samples: &[f32], pool: Option<&ThreadPool>) -> Vec<f32> {
+        let frames = self.clip_frames(samples.len());
+        self.log_mel(samples, samples.len(), frames, pool)
     }
 
     /// Frames of one window: 3000 for Whisper.
@@ -255,10 +302,15 @@ impl LogMel {
     /// `x.len()` are `x` and the rest zeros.
     fn log_mel(&self, x: &[f32], len: usize, frames: usize, pool: Option<&ThreadPool>) -> Vec<f32> {
         let at = |i: usize| x.get(i).map_or(0.0, |&v| v as f64);
-        // `center=True`: the signal reflected by n_fft / 2 at each end, its
-        // edge sample not repeated.
-        let half = self.n_fft / 2;
+        let whisper = self.style == MelStyle::Whisper;
+        // Whisper's `center=True`: the signal reflected by n_fft / 2 at each
+        // end, its edge sample not repeated. LFM3-Audio's frames start at
+        // sample 0 and read zeros past the end.
+        let half = if whisper { self.n_fft / 2 } else { 0 };
         let sample = |e: isize| -> f64 {
+            if !whisper {
+                return at(e as usize);
+            }
             let i = if e < 0 {
                 (-e) as usize
             } else if e as usize >= len {
@@ -267,6 +319,11 @@ impl LogMel {
                 e as usize
             };
             at(i)
+        };
+        let floor = match self.style {
+            MelStyle::Whisper => 1e-10,
+            // log10 then a clamp at the floor: the same as flooring the energy.
+            MelStyle::Floor(f) => 10f64.powf(f as f64),
         };
         let (mels, bins) = (self.mels, self.n_fft / 2 + 1);
         let mut out = vec![0f32; frames * mels];
@@ -278,12 +335,12 @@ impl LogMel {
             let power: Vec<f64> = spec[..bins].iter().map(|&(re, im)| re * re + im * im).collect();
             for (m, o) in row.iter_mut().enumerate() {
                 let e: f64 = self.filters[m * bins..(m + 1) * bins].iter().zip(&power).map(|(w, p)| w * p).sum();
-                *o = e.max(1e-10).log10() as f32;
+                *o = e.max(floor).log10() as f32;
             }
         });
-        let top = out.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
+        let top = if whisper { out.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v)) - 8.0 } else { f32::NEG_INFINITY };
         for v in &mut out {
-            *v = (v.max(top - 8.0) + 4.0) / 4.0;
+            *v = (v.max(top) + 4.0) / 4.0;
         }
         out
     }
@@ -397,5 +454,48 @@ mod tests {
         assert!(worst < 1e-4, "long clip: features differ by {worst:.2e}");
         let last = mel.window(&ours, frames - 100);
         assert!(last[100 * 80..].iter().all(|&v| v == 0.0) && last[..100 * 80] == ours[(frames - 100) * 80..]);
+    }
+
+    /// LFM3-Audio's frame count (`Lfm3AudioFeatureExtractor.num_frames`):
+    /// at least one frame, and a partial last hop still makes a frame.
+    #[test]
+    fn lfm3_audio_frame_count() {
+        let mel = LogMel::lfm3_audio();
+        for (samples, frames) in [(0, 1), (1, 1), (400, 1), (401, 2), (560, 2), (561, 3), (16000, 99), (176000, 1099)] {
+            assert_eq!(mel.clip_frames(samples), frames, "{samples} samples");
+        }
+    }
+
+    /// T2 H1: LFM3-Audio's features against its processor's
+    /// `input_features` (torch, f32) on the four ASR clips. The reference
+    /// computes the STFT in f32, which is loose at near-silent mel bins: an
+    /// f64 numpy run of the same pipeline differs from it by 1.27e-3 at a
+    /// bin of energy 2e-10 (clip 0), as ours does. So: at most 2e-3, and
+    /// fewer than 1% of the values off by more than 1e-4.
+    #[test]
+    fn lfm3_audio_features_match_the_processor() {
+        let Some(p) = golden("lfm3-audio/asr.safetensors") else { return };
+        let st = SafeTensors::open(p).unwrap();
+        let mel = LogMel::lfm3_audio();
+        let mut clips = 0;
+        for i in 0.. {
+            let Some((_, samples)) = get(&st, &format!("clip{i}.samples")) else { break };
+            let (shape, want) = get(&st, &format!("clip{i}.features")).unwrap();
+            let ours = mel.features_clip(&samples, None);
+            let frames = shape[1];
+            assert_eq!((shape[0], ours.len() / 128), (128, frames), "clip {i}: {} samples", samples.len());
+            let (mut worst, mut loose) = (0f32, 0);
+            for t in 0..frames {
+                for m in 0..128 {
+                    let e = (ours[t * 128 + m] - want[m * frames + t]).abs();
+                    worst = worst.max(e);
+                    loose += usize::from(e > 1e-4);
+                }
+            }
+            eprintln!("clip {i} ({} samples, {frames} frames): features differ by at most {worst:.2e}; {loose} over 1e-4", samples.len());
+            assert!(worst < 2e-3 && loose * 100 < frames * 128, "clip {i}: features differ by {worst:.2e}, {loose} over 1e-4");
+            clips += 1;
+        }
+        assert_eq!(clips, 4);
     }
 }

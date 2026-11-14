@@ -44,9 +44,9 @@ const HELP: &str = "usage: aether serve -m MODEL [flags]
 An OpenAI-compatible server (llama-server's flags and endpoints):
   POST /v1/chat/completions, POST /v1/completions, GET /v1/models,
   GET /health, POST /tokenize, POST /detokenize
-and with --whisper, OpenAI's speech endpoints:
+and with --whisper (or an LFM3-Audio model and its --mmproj), OpenAI's speech endpoints:
   POST /v1/audio/transcriptions, POST /v1/audio/translations
-and with --tts, OpenAI's speech synthesis:
+and with --tts (or an LFM3-Audio model and its --mmproj), OpenAI's speech synthesis:
   POST /v1/audio/speech
 
 llama-server's flags:
@@ -60,7 +60,9 @@ llama-server's flags:
                             the cores are dealt out among the slots, each its own
   -c, --ctx-size N          context positions of each slot (default 4096; 0 = the model's own)
   --mmproj FILE             a vision encoder: /v1/chat/completions (LFM3-VL) or /v1/decide
-                            (Intern-Decision) then takes images, as data URLs
+                            (Intern-Decision) then takes images, as data URLs; or
+                            LFM3-Audio's audio mmproj: the audio endpoints transcribe and
+                            speak with the model itself (unless --whisper / --tts is given)
   --image-max-tokens N      the most tokens one image becomes (default 256)
   -n, --n-predict N         a request's default max_tokens (default -1: until the context is full)
   -t, --threads N           CPU threads, one per core (default: one per physical core)
@@ -225,16 +227,28 @@ pub fn main(items: Vec<String>) {
     eprintln!("{}", model.summary());
     let slots = Slots::start(&model, groups, queue).unwrap_or_else(|e| crate::die(e));
     let alias = alias.unwrap_or_else(|| model_path.file_name().map_or_else(|| model_path.display().to_string(), |n| n.to_string_lossy().into_owned()));
-    let whisper = whisper.map(|dir| {
-        let t = Transcriber::load(&dir, &Backend::Cpu { cores: Some(cores.clone()) }).unwrap_or_else(|e| crate::die(e));
-        eprintln!("whisper: {} ({} languages)", dir.display(), t.languages().len());
-        t
-    });
-    let tts = tts.map(|dir| {
-        let t = Synthesizer::load_with(&dir, &Backend::Cpu { cores: Some(cores.clone()) }, &tts_load).unwrap_or_else(|e| crate::die(e));
-        eprintln!("tts: {} ({} voices)", dir.display(), t.voices().len());
-        t
-    });
+    let whisper = match whisper {
+        Some(dir) => {
+            let t = Transcriber::load(&dir, &Backend::Cpu { cores: Some(cores.clone()) }).unwrap_or_else(|e| crate::die(e));
+            eprintln!("whisper: {} ({} languages)", dir.display(), t.languages().len());
+            Some(t)
+        }
+        None if model.has_audio() => {
+            let t = Transcriber::from_model(&model).unwrap_or_else(|e| crate::die(e));
+            eprintln!("speech recognition: the model itself ({} languages)", t.languages().len());
+            Some(t)
+        }
+        None => None,
+    };
+    let tts = match tts {
+        Some(dir) => {
+            let t = Synthesizer::load_with(&dir, &Backend::Cpu { cores: Some(cores.clone()) }, &tts_load).unwrap_or_else(|e| crate::die(e));
+            eprintln!("tts: {} ({} voices)", dir.display(), t.voices().len());
+            Some(t)
+        }
+        // LFM3-Audio speaks itself when its mmproj has the speech generator.
+        None => Synthesizer::from_model(&model).ok().inspect(|t| eprintln!("tts: the model itself (voices {})", t.voices().join(", "))),
+    };
     let (in_whisper, in_tts) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let app = Arc::new(App { model, alias, keys, defaults, n_predict, created: now(), slots, whisper, tts, queue, in_whisper, in_tts });
 
@@ -659,7 +673,14 @@ fn decide(app: &App, mut request: Request) {
 fn audio(app: &App, mut request: Request, translate: bool) {
     let fail = |request: Request, e: ApiError| respond_json(request, e.status, &e.body());
     let Some(whisper) = &app.whisper else {
-        return fail(request, ApiError { status: 404, kind: "not_found_error", message: "no speech model: start the server with --whisper DIR".into() });
+        return fail(
+            request,
+            ApiError {
+                status: 404,
+                kind: "not_found_error",
+                message: "no speech model: start the server with --whisper DIR (or an LFM3-Audio model and its --mmproj)".into(),
+            },
+        );
     };
     let content_type = request.headers().iter().find(|h| h.field.equiv("Content-Type")).map(|h| h.value.as_str().to_string()).unwrap_or_default();
     let Some(boundary) = crate::multipart::boundary(&content_type) else {
@@ -694,7 +715,9 @@ fn audio(app: &App, mut request: Request, translate: bool) {
         Ok(a) => a,
         Err(e) => return fail(request, ApiError::bad(e)),
     };
-    let language = if translate { None } else { field("language").filter(|l| !l.is_empty()) };
+    // For a translation, `language` (not in OpenAI's form) names the
+    // spoken language, which LFM3-Audio needs.
+    let language = field("language").filter(|l| !l.is_empty());
     let Some(_place) = Place::take(&app.in_whisper, app.queue) else { return fail(request, queue_full()) };
     let t = match whisper.transcribe(&audio, &TranscribeOptions { language, translate }) {
         Ok(t) => t,
@@ -728,7 +751,14 @@ fn audio(app: &App, mut request: Request, translate: bool) {
 fn speech(app: &App, mut request: Request) {
     let fail = |request: Request, e: ApiError| respond_json(request, e.status, &e.body());
     let Some(tts) = &app.tts else {
-        return fail(request, ApiError { status: 404, kind: "not_found_error", message: "no speech synthesizer: start the server with --tts DIR".into() });
+        return fail(
+            request,
+            ApiError {
+                status: 404,
+                kind: "not_found_error",
+                message: "no speech synthesizer: start the server with --tts DIR (or an LFM3-Audio model and its --mmproj)".into(),
+            },
+        );
     };
     let b = match body(&mut request) {
         Ok(b) => b,
@@ -1050,9 +1080,10 @@ fn parse(app: &App, b: &Map<String, Value>, chat: bool) -> Result<Ask, ApiError>
 }
 
 /// OpenAI's `messages`: a role and a content that is a string, null, or a
-/// list of text and `image_url` parts. An image is a data URL (the server
-/// fetches nothing); a message's images go before its text, whatever the
-/// parts' order.
+/// list of text, `image_url` and `input_audio` parts. An image is a data URL
+/// (the server fetches nothing); a clip is base64 WAV at 16 kHz (LFM3-Audio
+/// with its `--mmproj`). A message's images and clips go before its text,
+/// whatever the parts' order.
 fn messages(v: Option<&Value>) -> Result<Vec<Message>, ApiError> {
     let list = v.and_then(Value::as_array).ok_or_else(|| ApiError::bad("\"messages\" must be an array"))?;
     if list.is_empty() {
@@ -1068,7 +1099,7 @@ fn messages(v: Option<&Value>) -> Result<Vec<Message>, ApiError> {
                 Some(r) => return Err(ApiError::bad(format!("messages[{i}]: the role {r:?} is not supported (system, user, assistant)"))),
                 None => return Err(ApiError::bad(format!("messages[{i}] has no \"role\""))),
             };
-            let mut images = Vec::new();
+            let (mut images, mut audio) = (Vec::new(), Vec::new());
             let content = match m.get("content") {
                 None | Some(Value::Null) => String::new(),
                 Some(Value::String(s)) => s.clone(),
@@ -1089,7 +1120,29 @@ fn messages(v: Option<&Value>) -> Result<Vec<Message>, ApiError> {
                                 let k = images.len() + 1;
                                 images.push(crate::images::from_data_url(url).map_err(|e| ApiError::bad(format!("messages[{i}]: image {k}: {e}")))?);
                             }
-                            (t, _) => return Err(ApiError::bad(format!("messages[{i}]: content parts of type {t:?} are not supported (text, image_url)"))),
+                            (Some("input_audio"), _) => {
+                                let k = audio.len() + 1;
+                                let bad = |e: String| ApiError::bad(format!("messages[{i}]: clip {k}: {e}"));
+                                let a = p.get("input_audio");
+                                let data =
+                                    a.and_then(|a| a.get("data")).and_then(Value::as_str).ok_or_else(|| bad("an input_audio part has no \"data\"".into()))?;
+                                let format = a.and_then(|a| a.get("format")).and_then(Value::as_str).unwrap_or("wav");
+                                if format != "wav" {
+                                    return Err(bad(format!("format {format:?}: send wav (16 kHz)")));
+                                }
+                                use base64::Engine as _;
+                                let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| bad(format!("base64: {e}")))?;
+                                let wav = crate::wav::read(&bytes).map_err(bad)?;
+                                if wav.rate != 16000 {
+                                    return Err(bad(format!("{} Hz: send 16 kHz (ffmpeg -i IN -ar 16000 -ac 1 OUT.wav)", wav.rate)));
+                                }
+                                audio.push(Audio::new(wav.rate, wav.samples).map_err(bad)?);
+                            }
+                            (t, _) => {
+                                return Err(ApiError::bad(format!(
+                                    "messages[{i}]: content parts of type {t:?} are not supported (text, image_url, input_audio)"
+                                )));
+                            }
                         }
                     }
                     text
@@ -1099,7 +1152,7 @@ fn messages(v: Option<&Value>) -> Result<Vec<Message>, ApiError> {
             if m.get("tool_calls").and_then(Value::as_array).is_some_and(|t| !t.is_empty()) {
                 return Err(ApiError::bad(format!("messages[{i}]: tool calls are not supported yet")));
             }
-            Ok(Message { role, content, images })
+            Ok(Message { role, content, images, audio })
         })
         .collect()
 }
@@ -1338,6 +1391,16 @@ mod tests {
         assert!(messages(Some(&json!([{"role": "user", "content": [{"type": "image_url"}]}]))).is_err());
         assert!(messages(Some(&json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}]))).is_err());
         assert!(messages(Some(&json!([{"role": "user", "content": [{"type": "input_audio"}]}]))).is_err());
+        assert!(messages(Some(&json!([{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": "AAAA", "format": "mp3"}}]}]))).is_err());
+        // A clip: base64 WAV at 16 kHz, before the text.
+        let wav = |rate: u32| {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(crate::wav::write(rate, &[0.0, 0.5, -0.5, 0.25]))
+        };
+        let v = json!([{"role": "user", "content": [{"type": "text", "text": "Who speaks?"}, {"type": "input_audio", "input_audio": {"data": wav(16000), "format": "wav"}}]}]);
+        let m = messages(Some(&v)).ok().unwrap();
+        assert_eq!((m[0].content.as_str(), m[0].audio.len(), m[0].audio[0].samples.len()), ("Who speaks?", 1, 4));
+        assert!(messages(Some(&json!([{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": wav(24000)}}]}]))).is_err());
         // A data URL, in either spelling, before the text whatever the order.
         let png = crate::images::tests_png_data_url();
         let v = json!([{"role": "user", "content": [

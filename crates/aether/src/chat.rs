@@ -11,6 +11,7 @@
 //! first when the conversation has none, which the GGUF's
 //! `tokenizer.chat_template` names ([`ChatTemplate::detect`]).
 
+use crate::audio::Audio;
 use crate::image::Image;
 
 /// The system message Qwen2.5's template uses when none is given.
@@ -128,21 +129,28 @@ impl Role {
 /// One message of a conversation, as the OpenAI API's `messages` carry
 /// them: its text, and the pictures it shows (decoded RGB; only a model
 /// loaded with a vision encoder takes them, see [`crate::api::Session::chat`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Message {
     pub role: Role,
     pub content: String,
     /// The images, in order; the template puts them before the text.
     pub images: Vec<Image>,
+    /// The audio clips, in order (16 kHz mono for LFM3-Audio); the
+    /// template puts them before the text, after any images.
+    pub audio: Vec<Audio>,
 }
 
 impl Message {
     pub fn new(role: Role, content: impl Into<String>) -> Message {
-        Message { role, content: content.into(), images: Vec::new() }
+        Message { role, content: content.into(), images: Vec::new(), audio: Vec::new() }
     }
     /// A user message with pictures, which come before its text.
     pub fn user_with_images(content: impl Into<String>, images: Vec<Image>) -> Message {
-        Message { role: Role::User, content: content.into(), images }
+        Message { role: Role::User, content: content.into(), images, audio: Vec::new() }
+    }
+    /// A user message with recordings, which come before its text.
+    pub fn user_with_audio(content: impl Into<String>, audio: Vec<Audio>) -> Message {
+        Message { role: Role::User, content: content.into(), images: Vec::new(), audio }
     }
     pub fn system(content: impl Into<String>) -> Message {
         Message::new(Role::System, content)
@@ -315,6 +323,44 @@ pub fn lfm3_messages(messages: &[Message], thinking: bool) -> String {
     }
     s.push_str("<|im_start|>assistant\n");
     s.push_str(if thinking { "<think>" } else { "<think></think>" });
+    s
+}
+
+/// One audio clip in LFM3-Audio's template, before the processor repeats
+/// it once per encoder row.
+pub const LFM3_AUDIO: &str = "<|audio|>";
+
+/// LFM3-Audio's template (`chat_template.jinja` of LFM3-Audio-2B): a BOS,
+/// the first message as the system turn if it is a non-empty system
+/// message, then ChatML turns, each clip as one `<|audio|>` before the
+/// message's text. Unlike LFM3's, it adds no empty think block anywhere: an
+/// assistant message is written as it is, and the open assistant turn is
+/// `<|im_start|>assistant\n` followed by `prefill` (`<|audio_start|>` for
+/// speech, `<|mixed_start|>` for interleaved replies, empty for text).
+pub fn lfm3_audio_messages(messages: &[Message], prefill: &str) -> String {
+    let mut s = String::from("<|startoftext|>");
+    let mut rest = messages;
+    if let Some((first, after)) = messages.split_first()
+        && first.role == Role::System
+    {
+        if !first.content.is_empty() {
+            s.push_str(&format!("<|im_start|>system\n{}<|im_end|>\n", first.content));
+        }
+        rest = after;
+    }
+    for m in rest {
+        s.push_str(&format!("<|im_start|>{}\n", m.role.name()));
+        for _ in &m.images {
+            s.push_str(LFM3_IMAGE);
+        }
+        for _ in &m.audio {
+            s.push_str(LFM3_AUDIO);
+        }
+        s.push_str(&m.content);
+        s.push_str("<|im_end|>\n");
+    }
+    s.push_str("<|im_start|>assistant\n");
+    s.push_str(prefill);
     s
 }
 
