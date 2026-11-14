@@ -60,7 +60,7 @@ cargo test --release --features vulkan,hexagon -p aether-infer --lib gemma4_matc
 - Run the BF16 test on its own, and never beside another Gemma job: the
   models are big.
 - Doc-tests run on the host, not the phone.
-- A test whose golden is missing prints `SKIP` and passes. CI sets
+- A test whose golden is missing prints `SKIP` and passes. `scripts/ci-local.sh` (the checks GitHub's CI ran, now run locally) sets
   `AETHER_REQUIRED_GOLDENS` to the testdata it fetched (comma-separated
   prefixes of the paths under `testdata/`, or `all`), and a missing golden
   under one of them fails instead, so the job cannot pass by checking
@@ -95,7 +95,7 @@ with the numbers.
 The code keeps its hand-formatted style: long one-line signatures, aligned
 where it helps. `rustfmt.toml` describes it (`max_width` 160,
 `use_small_heuristics = "Max"`); the existing files are formatted in one
-commit with the workspace move, and CI checks `cargo fmt --check` from then
+commit with the workspace move, and `scripts/ci-local.sh` checks `cargo fmt --check` from then
 on. Until then, write new code in the surrounding style rather than running
 `cargo fmt` over a file.
 
