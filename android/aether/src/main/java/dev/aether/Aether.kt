@@ -4,12 +4,6 @@ import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
 
-/**
- * A loaded model: the engine's C interface (crates/aether-capi/include/aether.h)
- * through the JNI shim in src/main/cpp/aether_jni.c. Use one instance from one thread
- * at a time; the engine pins the thread that opens it to the fastest core,
- * so open and generate on the same thread.
- */
 /** The element format of a CPU session's KV cache (ordinals are the C ABI's AETHER_KV_*). */
 enum class KvCache {
     /** 4 bytes an element. */
@@ -19,6 +13,12 @@ enum class KvCache {
     F16,
 }
 
+/**
+ * A loaded model: the engine's C interface (crates/aether-capi/include/aether.h)
+ * through the JNI shim in src/main/cpp/aether_jni.c. Use one instance from one thread
+ * at a time; the engine pins the thread that opens it to the fastest core,
+ * so open and generate on the same thread.
+ */
 class Aether private constructor(private var handle: Long) : AutoCloseable {
     /** Receives raw UTF-8 bytes; return false to stop generating. */
     fun interface OnText {

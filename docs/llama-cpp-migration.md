@@ -63,8 +63,9 @@ the GPU, which is the fastest mix on the Adreno (`docs/backends.md`).
 `-ctk` / `-ctv` (`--cache-type-k` / `--cache-type-v`) take `f32` or `f16`,
 one format for both, on `run`, `serve`, `perplexity`, `bench` (a list
 sweeps) and `speak`; `q8_0` is not supported yet. llama.cpp's default is
-f16; Aether's is f32 for now (the default is chosen by measuring both on the
-phone, `plans/kv-cache.md`). The format applies to the CPU; the GPU keeps its
+f16; Aether's is f32: on the phone the f16 cache saves 32–70 MB at 4096
+positions on Qwen2.5 0.5B and LFM3-1.7B but runs up to 20% slower in the
+prompt at depth (`plans/kv-cache.md`, C4), so it is an opt-in for memory. The format applies to the CPU; the GPU keeps its
 own cache and the DSP's is f16. On wikitext-2 the two engines' f16 caches
 give perplexities within 0.016 of each other.
 

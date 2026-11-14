@@ -5,15 +5,15 @@ Written 2026-11-04 on branch `phone-prep`. Not started. It touches
 touches the matmul dispatch next to them, so it starts after `kquant-decode`
 is merged.
 
-## Progress (2026-11-13, branch `kv-f16`, `plans/next-six.md` T3)
+## Progress (2026-11-14, branch `kv-f16`, `plans/next-six.md` T3)
 
 | Step | State | Result |
 | --- | --- | --- |
-| C0 | waits for the phone | – |
+| C0 | done | below: f32 cache, and llama.cpp's f16 and q8_0 caches, in one session |
 | C1 | done | store/load bit for bit against numpy; every attention kernel with f16 K/V within the f32 bounds |
 | C2 | done | `LoadOptions::kv_cache`, `SynthesizerOptions::kv_cache`, `-ctk`/`-ctv`, `aether_open_kv`, the AAR's `KvCache`; batch = decode bit for bit on the host (Gemma 3, LFM3, Qwen2.5), f32 unchanged |
 | C3 | done on the PC | PPL f16 − f32: Qwen Q4_0 +0.011, Q4_K_M +0.002, LFM3 −0.023; within 0.016 of llama.cpp's f16 (below). Qwen3-TTS: Q4_K_M codes agree with the reference as often as with f32 (148 vs 147 of 173); the shipped GGUF as intelligible (Whisper, 24 clips) |
-| C4 | waits for the phone | the default stays f32 until then |
+| C4 | done | f16 is slower on the phone (prompt at depth up to 20%, decode up to 7%) for 32–70 MB less memory: **the default stays f32**, f16 is an opt-in for memory. The likely cause, and a follow-up, below |
 | C5 | not started | measurement-gated; llama.cpp's q8_0 cache costs Qwen +0.23 to +0.29 PPL |
 
 C3, 20 × 512 wikitext-2, KL against the f32 / bf16 bases (raw output:
@@ -29,6 +29,46 @@ C3, 20 × 512 wikitext-2, KL against the f32 / bf16 bases (raw output:
 digit although it stores f32 (48 against 24 MiB): with `-fa on` its CPU
 attention apparently works at f16 precision either way, so it has no f32
 row of its own here.
+
+C0 / C4 on the phone (2026-11-14; raw output: `../Aether/results/next-six/t3-kv-f16/c4-phone.txt`).
+iQOO 13, `aether bench --cores 2-7 -p 512 -n 64 -d 0,512,2048,4096 -r 1`,
+f32 and f16 alternated three times (f32 f16 / f16 f32 / f32 f16), each run
+started below 47 °C, on the charger; llama-bench d02b4c0d6 (`taskset fc`,
+`-t 6 -fa 1`) once with each of its caches in the same session. tok/s, the
+mean of the three runs (the first, coolest f32 run included); peak RSS from
+`toybox time -v` over the whole run (to depth 4096):
+
+| | Aether f32 | Aether f16 | llama.cpp f16 | llama.cpp q8_0 |
+| --- | --- | --- | --- | --- |
+| **Qwen2.5 0.5B Q4_0** pp512 | 542 | 498 | 504 | 380 |
+| tg64 | 158 | 152 | 142 | 137 |
+| pp512 @ d512 / d2048 / d4096 | 423 / 244 / 158 | 353 / 201 / 126 | 329 / 177 / 111 | 212 / 91 / 53 |
+| tg64 @ d512 / d2048 / d4096 | 140 / 105 / 79 | 132 / 102 / 76 | 103 / 62 / 38 | 108 / 70 / 45 |
+| peak RSS | 777–818 MB | 728–742 MB | 749 MB | 691 MB |
+| **LFM3-1.7B Q4_K_M** pp512 | 104 | 100 | 102 | 65 |
+| tg64 | 39.3 | 38.6 | 33.9 | 18.4 |
+| pp512 @ d512 / d2048 / d4096 | 98.8 / 85.4 / 64.8 | 90.3 / 71.9 / 52.0 | 73.0 / 70.2 / 60.1 | 56.1 / 44.8 / 41.8 |
+| tg64 @ d512 / d2048 / d4096 | 37.2 / 34.2 / 29.7 | 36.6 / 32.4 / 27.5 | 20.4 / 23.4 / 13.4 | 23.3 / 19.3 / 20.5 |
+| peak RSS | 1330 MB | 1298 MB | 2309 MB | 2280 MB |
+
+C4's rule (f16 the default if not slower at depth 0 and faster from 512 up)
+is not met: f16 is slower at every depth, most in the prompt at depth
+(Qwen −20%, LFM3 −20% at 4096) and by up to 7% in decode (LFM3 at 4096).
+It saves 50–70 MB on Qwen and 32 MB on LFM3 (6 attention layers). Aether's
+f32 decode stays ahead of llama.cpp's f16 at every depth (Qwen 79 against
+38 tok/s at 4096).
+
+Why f16 loses, read from the kernel (not yet measured on its own): in
+`group_fixed` (NEON) every query head of a group re-reads the group's key
+and value rows, and an f16 row is widened (`fcvtl`) again for each head:
+7 times per row on Qwen (14 query heads over 2 K/V heads). The
+rows of one `POS_BLOCK` stay in cache across the heads, so the halved bytes
+barely show and the repeated widening is pure cost; the prompt pass, with
+more heads' work per row, loses most. A follow-up (C4b, not started): widen
+each block of rows once into an f32 scratch shared by the group's heads,
+checked by the existing f16 goldens bit for bit and this table re-run.
+(Branch `kv-f16-cache`, a separate implementation of T3, measured f16
+neutral in decode on the same phone after fixing an out-of-line f16 load.)
 
 Left out, with their own caches: Whisper (self-attention cache, per-window
 cross-attention K/V), Moonshine, the GPU (its own buffers) and the DSP

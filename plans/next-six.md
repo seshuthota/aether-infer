@@ -642,7 +642,7 @@ Update this table as tasks finish.
 | --- | --- |
 | T1 | not started |
 | T2 | not started |
-| T3 | not started (method in `plans/kv-cache.md`) |
+| T3 | C0–C4 done on `kv-f16` (draft PR #9): f16 opt-in (`-ctk f16`), f32 stays the default (f16 slower on the phone); C4b (widen once per block) and C5 (Q8_0) not started |
 | T4 | not started |
 | T5 | not started |
 | T6 | done (Open WebUI STT needs MP3, open) |
