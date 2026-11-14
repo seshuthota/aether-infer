@@ -92,6 +92,29 @@ URLs (`data:image/png;base64,...`; PNG, JPEG or WebP). The server fetches no
 remote URLs (a 400). A message's images go before its text, whatever the
 order of its parts ([serve.md](serve.md)).
 
+## On the phone
+
+iQOO 13 (SM8750), 6 threads on cores 2–7, `LFM3-VL-2B-Q4_K_M.gguf` and
+`mmproj-LFM3-VL-2B-Q8_0.gguf`, on the charger, SoC 46–62 °C, the mean of
+three runs. The prompt is the image and "Describe the image in one
+sentence."; its time includes encoding the image. The encode time is that
+time minus a text prompt of the same length (`aether bench`: 104–115
+tokens a second).
+
+| Image | Tokens (cap) | Prompt | Of it, the image's encoding | Decode | Peak RSS |
+| --- | --- | --- | --- | --- | --- |
+| 512×512 scene | 256 (256) | 3.65 s | about 1.2 s | 45 tok/s | 1.55 GB |
+| 512×512 chart | 256 (256) | 3.80 s | about 1.4 s | 44 tok/s | 1.55 GB |
+| 1024×128 strip | 128 (256) | 1.81 s | about 0.5 s | 44 tok/s | 1.54 GB |
+| 512×512 scene | 64 (64) | 0.96 s | about 0.15 s | 46 tok/s | 1.53 GB |
+| 40×40 icon | 64 (256) | 1.10 s | about 0.3 s | 43 tok/s | 1.53 GB |
+
+Without an image the same model takes 1.32 GB and decodes at 43–44 tokens
+a second: an image costs its prompt time and about 0.2 GB, not decode
+speed. `--image-max-tokens 64` makes a photo's prompt about 4× faster,
+for less detail. The model load (about 1 s from a warm page cache) is not
+counted.
+
 ## Limits
 
 - The CPU backend only: with the GPU or the DSP, images are

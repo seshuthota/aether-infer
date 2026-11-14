@@ -103,8 +103,9 @@ The entrypoint is `aether serve --host 0.0.0.0`; the arguments after the
 image are `aether serve`'s (`-m`, `-t`, `-np`, ...). It has to keep
 `--host 0.0.0.0`: the container's `127.0.0.1` is not reachable from
 outside. The image is `linux/amd64` and 118 MB (slim Debian and a stripped
-binary); `linux/arm64` has not been built here (no QEMU). CI builds the
-image on every push and does not publish it.
+binary); `linux/arm64` has not been built here (no QEMU).
+`scripts/ci-local.sh --docker` builds the image and runs it; nothing
+publishes it.
 
 ## Slots, cores and the KV cache
 
