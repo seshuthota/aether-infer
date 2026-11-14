@@ -332,5 +332,5 @@ products split, and write the next plan from what it shows.
 
 | Step | State |
 | --- | --- |
-| P0 | profile tool written; script and baseline check to do |
+| P0 | profile tool and comparison script written; the baseline check is blocked by the phone (2026-11-14: 37–44 % battery, throttled to 1.55–1.99 GHz; see `../Aether/results/prompt-speed/`) |
 | P1–P8 | not started |
