@@ -813,7 +813,7 @@ Update this table as tasks finish.
 | --- | --- |
 | T1 | V0–V7 done (merged, PR #8) |
 | T2 | H0–H9 done (PR #10); H10 (streaming input) and llama.cpp's mtmd as a second reference not done |
-| T3 | not started (method in `plans/kv-cache.md`) |
+| T3 | parked (2026-11-14): C0–C4 done on `kv-f16`, draft PR #9 not merged; the f16 cache saves 32–70 MB but is slower on the phone (`plans/kv-cache.md` on that branch). Prompt speed is the next focus instead |
 | T4 | not started |
 | T5 | not started |
 | T6 | done (Open WebUI STT needs MP3, open) |
