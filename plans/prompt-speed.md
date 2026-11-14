@@ -334,4 +334,5 @@ products split, and write the next plan from what it shows.
 | --- | --- |
 | P0 | profile tool and comparison script written; the baseline check is blocked by the phone (2026-11-14: 37–44 % battery, throttled to 1.55–1.99 GHz; see `../Aether/results/prompt-speed/`) |
 | P1 | Done: int8 products in the tuned `MatQ4_0T` layout (the Q4_0 matrices' only copy; decode through the new `q4_0_gemv_t`). Phone 2.7–4.2× over f32 and 1.7–2.0× over the row-major version, 132.8 / 95.5 tok/s at 512 / 2048; PPL 24.5408 / KL 0.33310 and decode 43.6074 / 0.34282 (the f32 values); Q4_K_M unchanged. Review fixes: conv layers on the int8 path (LFM3-QAD-Q4_0 GPU prompt PPL 27.1311 / KLD 0.18031 against llama.cpp's 27.1383 / 0.18319 and the CPU's 27.1557), decode groups `rows/64` (20.16 vs 17.61 tok/s at the same 2.00/2.25 GHz caps). Attention (30 % at 2048) and the CPU share (35 %) are the next walls |
-| P2–P8 | not started |
+| P2 | Host done (`db5f372`): `attention_flash_gemma.comp` covers 128/256/512 heads with window and shared KV, 71 numpy goldens; prompt batch 256 independent of `PARTS_BUDGET`; decode keeps `parts`. Gemma 4 1-chunk PPL 24.6278 / KLD 0.33638 (from 24.5408 / 0.33310; the +0.35 % is f16 K/V), LFM3 20-chunk 27.1242 / 0.181109. Phone prompt/profile numbers pending the wireless adb coming back |
+| P3–P8 | not started |
