@@ -65,6 +65,13 @@ cargo test --release --features vulkan,hexagon -p aether-infer --lib gemma4_matc
   prefixes of the paths under `testdata/`, or `all`), and a missing golden
   under one of them fails instead, so the job cannot pass by checking
   nothing.
+- `scripts/ci-local.sh` runs the tests against `target/ci-small-testdata`
+  (`AETHER_TESTDATA`): `testdata/` by links, without the models in
+  `testdata/models` (stories15M kept) and `testdata/gguf`, and without
+  `hostdata/`. That is GitHub CI's old scope: about 95 tests check something,
+  the rest print `SKIP`, and the whole script takes about 2 minutes.
+  `--full` runs every model, one test at a time, in about an hour: run it
+  before merging work that changes a model's code.
 
 On the phone (iQOO 13, over adb), `.cargo/config.toml` sets the NDK linker
 and `scripts/adb-run.sh` as the runner:
