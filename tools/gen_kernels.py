@@ -64,6 +64,25 @@ def rope_ref(x, pos, hs, theta, halves):
     return out.reshape(-1)
 
 
+def attention_causal_window_ref(q, k, v, pos0, window):
+    """Causal grouped-query attention over a batch with a sliding window:
+    token i at position pos0 + i sees positions max(0, pos0 + i + 1 - window)
+    ..= pos0 + i, in float64 from the float32 inputs."""
+    nt, nh, hs = q.shape
+    g = nh // k.shape[1]
+    q64, k64, v64 = (a.astype(np.float64) for a in (q, k, v))
+    out = np.empty((nt, nh, hs), np.float64)
+    for i in range(nt):
+        at = pos0 + i
+        lo = max(0, at + 1 - window)
+        for h in range(nh):
+            kvh = h // g
+            s = k64[lo : at + 1, kvh] @ q64[i, h] / np.sqrt(hs)
+            e = np.exp(s - s.max())
+            out[i, h] = (e / e.sum()) @ v64[lo : at + 1, kvh]
+    return out
+
+
 def attention_causal_ref(q, k, v, pos0):
     """Causal grouped-query attention over a batch, in float64 from the
     float32 inputs: token i (at position pos0 + i) sees positions
@@ -278,6 +297,17 @@ def main():
         t64 = t.astype(np.float64)
         y = t64 / np.sqrt((t64 * t64).mean(axis=1, keepdims=True) + 1e-6) * w.astype(np.float64)
         save(root, f"normadd_{n}", x=x, t=t, w=w, scale=np.array([0.7], np.float32), out=(x.astype(np.float64) + y) * 0.7)
+    # Gemma 4's one-pass prompt attention (P2): a 256-token tile at depth
+    # 2000, and sliding-window batches past the window.
+    for hs in (256, 512):
+        q, k, v = f32(256, 8, hs), f32(2256, 1, hs), f32(2256, 1, hs)
+        save(root, f"attention_causal_8x1x{hs}_p2000_t256", q=q, k=k, v=v, out=attention_causal_ref(q, k, v, 2000))
+        q, k, v = f32(4, 8, hs), f32(4, 1, hs), f32(4, 1, hs)
+        save(root, f"attention_causal_8x1x{hs}_p0_t4", q=q, k=k, v=v, out=attention_causal_ref(q, k, v, 0))
+    for hs, pos0, nt, window in ((256, 600, 33, 320), (512, 1500, 64, 512), (256, 0, 4, 512)):
+        q, k, v = f32(nt, 8, hs), f32(pos0 + nt, 1, hs), f32(pos0 + nt, 1, hs)
+        save(root, f"gemma_window_8x1x{hs}_p{pos0}_t{nt}_w{window}", q=q, k=k, v=v,
+             window=np.array(window, np.float32), out=attention_causal_window_ref(q, k, v, pos0, window))
     print(f"wrote {len(list(root.iterdir()))} cases to {root}")
 
 

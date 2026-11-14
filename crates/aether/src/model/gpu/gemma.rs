@@ -19,10 +19,13 @@
 //!   `qx_gemm` in f32; `Options::f32_gemm` keeps every product in f32 for
 //!   the A/B. (A row-major sibling of the GEMM was measured at 1.6-6.5x
 //!   slower on the Adreno for these shapes and is not kept.)
-//! - attention through `attention.comp` + `attention_merge.comp` for decode
-//!   and prompt alike (one workgroup per head, 64-position chunk and token),
-//!   with the sliding window as a start position on a full-length cache
-//!   (no ring), and layers 15–34 reading the cache of their source layer;
+//! - attention: a prompt in one pass through `attention_flash_gemma.comp`
+//!   (online softmax, f16 K/V in shared memory, 64 threads covering 8 or 4
+//!   tokens at head size 256 / 512), so its batch is 256 at any depth;
+//!   decode through `attention.comp` + `attention_merge.comp` (one
+//!   workgroup per head, 64-position chunk and token). The sliding window
+//!   is a start position on a full-length cache (no ring), and layers 15–34
+//!   read the cache of their source layer;
 //! - Gemma's own steps through `qkv_norm.comp`, `geglu.comp`,
 //!   `norm_add.comp` and `softcap.comp`.
 //!
@@ -45,11 +48,6 @@ use crate::model::Config;
 use crate::model::transformer::Weights;
 use crate::weight::Weight;
 use std::ops::Range;
-
-/// Bytes the attention's partial results may take; the prompt batch is as
-/// many tokens as fit (at most 128), as for the uniform path's chunked
-/// attention.
-const PARTS_BUDGET: usize = 32 << 20;
 
 /// What a layer does between the residual stream and the MLP.
 enum Mixer {
@@ -82,6 +80,8 @@ struct Attn {
     post: Bound,
     attn: Bound,
     merge: Bound,
+    /// The prompt's attention in one pass (`attention_flash_gemma.comp`).
+    flash: Bound,
     wo_v: Bound,
     wo_m: Bound,
     wo_i8: Option<Bound>,
@@ -215,11 +215,12 @@ impl GemmaGpu {
             (0..nl).filter(|&l| c.is_attention(l)).map(|l| c.q_dim(l) + if c.owns_kv(l) { 2 * c.kv_dim_of(l) } else { 0 } + gate_rows(l)).max().unwrap();
         // A conv layer's in_proj writes 3 · dim rows per token.
         let max_work = max_qkv.max(if c.has_conv() { 3 * dim } else { 0 });
-        // Prompt batch: as many tokens as PARTS_BUDGET holds partial
-        // results for (every head and 64-position chunk), at most 128.
+        // Prompt batch: flash attention keeps no partial results, so it is
+        // 256 whatever the depth (capped by the cache), as the tuned path's
+        // BATCH. Decode still writes `parts` (one token's chunks).
+        let batch = 256.min(c.seq_len);
         let chunks_all = c.seq_len.div_ceil(64);
         let parts_per_token = c.n_heads * chunks_all * (max_hs + 2);
-        let batch = (PARTS_BUDGET / (4 * parts_per_token)).clamp(1, 128).min(c.seq_len);
         let _ = opt.repeat;
         // The int8 prompt products (and the transposed Q4_0 layout one copy
         // of which serves them and the decode GEMV); Options::f32_gemm
@@ -305,7 +306,7 @@ impl GemmaGpu {
             }
         }
         let conv_state = zeros(conv_total)?;
-        let parts_buf = zeros(batch * parts_per_token)?;
+        let parts_buf = zeros(parts_per_token)?;
 
         // RoPE tables per token: one per distinct (head size, θ, scaling).
         let mut rot_kinds: Vec<(usize, f32, usize, Vec<f32>)> = Vec::new();
@@ -333,6 +334,7 @@ impl GemmaGpu {
         let post = Kernel::new(gpu, crate::spirv!("qkv_norm"), 6, 48)?;
         let attn = Kernel::new(gpu, crate::spirv!("attention"), 5, 28)?;
         let merge = Kernel::new(gpu, crate::spirv!("attention_merge"), 3, 12)?;
+        let flash = gpu.attention_flash_gemma_kernel()?;
         let geglu = Kernel::new(gpu, crate::spirv!("geglu"), 3, 16)?;
         let silu = u32::from(c.activation == crate::model::config::Activation::SwiGlu);
         let glu = Kernel::with_spec(gpu, crate::spirv!("geglu"), 3, 16, &[silu])?;
@@ -408,6 +410,11 @@ impl GemmaGpu {
             let mixer = match c.kind(l) {
                 crate::model::config::LayerKind::Attention { .. } => {
                     let a = lw.attention().ok_or_else(|| what("is not attention"))?;
+                    // The prompt's one-pass attention covers head sizes in
+                    // 32-value parts, up to 512.
+                    if !c.head_dim_of(l).is_multiple_of(32) || c.head_dim_of(l) > 512 {
+                        return Err(what(&format!("head size {} is not a multiple of 32 at most 512", c.head_dim_of(l))));
+                    }
                     let (hs, qd, kvd, own) = (c.head_dim_of(l), c.q_dim(l), c.kv_dim_of(l), c.owns_kv(l));
                     let mut ws = vec![(&a.wq, qd)];
                     if own {
@@ -440,6 +447,7 @@ impl GemmaGpu {
                         post: post.bind(gpu, &[&qkv, &q_norm, &k_norm, &kc, &vc, &params])?,
                         attn: attn.bind(gpu, &[&qkv, &kc, &vc, &parts_buf, &params])?,
                         merge: merge.bind(gpu, &[&parts_buf, &att, &params])?,
+                        flash: flash.bind(gpu, &[&qkv, &kc, &vc, &att, &params])?,
                         wo_v: gemv(&wo, &att, (&tmp, 0))?,
                         wo_m: gemm(&wo, &att, (&tmp, 0))?,
                         wo_i8: i8b(&wo, (&tmp, 0))?,
@@ -555,7 +563,7 @@ impl GemmaGpu {
 
         let mut keep = vec![xb, att, tmp, qkv, hb12, hg, pg, pg2, kc, vc, parts_buf, final_norm, amax_parts];
         keep.extend(keep_norms);
-        let mut kernels = vec![rms, post, attn, merge, geglu, glu, conv, gate, norm_add, softcap, argmax, quant_k];
+        let mut kernels = vec![rms, post, attn, merge, flash, geglu, glu, conv, gate, norm_add, softcap, argmax, quant_k];
         kernels.extend(gemv_ks.into_iter().map(|(_, k)| k));
         kernels.extend(gemm_ks.into_iter().map(|(_, k)| k));
         kernels.extend(gemm_i8);
@@ -703,14 +711,26 @@ impl GemmaGpu {
                         [nt, heads as u32, 1],
                     );
                     end(r, "q/k/v norm + RoPE + cache");
-                    r.dispatch(
-                        &a.attn,
-                        &push(&[c.n_heads as u32, c.n_kv_heads as u32, a.hs as u32, chunks, a.cache_off as u32, a.qkv_dim as u32, a.window as u32]),
-                        [c.n_heads as u32, chunks, nt],
-                    );
-                    end(r, "attention");
-                    r.dispatch(&a.merge, &push(&[a.hs as u32, chunks, a.window as u32]), [c.n_heads as u32, nt, 1]);
-                    end(r, "attention merge");
+                    if n == 1 {
+                        r.dispatch(
+                            &a.attn,
+                            &push(&[c.n_heads as u32, c.n_kv_heads as u32, a.hs as u32, chunks, a.cache_off as u32, a.qkv_dim as u32, a.window as u32]),
+                            [c.n_heads as u32, chunks, nt],
+                        );
+                        end(r, "attention");
+                        r.dispatch(&a.merge, &push(&[a.hs as u32, chunks, a.window as u32]), [c.n_heads as u32, nt, 1]);
+                        end(r, "attention merge");
+                    } else {
+                        // The batch's attention in one pass. q already has
+                        // qscale (attn_scale · √hs) folded in by q/k/v norm,
+                        // so the shader divides q·k by √hs, as attention.comp
+                        // does; attn_scale is not applied twice.
+                        let scale = 1.0 / (a.hs as f32).sqrt();
+                        let mut p = push(&[c.n_heads as u32, c.n_kv_heads as u32, a.hs as u32, a.cache_off as u32, a.qkv_dim as u32, nt, a.window as u32]);
+                        p.extend(scale.to_le_bytes());
+                        r.dispatch(&a.flash, &p, [c.n_heads as u32, (n as u32).div_ceil(1024 / a.hs as u32), 1]);
+                        end(r, "attention");
+                    }
                     if let Some((gb, goff)) = &a.gate {
                         r.dispatch(gb, &push(&[a.hs as u32, a.qkv_dim as u32, *goff as u32, max_q as u32]), [c.n_heads as u32, nt, 1]);
                         end(r, "output gate");
@@ -942,7 +962,7 @@ mod tests {
     /// LFM3's three official files build the per-layer layout: 13 conv
     /// layers with in_proj/out_proj/taps and state, 11 attention layers
     /// with q/k/v, a 16-row gate and a full-length cache; the prompt batch
-    /// is what PARTS_BUDGET gives at 4096 (63 tokens).
+    /// is 256 (the one-pass attention keeps no partial results).
     #[test]
     fn lfm3_layout() {
         let Ok(gpu) = Gpu::new() else { return };
@@ -950,7 +970,7 @@ mod tests {
             let Some(path) = crate::testutil::golden(file) else { continue };
             let (c, w, _) = crate::model::gguf::load(&path, 4096).unwrap();
             let m = GemmaGpu::with(&gpu, c.clone(), w, crate::model::gpu::Options::default()).unwrap_or_else(|e| panic!("{file}: {e}"));
-            assert_eq!(m.batch, 63, "{file}");
+            assert_eq!(m.batch, 256, "{file}");
             let (mut conv, mut attn) = (0, 0);
             for (l, ly) in m.layers.iter().enumerate() {
                 match &ly.mixer {
