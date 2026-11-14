@@ -105,8 +105,16 @@ pub fn read_dump(path: &std::path::Path) -> (HashMap<Key, Vec<f32>>, Vec<Key>) {
 /// 1e-9 difference into a huge "relative error".
 pub fn max_errors(ours: &[f32], reference: &[f32]) -> (f32, f32) {
     assert_eq!(ours.len(), reference.len());
-    let scale = reference.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-    let abs = ours.iter().zip(reference).fold(0.0f32, |m, (&a, &r)| m.max((a - r).abs()));
+    let (mut scale, mut abs) = (0.0f32, 0.0f32);
+    for (&a, &r) in ours.iter().zip(reference) {
+        // `f32::max` ignores NaN on either side, which would let a buffer
+        // the kernel never wrote (NaN-filled) pass as an exact match.
+        if a.is_nan() || r.is_nan() {
+            return (f32::NAN, f32::NAN);
+        }
+        scale = scale.max(r.abs());
+        abs = abs.max((a - r).abs());
+    }
     (abs, if scale > 0.0 { abs / scale } else { abs })
 }
 

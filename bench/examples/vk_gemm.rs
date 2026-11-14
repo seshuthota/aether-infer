@@ -8,11 +8,7 @@
 //!
 //!   cargo run --release --target aarch64-linux-android --features vulkan --example vk_gemm -- [TOKENS] [gemma]
 //!
-//! `gemma` benchmarks Gemma 4 E2B's shapes instead of Qwen's. The int8
-//! products are timed both ways: `q4_0_gemm_q8.comp` on the transposed
-//! `MatQ4_0T` layout (the tuned path) and `q4_0_gemm_q8r.comp` on `MatQ`
-//! (the row-major layout Gemma's decode reads), so the price of the layout
-//! is one number.
+//! `gemma` benchmarks Gemma 4 E2B's shapes instead of Qwen's.
 //!
 //! GPU: GPU timestamps around back-to-back dispatches, median of 5 after a
 //! warm-up. CPU: wall time per call, median of `bench`.
@@ -33,7 +29,7 @@ fn main() {
     println!("# {} | {t} tokens | CPU: cores 2-7", gpu.info.name);
     let f16 = gpu.to_f16t_kernel(false).and_then(|t| Ok((t, gpu.q4_0_gemm_h_kernel(false)?, gpu.q4_0_gemm_ht_kernel(false)?))).ok();
     println!(
-        "shape,rows,cols,gpu_ms,gpu_gflops,f16_ms,f16_gflops,texel_ms,texel_gflops,q8_ms,q8_gflops,q8r_ms,q8r_gflops,qx_q4_0_ms,qx_q4_0_gflops,qx_q5_0_ms,qx_q5_0_gflops,qxh_q4_0_ms,qxh_q4_0_gflops,qxh_q5_0_ms,qxh_q5_0_gflops,cpu_ms,cpu_gflops"
+        "shape,rows,cols,gpu_ms,gpu_gflops,f16_ms,f16_gflops,texel_ms,texel_gflops,q8_ms,q8_gflops,qx_q4_0_ms,qx_q4_0_gflops,qx_q5_0_ms,qx_q5_0_gflops,qxh_q4_0_ms,qxh_q4_0_gflops,qxh_q5_0_ms,qxh_q5_0_gflops,cpu_ms,cpu_gflops"
     );
     let shapes: &[(usize, usize, &str)] = if gemma {
         &[(12288, 1536, "gate/up"), (1536, 12288, "down"), (4096, 1536, "q/k/v"), (1536, 4096, "wo"), (256, 1536, "per-layer gate")]
@@ -94,23 +90,6 @@ fn main() {
                 let push: Vec<u8> = [d as u32, (n / 32) as u32, t as u32, npad as u32].iter().flat_map(|v| v.to_le_bytes()).collect();
                 let groups = [d.div_ceil(256) as u32, (npad / 8) as u32, 1];
                 let mut v: Vec<f64> = (0..21).map(|_| gpu.run(&mk, &[&mt.q, &mt.d, &xp, &out], &push, groups, 1).unwrap()).collect();
-                v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                cols += &format!("{:.2},{:.0},", v[10] * 1e3, flops / v[10] / 1e9);
-            }
-            _ => cols += ",,",
-        }
-
-        // The same product on `MatQ`, the row-major layout Gemma's decode
-        // GEMV reads (`q4_0_gemm_q8r.comp`): the price of not copying the
-        // weights into `MatQ4_0T`.
-        match (gpu.quant_x_kernel(false), gpu.q4_0_gemm_q8r_kernel(false)) {
-            (Ok(qk), Ok(mk)) => {
-                let mr = MatQ::new(&gpu, &q, d).unwrap();
-                let xr = gpu.buffer(t * n / 32 * 48).unwrap();
-                gpu.quant_x(&qk, &xb, n / 32, t, &xr, 1).unwrap();
-                let push: Vec<u8> = [d as u32, (n / 32) as u32, t as u32, d as u32].iter().flat_map(|v| v.to_le_bytes()).collect();
-                let groups = [d.div_ceil(256) as u32, t.div_ceil(8) as u32, 1];
-                let mut v: Vec<f64> = (0..21).map(|_| gpu.run(&mk, &[&mr.qs, &mr.sc, &xr, &out], &push, groups, 1).unwrap()).collect();
                 v.sort_by(|a, b| a.partial_cmp(b).unwrap());
                 cols += &format!("{:.2},{:.0},", v[10] * 1e3, flops / v[10] / 1e9);
             }

@@ -7,7 +7,7 @@
 //!   cargo run --release --features vulkan --example vk_gemma -- \
 //!       testdata/gguf/gemma-4-E2B-it-Q4_0.gguf KLBASE [CHUNKS] [decode|batch|batch-f32]
 //!
-//! `batch` uses the prompt pass with the int8 products (`q4_0_gemm_q8r`)
+//! `batch` uses the prompt pass with the int8 products (`q4_0_gemm_q8`)
 //! where the GPU has int8 dot products; `batch-f32` keeps `qx_gemm` (the
 //! same product in f32), for the A/B. The numbers compare with `aether --ppl FILE --kl-base KLBASE` (the CPU
 //! path) and with `llama-perplexity --kl-divergence` on the same file.

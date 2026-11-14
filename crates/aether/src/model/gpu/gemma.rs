@@ -17,9 +17,8 @@
 //! - a prompt's products: Q4_0 matrices through `q4_0_gemm_q8` (int8 dot
 //!   products, x quantized by `quant_x` with `PAIRS`), any other format
 //!   `qx_gemm` in f32; `Options::f32_gemm` keeps every product in f32 for
-//!   the A/B. The row-major alternative (`q4_0_gemm_q8r`, P1's first
-//!   version) is 1.6-6.5x slower on the Adreno for these shapes and is
-//!   kept only for `bench/examples/vk_gemm.rs`'s layout comparison;
+//!   the A/B. (A row-major sibling of the GEMM was measured at 1.6-6.5x
+//!   slower on the Adreno for these shapes and is not kept.)
 //! - attention through `attention.comp` + `attention_merge.comp` for decode
 //!   and prompt alike (one workgroup per head, 64-position chunk and token),
 //!   with the sliding window as a start position on a full-length cache
@@ -101,8 +100,10 @@ struct Conv {
     width: usize,
     in_v: Bound,
     in_m: Bound,
+    in_i8: Option<Bound>,
     out_v: Bound,
     out_m: Bound,
+    out_i8: Option<Bound>,
     conv: Bound,
 }
 
@@ -190,7 +191,7 @@ pub struct GemmaGpu {
 /// int8 GEMM and the decode GEMV written for it), else `qx_gemv`'s layout
 /// (the f32 path); any other format always in `qx_gemv`'s.
 fn mat(gpu: &Gpu, ws: &[(&Weight, usize)], what: &str, t: bool) -> Result<Mat> {
-    if t { Mat::new_t(gpu, ws, what) } else { Mat::new(gpu, ws, what) }
+    if t { Mat::new_t(gpu, ws, what) } else { Mat::new_qx(gpu, ws, what) }
 }
 
 impl GemmaGpu {
@@ -467,10 +468,12 @@ impl GemmaGpu {
                     };
                     let in_v = gemv(&inp, &xb, (&qkv, 0))?;
                     let in_m = gemm(&inp, &xb, (&qkv, 0))?;
+                    let in_i8 = i8b(&inp, (&qkv, 0))?;
                     let conv_b = conv.bind(gpu, &[&qkv, &taps, &conv_state, &att, &params])?;
                     let out_v = gemv(&out, &att, (&tmp, 0))?;
                     let out_m = gemm(&out, &att, (&tmp, 0))?;
-                    Mixer::Conv(Conv { inp, out, _taps: taps, state_off: conv_off[l], width: *width, in_v, in_m, out_v, out_m, conv: conv_b })
+                    let out_i8 = i8b(&out, (&tmp, 0))?;
+                    Mixer::Conv(Conv { inp, out, _taps: taps, state_off: conv_off[l], width: *width, in_v, in_m, in_i8, out_v, out_m, out_i8, conv: conv_b })
                 }
             };
             let ly = Layer {
@@ -627,12 +630,18 @@ impl GemmaGpu {
         // A product: GEMV for one token, GEMM for several (`stride`: the
         // length of a token's output row when the matrix is one part of it).
         // With int8, the input is quantized once (`q`, bound to that input)
-        // and the Q4_0 parts go through `q4_0_gemm_q8r`; the rest keep the
-        // f32 GEMM.
+        // and the Q4_0 parts (`MatQ4_0T`) go through `q4_0_gemm_q8`; the
+        // rest keep the f32 GEMM.
         let product = |r: &mut Recorder, q: &Bound, v: &[Bound], g: &[Bound], i8: &[Option<Bound>], ms: &[&Mat], stride: usize| {
             if n == 1 {
                 for (k, m) in v.iter().zip(ms) {
-                    r.dispatch(k, &push(&[m.rows() as u32, m.nb() as u32, eps.to_bits()]), groups_for(m.rows(), 4 * gemv_r(m.rows()) as usize));
+                    // A MatQ4_0T GEMV is 64 threads (64 rows) a workgroup;
+                    // qx_gemv's is 4 · rows_per_32.
+                    let groups = match m {
+                        Mat::Q4_0T(_) => [m.rows().div_ceil(64) as u32, 1, 1],
+                        _ => groups_for(m.rows(), 4 * gemv_r(m.rows()) as usize),
+                    };
+                    r.dispatch(k, &push(&[m.rows() as u32, m.nb() as u32, eps.to_bits()]), groups);
                 }
                 return;
             }
@@ -710,11 +719,27 @@ impl GemmaGpu {
                     end(r, "wo");
                 }
                 Mixer::Conv(cv) => {
-                    product(r, &self.qx_xb, std::slice::from_ref(&cv.in_v), std::slice::from_ref(&cv.in_m), &[], &[&cv.inp], 3 * dim);
+                    product(
+                        r,
+                        &self.qx_xb,
+                        std::slice::from_ref(&cv.in_v),
+                        std::slice::from_ref(&cv.in_m),
+                        std::slice::from_ref(&cv.in_i8),
+                        &[&cv.inp],
+                        3 * dim,
+                    );
                     end(r, "in_proj");
                     r.dispatch(&cv.conv, &push(&[dim as u32, cv.width as u32, nt, cv.state_off as u32]), [dim.div_ceil(256) as u32, 1, 1]);
                     end(r, "short conv");
-                    product(r, &self.qx_att, std::slice::from_ref(&cv.out_v), std::slice::from_ref(&cv.out_m), &[], &[&cv.out], dim);
+                    product(
+                        r,
+                        &self.qx_att,
+                        std::slice::from_ref(&cv.out_v),
+                        std::slice::from_ref(&cv.out_m),
+                        std::slice::from_ref(&cv.out_i8),
+                        &[&cv.out],
+                        dim,
+                    );
                     end(r, "out_proj");
                 }
             }
@@ -980,6 +1005,32 @@ mod tests {
         for (r, &pos) in positions.iter().enumerate() {
             let (_, rel) = crate::testutil::max_errors(&got[pos * v..(pos + 1) * v], &want[r * v..(r + 1) * v]);
             assert!(rel < 2e-1, "position {pos}: rel {rel:.2e}");
+        }
+    }
+
+    /// LFM3 Q4_0's prompt pass against the CPU engine over the same file:
+    /// the conv layers' int8 products and the transposed layout agree with
+    /// the f32 path, position by position (the file has no Q4_K matrix, so
+    /// its 13 conv layers are the int8 path). Bound: Q4_0's 8-bit
+    /// activations and the CPU's f32 kernels agree to 4.3e-2 of the
+    /// largest logit; a conv product from the wrong layout is off by 0.93.
+    #[test]
+    fn lfm3_q4_0_prompt_matches_the_cpu() {
+        let Ok(gpu) = Gpu::new() else { return };
+        let Some(path) = crate::testutil::golden("gguf/LFM3-1.7B-QAD-Q4_0.gguf") else { return };
+        let ctx = 64;
+        let ids: Vec<usize> = (0..16).map(|i| 100 + (i * 37) % 5000).collect();
+        let (c, w, _) = crate::model::gguf::load(&path, ctx).unwrap();
+        let mut m = GemmaGpu::with(&gpu, c.clone(), w, crate::model::gpu::Options { all_logits: true, ..Default::default() }).unwrap();
+        let (c2, w2, _) = crate::model::gguf::load(&path, ctx).unwrap();
+        let w2 = w2.convert(&c2, crate::weight::Format::F32, None).unwrap();
+        let mut cpu = crate::model::transformer::Transformer::new(c2, w2);
+        let want = cpu.forward_batch_logits(&ids, 0, 0).to_vec();
+        let got = m.forward_batch(&gpu, &ids, 0).unwrap().to_vec();
+        let v = c.vocab_size;
+        for p in 0..ids.len() {
+            let (_, rel) = crate::testutil::max_errors(&got[p * v..(p + 1) * v], &want[p * v..(p + 1) * v]);
+            assert!(rel < 5e-2, "position {p}: rel {rel:.2e}");
         }
     }
 

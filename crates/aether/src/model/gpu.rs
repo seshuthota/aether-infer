@@ -111,6 +111,12 @@ impl Mat {
         stacked(ws, what, |w, rows| Ok(Mat::Qx(MatQ::new(gpu, w, rows)?)))
     }
 
+    /// Every matrix in `qx_gemv`'s layout ([`MatQ`]), Q4_0 too: the layout
+    /// of `qx_gemv` and `qx_gemm`, for Gemma's f32 path.
+    fn new_qx(gpu: &Gpu, ws: &[(&Weight, usize)], what: &str) -> Result<Mat> {
+        stacked(ws, what, |w, rows| Ok(Mat::Qx(MatQ::new(gpu, w, rows)?)))
+    }
+
     /// [`Mat::new`] with Q4_0 matrices in [`MatQ4_0T`], the layout of the
     /// tuned prompt GEMM; their decode GEMV is `q4_0_gemv_t.comp`. One copy
     /// of the weights serves both (Gemma's path).
