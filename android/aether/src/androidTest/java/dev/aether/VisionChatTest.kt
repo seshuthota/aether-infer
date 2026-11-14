@@ -15,23 +15,29 @@ import java.io.IOException
  * The AAR's [Aether.chat] with a picture on the phone (LFM3-VL), with the files an app
  * ships and the V0 icon (plans/next-six.md, T1), pushed by hand first:
  *
- *     adb push hostdata/lfm3-vl/gguf/LFM3-VL-2B-Q8_0.gguf hostdata/lfm3-vl/gguf/mmproj-LFM3-VL-2B-F16.gguf \
+ *     adb push hostdata/lfm3-vl/gguf/LFM3-VL-2B-Q4_K_M.gguf hostdata/lfm3-vl/gguf/mmproj-LFM3-VL-2B-Q8_0.gguf \
  *         testdata/lfm3-vl/images/icon.png /data/local/tmp/aether/
  *
  * Skips when they are not there. The model is checked against transformers on the PC
  * (crates/aether/src/model/vision_lfm3.rs); this checks the binding: a Bitmap in, the
  * reference's answer out, the prompt length, the next turn's reuse, the refusals.
+ *
+ * Two short tests rather than one: the iQOO 13's vendor freezer freezes an instrumentation
+ * process about 10 s after it starts, so each runs in its own process
+ * (`am instrument -e class dev.aether.VisionChatTest#chatsAboutABitmap ...`).
  */
 @RunWith(AndroidJUnit4::class)
 class VisionChatTest {
     private val dir = File("/data/local/tmp/aether")
-    private val model = File(dir, "LFM3-VL-2B-Q8_0.gguf")
-    private val mmproj = File(dir, "mmproj-LFM3-VL-2B-F16.gguf")
+    private val model = File(dir, "LFM3-VL-2B-Q4_K_M.gguf")
+    private val mmproj = File(dir, "mmproj-LFM3-VL-2B-Q8_0.gguf")
     private val icon = File(dir, "icon.png")
+
+    private fun files() = assumeTrue("$model, $mmproj or $icon missing; adb push them first", model.isFile && mmproj.isFile && icon.isFile)
 
     @Test
     fun chatsAboutABitmap() {
-        assumeTrue("$model, $mmproj or $icon missing; adb push them first", model.isFile && mmproj.isFile && icon.isFile)
+        files()
         val image = Aether.Image.of(BitmapFactory.decodeFile(icon.path))
         assertEquals(40, image.width)
         Aether.openVision(model.path, mmproj.path, "2-7", 1024).use { s ->
@@ -50,7 +56,14 @@ class VisionChatTest {
             val st2 = s.chat(next, 0f, 1f, 16, 1) { reply.append(String(it, Charsets.UTF_8)); true }
             assertTrue("reused ${st2.reusedTokens}", st2.reusedTokens > 64)
             assertTrue(reply.toString(), reply.toString().lowercase().contains("red"))
+        }
+    }
 
+    @Test
+    fun refusesPicturesItCannotTake() {
+        files()
+        val image = Aether.Image.of(BitmapFactory.decodeFile(icon.path))
+        Aether.openVision(model.path, mmproj.path, "2-7", 256).use { s ->
             try {
                 s.chat(listOf(Aether.Message(Aether.Role.ASSISTANT, "x", listOf(image))), 0f, 1f, 4, 1) { true }
                 fail("pictures in an assistant message must throw")

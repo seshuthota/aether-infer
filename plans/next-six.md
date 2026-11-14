@@ -295,7 +295,15 @@ From `config.json` (re-read 2026-11-13) and `modeling_lfm3_vl.py`
 - V6: llama-mtmd-cli cannot turn reasoning off, so llama-server (same mtmd)
   was the reference: it leaves HF only at near-ties (0.10–0.31 in HF's
   logits), including the strip's, where it gives Aether's text.
-- V7 waits for the phone (not connected on 2026-11-13).
+- V7 (2026-11-14, iQOO 13, cores 2–7, Q4_K_M LM + Q8_0 mmproj, on the
+  charger, 46–62 °C): a 256-token image's prompt 3.65–3.80 s (276 tokens;
+  the encoding about 1.2–1.4 s of it, against `aether bench`'s text pp276
+  at 113 tok/s), 64 tokens 0.96–1.10 s; decode 43–46 tok/s with the image
+  (44 without); peak RSS 1.53–1.55 GB (1.32 GB text only). Q4_K_M's icon
+  answer is transformers' greedy one. The AAR's `VisionChatTest` passes
+  (4.5 s and 3.0 s), split in two because the phone's vendor freezer
+  freezes an instrumentation process about 10 s after it starts. Numbers
+  in `docs/vision.md`; raw output in `../Aether/results/next-six/t1-lfm3-vl/`.
 
 **Done when** V0–V7 pass and the docs say how to ship image chat: a new
 `docs/vision.md` (or a section in `getting-started.md`), plus
@@ -719,7 +727,7 @@ Update this table as tasks finish.
 
 | Task | State |
 | --- | --- |
-| T1 | V0–V6 done, docs written; V7 (phone) waiting for the phone |
+| T1 | V0–V7 done (draft PR #8) |
 | T2 | not started |
 | T3 | not started (method in `plans/kv-cache.md`) |
 | T4 | not started |
