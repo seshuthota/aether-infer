@@ -933,6 +933,13 @@ impl Gpu {
         }
         Kernel::with_spec(self, crate::spirv!("q4_0_gemv"), 5, 12, &[rows_per_32 / 4, accum.into(), glu.into(), norm.into()])
     }
+
+    /// The decode product for a Q4_0 matrix in [`MatQ4_0T`]'s layout
+    /// (`shaders/q4_0_gemv_t.comp`): `out = W x` with x in f32, 64 threads
+    /// (64 rows) a workgroup, rows, nb and an unused word pushed.
+    pub fn q4_0_gemv_t_kernel(&self) -> Result<Kernel> {
+        Kernel::with_spec(self, crate::spirv!("q4_0_gemv_t"), 4, 12, &[])
+    }
 }
 
 impl Gpu {
@@ -1515,6 +1522,20 @@ mod tests {
                     gpu.qx_gemv(&k, &m, &x, &out, 1).unwrap();
                     let (_, rel) = crate::testutil::max_errors(&out.as_slice::<f32>()[..rows], &want[t * rows..(t + 1) * rows]);
                     assert!(rel < 1e-6 * (cols as f32).sqrt().max(4.0), "{} {name} R={r} token {t}: rel {rel:.2e}", dir.display());
+                }
+            }
+            // The transposed layout's decode GEMV (`q4_0_gemv_t.comp`).
+            if let Weight::Q4_0(blocks) = &w {
+                let mt = MatQ4_0T::new(&gpu, blocks, rows).unwrap();
+                let k = gpu.q4_0_gemv_t_kernel().unwrap();
+                let push: Vec<u8> = [rows as u32, (cols / 32) as u32, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+                let groups = [rows.div_ceil(256) as u32, 1, 1];
+                for (t, x_t) in xv.chunks_exact(cols).enumerate() {
+                    x.as_mut_slice::<f32>().copy_from_slice(x_t);
+                    out.as_mut_slice::<f32>().fill(f32::NAN);
+                    gpu.run(&k, &[&mt.q, &mt.d, &x, &out], &push, groups, 1).unwrap();
+                    let (_, rel) = crate::testutil::max_errors(&out.as_slice::<f32>()[..rows], &want[t * rows..(t + 1) * rows]);
+                    assert!(rel < 1e-6 * (cols as f32).sqrt().max(4.0), "{} {name} transposed gemv token {t}: rel {rel:.2e}", dir.display());
                 }
             }
         };

@@ -333,5 +333,5 @@ products split, and write the next plan from what it shows.
 | Step | State |
 | --- | --- |
 | P0 | profile tool and comparison script written; the baseline check is blocked by the phone (2026-11-14: 37–44 % battery, throttled to 1.55–1.99 GHz; see `../Aether/results/prompt-speed/`) |
-| P1 | Done: int8 products over `MatQ` (no weight copy; the transposed `MatQ4_0T` would add 1.05 GB). Phone 1.4–1.9× (profile 1.61× at 512 and 2048); PPL 24.5408 / KL 0.33310 on the PC; Q4_K_M unchanged. The T-layout copy is the open decision for more |
+| P1 | Done: int8 products in the tuned `MatQ4_0T` layout (the Q4_0 matrices' only copy; decode through the new `q4_0_gemv_t`). Phone 2.7–4.2× over f32 and 1.7–2.0× over the row-major version, 132.8 / 95.5 tok/s at 512 / 2048; PPL 24.5408 / KL 0.33310 and decode 43.6074 / 0.34282 (the f32 values); Q4_K_M unchanged. Attention (30 % at 2048) and the CPU share (35 %) are the next walls |
 | P2–P8 | not started |

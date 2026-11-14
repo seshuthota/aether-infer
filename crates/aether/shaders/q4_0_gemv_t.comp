@@ -1,0 +1,80 @@
+#version 450
+// out = W x for a Q4_0 matrix W in the layout `MatQ4_0T` (the tuned
+// prompt GEMM's, where 4 rows' words of a 32-value piece are one uvec4 at
+// (4b + h) · rq + quad) and an f32 vector x: the decode product for the
+// matrices Gemma keeps in that layout, so its prompt GEMM needs no second
+// copy of the weights and its decode keeps reading the same bytes.
+//
+// A thread takes one row and walks every piece: four times the warps the
+// 4-row version has, at 8 dots a piece. One scalar word per piece group;
+// neighbouring threads read neighbouring words, so the loads are
+// contiguous. The workgroup stages BC pieces' x (BC × 8 vec4s) in shared
+// memory once and every thread reads them from there: a row needs the
+// whole block of x and only 16 bytes of weights, so the global x reads
+// otherwise dominate. Each word holds 8 nibbles in bits 4j, values
+// 8h + j (q4_0_gemm_q8.comp's packing): masking gives 8h, 8h + 2, 8h + 4,
+// 8h + 6 and shifting gives the odd ones, so the thread gathers the
+// block's even and odd x values into two vec4s per group of 8 and does the
+// product in f32, as q4_0_gemv.comp does for the row-major layout (x is
+// f32 here; the int8 dot is for the prompt's quantized x).
+//
+// Workgroup: 64 threads = 64 rows; dispatch ceil(rows / 64). Push: rows,
+// nb, and an unused word (the same push as qx_gemv.comp).
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Q { uint q[]; };
+layout(std430, binding = 1) readonly buffer D { uint d[]; };
+layout(std430, binding = 2) readonly buffer X { vec4 x[]; };
+layout(std430, binding = 3) buffer O { float o[]; };
+layout(push_constant) uniform P { uint rows; uint nb; uint unused; };
+
+// Pieces of x staged together (32 × 128 bytes = 4 KB).
+const uint BC = 32;
+shared vec4 sx[BC * 8];
+
+// The nibbles of one word as values 8h+0, +2, +4, +6 and 8h+1, +3, +5, +7,
+// with Q4_0's −8.
+vec4 lv(uint w) { return vec4(uvec4(w, w >> 8, w >> 16, w >> 24) & 15u) - 8.0; }
+vec4 hv(uint w) { return vec4(uvec4(w >> 4, w >> 12, w >> 20, w >> 28) & 15u) - 8.0; }
+
+void main() {
+    uint row = gl_GlobalInvocationID.x, rows4 = ((rows + 3) / 4) * 4;
+    bool live = row < rows;
+    float acc = 0.0;
+    for (uint b0 = 0; b0 < nb; b0 += BC) {
+        uint nc = min(BC, nb - b0);
+        barrier();
+        for (uint i = gl_LocalInvocationID.x; i < nc * 8; i += 64) {
+            uint bb = i / 8, v = i % 8;
+            sx[bb * 8 + v] = x[8 * (b0 + bb) + v];
+        }
+        barrier();
+        if (!live) continue;
+        for (uint bb = 0; bb < nc; bb++) {
+            uint b = b0 + bb;
+            // The block's 32 x values as 8 vec4s, then each group of 8
+            // split into its even and odd values (the nibble halves).
+            vec4 x0 = sx[bb * 8], x1 = sx[bb * 8 + 1], x2 = sx[bb * 8 + 2], x3 = sx[bb * 8 + 3];
+            vec4 x4 = sx[bb * 8 + 4], x5 = sx[bb * 8 + 5], x6 = sx[bb * 8 + 6], x7 = sx[bb * 8 + 7];
+            vec4 e[4], o[4];
+            e[0] = vec4(x0.x, x0.z, x1.x, x1.z);
+            o[0] = vec4(x0.y, x0.w, x1.y, x1.w);
+            e[1] = vec4(x2.x, x2.z, x3.x, x3.z);
+            o[1] = vec4(x2.y, x2.w, x3.y, x3.w);
+            e[2] = vec4(x4.x, x4.z, x5.x, x5.z);
+            o[2] = vec4(x4.y, x4.w, x5.y, x5.w);
+            e[3] = vec4(x6.x, x6.z, x7.x, x7.z);
+            o[3] = vec4(x6.y, x6.w, x7.y, x7.w);
+            float sum = 0.0;
+            for (uint h = 0; h < 4; h++) {
+                uint w = q[(4 * b + h) * rows4 + row];
+                vec4 eh = e[h], oh = o[h];
+                sum += dot(lv(w), eh) + dot(hv(w), oh);
+            }
+            // Row r's f16 scale: u16 b·rows4 + r, one half of a u32.
+            uint sd = d[(b * rows4 + row) >> 1];
+            float sw = (row & 1u) == 0 ? unpackHalf2x16(sd).x : unpackHalf2x16(sd).y;
+            acc += sw * sum;
+        }
+    }
+    if (live) o[row] = acc;
+}
