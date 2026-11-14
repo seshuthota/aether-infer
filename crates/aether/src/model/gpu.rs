@@ -286,7 +286,8 @@ pub struct Options {
     /// only the last (perplexity), at `batch × vocab` floats of memory.
     pub all_logits: bool,
     /// The prompt's products with the f32 shaders (`q4_0_gemm.comp`,
-    /// `qx_gemm.comp`) even where the f16 ones ([`F16`]) could run.
+    /// `qx_gemm.comp`) even where the f16 ones ([`F16`]) could run; for
+    /// [`GemmaGpu`], `qx_gemm` even where `q4_0_gemm_q8r` (int8) could run.
     pub f32_gemm: bool,
     /// The prompt's products of a Q4_0 model with the f16 shader
     /// (`q4_0_gemm_h.comp`) even where the int8 one ([`F16::int8`]) could run.

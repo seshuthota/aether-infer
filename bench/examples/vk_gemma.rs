@@ -5,9 +5,11 @@
 //! the decode step (`decode`) or the prompt pass (`batch`).
 //!
 //!   cargo run --release --features vulkan --example vk_gemma -- \
-//!       testdata/gguf/gemma-4-E2B-it-Q4_0.gguf KLBASE [CHUNKS] [decode|batch]
+//!       testdata/gguf/gemma-4-E2B-it-Q4_0.gguf KLBASE [CHUNKS] [decode|batch|batch-f32]
 //!
-//! The numbers compare with `aether --ppl FILE --kl-base KLBASE` (the CPU
+//! `batch` uses the prompt pass with the int8 products (`q4_0_gemm_q8r`)
+//! where the GPU has int8 dot products; `batch-f32` keeps `qx_gemm` (the
+//! same product in f32), for the A/B. The numbers compare with `aether --ppl FILE --kl-base KLBASE` (the CPU
 //! path) and with `llama-perplexity --kl-divergence` on the same file.
 
 use aether::eval::{BaseFile, perplexity_vs_base};
@@ -23,14 +25,16 @@ fn main() {
     let path = PathBuf::from(args.next().expect("usage: vk_gemma MODEL.gguf KLBASE [CHUNKS] [decode|batch]"));
     let base_path = PathBuf::from(args.next().expect("KLBASE"));
     let chunks: usize = args.next().map_or(4, |v| v.parse().unwrap());
-    let batched = args.next().as_deref() == Some("batch");
+    let mode = args.next().unwrap_or_default();
+    let batched = mode.starts_with("batch");
+    let f32_gemm = mode == "batch-f32";
     let mut base = BaseFile::open(&base_path).unwrap();
     let ctx = base.n_ctx;
     let text = Session::open(&path, None, ctx, Format::F32, None).unwrap().text;
     let (config, weights, _) = aether::model::gguf::load(&path, ctx).unwrap();
     let gpu = Gpu::new().unwrap();
     let t0 = Instant::now();
-    let mut m = GemmaGpu::with(&gpu, config, weights, Options { all_logits: batched, ..Options::default() }).unwrap_or_else(|e| panic!("{e}"));
+    let mut m = GemmaGpu::with(&gpu, config, weights, Options { all_logits: batched, f32_gemm, ..Options::default() }).unwrap_or_else(|e| panic!("{e}"));
     let vocab = m.config.vocab_size;
     println!("# {} on {} | upload + record {:.0} ms, prompt batch {}", path.display(), gpu.info.name, t0.elapsed().as_secs_f64() * 1e3, m.batch);
 

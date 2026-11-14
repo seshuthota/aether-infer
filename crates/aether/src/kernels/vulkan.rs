@@ -1156,6 +1156,18 @@ impl Gpu {
         Kernel::with_spec(self, crate::spirv!("q4_0_gemm_q8"), 4, 16, &[accum.into()])
     }
 
+    /// [`Gpu::q4_0_gemm_q8_kernel`] over [`MatQ`]'s row-major Q4_0 layout
+    /// (`shaders/q4_0_gemm_q8r.comp`) instead of [`MatQ4_0T`]'s: the same
+    /// product and x, for a matrix the decode step already holds (no second
+    /// copy of the weights). Pushes rows, nb, tokens and the output row
+    /// length (`stride`; 0: rows). Needs [`Info::int_dot`].
+    pub fn q4_0_gemm_q8r_kernel(&self, accum: bool) -> Result<Kernel> {
+        if !self.info.int_dot {
+            return Err("q4_0_gemm_q8r needs int8 dot products (VK_KHR_shader_integer_dot_product)".into());
+        }
+        Kernel::with_spec(self, crate::spirv!("q4_0_gemm_q8r"), 4, 16, &[accum.into()])
+    }
+
     /// Records the quantization of `tokens` rows of `cols` activations
     /// (`quant_x.comp`), the int8 counterpart of [`Gpu::record_f16t`].
     pub fn record_quant_x(r: &mut Recorder, t: &Bound, cols: usize, tokens: usize) {
@@ -1707,6 +1719,22 @@ mod tests {
                     let wanted: Vec<f32> = want.iter().map(|v| v + if accum { 1.0 } else { 0.0 }).collect();
                     let (_, rel) = crate::testutil::max_errors(&out.as_slice::<f32>()[..tokens * rows], &wanted[..tokens * rows]);
                     assert!(rel < tol, "{} {name} gemm (accum {accum}): rel {rel:.2e}", dir.display());
+                }
+                // q4_0_gemm_q8r.comp: the same product from qx_gemv's
+                // MatQ layout and plain quant_x codes, set and accumulating,
+                // with a row stride longer than the matrix's rows (the
+                // stacked q/k/v case).
+                let stride = rows + 3;
+                let push_r: Vec<u8> = [rows as u32, nb as u32, tokens as u32, stride as u32].iter().flat_map(|v| v.to_le_bytes()).collect();
+                for accum in [false, true] {
+                    let k = gpu.q4_0_gemm_q8r_kernel(accum).unwrap();
+                    let mut out = gpu.buffer(tokens * stride * 4).unwrap();
+                    out.as_mut_slice::<f32>().fill(if accum { 1.0 } else { f32::NAN });
+                    gpu.run(&k, &[&m.qs, &m.sc, &plain, &out], &push_r, groups, 1).unwrap();
+                    let got: Vec<f32> = (0..tokens).flat_map(|t| out.as_slice::<f32>()[t * stride..t * stride + rows].to_vec()).collect();
+                    let wanted: Vec<f32> = want.iter().map(|v| v + if accum { 1.0 } else { 0.0 }).collect();
+                    let (_, rel) = crate::testutil::max_errors(&got, &wanted[..tokens * rows]);
+                    assert!(rel < tol, "{} {name} row-major gemm (accum {accum}): rel {rel:.2e}", dir.display());
                 }
             }
         };

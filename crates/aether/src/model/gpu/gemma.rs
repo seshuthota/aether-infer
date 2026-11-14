@@ -5,10 +5,17 @@
 //! It is a separate path from [`super::GpuModel`] so that the tuned,
 //! uniform-model path stays as it is (its fusions assume one head size, one
 //! FFN width, SwiGLU and no extra norms). The same matrix layouts and
-//! product shaders run here, unfused and in f32:
+//! product shaders run here, unfused:
 //!
 //! - every matrix in `qx_gemv`'s layout ([`MatQ`]), any of Q4_0, Q5_0,
-//!   Q8_0, Q4_K, Q6_K; decode runs `qx_gemv` (x in f32), a prompt `qx_gemm`;
+//!   Q8_0, Q4_K, Q6_K; decode runs `qx_gemv` (x in f32);
+//! - a prompt's products: Q4_0 matrices through `q4_0_gemm_q8r` (int8 dot
+//!   products, x quantized by `quant_x`), a sibling of `q4_0_gemm_q8`
+//!   that reads `MatQ`'s row-major layout so no matrix needs a second
+//!   copy (the tuned layout, `MatQ4_0T`, is a transpose of every weight:
+//!   ~1.05 GB for Gemma 4 E2B's Q4_0 matrices on the GPU); any other format
+//!   stays `qx_gemm` in f32, and `Options::f32_gemm` keeps every product
+//!   in f32 for the A/B;
 //! - attention through `attention.comp` + `attention_merge.comp` for decode
 //!   and prompt alike (one workgroup per head, 64-position chunk and token),
 //!   with the sliding window as a start position on a full-length cache
@@ -22,8 +29,12 @@
 //! and the BF16 projection), written into the shared buffers with the RoPE
 //! tables, as the uniform path writes its embedding.
 //!
-//! Not here yet: int8 / f16 products, the few-token pass (lookup), the
-//! hybrid CPU prefill.
+//! The classifier (Q8_0, shared with the token embedding) stays f32: it is
+//! one GEMV of the last token in a chat prompt, and a Q8_0 int8 sibling
+//! would add ~445 MB for a second copy (or another row-major shader).
+//!
+//! Not here yet: the f16 products (they need the transpose layout too),
+//! the few-token pass (lookup), the hybrid CPU prefill.
 
 use super::{AMAX_GROUPS, Mat, gemv_r, parts, per_stage, push};
 use crate::kernels::vulkan::{Bound, Buffer, Commands, Gpu, Kernel, MatQ, Recorder, Result, groups_for};
@@ -62,11 +73,15 @@ struct Attn {
     pairs: usize,
     qkv_v: Vec<Bound>,
     qkv_m: Vec<Bound>,
+    /// The int8 products' bindings, per part; `None` where the matrix is not
+    /// Q4_0 (or int8 is off).
+    qkv_i8: Vec<Option<Bound>>,
     post: Bound,
     attn: Bound,
     merge: Bound,
     wo_v: Bound,
     wo_m: Bound,
+    wo_i8: Option<Bound>,
     /// The output gate's kernel and its float offset in a token's `qkv` row.
     gate: Option<(Bound, usize)>,
 }
@@ -99,9 +114,11 @@ struct Layer {
     norm2: Bound,
     gate_up_v: Vec<Bound>,
     gate_up_m: Vec<Bound>,
+    gate_up_i8: Vec<Option<Bound>>,
     glu: Bound,
     down_v: Bound,
     down_m: Bound,
+    down_i8: Option<Bound>,
     add_ffn: Bound,
     /// The per-layer block's matrices (Gemma 4; absent without PLE).
     inp_gate: Option<Mat>,
@@ -110,9 +127,11 @@ struct Layer {
     has_ple: bool,
     pg_v: Option<Bound>,
     pg_m: Option<Bound>,
+    pg_i8: Option<Bound>,
     ple_glu: Option<Bound>,
     proj_v: Option<Bound>,
     proj_m: Option<Bound>,
+    proj_i8: Option<Bound>,
     add_ple: Option<Bound>,
 }
 
@@ -123,6 +142,19 @@ pub struct GemmaGpu {
     weights: Weights,
     x: Buffer,
     ple_in: Buffer,
+    /// The prompt's activations quantized to 8 bits (`quant_x.comp`), for
+    /// the int8 products; one product's input at a time. Kept alive for the
+    /// bindings, which hold handles only.
+    _xq: Buffer,
+    qx_xb: Bound,
+    qx_att: Bound,
+    qx_hg: Bound,
+    qx_x: Bound,
+    qx_pg2: Bound,
+    /// The prompt's products through `q4_0_gemm_q8r.comp` (int8, x in 8
+    /// bits) where the matrices are Q4_0 and the GPU has int8 dot products;
+    /// `Options::f32_gemm` keeps `qx_gemm.comp` instead.
+    i8: bool,
     _conv_state: Buffer,
     logits: Buffer,
     logits_all: Option<Buffer>,
@@ -201,6 +233,30 @@ impl GemmaGpu {
         let hg = zeros(batch * max_hid)?;
         let (pg, pg2) = (zeros(batch * pd)?, zeros(batch * pd)?);
         let ple_in = zeros(batch * nl * pd)?;
+
+        // The prompt's int8 products: x quantized to 8 bits into one buffer
+        // (48 bytes a 32-value piece), as the tuned path does, and
+        // `q4_0_gemm_q8r` over the MatQ layout the decode GEMV already
+        // reads, so a second copy of the weights is not needed.
+        let i8 = gpu.info.int_dot && !opt.f32_gemm;
+        let max_width = dim.max(max_hid).max(max_q).max(pd);
+        let xq = zeros(batch * max_width.div_ceil(32) * 12)?;
+        let quant_k = gpu.quant_x_kernel(false)?;
+        let qx_xb = quant_k.bind(gpu, &[&xb, &xq])?;
+        let qx_att = quant_k.bind(gpu, &[&att, &xq])?;
+        let qx_hg = quant_k.bind(gpu, &[&hg, &xq])?;
+        let qx_x = quant_k.bind(gpu, &[&x, &xq])?;
+        let qx_pg2 = quant_k.bind(gpu, &[&pg2, &xq])?;
+        let gemm_i8 = if i8 { Some(gpu.q4_0_gemm_q8r_kernel(false)?) } else { None };
+        let i8b = |m: &Mat, out: (&Buffer, usize)| -> Result<Option<Bound>> {
+            match &gemm_i8 {
+                Some(k) if m.ty() == 2 => {
+                    let [q, d] = m.bufs();
+                    Ok(Some(k.bind_at(gpu, &[(q, 0), (d, 0), (&xq, 0), out])?))
+                }
+                _ => Ok(None),
+            }
+        };
         let cached = |n: usize| {
             use ash::vk::MemoryPropertyFlags as M;
             match gpu.buffer_with(n * 4, M::DEVICE_LOCAL | M::HOST_VISIBLE | M::HOST_COHERENT | M::HOST_CACHED) {
@@ -328,9 +384,11 @@ impl GemmaGpu {
             };
             let gate_up_v = gate_up.iter().map(|(m, at)| gemv(m, &xb, (&hb12, *at))).collect::<Result<_>>()?;
             let gate_up_m = gate_up.iter().map(|(m, at)| gemm(m, &xb, (&hb12, *at))).collect::<Result<_>>()?;
+            let gate_up_i8 = gate_up.iter().map(|(m, at)| i8b(m, (&hb12, *at))).collect::<Result<_>>()?;
             let glu_b = glu.bind_at(gpu, &[(&hb12, 0), (&hb12, 4 * hid), (&hg, 0)])?;
             let down_v = gemv(&down, &hg, (&tmp, 0))?;
             let down_m = gemm(&down, &hg, (&tmp, 0))?;
+            let down_i8 = i8b(&down, (&tmp, 0))?;
 
             let mixer = match c.kind(l) {
                 crate::model::config::LayerKind::Attention { .. } => {
@@ -363,11 +421,13 @@ impl GemmaGpu {
                     let attn_layer = Attn {
                         qkv_v: qkv_parts.iter().map(|(m, at)| gemv(m, &xb, (&qkv, *at))).collect::<Result<_>>()?,
                         qkv_m: qkv_parts.iter().map(|(m, at)| gemm(m, &xb, (&qkv, *at))).collect::<Result<_>>()?,
+                        qkv_i8: qkv_parts.iter().map(|(m, at)| i8b(m, (&qkv, *at))).collect::<Result<_>>()?,
                         post: post.bind(gpu, &[&qkv, &q_norm, &k_norm, &kc, &vc, &params])?,
                         attn: attn.bind(gpu, &[&qkv, &kc, &vc, &parts_buf, &params])?,
                         merge: merge.bind(gpu, &[&parts_buf, &att, &params])?,
                         wo_v: gemv(&wo, &att, (&tmp, 0))?,
                         wo_m: gemm(&wo, &att, (&tmp, 0))?,
+                        wo_i8: i8b(&wo, (&tmp, 0))?,
                         qkv: qkv_parts,
                         wo,
                         qkv_dim,
@@ -410,9 +470,11 @@ impl GemmaGpu {
                 norm2: rms.bind(gpu, &[&x, &ffn_norm, &xb])?,
                 gate_up_v,
                 gate_up_m,
+                gate_up_i8,
                 glu: glu_b,
                 down_v,
                 down_m,
+                down_i8,
                 add_ffn: norm_add.bind(gpu, &[&x, &tmp, &post_ffn])?,
                 has_ple: p.is_some(),
                 pg_v: match &inp_gate {
@@ -421,6 +483,10 @@ impl GemmaGpu {
                 },
                 pg_m: match &inp_gate {
                     Some(m) => Some(gemm(m, &x, (&pg, 0))?),
+                    None => None,
+                },
+                pg_i8: match &inp_gate {
+                    Some(m) => i8b(m, (&pg, 0))?,
                     None => None,
                 },
                 ple_glu: match p {
@@ -435,6 +501,10 @@ impl GemmaGpu {
                 },
                 proj_m: match &proj {
                     Some(m) => Some(gemm(m, &pg2, (&tmp, 0))?),
+                    None => None,
+                },
+                proj_i8: match &proj {
+                    Some(m) => i8b(m, (&tmp, 0))?,
                     None => None,
                 },
                 add_ple: match &post_ple {
@@ -468,15 +538,23 @@ impl GemmaGpu {
 
         let mut keep = vec![xb, att, tmp, qkv, hb12, hg, pg, pg2, kc, vc, parts_buf, final_norm, amax_parts];
         keep.extend(keep_norms);
-        let mut kernels = vec![rms, post, attn, merge, geglu, glu, conv, gate, norm_add, softcap, argmax];
+        let mut kernels = vec![rms, post, attn, merge, geglu, glu, conv, gate, norm_add, softcap, argmax, quant_k];
         kernels.extend(gemv_ks.into_iter().map(|(_, k)| k));
         kernels.extend(gemm_ks.into_iter().map(|(_, k)| k));
+        kernels.extend(gemm_i8);
         let mut m = GemmaGpu {
             config,
             batch,
             weights,
             x,
             ple_in,
+            _xq: xq,
+            qx_xb,
+            qx_att,
+            qx_hg,
+            qx_x,
+            qx_pg2,
+            i8,
             _conv_state: conv_state,
             logits,
             logits_all,
@@ -534,14 +612,29 @@ impl GemmaGpu {
         };
         // A product: GEMV for one token, GEMM for several (`stride`: the
         // length of a token's output row when the matrix is one part of it).
-        let product = |r: &mut Recorder, v: &[Bound], g: &[Bound], ms: &[&Mat], stride: usize| {
+        // With int8, the input is quantized once (`q`, bound to that input)
+        // and the Q4_0 parts go through `q4_0_gemm_q8r`; the rest keep the
+        // f32 GEMM.
+        let product = |r: &mut Recorder, q: &Bound, v: &[Bound], g: &[Bound], i8: &[Option<Bound>], ms: &[&Mat], stride: usize| {
             if n == 1 {
                 for (k, m) in v.iter().zip(ms) {
                     r.dispatch(k, &push(&[m.rows() as u32, m.nb() as u32, eps.to_bits()]), groups_for(m.rows(), 4 * gemv_r(m.rows()) as usize));
                 }
-            } else {
-                for (k, m) in g.iter().zip(ms) {
-                    r.dispatch(k, &push(&[m.rows() as u32, m.nb() as u32, nt, stride as u32]), [m.rows().div_ceil(64) as u32, n.div_ceil(64) as u32, 1]);
+                return;
+            }
+            let any_i8 = self.i8 && i8.iter().any(Option::is_some);
+            if any_i8 {
+                Gpu::record_quant_x(r, q, 32 * ms[0].nb(), n);
+                r.barrier();
+            }
+            for (i, (k, m)) in g.iter().zip(ms).enumerate() {
+                match i8.get(i).copied().flatten().filter(|_| any_i8) {
+                    Some(ki) => {
+                        r.dispatch(&ki, &push(&[m.rows() as u32, m.nb() as u32, nt, stride as u32]), [m.rows().div_ceil(256) as u32, n.div_ceil(8) as u32, 1])
+                    }
+                    None => {
+                        r.dispatch(k, &push(&[m.rows() as u32, m.nb() as u32, nt, stride as u32]), [m.rows().div_ceil(64) as u32, n.div_ceil(64) as u32, 1])
+                    }
                 }
             }
         };
@@ -563,7 +656,7 @@ impl GemmaGpu {
             end(r, "rmsnorm");
             match &ly.mixer {
                 Mixer::Attn(a) => {
-                    product(r, &a.qkv_v, &a.qkv_m, &mats(&a.qkv), a.qkv_dim);
+                    product(r, &self.qx_xb, &a.qkv_v, &a.qkv_m, &a.qkv_i8, &mats(&a.qkv), a.qkv_dim);
                     end(r, "q/k/v");
                     let qscale = c.attn_scale.map_or(1.0, |s| s * (a.hs as f32).sqrt());
                     let heads = c.n_heads + if a.own { 2 * c.n_kv_heads } else { 0 };
@@ -599,15 +692,15 @@ impl GemmaGpu {
                         r.dispatch(gb, &push(&[a.hs as u32, a.qkv_dim as u32, *goff as u32, max_q as u32]), [c.n_heads as u32, nt, 1]);
                         end(r, "output gate");
                     }
-                    product(r, std::slice::from_ref(&a.wo_v), std::slice::from_ref(&a.wo_m), &[&a.wo], dim);
+                    product(r, &self.qx_att, std::slice::from_ref(&a.wo_v), std::slice::from_ref(&a.wo_m), std::slice::from_ref(&a.wo_i8), &[&a.wo], dim);
                     end(r, "wo");
                 }
                 Mixer::Conv(cv) => {
-                    product(r, std::slice::from_ref(&cv.in_v), std::slice::from_ref(&cv.in_m), &[&cv.inp], 3 * dim);
+                    product(r, &self.qx_xb, std::slice::from_ref(&cv.in_v), std::slice::from_ref(&cv.in_m), &[], &[&cv.inp], 3 * dim);
                     end(r, "in_proj");
                     r.dispatch(&cv.conv, &push(&[dim as u32, cv.width as u32, nt, cv.state_off as u32]), [dim.div_ceil(256) as u32, 1, 1]);
                     end(r, "short conv");
-                    product(r, std::slice::from_ref(&cv.out_v), std::slice::from_ref(&cv.out_m), &[&cv.out], dim);
+                    product(r, &self.qx_att, std::slice::from_ref(&cv.out_v), std::slice::from_ref(&cv.out_m), &[], &[&cv.out], dim);
                     end(r, "out_proj");
                 }
             }
@@ -615,20 +708,22 @@ impl GemmaGpu {
             end(r, "post-attention norm + add");
             norm(r, &ly.norm2);
             end(r, "rmsnorm");
-            product(r, &ly.gate_up_v, &ly.gate_up_m, &mats(&ly.gate_up), 2 * ly.hidden);
+            product(r, &self.qx_xb, &ly.gate_up_v, &ly.gate_up_m, &ly.gate_up_i8, &mats(&ly.gate_up), 2 * ly.hidden);
             end(r, "gate/up");
             let h = ly.hidden as u32;
             r.dispatch(&ly.glu, &push(&[h, 2 * h, 2 * h, h]), [h.div_ceil(256), nt, 1]);
             end(r, if c.activation == crate::model::config::Activation::SwiGlu { "silu" } else { "gelu" });
-            product(r, std::slice::from_ref(&ly.down_v), std::slice::from_ref(&ly.down_m), &[&ly.down], dim);
+            product(r, &self.qx_hg, std::slice::from_ref(&ly.down_v), std::slice::from_ref(&ly.down_m), std::slice::from_ref(&ly.down_i8), &[&ly.down], dim);
             end(r, "down");
             add(r, &ly.add_ffn, 1.0);
             end(r, "post-FFN norm + add");
             if ly.has_ple {
                 product(
                     r,
+                    &self.qx_x,
                     std::slice::from_ref(ly.pg_v.as_ref().unwrap()),
                     std::slice::from_ref(ly.pg_m.as_ref().unwrap()),
+                    std::slice::from_ref(&ly.pg_i8),
                     &[ly.inp_gate.as_ref().unwrap()],
                     pd,
                 );
@@ -638,8 +733,10 @@ impl GemmaGpu {
                 end(r, "per-layer gelu");
                 product(
                     r,
+                    &self.qx_pg2,
                     std::slice::from_ref(ly.proj_v.as_ref().unwrap()),
                     std::slice::from_ref(ly.proj_m.as_ref().unwrap()),
+                    std::slice::from_ref(&ly.proj_i8),
                     &[ly.proj.as_ref().unwrap()],
                     dim,
                 );
