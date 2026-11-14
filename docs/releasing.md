@@ -1,8 +1,10 @@
 # Releasing
 
 A release is a tag, a draft GitHub release built by
-`.github/workflows/release.yml`, and `cargo publish` by hand. CI has no
-phone, so the phone checks come first and are run on the device.
+`.github/workflows/release.yml`, and `cargo publish` by hand. The GitHub workflows (CI and Release) are
+disabled on the repository to save runner costs: enable Release
+(`gh workflow enable Release`, and CI, which it calls) for the tag, or
+build the release by hand. CI has no phone, so the phone checks come first and are run on the device.
 
 ## 1. Before the tag: the phone
 
