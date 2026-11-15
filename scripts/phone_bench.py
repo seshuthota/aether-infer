@@ -12,8 +12,10 @@ section 6):
   llama                                llama-bench on the same file
   litert-cpu, litert-gpu               LiteRT-LM's own model and prompt files
 
-Each variant is one job per round (aether/llama: all prompt sizes in one
-process; LiteRT: one process per prompt file). The job order is reversed on
+Each variant is one job per prompt size and one for decode per round (a
+process each, so every size starts on a cooled phone; --all-sizes-per-run
+keeps the old single process, where the long sizes were always measured hot
+after the short ones). The job order is reversed on
 every other round, so drift lands on both ends. Before each job the phone is
 woken and cooled (screen on: sleeping drops adb and the vendor's clock cap)
 until zone0 is below --cool and the performance core's cap is back at
@@ -116,6 +118,13 @@ class Phone:
     def battery(self):
         return self.shell("dumpsys battery | grep -E 'level:|AC powered'", 60)
 
+    def level(self):
+        """Battery level in percent and whether it is charging."""
+        v = self.shell("dumpsys battery", 60)
+        lv = re.search(r"level:\s*(\d+)", v)
+        chg = re.search(r"(AC|USB|Wireless) powered:\s*true", v)
+        return (int(lv.group(1)) if lv else 100), bool(chg)
+
     def wake(self):
         self.sh("input keyevent KEYCODE_WAKEUP", 60)
 
@@ -123,7 +132,7 @@ class Phone:
         deadline = time.time() + 1800
         while time.time() < deadline:
             t, (p, q) = self.temp(), self.caps()
-            log(f"# cooling {time.strftime('%H:%M:%S')} {t:.0f} mC caps {p / 1e6:.2f}/{q / 1e6:.2f} GHz")
+            log(f"# cooling {time.strftime('%H:%M:%S')} {t:.0f} C caps {p / 1e6:.2f}/{q / 1e6:.2f} GHz")
             if t < self.cool_c and p >= self.min_cap:
                 return True
             self.wake()
@@ -136,8 +145,23 @@ def adb_cmd(phone, cmd, timeout=1800):
     return rc, out + ("\n" + err if err.strip() else "")
 
 
-def jobs(phone, variants, prompts, gen):
-    """(variant, size or None, command, parser) for one round."""
+def sizes(prompts, gen, per_size):
+    """The (-p, -n) pairs of one variant's jobs: every prompt size and the
+    decode test in one process, or (per_size) one process each, so that every
+    size starts on a cooled phone instead of after the sizes before it."""
+    if not per_size:
+        return [(",".join(map(str, prompts)), gen)]
+    return [(str(p), 0) for p in prompts] + ([("0", gen)] if gen else [])
+
+
+def label(p, n, per_size):
+    if not per_size:
+        return None
+    return f"p{p}" if p != "0" else f"tg{n}"
+
+
+def jobs(phone, variants, prompts, gen, per_size=True):
+    """(variant, size label or None, command, parser) for one round."""
     out = []
     for v in variants:
         if v.startswith("aether-"):
@@ -146,11 +170,13 @@ def jobs(phone, variants, prompts, gen):
                 dev, bin = "gpu", os.environ.get("AETHER_A" if v == "aether-a" else "AETHER_B", v.replace("aether-", "aether-"))
             else:
                 bin = AETHER
-            cmd = f"cd {REMOTE} && ./{os.path.basename(bin)} bench -m {MODEL} -dev {dev} --cores 2-7 -p {','.join(map(str, prompts))} -n {gen} -r 1 2>&1"
-            out.append((v, None, cmd, parse_bench))
+            for p, n in sizes(prompts, gen, per_size):
+                cmd = f"cd {REMOTE} && ./{os.path.basename(bin)} bench -m {MODEL} -dev {dev} --cores 2-7 -p {p} -n {n} -r 1 2>&1"
+                out.append((v, label(p, n, per_size), cmd, parse_bench))
         elif v == "llama":
-            cmd = f"cd {REMOTE} && taskset fc ./llama-bench -m {MODEL} -t 6 -p {','.join(map(str, prompts))} -n {gen} -r 1 2>&1"
-            out.append((v, None, cmd, parse_bench))
+            for p, n in sizes(prompts, gen, per_size):
+                cmd = f"cd {REMOTE} && taskset fc ./llama-bench -m {MODEL} -t 6 -p {p} -n {n} -r 1 2>&1"
+                out.append((v, label(p, n, per_size), cmd, parse_bench))
         elif v in ("litert-cpu", "litert-gpu"):
             backend = v.split("-")[1]
             for n in prompts:
@@ -160,7 +186,7 @@ def jobs(phone, variants, prompts, gen):
                     f"--benchmark_decode_tokens={gen} --max_num_tokens=4096 --async=false "
                     f"--num_cpu_threads=6 --cache_dir={LITERT}/cache 2>&1"
                 )
-                out.append((v, n, cmd, parse_litert))
+                out.append((v, f"p{n}", cmd, parse_litert))
     return out
 
 
@@ -195,6 +221,8 @@ def main():
     ap.add_argument("--gen", type=int, default=64)
     ap.add_argument("--serial", default=os.environ.get("ANDROID_SERIAL"))
     ap.add_argument("--skip-build", action="store_true")
+    ap.add_argument("--min-battery", type=int, default=45, help="stop the session below this level on battery (the caps drop under ~45 %%)")
+    ap.add_argument("--all-sizes-per-run", action="store_true", help="old behaviour: all prompt sizes in one process (later sizes measured hot)")
     ap.add_argument("--only", default="", help="substring filter on the variant names (e.g. aether-a,aether-b)")
     args = ap.parse_args()
 
@@ -226,29 +254,37 @@ def main():
     log(f"# phone-bench {time.strftime('%Y-%m-%dT%H:%M:%S%z')}: {os.path.basename(args.out)}")
     log(f"# model {MODEL}; variants {','.join(variants)}; prompts {args.prompts}; gen {args.gen}; {args.rounds} rounds")
     log(f"# cool below {args.cool:.0f} C (zone0); cap floor {args.min_cap / 1e6:.2f} GHz; screen on")
-    csv.write("variant,kind,size,round,value,temp_c,cap_perf_ghz,cap_prime_ghz\n")
+    csv.write("variant,kind,size,round,value,temp_c,cap_perf_ghz,cap_prime_ghz,end_temp_c,end_cap_perf_ghz,end_cap_prime_ghz\n")
     samples = {}
 
+    low = False
     for r in range(args.rounds):
-        js = jobs(phone, variants, prompts, args.gen)
+        if low:
+            break
+        js = jobs(phone, variants, prompts, args.gen, per_size=not args.all_sizes_per_run)
         if r % 2:
             js = list(reversed(js))
         for variant, size, cmd, parse in js:
+            lv, chg = phone.level()
+            if lv < args.min_battery and not chg:
+                log(f"# battery {lv} % on battery, below --min-battery {args.min_battery}: stopping before {variant} {size or ''} round {r}")
+                low = True
+                break
             if not phone.cool(log):
                 log(f"# not cool enough, skipping {variant} {size or ''} round {r}")
                 continue
             phone.wake()
             t, (p, q) = phone.temp(), phone.caps()
             bat = phone.battery().replace("\n", "; ")
-            log(f"\n## {variant}{'' if size is None else f' p{size}'} round {r} {time.strftime('%H:%M:%S')} start {t:.0f} mC caps {p / 1e6:.2f}/{q / 1e6:.2f} GHz; {bat}")
+            log(f"\n## {variant}{'' if size is None else f' {size}'} round {r} {time.strftime('%H:%M:%S')} start {t:.0f} C caps {p / 1e6:.2f}/{q / 1e6:.2f} GHz; {bat}")
             rc, text = adb_cmd(phone, cmd)
             log(text)
             end_t, (ep, eq) = phone.temp(), phone.caps()
-            log(f"# end {time.strftime('%H:%M:%S')} {end_t:.0f} mC caps {ep / 1e6:.2f}/{eq / 1e6:.2f} GHz")
+            log(f"# end {time.strftime('%H:%M:%S')} {end_t:.0f} C caps {ep / 1e6:.2f}/{eq / 1e6:.2f} GHz")
             for kind, n, v in parse(text):
-                n = n or size or 0
+                n = n or (int(size[1:]) if size and size.startswith("p") else 0)
                 samples.setdefault((variant, kind, n), []).append(v)
-                csv.write(f"{variant},{kind},{n},{r},{v},{t:.0f},{p / 1e6:.2f},{q / 1e6:.2f}\n")
+                csv.write(f"{variant},{kind},{n},{r},{v},{t:.0f},{p / 1e6:.2f},{q / 1e6:.2f},{end_t:.0f},{ep / 1e6:.2f},{eq / 1e6:.2f}\n")
 
     lines = ["", "## median of the rounds", "| variant | kind | size | median tok/s | n | min–max |", "| --- | --- | --- | --- | --- | --- |"]
     for (variant, kind, n) in sorted(samples, key=lambda k: (k[0], k[1], k[2])):
