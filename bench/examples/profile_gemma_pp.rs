@@ -43,7 +43,13 @@ fn main() {
         "# {} on {} | {n} tokens, batch {b}, {} products | {:.1} tok/s",
         path.display(),
         gpu.info.name,
-        if f32_gemm { "f32" } else { "int8" },
+        if f32_gemm {
+            "f32"
+        } else if gpu.info.int_dot {
+            "int8"
+        } else {
+            "f32 (no int8 dot product)"
+        },
         n as f64 / wall
     );
     profile.sort_by(|a, b| b.1.total_cmp(&a.1));

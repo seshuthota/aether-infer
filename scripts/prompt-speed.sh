@@ -56,7 +56,8 @@ start_caps() {
 }
 caps_seen() {
   local low end h
-  low=$(adb shell "touch $CAPS.stop; sleep 0.6; sort -n -k1,1 $CAPS | head -1 | cut -d' ' -f1; sort -n -k2,2 $CAPS | head -1 | cut -d' ' -f2" | tr -d '\r')
+  low=$(adb shell "touch $CAPS.stop; sleep 0.6; n=\$(wc -l < $CAPS 2>/dev/null); if [ \"\${n:-0}\" -eq 0 ]; then echo unavailable; else sort -n -k1,1 $CAPS | head -1 | cut -d' ' -f1; sort -n -k2,2 $CAPS | head -1 | cut -d' ' -f2; fi" | tr -d '\r')
+  if [ "$(echo "$low" | head -1)" = unavailable ]; then echo "# clock caps: unavailable (the sampler failed)"; return; fi
   end=$(temp)
   h=$(hot)
   echo "$low" | tr '\n' ' ' | awk -v end="$end" -v hot="$h" '{printf "# lowest clock caps: perf %d MHz, prime %d MHz; end %s m°C (zone0), hottest CPU %s m°C\n", $1 / 1000, $2 / 1000, end, hot}'
@@ -88,9 +89,13 @@ fi
 
 # Keep the screen on: screen-off lowers the vendor's clock caps.
 adb shell svc power stayon true
-( while :; do sleep 60; adb shell taskset 8 input keyevent KEYCODE_SHIFT_LEFT >/dev/null 2>&1; done ) >/dev/null 2>&1 &
+( while :; do sleep 60; adb shell taskset 1 input keyevent KEYCODE_SHIFT_LEFT >/dev/null 2>&1; done ) >/dev/null 2>&1 &
 KEEPALIVE=$!
-trap 'kill $KEEPALIVE 2>/dev/null; adb shell settings put global stay_on_while_plugged_in "$STAYON" >/dev/null 2>&1 || true' EXIT
+restore_stayon() {
+  if [ "$STAYON" = null ]; then adb shell settings delete global stay_on_while_plugged_in >/dev/null 2>&1 || true
+  else adb shell settings put global stay_on_while_plugged_in "$STAYON" >/dev/null 2>&1 || true; fi
+}
+trap 'kill $KEEPALIVE 2>/dev/null; restore_stayon' EXIT
 
 aether() { adb shell "cd $REMOTE && ./aether-prompt-speed bench -m $MODEL $1 -p $PROMPTS -n $GEN -r $REPS"; }
 llama() { adb shell "cd $REMOTE && taskset $MASK ./llama-bench -m $MODEL -t 6 -p $PROMPTS -n $GEN -r $REPS"; }

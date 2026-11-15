@@ -2228,9 +2228,6 @@ mod tests {
                 continue;
             };
             let (nh, nkv, hs, pos0, nt, window) = case;
-            if (hs / 16) as u32 > gpu.info.subgroup_size {
-                continue;
-            }
             let (_, q) = crate::testutil::read_npy(&dir.join("q.npy"));
             let (_, k) = crate::testutil::read_npy(&dir.join("k.npy"));
             let (_, v) = crate::testutil::read_npy(&dir.join("v.npy"));
@@ -2522,10 +2519,10 @@ mod tests {
     /// the head sizes the tuned shader stops below: 8 query heads to 1 K/V
     /// head at 256 and 512 (and LFM3's 128), causal, a 256-token tile at
     /// depth 2000, and sliding-window batches past the window
-    /// (`attention_causal_window_8x1x<hs>_p<pos0>_t<nt>_w<window>`). The
-    /// goldens' score scale is 1/sqrt(hs); the model folds `qscale` into q
-    /// and passes attn_scale (1.0 for Gemma 4). Same f16-shared-memory
-    /// bound as the tuned shader's test.
+    /// (`gemma_window_8x1x<hs>_p<pos0>_t<nt>_w<window>`). The goldens'
+    /// score scale is 1/sqrt(hs); the model folds `qscale` (attn_scale ×
+    /// √hs) into q and passes 1/√hs. Same f16-shared-memory bound as the
+    /// tuned shader's test.
     #[test]
     fn attention_flash_gemma_matches_reference() {
         let Ok(gpu) = Gpu::new() else { return };

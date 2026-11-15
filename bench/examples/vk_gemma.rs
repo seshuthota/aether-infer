@@ -26,8 +26,12 @@ fn main() {
     let base_path = PathBuf::from(args.next().expect("KLBASE"));
     let chunks: usize = args.next().map_or(4, |v| v.parse().unwrap());
     let mode = args.next().unwrap_or_default();
-    let batched = mode.starts_with("batch");
-    let f32_gemm = mode == "batch-f32";
+    let (batched, f32_gemm) = match mode.as_str() {
+        "" | "decode" => (false, false),
+        "batch" => (true, false),
+        "batch-f32" => (true, true),
+        other => panic!("mode {other:?}: use decode, batch or batch-f32"),
+    };
     let mut base = BaseFile::open(&base_path).unwrap();
     let ctx = base.n_ctx;
     let text = Session::open(&path, None, ctx, Format::F32, None).unwrap().text;
