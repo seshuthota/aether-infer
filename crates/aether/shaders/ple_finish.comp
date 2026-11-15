@@ -1,0 +1,36 @@
+#version 450
+// Gemma 4's per-layer inputs after the projection (`ple_finish` in
+// model/transformer.rs): one workgroup per (token, layer) row of `n`
+// values, `out = (gain ⊙ rmsnorm(proj · cs) + table · √n) / √2`, the norm
+// over `proj · cs` with the shared gain and `eps`. The CPU path scales the
+// projection by `cs = 1/√dim` first and then norms the scaled values, so the
+// shader does the same (the scale does not cancel exactly: `eps` is added
+// inside the norm).
+//
+// `p` and `t` are [tokens · n_layers, n] rows (the batch's projection and
+// its dequantized table rows); `g` is [`n`].
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer P { float p[]; };
+layout(std430, binding = 1) readonly buffer T { float t[]; };
+layout(std430, binding = 2) readonly buffer G { float g[]; };
+layout(std430, binding = 3) writeonly buffer O { float o[]; };
+layout(push_constant) uniform K { uint n; float eps; float cs; float s; };
+
+shared float part[256];
+
+void main() {
+    uint id = gl_LocalInvocationID.x, base = gl_WorkGroupID.x * n;
+    float sum = 0.0;
+    for (uint i = id; i < n; i += 256) {
+        float v = p[base + i] * cs;
+        sum += v * v;
+    }
+    part[id] = sum;
+    barrier();
+    for (uint m = 128; m > 0; m >>= 1) {
+        if (id < m) part[id] += part[id + m];
+        barrier();
+    }
+    float inv = 1.0 / sqrt(part[0] / float(n) + eps);
+    for (uint i = id; i < n; i += 256) o[base + i] = (g[i] * (inv * (p[base + i] * cs)) + t[base + i] * s) * 0.7071067811865476;
+}

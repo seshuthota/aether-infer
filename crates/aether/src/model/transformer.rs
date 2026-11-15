@@ -228,6 +228,19 @@ impl Weights {
         }
     }
 
+    /// The per-layer table's projection (`[n_layers · ple_dim, cols]`, F32
+    /// in a Q4_K_M file) in Q8_0, as the GPU's prompt product reads it: no
+    /// shader takes an F32 matrix. Separate from
+    /// [`Weights::ple_to_q8_0`], which the CPU's `--ple-q8` gate and the DSP
+    /// also run, because this conversion is the GPU path's alone.
+    pub fn ple_table_to_q8_0(&mut self, cols: usize) {
+        let Some(p) = &mut self.ple else { return };
+        if let Weight::F32(_) = p.proj {
+            let f = std::mem::replace(&mut p.proj, Weight::Q8_0(crate::weight::Store::Owned(Vec::new())));
+            p.proj = f.convert(cols, Format::Q8_0);
+        }
+    }
+
     /// Converts every matrix (not the norms) to `format`, as llama.cpp's
     /// `llama-quantize --pure` does: the embedding/classifier included.
     /// With an importance matrix, each matrix it has an entry for is

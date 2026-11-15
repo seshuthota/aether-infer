@@ -2348,7 +2348,8 @@ mod tests {
     /// `geglu` on the `gelu_` cases, `softcap` on `softcap_`, `qkv_norm`
     /// (per-head norms, partial RoPE from numpy's table, q × √hs, k and v
     /// stored at the position) on `qknorm_` and its v path without a gain on
-    /// `plainnorm_`, and `norm_add` on `normadd_`. Relative bounds as the CPU
+    /// `plainnorm_`, `norm_add` on `normadd_`, and `ple_finish` on
+    /// `plefinish_`. Relative bounds as the CPU
     /// kernels' (`gemma_elementwise_matches_numpy`), 1e-5 where a norm sums
     /// a head first.
     #[test]
@@ -2468,6 +2469,18 @@ mod tests {
             let p: Vec<u8> = [(w.len() as u32).to_le_bytes(), 1e-6f32.to_le_bytes(), sc.to_le_bytes()].concat();
             run(&norm_add.bind(&gpu, &[&xb, &tb, &wb]).unwrap(), &p, [(x.len() / w.len()) as u32, 1, 1]);
             let (_, rel) = crate::testutil::max_errors(xb.as_slice::<f32>(), &want);
+            assert!(rel < 1e-5, "{}: rel {rel:.2e}", d.display());
+            n += 1;
+        }
+        let ple_finish = Kernel::new(&gpu, crate::spirv!("ple_finish"), 4, 16).unwrap();
+        for d in cases("plefinish_") {
+            let (p, t, g, cs, want) = (arr(&d, "p"), arr(&d, "t"), arr(&d, "g"), arr(&d, "cs")[0], arr(&d, "out"));
+            let pd = g.len();
+            let (pb, tb, gb) = (buf(&p), buf(&t), buf(&g));
+            let ob = buf(&vec![f32::NAN; p.len()]);
+            let push: Vec<u8> = [(pd as u32).to_le_bytes(), 1e-6f32.to_le_bytes(), cs.to_le_bytes(), (pd as f32).sqrt().to_le_bytes()].concat();
+            run(&ple_finish.bind(&gpu, &[&pb, &tb, &gb, &ob]).unwrap(), &push, [(p.len() / pd) as u32, 1, 1]);
+            let (_, rel) = crate::testutil::max_errors(ob.as_slice::<f32>(), &want);
             assert!(rel < 1e-5, "{}: rel {rel:.2e}", d.display());
             n += 1;
         }

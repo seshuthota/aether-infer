@@ -30,10 +30,13 @@
 //!   `norm_add.comp` and `softcap.comp`.
 //!
 //! The CPU does per token what it can do cheaply and the GPU cannot hold:
-//! the embedding row (× √dim) and the per-layer inputs
-//! ([`crate::model::transformer::ple_inputs`]: one row of the 1.3 GB table
-//! and the BF16 projection), written into the shared buffers with the RoPE
-//! tables, as the uniform path writes its embedding.
+//! the embedding row (× √dim), written into the shared buffers with the
+//! RoPE tables, as the uniform path writes its embedding. Decode also
+//! computes the per-layer inputs there, per token
+//! ([`crate::model::transformer::ple_inputs`]). A prompt batch's per-layer
+//! inputs are the GPU's: the table's projection as one Q8_0 product of the
+//! batch, then the per-layer norm, table row add and 1/√2
+//! (`ple_finish.comp`), with the 1.3 GB table's rows dequantized on the CPU.
 //!
 //! The classifier (Q8_0, shared with the token embedding) stays f32: it is
 //! one GEMV of the last token in a chat prompt, and a Q8_0 int8 sibling
@@ -140,6 +143,25 @@ struct Layer {
     add_ple: Option<Bound>,
 }
 
+/// Gemma 4's per-layer inputs for a prompt batch, on the GPU (P3): the
+/// table's projection as one product over the batch, then the per-layer
+/// norm, table add and 1/√2 (`ple_finish.comp`). Decode still computes
+/// them on the CPU ([`crate::model::transformer::ple_inputs`], one token).
+struct PleGpu {
+    /// `[n_layers · ple_dim, dim]`, Q8_0 (the shaders take no F32 matrix).
+    _proj: Mat,
+    /// `proj · x` over the batch, into the projection's output.
+    gemm: Bound,
+    finish: Bound,
+    /// The batch's dequantized table rows (CPU-written), `[batch_row]`.
+    table: Buffer,
+    /// The projection's output, `[batch_row]`.
+    _out: Buffer,
+    /// `n_layers · ple_dim`: a token's row of both buffers and the
+    /// projection's rows.
+    row: usize,
+}
+
 pub struct GemmaGpu {
     pub config: Config,
     /// Tokens per [`GemmaGpu::forward_batch`].
@@ -147,6 +169,8 @@ pub struct GemmaGpu {
     weights: Weights,
     x: Buffer,
     ple_in: Buffer,
+    /// The prompt's per-layer inputs on the GPU; absent without PLE.
+    ple: Option<PleGpu>,
     /// The prompt's activations quantized to 8 bits (`quant_x.comp`, with
     /// `PAIRS`), for the int8 products; one product's input at a time. Kept
     /// alive for the bindings, which hold handles only.
@@ -198,6 +222,9 @@ impl GemmaGpu {
     pub fn with(gpu: &Gpu, config: Config, mut weights: Weights, opt: super::Options) -> Result<GemmaGpu> {
         // No shader reads an F32 matrix: Q4_K_M's per-layer ones go to Q8_0.
         weights.ple_to_q8_0(&config);
+        // The per-layer table's projection is this path's own prompt product
+        // (the CPU keeps it F32 unless `--ple-q8`): Q8_0 too.
+        weights.ple_table_to_q8_0(config.dim);
         let c = &config;
         let dim = c.dim;
         // PLE is Gemma 4's; LFM3 has none (`ple_dim == 0`).
@@ -244,6 +271,27 @@ impl GemmaGpu {
         let hg = zeros(batch * max_hid)?;
         let (pg, pg2) = (zeros(batch * pd)?, zeros(batch * pd)?);
         let ple_in = zeros(batch * nl * pd)?;
+        // Gemma 4's per-layer inputs for a prompt: one Q8_0 product of the
+        // batch's embeddings, then the per-layer norm and table add. The
+        // table stays on the CPU (1.3 GB); its rows for a batch are
+        // dequantized into `table` before the product runs.
+        let mut ple_kernels = Vec::new();
+        let (ple, gain) = match weights.ple.as_ref() {
+            Some(p) if has_ple => {
+                let row = nl * pd;
+                let proj = mat(gpu, &[(&p.proj, row)], "per-layer proj", false)?;
+                let (out, table) = (zeros(batch * row)?, zeros(batch * row)?);
+                let gain = f32buf(&p.proj_norm)?;
+                let gemm_k = gpu.qx_gemm_kernel(proj.ty(), false, false)?;
+                let [q, d] = proj.bufs();
+                let gemm = gemm_k.bind(gpu, &[q, d, &x, &out])?;
+                let finish_k = Kernel::new(gpu, crate::spirv!("ple_finish"), 4, 16)?;
+                let finish = finish_k.bind(gpu, &[&out, &table, &gain, &ple_in])?;
+                ple_kernels.extend([gemm_k, finish_k]);
+                (Some(PleGpu { _proj: proj, gemm, finish, table, _out: out, row }), Some(gain))
+            }
+            _ => (None, None),
+        };
 
         // The prompt's int8 products: x quantized to 8 bits into one buffer
         // (48 bytes a 32-value piece), with the tuned path's nibble-pair
@@ -566,16 +614,19 @@ impl GemmaGpu {
 
         let mut keep = vec![xb, att, tmp, qkv, hb12, hg, pg, pg2, kc, vc, parts_buf, final_norm, amax_parts];
         keep.extend(keep_norms);
+        keep.extend(gain);
         let mut kernels = vec![rms, post, attn, merge, flash, geglu, glu, conv, gate, norm_add, softcap, argmax, quant_k];
         kernels.extend(gemv_ks.into_iter().map(|(_, k)| k));
         kernels.extend(gemm_ks.into_iter().map(|(_, k)| k));
         kernels.extend(gemm_i8);
+        kernels.extend(ple_kernels);
         let mut m = GemmaGpu {
             config,
             batch,
             weights,
             x,
             ple_in,
+            ple,
             _xq: xq,
             qx_xb,
             qx_att,
@@ -849,10 +900,11 @@ impl GemmaGpu {
         }
     }
 
-    /// Writes token `token`'s scaled embedding into row `row` of x, its
-    /// per-layer inputs into row `row` of `ple_in`, and its position's RoPE
-    /// tables into `params`.
-    fn set_token(&mut self, row: usize, token: usize, pos: usize) {
+    /// Writes token `token`'s scaled embedding into row `row` of x and its
+    /// position's RoPE tables into `params`; with `ple`, also its per-layer
+    /// inputs into row `row` of `ple_in` on the CPU (decode: a prompt's
+    /// batch computes them on the GPU, see [`GemmaGpu::record_ple`]).
+    fn set_token(&mut self, row: usize, token: usize, pos: usize, ple: bool) {
         let c = &self.config;
         assert!(pos < c.seq_len && token < c.vocab_size);
         let dim = c.dim;
@@ -863,7 +915,7 @@ impl GemmaGpu {
         }
         self.x.as_mut_slice::<f32>()[row * dim..(row + 1) * dim].copy_from_slice(&e);
         let n = c.n_layers * c.ple_dim;
-        if n > 0 {
+        if ple && n > 0 {
             let p = self.weights.ple.as_ref().expect("a model with `ple_dim` has the per-layer table");
             crate::model::transformer::ple_inputs(None, c, p, token, &e, &mut self.ple_in.as_mut_slice::<f32>()[row * n..(row + 1) * n]);
         }
@@ -880,7 +932,7 @@ impl GemmaGpu {
     /// Runs `token` at position `pos` and returns the logits for the next
     /// token. Positions must be fed in order.
     pub fn forward(&mut self, gpu: &Gpu, token: usize, pos: usize) -> Result<&[f32]> {
-        self.set_token(0, token, pos);
+        self.set_token(0, token, pos, true);
         self.params.as_mut_slice::<u32>()[0] = pos as u32;
         gpu.submit(&self.step, self.spin)?;
         Ok(&self.logits.as_slice::<f32>()[..self.config.vocab_size])
@@ -889,7 +941,7 @@ impl GemmaGpu {
     /// Debug: writes one token's embedding/RoPE and sets the position.
     #[doc(hidden)]
     pub fn debug_token(&mut self, token: usize, pos: usize) {
-        self.set_token(0, token, pos);
+        self.set_token(0, token, pos, true);
         self.params.as_mut_slice::<u32>()[0] = pos as u32;
     }
 
@@ -909,6 +961,27 @@ impl GemmaGpu {
         self.best.as_slice::<u32>()[0] as usize
     }
 
+    /// Fills the batch's table rows (the CPU's share, one dequantized row a
+    /// token) and records the two stages that turn them into `ple_in`:
+    /// `proj · x` for the whole batch, then `ple_finish.comp`.
+    fn record_ple(&self, r: &mut Recorder, n: usize, stages: &mut Vec<&'static str>) {
+        let Some(ple) = &self.ple else { return };
+        let row = ple.row;
+        r.dispatch(&ple.gemm, &push(&[row as u32, (self.config.dim / 32) as u32, n as u32, 0]), [row.div_ceil(64) as u32, n.div_ceil(64) as u32, 1]);
+        r.barrier();
+        r.stamp();
+        stages.push("per-layer proj (batch)");
+        let pd = self.config.ple_dim;
+        let mut p = push(&[pd as u32]);
+        p.extend(self.config.norm_eps.to_le_bytes());
+        p.extend((1.0 / (self.config.dim as f32).sqrt()).to_le_bytes());
+        p.extend((pd as f32).sqrt().to_le_bytes());
+        r.dispatch(&ple.finish, &p, [(n * self.config.n_layers) as u32, 1, 1]);
+        r.barrier();
+        r.stamp();
+        stages.push("per-layer inputs");
+    }
+
     /// Runs `tokens` (at most [`GemmaGpu::batch`]) at positions `pos ..` in
     /// one pass and returns the last token's logits, or with
     /// `Options::all_logits` every token's.
@@ -916,18 +989,41 @@ impl GemmaGpu {
         let n = tokens.len();
         assert!(n > 0 && n <= self.batch && pos + n <= self.config.seq_len, "{n} tokens at {pos}: batch {}, seq_len {}", self.batch, self.config.seq_len);
         for (i, &t) in tokens.iter().enumerate() {
-            self.set_token(i, t, pos + i);
+            self.set_token(i, t, pos + i, false);
         }
         self.params.as_mut_slice::<u32>()[0] = pos as u32;
         let all = self.logits_all.is_some();
+        let nl = self.layers.len();
+        let mut profile: Vec<(&'static str, f64)> = Vec::new();
+        if let Some(ple) = &self.ple {
+            // The table is 1.3 GB and stays on the CPU; the batch's rows go
+            // to the finish shader dequantized.
+            if let Some(t) = self.weights.ple.as_ref() {
+                let row = ple.row;
+                let table = &mut self.ple.as_mut().unwrap().table;
+                for (i, &tok) in tokens.iter().enumerate() {
+                    t.table.row_f32(tok, &mut table.as_mut_slice::<f32>()[i * row..(i + 1) * row]);
+                }
+            }
+            let mut stages = Vec::new();
+            let rec = |r: &mut Recorder| self.record_ple(r, n, &mut stages);
+            let cmds = if self.profile { gpu.record_timed(rec)? } else { gpu.record(rec)? };
+            gpu.submit(&cmds, self.spin)?;
+            if self.profile {
+                for (name, t) in per_stage(&stages, &gpu.stamps(&cmds)?) {
+                    match profile.iter_mut().find(|(k, _)| *k == name) {
+                        Some(e) => e.1 += t,
+                        None => profile.push((name, t)),
+                    }
+                }
+            }
+        }
         // One submission per layer, then one for the classifier: a whole
         // prompt pass in one command buffer outlasts the driver's watchdog
         // (on the PC's Intel GPU, i915 stopped it partway through layer 25
         // without an error: "Fence expiration time out" in the kernel log,
         // and the later rows of that product kept the previous layer's
         // values).
-        let nl = self.layers.len();
-        let mut profile: Vec<(&'static str, f64)> = Vec::new();
         for l in 0..=nl {
             let mut stages = Vec::new();
             let rec = |r: &mut Recorder| self.record_pass(r, n, pos, all, l.min(nl)..(l + 1).min(nl), l == nl, &mut stages);
@@ -1074,6 +1170,32 @@ mod tests {
             let one = m.forward(&gpu, t, p).unwrap().to_vec();
             let (_, rel) = crate::testutil::max_errors(&one, &batch[p * v..(p + 1) * v]);
             assert!(rel < 2e-3, "pos {p}: rel {rel:.2e}");
+        }
+    }
+
+    /// Gemma 4's per-layer inputs on the GPU (one Q8_0 product over the
+    /// batch, then `ple_finish.comp`) equal the CPU's `ple_inputs` from the
+    /// same Q8_0 projection, token by token: the prompt's PLE moved off the
+    /// CPU without changing what it computes (P3).
+    #[test]
+    fn gemma4_ple_matches_the_cpu() {
+        let Ok(gpu) = Gpu::new() else { return };
+        let Some(path) = crate::testutil::golden("gguf/gemma-4-E2B-it-Q4_0.gguf") else { return };
+        let (c, w, _) = crate::model::gguf::load(&path, 32).unwrap();
+        let mut m = GemmaGpu::with(&gpu, c.clone(), w, crate::model::gpu::Options::default()).unwrap();
+        let ids: Vec<usize> = (0..7).map(|i| 100 + (i * 37) % 5000).collect();
+        m.forward_batch(&gpu, &ids, 0).unwrap();
+        let (nl, pd) = (c.n_layers, c.ple_dim);
+        let got = m.ple_in.as_slice::<f32>()[..ids.len() * nl * pd].to_vec();
+        let table = m.weights.ple.as_ref().unwrap();
+        for (row, &tok) in ids.iter().enumerate() {
+            let mut e = vec![0.0f32; c.dim];
+            m.weights.token_embedding.row_f32(tok, &mut e);
+            crate::kernels::scale_inplace(&mut e, c.embed_scale);
+            let mut want = vec![0.0f32; nl * pd];
+            crate::model::transformer::ple_inputs(None, &c, table, tok, &e, &mut want);
+            let (_, rel) = crate::testutil::max_errors(&got[row * nl * pd..(row + 1) * nl * pd], &want);
+            assert!(rel < 1e-4, "token {tok}: rel {rel:.2e}");
         }
     }
 }

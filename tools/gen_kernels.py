@@ -8,6 +8,7 @@ computed in float64 from those exact float32 inputs, then stored as float32):
   matmul_<d>x<n>/        w [d, n], x [n], out [d]               out = W @ x
   gemm_<t>x<d>x<n>/      w [d, n], x [t, n], out [t, d]         out = X @ W.T
   rmsnorm_<n>/           x, weight, out                         eps = 1e-5
+  plefinish_<t>x<nl>x<pd>/  p, t, g, cs, out                     Gemma's per-layer inputs after the projection
   gelu_<n>/              gate, up, out                          gelu_tanh(gate) * up (Gemma)
   softcap_<n>/           x, out                                 30 tanh(x / 30)
   plainnorm_<h>x<hs>/    x, out                                 RMSNorm per head, no gain, eps 1e-6
@@ -297,6 +298,16 @@ def main():
         t64 = t.astype(np.float64)
         y = t64 / np.sqrt((t64 * t64).mean(axis=1, keepdims=True) + 1e-6) * w.astype(np.float64)
         save(root, f"normadd_{n}", x=x, t=t, w=w, scale=np.array([0.7], np.float32), out=(x.astype(np.float64) + y) * 0.7)
+    # Gemma 4's per-layer inputs after the projection (P3, `ple_finish.comp`):
+    # 3 tokens x 2 layers and 2 x 3 of 256 / 300 values, the shared gain's
+    # norm of the 1/√dim-scaled projection, the table row add and 1/√2.
+    for nt, nl, pd, dim in ((3, 2, 256, 1536), (2, 3, 300, 1024)):
+        p, t, g = f32(nt * nl, pd, scale=2.0), f32(nt * nl, pd, scale=0.3), f32(pd, scale=0.5) + 1.0
+        cs = 1.0 / np.sqrt(dim)
+        y = p.astype(np.float64) * cs
+        inv = 1.0 / np.sqrt((y * y).mean(axis=1, keepdims=True) + 1e-6)
+        out = (g.astype(np.float64) * y * inv + t.astype(np.float64) * np.sqrt(pd)) / np.sqrt(2.0)
+        save(root, f"plefinish_{nt}x{nl}x{pd}", p=p, t=t, g=g, cs=np.array([cs], np.float32), out=out)
     # Gemma 4's one-pass prompt attention (P2): a 256-token tile at depth
     # 2000, and sliding-window batches past the window.
     # LFM3's 16 query heads to 4 K/V heads for the one-pass shader.
