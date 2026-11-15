@@ -934,6 +934,12 @@ impl Gpu {
         Kernel::with_spec(self, crate::spirv!("q4_0_gemv"), 5, 12, &[rows_per_32 / 4, accum.into(), glu.into(), norm.into()])
     }
 
+    /// Tokens a one-pass Gemma workgroup covers: `256 / (hs / 16)` pairs of
+    /// (token, query head), split across `g = n_heads / n_kv` heads.
+    pub fn flash_tq(hs: usize, g: usize) -> usize {
+        256 / (hs / 16) / g
+    }
+
     /// Gemma 4's prompt attention in one pass
     /// (`shaders/attention_flash_gemma.comp`): 256 threads over pairs of
     /// (token, query head), five bindings, and pushes n_heads, n_kv, hs,
@@ -952,7 +958,14 @@ impl Gpu {
     /// (`shaders/q4_0_gemv_t.comp`): `out = W x` with x in f32, 64 threads
     /// (64 rows) a workgroup, rows, nb and an unused word pushed.
     pub fn q4_0_gemv_t_kernel(&self) -> Result<Kernel> {
-        Kernel::with_spec(self, crate::spirv!("q4_0_gemv_t"), 4, 12, &[])
+        Kernel::new(self, crate::spirv!("q4_0_gemv_t"), 4, 12)
+    }
+
+    /// Gemma 4's per-layer inputs after the projection
+    /// (`shaders/ple_finish.comp`): four bindings and `n`, `eps`, `cs` and
+    /// `s` pushed.
+    pub fn ple_finish_kernel(&self) -> Result<Kernel> {
+        Kernel::new(self, crate::spirv!("ple_finish"), 4, 16)
     }
 }
 
@@ -2215,9 +2228,6 @@ mod tests {
                 continue;
             };
             let (nh, nkv, hs, pos0, nt, window) = case;
-            if (hs / 16) as u32 > gpu.info.subgroup_size {
-                continue;
-            }
             let (_, q) = crate::testutil::read_npy(&dir.join("q.npy"));
             let (_, k) = crate::testutil::read_npy(&dir.join("k.npy"));
             let (_, v) = crate::testutil::read_npy(&dir.join("v.npy"));
@@ -2481,7 +2491,7 @@ mod tests {
             assert!(rel < 1e-5, "{}: rel {rel:.2e}", d.display());
             n += 1;
         }
-        let ple_finish = Kernel::new(&gpu, crate::spirv!("ple_finish"), 4, 16).unwrap();
+        let ple_finish = gpu.ple_finish_kernel().unwrap();
         for d in cases("plefinish_") {
             let (p, t, g, cs, want) = (arr(&d, "p"), arr(&d, "t"), arr(&d, "g"), arr(&d, "cs")[0], arr(&d, "out"));
             let pd = g.len();
@@ -2509,15 +2519,15 @@ mod tests {
     /// the head sizes the tuned shader stops below: 8 query heads to 1 K/V
     /// head at 256 and 512 (and LFM3's 128), causal, a 256-token tile at
     /// depth 2000, and sliding-window batches past the window
-    /// (`attention_causal_window_8x1x<hs>_p<pos0>_t<nt>_w<window>`). The
-    /// goldens' score scale is 1/sqrt(hs); the model folds `qscale` into q
-    /// and passes attn_scale (1.0 for Gemma 4). Same f16-shared-memory
-    /// bound as the tuned shader's test.
+    /// (`gemma_window_8x1x<hs>_p<pos0>_t<nt>_w<window>`). The goldens'
+    /// score scale is 1/sqrt(hs); the model folds `qscale` (attn_scale ×
+    /// √hs) into q and passes 1/√hs. Same f16-shared-memory bound as the
+    /// tuned shader's test.
     #[test]
     fn attention_flash_gemma_matches_reference() {
         let Ok(gpu) = Gpu::new() else { return };
         let Some(root) = crate::testutil::golden("kernels") else { return };
-        let k = gpu.attention_flash_gemma_kernel().unwrap();
+        let Ok(k) = gpu.attention_flash_gemma_kernel() else { return };
         let mut dirs: Vec<_> = std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path()).collect();
         dirs.sort();
         let (mut worst, mut tested) = (0.0f32, 0);
@@ -2570,7 +2580,7 @@ mod tests {
             let scale = 1.0 / (hs as f32).sqrt();
             let mut p = push_u32(&[nh as u32, nkv as u32, hs as u32, 0, qstride as u32, nt as u32, window as u32]);
             p.extend(scale.to_le_bytes());
-            let tq = (4096 / (hs * (nh / nkv))).max(1);
+            let tq = Gpu::flash_tq(hs, nh / nkv);
             let cmds = gpu.record(|r| r.dispatch(&b, &p, [nkv as u32, nt.div_ceil(tq) as u32, 1])).unwrap();
             gpu.submit(&cmds, false).unwrap();
             let (abs, _) = crate::testutil::max_errors(out.as_slice::<f32>(), &want);

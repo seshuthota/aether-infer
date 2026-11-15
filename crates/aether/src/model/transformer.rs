@@ -229,8 +229,10 @@ impl Weights {
     }
 
     /// The per-layer table's projection (`[n_layers · ple_dim, cols]`, F32
-    /// in a Q4_K_M file) in Q8_0, as the GPU's prompt product reads it: no
-    /// shader takes an F32 matrix. Separate from
+    /// in a Q4_K_M file; the loader widens BF16 to F32) in Q8_0, as the
+    /// GPU's prompt product reads it: no shader takes an F32 matrix. A file
+    /// already re-quantized to another format keeps it, and the projection
+    /// then runs through the f32 `qx_gemm`. Separate from
     /// [`Weights::ple_to_q8_0`], which the CPU's `--ple-q8` gate and the DSP
     /// also run, because this conversion is the GPU path's alone.
     pub fn ple_table_to_q8_0(&mut self, cols: usize) {
