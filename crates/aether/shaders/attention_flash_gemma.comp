@@ -25,8 +25,9 @@
 // (the sliding-window layers); q already carries qscale, so the shader
 // multiplies q·k by `scale` = 1/√hs, as attention.comp does.
 //
-// Shared memory: SUB × hs / 4 uvec2 (4 values each) per array: 4 × 128 ×
-// 8 = 4 KiB each at hs 512, 8 KiB in all.
+// Shared memory: SUB × 128 uvec2 (4 f16 values each) per array, a constant
+// 4 KiB each / 8 KiB in all at every head size; the host refuses hs > 512,
+// which would index past them.
 layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer Q { float q[]; };
 layout(std430, binding = 1) readonly buffer Kc { float kc[]; };

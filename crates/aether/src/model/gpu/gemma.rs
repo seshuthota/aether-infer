@@ -149,8 +149,9 @@ struct Layer {
 /// norm, table add and 1/√2 (`ple_finish.comp`). Decode still computes
 /// them on the CPU ([`crate::model::transformer::ple_inputs`], one token).
 struct PleGpu {
-    /// `[n_layers · ple_dim, dim]`, Q8_0 (the shaders take no F32 matrix).
-    _proj: Mat,
+    /// `[n_layers · ple_dim, dim]` (Q8_0 for the shipping files; a
+    /// re-quantized file keeps its format and runs the f32 `qx_gemm`).
+    proj: Mat,
     /// `proj · x` over the batch, into the projection's output.
     gemm: Bound,
     finish: Bound,
@@ -286,10 +287,10 @@ impl GemmaGpu {
                 let gemm_k = gpu.qx_gemm_kernel(proj.ty(), false, false)?;
                 let [q, d] = proj.bufs();
                 let gemm = gemm_k.bind(gpu, &[q, d, &x, &out])?;
-                let finish_k = Kernel::new(gpu, crate::spirv!("ple_finish"), 4, 16)?;
+                let finish_k = gpu.ple_finish_kernel()?;
                 let finish = finish_k.bind(gpu, &[&out, &table, &gain, &ple_in])?;
                 ple_kernels.extend([gemm_k, finish_k]);
-                (Some(PleGpu { _proj: proj, gemm, finish, table, _out: out, row }), Some(gain))
+                (Some(PleGpu { proj, gemm, finish, table, _out: out, row }), Some(gain))
             }
             _ => (None, None),
         };
@@ -309,9 +310,12 @@ impl GemmaGpu {
         let qx_x = quant_k.bind(gpu, &[&x, &xq])?;
         let qx_pg2 = quant_k.bind(gpu, &[&pg2, &xq])?;
         let gemm_i8 = if i8 { Some(gpu.q4_0_gemm_q8_kernel(false)?) } else { None };
-        let i8b = |m: &Mat, out: (&Buffer, usize)| -> Result<Option<Bound>> {
+        let i8b = |m: &Mat, out: (&Buffer, usize), stride: usize| -> Result<Option<Bound>> {
             match (m, &gemm_i8) {
-                (Mat::Q4_0T(_), Some(k)) => {
+                // `q4_0_gemm_q8` has no output stride: only a part that is
+                // the whole row may write it (a mixed-format stack's Q4_0
+                // part keeps the f32 GEMM, which takes `stride`).
+                (Mat::Q4_0T(_), Some(k)) if m.rows() == stride => {
                     let [q, d] = m.bufs();
                     Ok(Some(k.bind_at(gpu, &[(q, 0), (d, 0), (&xq, 0), out])?))
                 }
@@ -451,11 +455,11 @@ impl GemmaGpu {
             };
             let gate_up_v = gate_up.iter().map(|(m, at)| gemv(m, &xb, (&hb12, *at))).collect::<Result<_>>()?;
             let gate_up_m = gate_up.iter().map(|(m, at)| gemm(m, &xb, (&hb12, *at))).collect::<Result<_>>()?;
-            let gate_up_i8 = gate_up.iter().map(|(m, at)| i8b(m, (&hb12, *at))).collect::<Result<_>>()?;
+            let gate_up_i8 = gate_up.iter().map(|(m, at)| i8b(m, (&hb12, *at), 2 * hid)).collect::<Result<_>>()?;
             let glu_b = glu.bind_at(gpu, &[(&hb12, 0), (&hb12, 4 * hid), (&hg, 0)])?;
             let down_v = gemv(&down, &hg, (&tmp, 0))?;
             let down_m = gemm(&down, &hg, (&tmp, 0))?;
-            let down_i8 = i8b(&down, (&tmp, 0))?;
+            let down_i8 = i8b(&down, (&tmp, 0), dim)?;
 
             let mixer = match c.kind(l) {
                 crate::model::config::LayerKind::Attention { .. } => {
@@ -465,12 +469,23 @@ impl GemmaGpu {
                     // head group (256 threads / (hs/16) pairs, its
                     // n_heads/n_kv query heads).
                     let (hs_l, g) = (c.head_dim_of(l), c.n_heads / c.n_kv_heads);
-                    // The score reduction spans hs / 16 lanes of one subgroup.
+                    // The workgroup is `parts = hs/16` lanes a pair, `256/parts`
+                    // pairs, `g` heads a pair: all three divisions must be
+                    // exact, `parts` a power of two (the XOR reduction), and
+                    // the pair inside one subgroup.
                     let lanes = (hs_l / 16) as u32;
-                    if !hs_l.is_multiple_of(16) || hs_l > 512 || g == 0 || !(256 / lanes as usize).is_multiple_of(g) || lanes > gpu.info.subgroup_size {
+                    if !hs_l.is_multiple_of(16)
+                        || hs_l > 512
+                        || !lanes.is_power_of_two()
+                        || 256 % lanes != 0
+                        || g == 0
+                        || !(256 / lanes as usize).is_multiple_of(g)
+                        || lanes > gpu.info.subgroup_size
+                        || !gpu.info.subgroup_size.is_multiple_of(lanes)
+                    {
                         return Err(what(&format!(
-                            "head size {hs_l} with {g} query heads a K/V head is not covered by the flash shader (subgroup {} lanes)",
-                            gpu.info.subgroup_size
+                            "head size {hs_l} with {g} query heads a K/V head is not covered by the flash shader ({} lanes a pair, subgroup {} lanes)",
+                            lanes, gpu.info.subgroup_size
                         )));
                     }
                     let (hs, qd, kvd, own) = (c.head_dim_of(l), c.q_dim(l), c.kv_dim_of(l), c.owns_kv(l));
@@ -501,14 +516,14 @@ impl GemmaGpu {
                     let attn_layer = Attn {
                         qkv_v: qkv_parts.iter().map(|(m, at)| gemv(m, &xb, (&qkv, *at))).collect::<Result<_>>()?,
                         qkv_m: qkv_parts.iter().map(|(m, at)| gemm(m, &xb, (&qkv, *at))).collect::<Result<_>>()?,
-                        qkv_i8: qkv_parts.iter().map(|(m, at)| i8b(m, (&qkv, *at))).collect::<Result<_>>()?,
+                        qkv_i8: qkv_parts.iter().map(|(m, at)| i8b(m, (&qkv, *at), qkv_dim)).collect::<Result<_>>()?,
                         post: post.bind(gpu, &[&qkv, &q_norm, &k_norm, &kc, &vc, &params])?,
                         attn: attn.bind(gpu, &[&qkv, &kc, &vc, &parts_buf, &params])?,
                         merge: merge.bind(gpu, &[&parts_buf, &att, &params])?,
                         flash: flash.bind(gpu, &[&qkv, &kc, &vc, &att, &params])?,
                         wo_v: gemv(&wo, &att, (&tmp, 0))?,
                         wo_m: gemm(&wo, &att, (&tmp, 0))?,
-                        wo_i8: i8b(&wo, (&tmp, 0))?,
+                        wo_i8: i8b(&wo, (&tmp, 0), dim)?,
                         qkv: qkv_parts,
                         wo,
                         qkv_dim,
@@ -534,11 +549,11 @@ impl GemmaGpu {
                     };
                     let in_v = gemv(&inp, &xb, (&qkv, 0))?;
                     let in_m = gemm(&inp, &xb, (&qkv, 0))?;
-                    let in_i8 = i8b(&inp, (&qkv, 0))?;
+                    let in_i8 = i8b(&inp, (&qkv, 0), 3 * dim)?;
                     let conv_b = conv.bind(gpu, &[&qkv, &taps, &conv_state, &att, &params])?;
                     let out_v = gemv(&out, &att, (&tmp, 0))?;
                     let out_m = gemm(&out, &att, (&tmp, 0))?;
-                    let out_i8 = i8b(&out, (&tmp, 0))?;
+                    let out_i8 = i8b(&out, (&tmp, 0), dim)?;
                     Mixer::Conv(Conv { inp, out, _taps: taps, state_off: conv_off[l], width: *width, in_v, in_m, in_i8, out_v, out_m, out_i8, conv: conv_b })
                 }
             };
@@ -569,7 +584,7 @@ impl GemmaGpu {
                     None => None,
                 },
                 pg_i8: match &inp_gate {
-                    Some(m) => i8b(m, (&pg, 0))?,
+                    Some(m) => i8b(m, (&pg, 0), pd)?,
                     None => None,
                 },
                 ple_glu: match p {
@@ -587,7 +602,7 @@ impl GemmaGpu {
                     None => None,
                 },
                 proj_i8: match &proj {
-                    Some(m) => i8b(m, (&tmp, 0))?,
+                    Some(m) => i8b(m, (&tmp, 0), dim)?,
                     None => None,
                 },
                 add_ple: match &post_ple {
@@ -716,7 +731,7 @@ impl GemmaGpu {
             }
             let any_i8 = self.i8 && i8.iter().any(Option::is_some);
             if any_i8 {
-                Gpu::record_quant_x(r, q, 32 * ms[0].nb(), n);
+                Gpu::record_quant_x(r, q, 32 * ms[0].nb(), Gpu::f16t_pad(n));
                 r.barrier();
             }
             for (i, (k, m)) in g.iter().zip(ms).enumerate() {
@@ -789,7 +804,8 @@ impl GemmaGpu {
                         let scale = 1.0 / (a.hs as f32).sqrt();
                         let mut p = push(&[c.n_heads as u32, c.n_kv_heads as u32, a.hs as u32, a.cache_off as u32, a.qkv_dim as u32, nt, a.window as u32]);
                         p.extend(scale.to_le_bytes());
-                        let tq = (4096 / (a.hs * (c.n_heads / c.n_kv_heads))).max(1);
+                        let tq = Gpu::flash_tq(a.hs, c.n_heads / c.n_kv_heads);
+                        debug_assert!(tq > 0, "the guard admits no zero-token workgroup");
                         r.dispatch(&a.flash, &p, [c.n_kv_heads as u32, (n as u32).div_ceil(tq as u32), 1]);
                         end(r, "attention");
                     }
@@ -974,7 +990,7 @@ impl GemmaGpu {
     fn record_ple(&self, r: &mut Recorder, n: usize, stages: &mut Vec<&'static str>) {
         let Some(ple) = &self.ple else { return };
         let row = ple.row;
-        r.dispatch(&ple.gemm, &push(&[row as u32, (self.config.dim / 32) as u32, n as u32, 0]), [row.div_ceil(64) as u32, n.div_ceil(64) as u32, 1]);
+        r.dispatch(&ple.gemm, &push(&[row as u32, ple.proj.nb() as u32, n as u32, 0]), [row.div_ceil(64) as u32, n.div_ceil(64) as u32, 1]);
         r.barrier();
         r.stamp();
         stages.push("per-layer proj (batch)");

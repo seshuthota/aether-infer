@@ -204,6 +204,11 @@ must not move).
 - Measure: attention per token at 512 and 2048, and the products per token
   at 2048 (they should stop slowing down when the batch stays 256).
 
+**Batch 256's memory.** With `Options::all_logits` (perplexity) the logits
+buffer is 256 × 262144 × 4 = 268 MB (66 MB at the old 63-token batch at
+2048); P2's 3.35 GB Max RSS includes it. The attention's `parts` buffer,
+used by decode only, is now one token's rather than a batch's.
+
 **f16 K/V staging (decision, P2).** The one-pass shader keeps the positions
 it reads in shared memory as f16 pairs (4 positions × head size, 8 KiB at
 head size 512). This is prompt-only: the K/V **cache stays f32**, decode
@@ -377,7 +382,7 @@ products split, and write the next plan from what it shows.
 | Step | State |
 | --- | --- |
 | P0 | profile tool and comparison script written; the baseline check is blocked by the phone (2026-11-14: 37–44 % battery, throttled to 1.55–1.99 GHz; see `../Aether/results/prompt-speed/`) |
-| P1 | Done: int8 products in the tuned `MatQ4_0T` layout (the Q4_0 matrices' only copy; decode through the new `q4_0_gemv_t`). Phone 2.7–4.2× over f32 and 1.7–2.0× over the row-major version, 132.8 / 95.5 tok/s at 512 / 2048; PPL 24.5408 / KL 0.33310 and decode 43.6074 / 0.34282 (the f32 values); Q4_K_M unchanged. Review fixes: conv layers on the int8 path (LFM3-QAD-Q4_0 GPU prompt PPL 27.1311 / KLD 0.18031 against llama.cpp's 27.1383 / 0.18319 and the CPU's 27.1557), decode groups `rows/64` (20.16 vs 17.61 tok/s at the same 2.00/2.25 GHz caps). Attention (30 % at 2048) and the CPU share (35 %) are the next walls |
+| P1 | Done: int8 products in the tuned `MatQ4_0T` layout (the Q4_0 matrices' only copy; decode through the new `q4_0_gemv_t`). Phone 2.7–4.2× over f32 and 1.7–2.0× over the row-major version, 132.8 / 95.5 tok/s at 512 / 2048; PPL 24.5408 / KL 0.33310 and decode 43.6074 / 0.34282 (the f32 values); Q4_K_M unchanged. Review fixes: conv layers on the int8 path (LFM3-QAD-Q4_0 GPU prompt PPL 27.1311 / KLD 0.18031 against llama.cpp's 27.1383 / 0.18319 and the CPU's 27.1557), decode groups `rows/64` (20.16 vs 17.61 tok/s at the same 2.00/2.25 GHz caps). A device without int8 dot products stays on the f32 `qx_gemm`; the f16 `q4_0_gemm_h` fallback is not built (the module's "not here yet"). Attention (30 % at 2048) and the CPU share (35 %) are the next walls |
 | P2 | Done (`db5f372` + `88e0d5e`): `attention_flash_gemma.comp`, one workgroup per K/V head group (all 8 query heads share the staged K/V; 256 threads, 16 values a thread), head sizes 128/256/512, window and shared-KV offsets; 30 numpy goldens; prompt batch 256 at any depth, decode keeps `parts`. Phone, matched 2.40/2.44 GHz caps, P1 → P2: 128 105.3 → 165–168, 512 104.0 → 115.6–118.8, 1024 101.4 → 113.8–117.4, 2048 88.0 → 111.1–112.7 tok/s; decode 18.7 → 18.6–19.9. Attention 512 609 → 478 ms, 2048 6470 → 4696 (4224 at 2.75 GHz). Gemma 4 PPL 24.6278 / KLD 0.33638, LFM3 27.1242 / 0.18111. The 1024 ≥ 150 checkpoint is not met (117 at 2.4 GHz); the CPU rest (48 % at 512) and the products at 2048 are the next walls (P3/P4) |
 | P3 | Done: the prompt's per-layer inputs on the GPU — the table's projection as one Q8_0 product over the batch (`ple_table_to_q8_0`, separate from `ple_to_q8_0`) plus `ple_finish.comp` (shared gain's norm, table row add, 1/√2), the 1.3 GB table's rows dequantized on the CPU; decode keeps the CPU path. Phone, Gemma 4 Q4_0, matched 2.40/2.44 caps: 512 152.8 → 232.6 tok/s (+52 %), 2048 124.6 → 173.1 (+39 %); the CPU/submit "rest" 40 → 6 % of the wall at 512 and 33 → 5 % at 2048, for 57 / 230 ms of new GPU stages. Bench at 2.40: 128/512/1024/2048 275.8/229.6/197.6/173.5, decode 19.2–19.7; 1024 ≥ 150 met. Gemma 4 PPL 24.4821 / KL 0.33579 (llama.cpp Q4_0 0.33855); LFM3 unchanged |
 | P4–P8 | not started |
