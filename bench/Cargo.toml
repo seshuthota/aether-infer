@@ -98,3 +98,11 @@ required-features = ["vulkan"]
 [[example]]
 name = "profile_gemma_pp"
 required-features = ["vulkan"]
+
+[[example]]
+name = "p6_mem"
+required-features = ["vulkan"]
+
+[[example]]
+name = "p6_host_read"
+required-features = ["vulkan"]

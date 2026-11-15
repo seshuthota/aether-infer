@@ -1155,6 +1155,34 @@ impl GemmaGpu {
         self.attn_gemm.is_some()
     }
 
+    /// Drops the file pages of every matrix this model uploaded to the GPU
+    /// (the layers' matrices and the classifier, a mapped file's pages
+    /// only): after the upload the GPU reads its own buffers, and the CPU
+    /// reads only the embedding's and the per-layer table's rows, which page
+    /// back in as they are looked up. (P6's memory measurement.)
+    pub fn release_uploaded(&self) {
+        let w = &self.weights;
+        for lw in &w.layers {
+            for m in [&lw.w_gate, &lw.w_up, &lw.w_down] {
+                m.release();
+            }
+            if let Some(a) = lw.attention() {
+                for m in [Some(&a.wq), a.wk.as_ref(), a.wv.as_ref(), Some(&a.wo), a.gate.as_ref()].into_iter().flatten() {
+                    m.release();
+                }
+            }
+            if let Some(cv) = lw.conv() {
+                cv.in_proj.release();
+                cv.out_proj.release();
+            }
+            if let Some(p) = &lw.ple {
+                p.inp_gate.release();
+                p.proj.release();
+            }
+        }
+        w.classifier.as_ref().unwrap_or(&w.token_embedding).release();
+    }
+
     /// GPU seconds of the last [`GemmaGpu::forward`] per kind of stage;
     /// empty unless made with `profile`.
     pub fn profile(&self, gpu: &Gpu) -> Result<Vec<(&'static str, f64)>> {
