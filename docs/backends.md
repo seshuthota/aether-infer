@@ -7,6 +7,7 @@ One `Model::load` call, the backend as an option (`aether::Backend`):
 | `Cpu { cores }` | default | any target; NEON, dotprod, i8mm picked at run time on arm64 | every format and family |
 | `Gpu` | `--features vulkan` | a Vulkan 1.1 GPU with compute; tuned on the Adreno 830 | quantized GGUF (Q4_0, Q5_0, Q8_0, Q4_K, Q6_K), including LFM3 |
 | `GpuWithCpuPrompt { cores }` | `--features vulkan` | prompt batched on the CPU, its KV cache copied to the GPU, decode on the GPU | as `Gpu`; not Gemma 4 or LFM3 (`Unsupported`) |
+| `GpuWithCpuDecode { cores }` | `--features vulkan` | prompt batched on the GPU, its KV cache (and LFM3's conv states) copied to a CPU copy of the model, decode on the CPU; later turns prompt on the CPU | Gemma 4 and LFM3 (the per-layer GPU path); uniform models (Qwen, SmolLM2, Llama) are `Unsupported` |
 | `Dsp { dir, threads }` | `--features hexagon` | Hexagon v79 cDSP (Snapdragon 8 Elite) through FastRPC | `--pure` Q4_0 GGUF, or Q4_K_M; including LFM3 |
 
 A build without a backend's feature loads to an `ErrorKind::Unsupported`
@@ -33,6 +34,15 @@ error; so does a model the backend has no path for.
 - **What runs there.** Decode (one token a step), the prompt as batched
   passes, and few-token checking passes for prompt lookup. Greedy decoding
   takes the GPU's argmax instead of reading back the logits.
+- **GPU prompt, CPU decode.** `GpuWithCpuDecode` runs the prompt on the
+  GPU, copies its KV cache — and LFM3's 13 conv states — into a CPU copy
+  of the model, and decodes there (Gemma 4 and LFM3 only). The copy is
+  1.93 ms for Gemma 4 at 2048 tokens (42.0 MiB, 22.8 GB/s measured on the
+  phone; `HOST_CACHED` is no faster). It costs a second copy of the
+  weights: 4.6 GB peak PSS for Gemma 4 Q4_0 with both models, 3.3 GB with
+  the GPU's mapped weight pages released (`GemmaGpu::release_uploaded`,
+  done by this backend), and 3.3 / 2.3 GB for LFM3. Later turns prompt on
+  the CPU, whose cache is the live one; lookup/draft decoding is refused.
 - **Accuracy.** Decode rounds activations to 8 bits where the GPU has int8
   dot products; greedy text can part from the CPU's at a near tie a few
   tokens on. Perplexity and KL are checked against llama.cpp's.

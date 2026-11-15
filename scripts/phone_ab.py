@@ -39,6 +39,11 @@ def main():
     lock = open("/tmp/aether-phone.lock", "w")
     fcntl.flock(lock, fcntl.LOCK_EX)
     phone = Phone(args.serial, args.cool, args.min_cap)
+    # Hold the screen on for the session (screen-off drops wireless adb and
+    # the vendor's clock cap), and put both settings back on every exit,
+    # including the battery-floor return.
+    old_timeout = phone.shell("settings get system screen_off_timeout", 60).strip() or "30000"
+    old_stayon = phone.shell("settings get global stay_on_while_plugged_in", 60).strip() or "0"
     phone.sh("settings put system screen_off_timeout 2147483647", 60)
     phone.sh("svc power stayon true", 60)
     logf = open(args.out, "a", buffering=1)
@@ -51,24 +56,32 @@ def main():
     for name, cmd in runs:
         log(f"# {name}: {cmd}")
     log(f"# cool below {args.cool:.0f} C (zone0); cap floor {args.min_cap / 1e6:.2f} GHz; screen on")
-    for r in range(args.rounds):
-        order = runs if r % 2 == 0 else list(reversed(runs))
-        for name, cmd in order:
-            lv, chg = phone.level()
-            if lv < args.min_battery and not chg:
-                log(f"# battery {lv} % on battery, below --min-battery {args.min_battery}: stopping")
-                return
-            if not phone.cool(log):
-                log(f"# not cool enough, skipping {name} round {r}")
-                continue
-            phone.wake()
-            t, (p, q) = phone.temp(), phone.caps()
-            bat = phone.battery().replace("\n", "; ")
-            log(f"\n## {name} round {r} {time.strftime('%H:%M:%S')} start {t:.0f} C caps {p / 1e6:.2f}/{q / 1e6:.2f} GHz; {bat}")
-            rc, text = adb_cmd(phone, f"cd {REMOTE} && {cmd} 2>&1")
-            log(text.rstrip())
-            et, (ep, eq) = phone.temp(), phone.caps()
-            log(f"# end {time.strftime('%H:%M:%S')} {et:.0f} C caps {ep / 1e6:.2f}/{eq / 1e6:.2f} GHz; exit {rc}")
+    try:
+        for r in range(args.rounds):
+            order = runs if r % 2 == 0 else list(reversed(runs))
+            for name, cmd in order:
+                lv, chg = phone.level()
+                if lv < args.min_battery and not chg:
+                    log(f"# battery {lv} % on battery, below --min-battery {args.min_battery}: stopping")
+                    return
+                if not phone.cool(log):
+                    log(f"# not cool enough, skipping {name} round {r}")
+                    continue
+                phone.wake()
+                t, (p, q) = phone.temp(), phone.caps()
+                bat = phone.battery().replace("\n", "; ")
+                log(f"\n## {name} round {r} {time.strftime('%H:%M:%S')} start {t:.0f} C caps {p / 1e6:.2f}/{q / 1e6:.2f} GHz; {bat}")
+                rc, text = adb_cmd(phone, f"cd {REMOTE} && {cmd} 2>&1")
+                log(text.rstrip())
+                et, (ep, eq) = phone.temp(), phone.caps()
+                log(f"# end {time.strftime('%H:%M:%S')} {et:.0f} C caps {ep / 1e6:.2f}/{eq / 1e6:.2f} GHz; exit {rc}")
+    finally:
+        # "null" means it was unset: delete rather than write the word.
+        for key, value in (("system screen_off_timeout", old_timeout), ("global stay_on_while_plugged_in", old_stayon)):
+            if value == "null":
+                phone.sh(f"settings delete {key}", 60)
+            else:
+                phone.sh(f"settings put {key} {value}", 60)
 
 
 if __name__ == "__main__":

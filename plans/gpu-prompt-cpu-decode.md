@@ -1,13 +1,25 @@
 # P6 design: GPU prompt, CPU decode (Gemma 4, and LFM3 where it applies)
 
-**Status: design for approval. Nothing here is built.** The plan makes this an
-API + C ABI + AAR change and says to stop for a decision
+**Status (2026-11-15): P6a is built.** The user chose the new `Backend`
+variant, P6a only (GPU prompt at position 0; later turns on the CPU),
+`release_uploaded` part of P6, and the rest of the recommendations in §6
+(uniform models refused, the GPU's logits for the first token, lookup/draft
+refused, the proposed names). Mechanism: `8d01b29` (the cache handover and
+the two model proofs); surface: `b02646d` (`Backend::GpuWithCpuDecode`,
+`aether_open_gpu_cpu_decode`, `Aether.openGpuCpuDecode`, `--cpu-decode`).
+The two proofs compare every handed-over KV row and LFM3 conv state with
+the GPU's buffer at the CPU ring slot (exact), then 16 decode steps against
+a CPU prompt (greedy up to near-ties). Phone numbers are next; the
+measurements behind the decisions are in
+`../Aether/results/prompt-speed/p6-numbers-2026-11-15.md`.
+
+**Original status: design for approval.** The plan makes this an API + C ABI
++ AAR change and says to stop for a decision
 (`plans/prompt-speed.md:296–311`, rule at `plans/prompt-speed.md:129–130`).
 The decisions the user must make are at the end, §6.
 
 Written against `main` at `c0e8cbe` (the prompt-speed branch's P1-P3 code
-plus the review fixes), for `plans/prompt-speed.md` §P6 and §7. Status:
-**design for approval; nothing here is built.**
+plus the review fixes), for `plans/prompt-speed.md` §P6 and §7.
 
 ---
 
