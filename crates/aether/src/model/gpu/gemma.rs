@@ -411,9 +411,12 @@ impl GemmaGpu {
                 crate::model::config::LayerKind::Attention { .. } => {
                     let a = lw.attention().ok_or_else(|| what("is not attention"))?;
                     // The prompt's one-pass attention covers head sizes in
-                    // 32-value parts, up to 512.
-                    if !c.head_dim_of(l).is_multiple_of(32) || c.head_dim_of(l) > 512 {
-                        return Err(what(&format!("head size {} is not a multiple of 32 at most 512", c.head_dim_of(l))));
+                    // 16-value parts, up to 512, with a workgroup per K/V
+                    // head group (256 threads / (hs/16) pairs, its
+                    // n_heads/n_kv query heads).
+                    let (hs_l, g) = (c.head_dim_of(l), c.n_heads / c.n_kv_heads);
+                    if !hs_l.is_multiple_of(16) || hs_l > 512 || g == 0 || !(256 / (hs_l / 16)).is_multiple_of(g) {
+                        return Err(what(&format!("head size {hs_l} with {g} query heads a K/V head is not covered by the flash shader")));
                     }
                     let (hs, qd, kvd, own) = (c.head_dim_of(l), c.q_dim(l), c.kv_dim_of(l), c.owns_kv(l));
                     let mut ws = vec![(&a.wq, qd)];
@@ -728,7 +731,8 @@ impl GemmaGpu {
                         let scale = 1.0 / (a.hs as f32).sqrt();
                         let mut p = push(&[c.n_heads as u32, c.n_kv_heads as u32, a.hs as u32, a.cache_off as u32, a.qkv_dim as u32, nt, a.window as u32]);
                         p.extend(scale.to_le_bytes());
-                        r.dispatch(&a.flash, &p, [c.n_heads as u32, (n as u32).div_ceil(1024 / a.hs as u32), 1]);
+                        let tq = (4096 / (a.hs * (c.n_heads / c.n_kv_heads))).max(1);
+                        r.dispatch(&a.flash, &p, [c.n_kv_heads as u32, (n as u32).div_ceil(tq as u32), 1]);
                         end(r, "attention");
                     }
                     if let Some((gb, goff)) = &a.gate {

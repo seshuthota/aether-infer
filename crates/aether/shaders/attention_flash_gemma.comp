@@ -2,29 +2,32 @@
 #extension GL_KHR_shader_subgroup_shuffle : enable
 #extension GL_EXT_control_flow_attributes : enable
 // Gemma 4's prompt attention in one pass (flash attention, Dao et al.
-// 2022) for head sizes 256 and 512: workgroup (h, g) takes query head h and
-// the next `TQ` tokens of the batch, walks every position they can see and
-// writes the finished output to `att`. No `parts`, no merge, so a prompt
-// batch is no longer limited by the partial results' buffer.
+// 2022) for head sizes 128, 256 and 512: workgroup (x, g) takes K/V head x
+// (its `G = n_heads / n_kv` query heads) and the next `TQ` tokens of the
+// batch, walks every position they can see and writes the finished output
+// to `att`. No `parts`, no merge, so a prompt batch is not limited by the
+// partial results' buffer.
 //
-// A thread owns 16 of the head's values for one token: PARTS = hs / 16
-// threads per token (16 at hs 256, 32 at 512), TQ = 64 / PARTS tokens a
-// workgroup (4 and 2). The keys and values of SUB positions go through
-// shared memory as f16, read by every thread of the token's PARTS lanes at
-// once; a score is eight partial dot products (32 values each) added with
-// a subgroup-shuffle reduction over those lanes. One running (max m, sum l,
-// weighted sum acc) per token, rescaled as positions arrive, divided by l
-// at the end.
+// The workgroup's threads are pairs of (token, query head) × parts of the
+// head: PARTS = hs / 16 threads own a pair (16 values each), so 256
+// threads cover PAIRS = 256 / PARTS pairs, TQ = PAIRS / G tokens with all
+// G query heads. Staging a position's K/V once therefore serves all G
+// heads (8 for Gemma 4, 4 for LFM3), not one, and the heads that read the
+// whole context (no window) no longer re-read it per head.
+//
+// The keys and values of SUB positions go through shared memory as f16;
+// a score is four partial dot products (16 values each) added with a
+// subgroup-shuffle reduction over the pair's PARTS lanes. One running
+// (max m, sum l, weighted sum acc) per pair, rescaled as positions arrive,
+// divided by l at the end.
 //
 // `window` > 0 restricts a token at position p to p - window + 1 .. p
-// (Gemma 4's sliding-window layers); `scale` is the softmax scale after
-// q's own (the model folds `qscale` into q and passes attn_scale, 1.0 for
-// Gemma 4). The output layout is attention_merge.comp's and the tuned
-// path's: ((token · n_heads + head) · hs + d).
+// (the sliding-window layers); q already carries qscale, so the shader
+// multiplies q·k by `scale` = 1/√hs, as attention.comp does.
 //
-// Shared memory: SUB × hs / 4 uvec2 (f16 pairs) per array, 4 × 128 × 8 = 4
-// KiB each at hs 512; 8 KiB in all (Vulkan's guaranteed minimum is 16 KiB).
-layout(local_size_x = 64) in;
+// Shared memory: SUB × hs / 4 uvec2 (4 values each) per array: 4 × 128 ×
+// 8 = 4 KiB each at hs 512, 8 KiB in all.
+layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer Q { float q[]; };
 layout(std430, binding = 1) readonly buffer Kc { float kc[]; };
 layout(std430, binding = 2) readonly buffer Vc { float vc[]; };
@@ -34,27 +37,30 @@ layout(push_constant) uniform P {
     uint n_heads; uint n_kv; uint hs; uint layer_off; uint qstride; uint ntok; uint window; float scale;
 };
 
+const uint THREADS = 256;
 const uint SUB = 4;
 // The largest head (512) needs 512/4 uvec2 a position; smaller heads use
 // only the start of each position's row (h4).
 shared uvec2 ks[SUB * 128];
 shared uvec2 vs[SUB * 128];
 // 16 values = 4 vec4 = 4 uvec2 (f16 pairs).
-const uint V8 = 4;
+const uint V4 = 4;
 
 uvec2 pack4(vec4 v) { return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw)); }
 vec4 unpack4(uvec2 p) { return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y)); }
 
 void main() {
     uint id = gl_LocalInvocationID.x;
-    uint parts = hs / 16, tq = 64 / parts;
-    uint t = id / parts, part = id % parts;
+    uint parts = hs / 16, pairs = THREADS / parts;
+    uint g = n_heads / n_kv, tq = pairs / g;
+    uint pid = id / parts, part = id % parts;
+    uint t = pid % tq, head = pid / tq;
+    uint h = gl_WorkGroupID.x * g + head, kvh = gl_WorkGroupID.x;
     uint tok = gl_WorkGroupID.y * tq + t;
     bool live = tok < ntok;
-    uint at = pos + tok, h = gl_WorkGroupID.x;
-    uint h4 = hs / 4;
-    vec4 qv[V8], acc[V8];
-    [[unroll]] for (uint i = 0; i < V8; i++) {
+    uint at = pos + tok, h4 = hs / 4;
+    vec4 qv[V4], acc[V4];
+    [[unroll]] for (uint i = 0; i < V4; i++) {
         uint d = 16 * part + 4 * i;
         vec4 v = vec4(0.0);
         if (live) {
@@ -68,7 +74,7 @@ void main() {
         acc[i] = vec4(0.0);
     }
     float m = -1.0 / 0.0, l = 0.0;
-    uint kv_dim = n_kv * hs, kvo = layer_off + (h / (n_heads / n_kv)) * hs;
+    uint kv_dim = n_kv * hs, kvo = layer_off + kvh * hs;
     uint tok0 = gl_WorkGroupID.y * tq;
     // The positions any token of the workgroup can see. Every thread runs
     // the same iterations (the barriers need that).
@@ -78,7 +84,7 @@ void main() {
     if (window > 0 && pos + tok0 + 1 > window) first = pos + tok0 + 1 - window;
     for (uint j0 = first; j0 <= last; j0 += SUB) {
         uint n = min(SUB, last + 1 - j0);
-        for (uint k = id; k < n * h4; k += 64) {
+        for (uint k = id; k < n * h4; k += THREADS) {
             uint j = k / h4, vi = k % h4;
             uint src = kvo + (j0 + j) * kv_dim + 4 * vi;
             ks[j * h4 + vi] = pack4(vec4(kc[src], kc[src + 1], kc[src + 2], kc[src + 3]));
@@ -88,22 +94,22 @@ void main() {
         for (uint j = 0; j < n; j++) {
             uint tj = j0 + j;
             if (tj > at || (window > 0 && tj + window <= at)) continue;
-            uint b = j * h4 + part * V8;
+            uint b = j * h4 + part * V4;
             float p = 0.0;
-            [[unroll]] for (uint i = 0; i < V8; i++) p += dot(qv[i], unpack4(ks[b + i]));
+            [[unroll]] for (uint i = 0; i < V4; i++) p += dot(qv[i], unpack4(ks[b + i]));
             for (uint off = 1; off < parts; off <<= 1) p += subgroupShuffleXor(p, off);
-            vec4 v[V8];
-            [[unroll]] for (uint i = 0; i < V8; i++) v[i] = unpack4(vs[b + i]);
+            vec4 v[V4];
+            [[unroll]] for (uint i = 0; i < V4; i++) v[i] = unpack4(vs[b + i]);
             float s = p * scale, m2 = max(m, s), r = exp(m - m2), e = exp(s - m2);
             l = l * r + e;
-            [[unroll]] for (uint i = 0; i < V8; i++) acc[i] = acc[i] * r + e * v[i];
+            [[unroll]] for (uint i = 0; i < V4; i++) acc[i] = acc[i] * r + e * v[i];
             m = m2;
         }
         barrier();
     }
     if (!live) return;
     uint base = (tok * n_heads + h) * hs + 16 * part;
-    [[unroll]] for (uint i = 0; i < V8; i++) {
+    [[unroll]] for (uint i = 0; i < V4; i++) {
         vec4 v = acc[i] / l;
         o[base + 4 * i + 0] = v.x;
         o[base + 4 * i + 1] = v.y;

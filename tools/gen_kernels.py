@@ -299,6 +299,10 @@ def main():
         save(root, f"normadd_{n}", x=x, t=t, w=w, scale=np.array([0.7], np.float32), out=(x.astype(np.float64) + y) * 0.7)
     # Gemma 4's one-pass prompt attention (P2): a 256-token tile at depth
     # 2000, and sliding-window batches past the window.
+    # LFM3's 16 query heads to 4 K/V heads for the one-pass shader.
+    for pos0, nt in ((0, 1), (0, 33), (100, 7)):
+        q, k, v = f32(nt, 16, 128), f32(pos0 + nt, 4, 128), f32(pos0 + nt, 4, 128)
+        save(root, f"attention_causal_16x4x128_p{pos0}_t{nt}", q=q, k=k, v=v, out=attention_causal_ref(q, k, v, pos0))
     for hs in (256, 512):
         q, k, v = f32(256, 8, hs), f32(2256, 1, hs), f32(2256, 1, hs)
         save(root, f"attention_causal_8x1x{hs}_p2000_t256", q=q, k=k, v=v, out=attention_causal_ref(q, k, v, 2000))

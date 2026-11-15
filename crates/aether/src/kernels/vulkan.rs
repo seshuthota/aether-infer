@@ -2511,7 +2511,8 @@ mod tests {
                 let (shape, tail) = rest.split_once("_p").unwrap();
                 let (pos0, nt) = tail.split_once("_t").unwrap();
                 let d: Vec<usize> = shape.split('x').map(|s| s.parse().unwrap()).collect();
-                if !d[2].is_multiple_of(32) || d[2] > 512 {
+                let (g, parts) = (d[0] / d[1], d[2] / 16);
+                if !d[2].is_multiple_of(16) || d[2] > 512 || g == 0 || !(256 / parts).is_multiple_of(g) {
                     continue;
                 }
                 (d[0], d[1], d[2], pos0.parse().unwrap(), nt.parse().unwrap(), 0)
@@ -2544,8 +2545,8 @@ mod tests {
             let scale = 1.0 / (hs as f32).sqrt();
             let mut p = push_u32(&[nh as u32, nkv as u32, hs as u32, 0, qstride as u32, nt as u32, window as u32]);
             p.extend(scale.to_le_bytes());
-            let tq = 1024 / hs;
-            let cmds = gpu.record(|r| r.dispatch(&b, &p, [nh as u32, nt.div_ceil(tq) as u32, 1])).unwrap();
+            let tq = (4096 / (hs * (nh / nkv))).max(1);
+            let cmds = gpu.record(|r| r.dispatch(&b, &p, [nkv as u32, nt.div_ceil(tq) as u32, 1])).unwrap();
             gpu.submit(&cmds, false).unwrap();
             let (abs, _) = crate::testutil::max_errors(out.as_slice::<f32>(), &want);
             let vmax = vb.as_slice::<f32>().iter().fold(0.0f32, |m, x| m.max(x.abs()));
