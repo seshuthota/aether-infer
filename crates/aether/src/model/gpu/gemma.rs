@@ -47,7 +47,7 @@
 //! the few-token pass (lookup), the hybrid CPU prefill.
 
 use super::{AMAX_GROUPS, Mat, gemv_r, parts, per_stage, push};
-use crate::kernels::vulkan::{Bound, Buffer, Commands, Gpu, Kernel, Recorder, Result, groups_for};
+use crate::kernels::vulkan::{Bound, Buffer, Commands, Gpu, Kernel, MatQT, Recorder, Result, groups_for};
 use crate::model::Config;
 use crate::model::transformer::Weights;
 use crate::weight::Weight;
@@ -150,8 +150,11 @@ struct Layer {
 /// them on the CPU ([`crate::model::transformer::ple_inputs`], one token).
 struct PleGpu {
     /// `[n_layers · ple_dim, dim]` (Q8_0 for the shipping files; a
-    /// re-quantized file keeps its format and runs the f32 `qx_gemm`).
-    proj: Mat,
+    /// re-quantized file keeps its format). With int8 products, in
+    /// `qx_gemm_q8`'s layout (`MatQT::new_paired`, x quantized by `qx_x`),
+    /// else `qx_gemv`'s for the f32 `qx_gemm`. Only the prompt reads it
+    /// (decode's per-layer inputs are the CPU's), so it is one copy either way.
+    proj: PleProj,
     /// `proj · x` over the batch, into the projection's output.
     gemm: Bound,
     finish: Bound,
@@ -162,6 +165,11 @@ struct PleGpu {
     /// `n_layers · ple_dim`: a token's row of both buffers and the
     /// projection's rows.
     row: usize,
+}
+
+enum PleProj {
+    F32(Mat),
+    Q8(MatQT),
 }
 
 pub struct GemmaGpu {
@@ -273,28 +281,6 @@ impl GemmaGpu {
         let hg = zeros(batch * max_hid)?;
         let (pg, pg2) = (zeros(batch * pd)?, zeros(batch * pd)?);
         let ple_in = zeros(batch * nl * pd)?;
-        // Gemma 4's per-layer inputs for a prompt: one Q8_0 product of the
-        // batch's embeddings, then the per-layer norm and table add. The
-        // table stays on the CPU (1.3 GB); its rows for a batch are
-        // dequantized into `table` before the product runs.
-        let mut ple_kernels = Vec::new();
-        let (ple, gain) = match weights.ple.as_ref() {
-            Some(p) if has_ple => {
-                let row = nl * pd;
-                let proj = mat(gpu, &[(&p.proj, row)], "per-layer proj", false)?;
-                let (out, table) = (zeros(batch * row)?, zeros(batch * row)?);
-                let gain = f32buf(&p.proj_norm)?;
-                let gemm_k = gpu.qx_gemm_kernel(proj.ty(), false, false)?;
-                let [q, d] = proj.bufs();
-                let gemm = gemm_k.bind(gpu, &[q, d, &x, &out])?;
-                let finish_k = gpu.ple_finish_kernel()?;
-                let finish = finish_k.bind(gpu, &[&out, &table, &gain, &ple_in])?;
-                ple_kernels.extend([gemm_k, finish_k]);
-                (Some(PleGpu { proj, gemm, finish, table, _out: out, row }), Some(gain))
-            }
-            _ => (None, None),
-        };
-
         // The prompt's int8 products: x quantized to 8 bits into one buffer
         // (48 bytes a 32-value piece), with the tuned path's nibble-pair
         // order, into the `MatQ4_0T` product.
@@ -303,6 +289,42 @@ impl GemmaGpu {
         // group's eight rows even when the last batch is not a multiple of
         // 8.
         let xq = zeros(Gpu::f16t_pad(batch) * max_width.div_ceil(32) * 12)?;
+
+        // Gemma 4's per-layer inputs for a prompt: one Q8_0 product of the
+        // batch's embeddings, then the per-layer norm and table add. The
+        // table stays on the CPU (1.3 GB); its rows for a batch are
+        // dequantized into `table` before the product runs.
+        let mut ple_kernels = Vec::new();
+        let (ple, gain) = match weights.ple.as_ref() {
+            Some(p) if has_ple => {
+                let row = nl * pd;
+                let (out, table) = (zeros(batch * row)?, zeros(batch * row)?);
+                let gain = f32buf(&p.proj_norm)?;
+                // int8 (x quantized by `qx_x`) where the products are; the
+                // f32 `qx_gemm` otherwise (and with `Options::f32_gemm`).
+                let (proj, gemm_k, gemm) = match i8.then(|| MatQT::new_paired(gpu, &p.proj, row)) {
+                    Some(m) => {
+                        let m = m.map_err(|e| format!("per-layer proj: {e}"))?;
+                        let k = gpu.qx_gemm_q8_kernel(m.ty, false)?;
+                        let b = k.bind(gpu, &[&m.q, &m.s, &xq, &out])?;
+                        (PleProj::Q8(m), k, b)
+                    }
+                    None => {
+                        let m = mat(gpu, &[(&p.proj, row)], "per-layer proj", false)?;
+                        let k = gpu.qx_gemm_kernel(m.ty(), false, false)?;
+                        let [q, d] = m.bufs();
+                        let b = k.bind(gpu, &[q, d, &x, &out])?;
+                        (PleProj::F32(m), k, b)
+                    }
+                };
+                let finish_k = gpu.ple_finish_kernel()?;
+                let finish = finish_k.bind(gpu, &[&out, &table, &gain, &ple_in])?;
+                ple_kernels.extend([gemm_k, finish_k]);
+                (Some(PleGpu { proj, gemm, finish, table, _out: out, row }), Some(gain))
+            }
+            _ => (None, None),
+        };
+
         let quant_k = gpu.quant_xp_kernel(false)?;
         let qx_xb = quant_k.bind(gpu, &[&xb, &xq])?;
         let qx_att = quant_k.bind(gpu, &[&att, &xq])?;
@@ -1001,7 +1023,16 @@ impl GemmaGpu {
     fn record_ple(&self, r: &mut Recorder, n: usize, stages: &mut Vec<&'static str>) {
         let Some(ple) = &self.ple else { return };
         let row = ple.row;
-        r.dispatch(&ple.gemm, &push(&[row as u32, ple.proj.nb() as u32, n as u32, 0]), [row.div_ceil(64) as u32, n.div_ceil(64) as u32, 1]);
+        match &ple.proj {
+            PleProj::Q8(m) => {
+                Gpu::record_quant_x(r, &self.qx_x, 32 * m.nb, n);
+                r.barrier();
+                Gpu::record_qx_gemm_h(r, &ple.gemm, m, n, 0);
+            }
+            PleProj::F32(m) => {
+                r.dispatch(&ple.gemm, &push(&[row as u32, m.nb() as u32, n as u32, 0]), [row.div_ceil(64) as u32, n.div_ceil(64) as u32, 1]);
+            }
+        }
         r.barrier();
         r.stamp();
         stages.push("per-layer proj (batch)");
