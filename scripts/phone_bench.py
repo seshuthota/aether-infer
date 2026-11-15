@@ -146,7 +146,7 @@ def jobs(phone, variants, prompts, gen):
                 dev, bin = "gpu", os.environ.get("AETHER_A" if v == "aether-a" else "AETHER_B", v.replace("aether-", "aether-"))
             else:
                 bin = AETHER
-            cmd = f"cd {REMOTE} && ./{bin} bench -m {MODEL} -dev {dev} --cores 2-7 -p {','.join(map(str, prompts))} -n {gen} -r 1 2>&1"
+            cmd = f"cd {REMOTE} && ./{os.path.basename(bin)} bench -m {MODEL} -dev {dev} --cores 2-7 -p {','.join(map(str, prompts))} -n {gen} -r 1 2>&1"
             out.append((v, None, cmd, parse_bench))
         elif v == "llama":
             cmd = f"cd {REMOTE} && taskset fc ./llama-bench -m {MODEL} -t 6 -p {','.join(map(str, prompts))} -n {gen} -r 1 2>&1"
