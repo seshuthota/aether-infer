@@ -86,6 +86,7 @@ Aether's own:
   --tts-imatrix FILE        quantize --tts-format with this importance matrix (aether imatrix -m TTS_DIR)
   --cores LIST              the cores as a list (2-7)
   --cpu-prompt              with the GPU: the prompt on the CPU, decode on the GPU
+  --cpu-decode              with the GPU: the prompt on the GPU, decode on the CPU (Gemma 4, LFM3)
   --queue N                 requests that may wait for a slot (default 64; more get 503)
 
 Accepted and ignored (with a warning): -cb, --cont-batching, -kvu, --kv-unified, --no-webui,

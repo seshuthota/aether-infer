@@ -170,6 +170,7 @@ class MainActivity : Activity() {
                     val t0 = System.nanoTime()
                     session = when (where) {
                         "GPU" -> Aether.openGpu(file.path, coreList, MAX_SEQ)
+                        "GPU, CPU decode" -> Aether.openGpuCpuDecode(file.path, coreList, MAX_SEQ)
                         "DSP" -> Aether.openDsp(file.path, filesDir.path, MAX_SEQ)
                         else -> Aether.open(file.path, coreList, MAX_SEQ)
                     }
@@ -177,6 +178,7 @@ class MainActivity : Activity() {
                     val ms = (System.nanoTime() - t0) / 1e6
                     val on = when (where) {
                         "GPU" -> if (session!!.promptOnCpu) "GPU, prompt on CPU $coreList" else "GPU"
+                        "GPU, CPU decode" -> "GPU prompt, CPU decode $coreList"
                         "DSP" -> "Hexagon DSP"
                         else -> "CPU $coreList"
                     }
@@ -261,6 +263,6 @@ class MainActivity : Activity() {
         /** KV cache length: prompt plus reply, in tokens. */
         const val MAX_SEQ = 2048
         const val MAX_TOKENS = 512
-        val BACKENDS = listOf("CPU", "GPU", "DSP")
+        val BACKENDS = listOf("CPU", "GPU", "DSP", "GPU, CPU decode")
     }
 }
