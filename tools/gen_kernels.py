@@ -8,6 +8,7 @@ computed in float64 from those exact float32 inputs, then stored as float32):
   matmul_<d>x<n>/        w [d, n], x [n], out [d]               out = W @ x
   gemm_<t>x<d>x<n>/      w [d, n], x [t, n], out [t, d]         out = X @ W.T
   rmsnorm_<n>/           x, weight, out                         eps = 1e-5
+  plefinish_<t>x<nl>x<pd>/  p, t, g, cs, out                     Gemma's per-layer inputs after the projection
   gelu_<n>/              gate, up, out                          gelu_tanh(gate) * up (Gemma)
   softcap_<n>/           x, out                                 30 tanh(x / 30)
   plainnorm_<h>x<hs>/    x, out                                 RMSNorm per head, no gain, eps 1e-6
@@ -62,6 +63,25 @@ def rope_ref(x, pos, hs, theta, halves):
         out[:, 0::2] = a * c - b * s
         out[:, 1::2] = a * s + b * c
     return out.reshape(-1)
+
+
+def attention_causal_window_ref(q, k, v, pos0, window):
+    """Causal grouped-query attention over a batch with a sliding window:
+    token i at position pos0 + i sees positions max(0, pos0 + i + 1 - window)
+    ..= pos0 + i, in float64 from the float32 inputs."""
+    nt, nh, hs = q.shape
+    g = nh // k.shape[1]
+    q64, k64, v64 = (a.astype(np.float64) for a in (q, k, v))
+    out = np.empty((nt, nh, hs), np.float64)
+    for i in range(nt):
+        at = pos0 + i
+        lo = max(0, at + 1 - window)
+        for h in range(nh):
+            kvh = h // g
+            s = k64[lo : at + 1, kvh] @ q64[i, h] / np.sqrt(hs)
+            e = np.exp(s - s.max())
+            out[i, h] = (e / e.sum()) @ v64[lo : at + 1, kvh]
+    return out
 
 
 def attention_causal_ref(q, k, v, pos0):
@@ -278,6 +298,31 @@ def main():
         t64 = t.astype(np.float64)
         y = t64 / np.sqrt((t64 * t64).mean(axis=1, keepdims=True) + 1e-6) * w.astype(np.float64)
         save(root, f"normadd_{n}", x=x, t=t, w=w, scale=np.array([0.7], np.float32), out=(x.astype(np.float64) + y) * 0.7)
+    # Gemma 4's per-layer inputs after the projection (P3, `ple_finish.comp`):
+    # 3 tokens x 2 layers and 2 x 3 of 256 / 300 values, the shared gain's
+    # norm of the 1/√dim-scaled projection, the table row add and 1/√2.
+    for nt, nl, pd, dim in ((3, 2, 256, 1536), (2, 3, 300, 1024)):
+        p, t, g = f32(nt * nl, pd, scale=2.0), f32(nt * nl, pd, scale=0.3), f32(pd, scale=0.5) + 1.0
+        cs = 1.0 / np.sqrt(dim)
+        y = p.astype(np.float64) * cs
+        inv = 1.0 / np.sqrt((y * y).mean(axis=1, keepdims=True) + 1e-6)
+        out = (g.astype(np.float64) * y * inv + t.astype(np.float64) * np.sqrt(pd)) / np.sqrt(2.0)
+        save(root, f"plefinish_{nt}x{nl}x{pd}", p=p, t=t, g=g, cs=np.array([cs], np.float32), out=out)
+    # Gemma 4's one-pass prompt attention (P2): a 256-token tile at depth
+    # 2000, and sliding-window batches past the window.
+    # LFM3's 16 query heads to 4 K/V heads for the one-pass shader.
+    for pos0, nt in ((0, 1), (0, 33), (100, 7)):
+        q, k, v = f32(nt, 16, 128), f32(pos0 + nt, 4, 128), f32(pos0 + nt, 4, 128)
+        save(root, f"attention_causal_16x4x128_p{pos0}_t{nt}", q=q, k=k, v=v, out=attention_causal_ref(q, k, v, pos0))
+    for hs in (256, 512):
+        q, k, v = f32(256, 8, hs), f32(2256, 1, hs), f32(2256, 1, hs)
+        save(root, f"attention_causal_8x1x{hs}_p2000_t256", q=q, k=k, v=v, out=attention_causal_ref(q, k, v, 2000))
+        q, k, v = f32(4, 8, hs), f32(4, 1, hs), f32(4, 1, hs)
+        save(root, f"attention_causal_8x1x{hs}_p0_t4", q=q, k=k, v=v, out=attention_causal_ref(q, k, v, 0))
+    for hs, pos0, nt, window in ((256, 600, 33, 320), (512, 1500, 64, 512), (256, 0, 4, 512)):
+        q, k, v = f32(nt, 8, hs), f32(pos0 + nt, 1, hs), f32(pos0 + nt, 1, hs)
+        save(root, f"gemma_window_8x1x{hs}_p{pos0}_t{nt}_w{window}", q=q, k=k, v=v,
+             window=np.array(window, np.float32), out=attention_causal_window_ref(q, k, v, pos0, window))
     print(f"wrote {len(list(root.iterdir()))} cases to {root}")
 
 

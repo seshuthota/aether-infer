@@ -6,7 +6,9 @@
 //! activations and `smmla`, six threads, repacked rows), at Qwen2.5-0.5B
 //! shapes. GFLOP/s = 2 · rows · cols · tokens / time.
 //!
-//!   cargo run --release --target aarch64-linux-android --features vulkan --example vk_gemm -- [TOKENS]
+//!   cargo run --release --target aarch64-linux-android --features vulkan --example vk_gemm -- [TOKENS] [gemma]
+//!
+//! `gemma` benchmarks Gemma 4 E2B's shapes instead of Qwen's.
 //!
 //! GPU: GPU timestamps around back-to-back dispatches, median of 5 after a
 //! warm-up. CPU: wall time per call, median of `bench`.
@@ -20,6 +22,7 @@ use std::hint::black_box;
 
 fn main() {
     let t: usize = std::env::args().nth(1).map_or(256, |v| v.parse().unwrap());
+    let gemma = std::env::args().nth(2).as_deref() == Some("gemma");
     let gpu = Gpu::new().unwrap_or_else(|e| panic!("{e}"));
     let ks = [gpu.q4_0_gemm_kernel().unwrap()];
     let pool = if cfg!(target_arch = "aarch64") { Some(ThreadPool::new(&[2, 3, 4, 5, 6, 7]).unwrap()) } else { None };
@@ -28,7 +31,12 @@ fn main() {
     println!(
         "shape,rows,cols,gpu_ms,gpu_gflops,f16_ms,f16_gflops,texel_ms,texel_gflops,q8_ms,q8_gflops,qx_q4_0_ms,qx_q4_0_gflops,qx_q5_0_ms,qx_q5_0_gflops,qxh_q4_0_ms,qxh_q4_0_gflops,qxh_q5_0_ms,qxh_q5_0_gflops,cpu_ms,cpu_gflops"
     );
-    for (d, n, what) in [(896, 896, "wq/wo"), (4864, 896, "gate/up"), (896, 4864, "down")] {
+    let shapes: &[(usize, usize, &str)] = if gemma {
+        &[(12288, 1536, "gate/up"), (1536, 12288, "down"), (4096, 1536, "q/k/v"), (1536, 4096, "wo"), (256, 1536, "per-layer gate")]
+    } else {
+        &[(896, 896, "wq/wo"), (4864, 896, "gate/up"), (896, 4864, "down")]
+    };
+    for &(d, n, what) in shapes {
         let mut w = AlignedBuf::zeros(d * n);
         for (i, v) in w.iter_mut().enumerate() {
             *v = ((i * 7 % 13) as f32 - 6.0) * 0.01;

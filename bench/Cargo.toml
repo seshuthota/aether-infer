@@ -94,3 +94,7 @@ workspace = true
 [[example]]
 name = "profile_lfm3"
 required-features = ["vulkan"]
+
+[[example]]
+name = "profile_gemma_pp"
+required-features = ["vulkan"]

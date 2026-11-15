@@ -50,9 +50,12 @@ fn q4_0<'a>(w: &'a Weight, what: &str) -> Result<&'a [BlockQ4_0]> {
 }
 
 /// A matrix on the GPU: Q4_0 in the layout of the Q4_0 shaders (decode and
-/// prompt), any other format in `qx_gemv`'s (decode only).
+/// prompt), any other format in `qx_gemv`'s (decode only), or Q4_0 in
+/// `MatQ4_0T` for Gemma (whose decode GEMV and prompt GEMM both read that
+/// one copy).
 enum Mat {
     Q4_0(MatQ4_0),
+    Q4_0T(MatQ4_0T),
     Qx(MatQ),
 }
 
@@ -108,9 +111,26 @@ impl Mat {
         stacked(ws, what, |w, rows| Ok(Mat::Qx(MatQ::new(gpu, w, rows)?)))
     }
 
+    /// Every matrix in `qx_gemv`'s layout ([`MatQ`]), Q4_0 too: the layout
+    /// of `qx_gemv` and `qx_gemm`, for Gemma's f32 path.
+    fn new_qx(gpu: &Gpu, ws: &[(&Weight, usize)], what: &str) -> Result<Mat> {
+        stacked(ws, what, |w, rows| Ok(Mat::Qx(MatQ::new(gpu, w, rows)?)))
+    }
+
+    /// [`Mat::new`] with Q4_0 matrices in [`MatQ4_0T`], the layout of the
+    /// tuned prompt GEMM; their decode GEMV is `q4_0_gemv_t.comp`. One copy
+    /// of the weights serves both (Gemma's path).
+    fn new_t(gpu: &Gpu, ws: &[(&Weight, usize)], what: &str) -> Result<Mat> {
+        if let Weight::Q4_0(_) = ws[0].0 {
+            return Ok(Mat::Q4_0T(MatQ4_0T::new(gpu, &q4_0_stacked(ws, what)?, ws.iter().map(|w| w.1).sum())?));
+        }
+        stacked(ws, what, |w, rows| Ok(Mat::Qx(MatQ::new(gpu, w, rows)?)))
+    }
+
     fn rows(&self) -> usize {
         match self {
             Mat::Q4_0(m) => m.rows,
+            Mat::Q4_0T(m) => m.rows,
             Mat::Qx(m) => m.rows,
         }
     }
@@ -118,6 +138,7 @@ impl Mat {
     fn nb(&self) -> usize {
         match self {
             Mat::Q4_0(m) => m.nb,
+            Mat::Q4_0T(m) => m.nb,
             Mat::Qx(m) => m.nb,
         }
     }
@@ -125,7 +146,7 @@ impl Mat {
     /// ggml's type id.
     fn ty(&self) -> u32 {
         match self {
-            Mat::Q4_0(_) => 2,
+            Mat::Q4_0(_) | Mat::Q4_0T(_) => 2,
             Mat::Qx(m) => m.ty,
         }
     }
@@ -134,6 +155,7 @@ impl Mat {
     fn bufs(&self) -> [&Buffer; 2] {
         match self {
             Mat::Q4_0(m) => [&m.qs, &m.d],
+            Mat::Q4_0T(m) => [&m.q, &m.d],
             Mat::Qx(m) => [&m.qs, &m.sc],
         }
     }
@@ -286,7 +308,9 @@ pub struct Options {
     /// only the last (perplexity), at `batch × vocab` floats of memory.
     pub all_logits: bool,
     /// The prompt's products with the f32 shaders (`q4_0_gemm.comp`,
-    /// `qx_gemm.comp`) even where the f16 ones ([`F16`]) could run.
+    /// `qx_gemm.comp`) even where the f16 ones ([`F16`]) could run; for
+    /// [`GemmaGpu`], `qx_gemm` even where `q4_0_gemm_q8` (int8) could run,
+    /// on `qx_gemv`'s layout instead of the transposed `MatQ4_0T`.
     pub f32_gemm: bool,
     /// The prompt's products of a Q4_0 model with the f16 shader
     /// (`q4_0_gemm_h.comp`) even where the int8 one ([`F16::int8`]) could run.

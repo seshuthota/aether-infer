@@ -933,6 +933,27 @@ impl Gpu {
         }
         Kernel::with_spec(self, crate::spirv!("q4_0_gemv"), 5, 12, &[rows_per_32 / 4, accum.into(), glu.into(), norm.into()])
     }
+
+    /// Gemma 4's prompt attention in one pass
+    /// (`shaders/attention_flash_gemma.comp`): 256 threads over pairs of
+    /// (token, query head), five bindings, and pushes n_heads, n_kv, hs,
+    /// layer_off, qstride, ntok, window and the score scale (32 bytes). The
+    /// score reduction spans `hs / 16` lanes, so the caller must keep that at
+    /// most the device's subgroup size ([`GemmaGpu`] refuses the layer
+    /// otherwise); the kernel itself needs subgroup shuffles.
+    pub fn attention_flash_gemma_kernel(&self) -> Result<Kernel> {
+        if !self.info.subgroup_ops.contains(vk::SubgroupFeatureFlags::SHUFFLE) {
+            return Err(format!("Gemma's flash attention needs subgroup shuffles ({:?})", self.info.subgroup_ops));
+        }
+        Kernel::new(self, crate::spirv!("attention_flash_gemma"), 5, 32)
+    }
+
+    /// The decode product for a Q4_0 matrix in [`MatQ4_0T`]'s layout
+    /// (`shaders/q4_0_gemv_t.comp`): `out = W x` with x in f32, 64 threads
+    /// (64 rows) a workgroup, rows, nb and an unused word pushed.
+    pub fn q4_0_gemv_t_kernel(&self) -> Result<Kernel> {
+        Kernel::with_spec(self, crate::spirv!("q4_0_gemv_t"), 4, 12, &[])
+    }
 }
 
 impl Gpu {
@@ -1503,6 +1524,20 @@ mod tests {
                     gpu.qx_gemv(&k, &m, &x, &out, 1).unwrap();
                     let (_, rel) = crate::testutil::max_errors(&out.as_slice::<f32>()[..rows], &want[t * rows..(t + 1) * rows]);
                     assert!(rel < 1e-6 * (cols as f32).sqrt().max(4.0), "{} {name} R={r} token {t}: rel {rel:.2e}", dir.display());
+                }
+            }
+            // The transposed layout's decode GEMV (`q4_0_gemv_t.comp`).
+            if let Weight::Q4_0(blocks) = &w {
+                let mt = MatQ4_0T::new(&gpu, blocks, rows).unwrap();
+                let k = gpu.q4_0_gemv_t_kernel().unwrap();
+                let push: Vec<u8> = [rows as u32, (cols / 32) as u32, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+                let groups = [rows.div_ceil(64) as u32, 1, 1];
+                for (t, x_t) in xv.chunks_exact(cols).enumerate() {
+                    x.as_mut_slice::<f32>().copy_from_slice(x_t);
+                    out.as_mut_slice::<f32>().fill(f32::NAN);
+                    gpu.run(&k, &[&mt.q, &mt.d, &x, &out], &push, groups, 1).unwrap();
+                    let (_, rel) = crate::testutil::max_errors(&out.as_slice::<f32>()[..rows], &want[t * rows..(t + 1) * rows]);
+                    assert!(rel < 1e-6 * (cols as f32).sqrt().max(4.0), "{} {name} transposed gemv token {t}: rel {rel:.2e}", dir.display());
                 }
             }
         };
@@ -2180,6 +2215,9 @@ mod tests {
                 continue;
             };
             let (nh, nkv, hs, pos0, nt, window) = case;
+            if (hs / 16) as u32 > gpu.info.subgroup_size {
+                continue;
+            }
             let (_, q) = crate::testutil::read_npy(&dir.join("q.npy"));
             let (_, k) = crate::testutil::read_npy(&dir.join("k.npy"));
             let (_, v) = crate::testutil::read_npy(&dir.join("v.npy"));
@@ -2319,7 +2357,8 @@ mod tests {
     /// `geglu` on the `gelu_` cases, `softcap` on `softcap_`, `qkv_norm`
     /// (per-head norms, partial RoPE from numpy's table, q × √hs, k and v
     /// stored at the position) on `qknorm_` and its v path without a gain on
-    /// `plainnorm_`, and `norm_add` on `normadd_`. Relative bounds as the CPU
+    /// `plainnorm_`, `norm_add` on `normadd_`, and `ple_finish` on
+    /// `plefinish_`. Relative bounds as the CPU
     /// kernels' (`gemma_elementwise_matches_numpy`), 1e-5 where a norm sums
     /// a head first.
     #[test]
@@ -2442,6 +2481,18 @@ mod tests {
             assert!(rel < 1e-5, "{}: rel {rel:.2e}", d.display());
             n += 1;
         }
+        let ple_finish = Kernel::new(&gpu, crate::spirv!("ple_finish"), 4, 16).unwrap();
+        for d in cases("plefinish_") {
+            let (p, t, g, cs, want) = (arr(&d, "p"), arr(&d, "t"), arr(&d, "g"), arr(&d, "cs")[0], arr(&d, "out"));
+            let pd = g.len();
+            let (pb, tb, gb) = (buf(&p), buf(&t), buf(&g));
+            let ob = buf(&vec![f32::NAN; p.len()]);
+            let push: Vec<u8> = [(pd as u32).to_le_bytes(), 1e-6f32.to_le_bytes(), cs.to_le_bytes(), (pd as f32).sqrt().to_le_bytes()].concat();
+            run(&ple_finish.bind(&gpu, &[&pb, &tb, &gb, &ob]).unwrap(), &push, [(p.len() / pd) as u32, 1, 1]);
+            let (_, rel) = crate::testutil::max_errors(ob.as_slice::<f32>(), &want);
+            assert!(rel < 1e-5, "{}: rel {rel:.2e}", d.display());
+            n += 1;
+        }
         println!("Gemma shaders: {n} cases vs numpy");
         assert!(n >= 20, "only {n} cases");
     }
@@ -2452,5 +2503,84 @@ mod tests {
         let Some((worst, cases)) = prompt_attention_matches(&gpu, true) else { return };
         println!("attention flash: {cases} cases vs numpy, worst {worst:.2e} of max |v|");
         assert!(cases >= 60, "only {cases} golden cases");
+    }
+
+    /// Gemma 4's one-pass prompt attention (`attention_flash_gemma.comp`) on
+    /// the head sizes the tuned shader stops below: 8 query heads to 1 K/V
+    /// head at 256 and 512 (and LFM3's 128), causal, a 256-token tile at
+    /// depth 2000, and sliding-window batches past the window
+    /// (`attention_causal_window_8x1x<hs>_p<pos0>_t<nt>_w<window>`). The
+    /// goldens' score scale is 1/sqrt(hs); the model folds `qscale` into q
+    /// and passes attn_scale (1.0 for Gemma 4). Same f16-shared-memory
+    /// bound as the tuned shader's test.
+    #[test]
+    fn attention_flash_gemma_matches_reference() {
+        let Ok(gpu) = Gpu::new() else { return };
+        let Some(root) = crate::testutil::golden("kernels") else { return };
+        let k = gpu.attention_flash_gemma_kernel().unwrap();
+        let mut dirs: Vec<_> = std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path()).collect();
+        dirs.sort();
+        let (mut worst, mut tested) = (0.0f32, 0);
+        for dir in &dirs {
+            let name = dir.file_name().unwrap().to_str().unwrap().to_string();
+            let case = if let Some(rest) = name.strip_prefix("gemma_window_") {
+                let (shape, tail) = rest.split_once("_p").unwrap();
+                let (pos_nt, w) = tail.split_once("_w").unwrap();
+                let (pos0, nt) = pos_nt.split_once("_t").unwrap();
+                let d: Vec<usize> = shape.split('x').map(|s| s.parse().unwrap()).collect();
+                (d[0], d[1], d[2], pos0.parse::<usize>().unwrap(), nt.parse::<usize>().unwrap(), w.parse::<usize>().unwrap())
+            } else if let Some(rest) = name.strip_prefix("attention_causal_") {
+                let (shape, tail) = rest.split_once("_p").unwrap();
+                let (pos0, nt) = tail.split_once("_t").unwrap();
+                let d: Vec<usize> = shape.split('x').map(|s| s.parse().unwrap()).collect();
+                let (g, parts) = (d[0] / d[1], d[2] / 16);
+                if !d[2].is_multiple_of(16) || d[2] > 512 || g == 0 || !(256 / parts).is_multiple_of(g) {
+                    continue;
+                }
+                (d[0], d[1], d[2], pos0.parse().unwrap(), nt.parse().unwrap(), 0)
+            } else {
+                continue;
+            };
+            let (nh, nkv, hs, pos0, nt, window) = case;
+            if (hs / 16) as u32 > gpu.info.subgroup_size {
+                continue;
+            }
+            let (_, q) = crate::testutil::read_npy(&dir.join("q.npy"));
+            let (_, kb) = crate::testutil::read_npy(&dir.join("k.npy"));
+            let (_, vb) = crate::testutil::read_npy(&dir.join("v.npy"));
+            let (_, want) = crate::testutil::read_npy(&dir.join("out.npy"));
+            let qstride = nh * hs + 2 * nkv * hs;
+            let mut qb = gpu.buffer(nt * qstride * 4).unwrap();
+            qb.as_mut_slice::<f32>().fill(0.0);
+            for tok in 0..nt {
+                let (d, s) = (tok * qstride, tok * nh * hs);
+                qb.as_mut_slice::<f32>()[d..d + nh * hs].copy_from_slice(&q[s..s + nh * hs]);
+            }
+            let buf = |v: &[f32]| {
+                let mut b = gpu.buffer(v.len() * 4).unwrap();
+                b.as_mut_slice::<f32>().copy_from_slice(v);
+                b
+            };
+            let (kb, vb) = (buf(&kb), buf(&vb));
+            let mut out = gpu.buffer(nt * nh * hs * 4).unwrap();
+            out.as_mut_slice::<f32>().fill(f32::NAN);
+            let mut params = gpu.buffer(4).unwrap();
+            params.as_mut_slice::<u32>()[0] = pos0 as u32;
+            let b = k.bind(&gpu, &[&qb, &kb, &vb, &out, &params]).unwrap();
+            let scale = 1.0 / (hs as f32).sqrt();
+            let mut p = push_u32(&[nh as u32, nkv as u32, hs as u32, 0, qstride as u32, nt as u32, window as u32]);
+            p.extend(scale.to_le_bytes());
+            let tq = (4096 / (hs * (nh / nkv))).max(1);
+            let cmds = gpu.record(|r| r.dispatch(&b, &p, [nkv as u32, nt.div_ceil(tq) as u32, 1])).unwrap();
+            gpu.submit(&cmds, false).unwrap();
+            let (abs, _) = crate::testutil::max_errors(out.as_slice::<f32>(), &want);
+            let vmax = vb.as_slice::<f32>().iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            let bound = 4.0 * 2f32.powi(-11) * vmax;
+            assert!(abs <= bound, "{name}: abs {abs:.2e}, {:.2e} of max |v| (bound {bound:.2e})", abs / vmax);
+            worst = worst.max(abs / vmax);
+            tested += 1;
+        }
+        println!("Gemma attention flash: {tested} cases vs numpy, worst {worst:.2e} of max |v|");
+        assert!(tested >= 8, "only {tested} golden cases");
     }
 }
