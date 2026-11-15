@@ -34,20 +34,23 @@ What makes the reverse possible, and cheap, is an accident of the current code:
 
 So the handover is a plain CPU `memcpy` out of the mapped cache. No staging
 buffer, no `vkCmdCopyBuffer`, no extra synchronisation. At 2048 tokens it moves
-**42.0 MiB** for Gemma 4 E2B and **58.6 MiB** for LFM3 (§1.6), i.e. **2–4 ms,
-at worst ~18 ms**, against a 5.1 s prompt at the 400 tok/s target
-(`plans/prompt-speed.md:95`) — 0.1 % of time to first token.
+**42.0 MiB** for Gemma 4 E2B and **58.6 MiB** for LFM3 (§1.6), measured at
+**1.93 / 2.7 ms** (`p6_host_read`, §2.3), against a 5.1 s prompt at the
+400 tok/s target (`plans/prompt-speed.md:95`) — 0.04 % of time to first token.
 
 Costs that are not small, and that the user must accept:
 
 * **A second set of weights in host memory** — on the phone the CPU
   `Transformer` repacks every quantized matrix into a private copy and releases
   the mapping (`crates/aether/src/weight.rs:386–390`, `:73–77`; repacking is
-  aarch64-only and needs `smmla` + `dot4`, `crates/aether/src/kernels/mod.rs:470–475`):
-  +2.8 GB for Gemma 4 E2B Q4_0, +1.05 GB for LFM3 QAD-Q4_0, on top of the GPU
-  session's measured 3.41 GB PSS (`plans/gemma4-close.md:39`) — ≈ 6.2 GB peak for
-  Gemma 4. On the host the copy is a mapping and the extra RSS is pages the two
-  sides share, so this cost is invisible on the PC and real on the phone.
+  aarch64-only and needs `smmla` + `dot4`, `crates/aether/src/kernels/mod.rs:470–475`).
+  Measured on the phone (2026-11-15, `p6_mem`, results in
+  `../Aether/results/prompt-speed/p6-numbers-2026-11-15.md`): the CPU model's
+  private pages are **1.1 GB at load** and **1.5 GB after 32 decode steps** for
+  Gemma 4 E2B Q4_0, 1.1 GB for LFM3 QAD-Q4_0 (the 1.3 GB PLE table and the
+  embedding stay mapped, not repacked). Both models peak at **4.6 GB PSS** for
+  Gemma 4 (3.3 GB with `release_uploaded`) and 3.3 GB for LFM3 (2.3 GB
+  released) — not the 6.2 GB this section estimated before the measurement.
 * **Load time**: that repack is a full pass over the file.
 * **A new turning point in the API surface** (a `Backend` variant, a C symbol,
   a Kotlin method), which is the thing this document exists to decide.
@@ -307,15 +310,14 @@ nothing to overlap it with (the next thing that runs needs the cache).
 | Gemma 4 E2B | 42.0 MiB | 88.1 MB | 2.0 ms | 4.4 ms | 17.6 ms |
 | LFM3 1.7B | 58.6 MiB | 122.9 MB | 2.7 ms | 6.1 ms | 24.6 ms |
 
-The rate is the one open number: the repo has **no measurement of a read out of
-a Vulkan mapping**. The nearest measured numbers are the CPU streaming its own
-mirrored weights — 44.7 GB/s for QAD-Q4_0 (`plans/kquant-decode.md:19–20`) and
-~53 GB/s for LFM3 Q4_K_M (`plans/gemma4.md:59–60`), 36.6 GB/s for a 1.8 GB
-mapped read (`plans/gemma4-close.md:43`) — and the CPU's own copy loops are
-byte-shuffles at the same order. P6 must measure it (a timed stage in
-`bench/examples/profile_gemma_pp.rs`, or a 30-line `bench/examples` variant of
-`bench/examples/vk_bandwidth.rs`), and the design does not depend on which of
-the three columns it lands in: even 24.6 ms is 0.5 % of a 5.1 s prompt.
+The rate is **measured** (2026-11-15, `p6_host_read`, results in
+`../Aether/results/prompt-speed/p6-numbers-2026-11-15.md`): **22.8 GB/s**,
+1.93 ms for Gemma 4's 42 MiB (2.7 ms for LFM3's 58.6 MiB), against the CPU
+streaming its own mirrored weights' 44.7 GB/s for QAD-Q4_0
+(`plans/kquant-decode.md:19–20`) and ~53 GB/s for LFM3 Q4_K_M
+(`plans/gemma4.md:59–60`). `HOST_CACHED` is no faster (22.8 GB/s), so the
+cache keeps its memory type; heap is 20.9–21.8 GB/s, the same order. The
+copy is 0.04 % of a 5.1 s prompt either way.
 
 For comparison, the thing it replaces: the CPU prompt at 2048 is 88 tok/s
 (`plans/prompt-speed.md:98`) = 23.3 s, and the GPU prompt today is 173 tok/s
@@ -711,14 +713,17 @@ P6 — the mmproj encoder and the prompt would then be on different sessions.
    (`docs/benchmarks.md:10–12`), or allow them and document it?
 4. **The first token.** The GPU's logits (recommended, 0 ms) or a CPU re-step of
    the last prompt token (+29 ms, §2.4)?
-5. **The memory ceiling.** Ship with the CPU weight copy (~6.2 GB peak for Gemma 4)
-   after measuring it, or make the "release the GPU's mapped matrix pages"
-   optimisation (R1a) part of P6, or gate by device RAM?
+5. **The memory ceiling.** Measured: both models peak at 4.6 GB PSS for
+   Gemma 4, 3.3 GB with the "release the GPU's mapped matrix pages"
+   optimisation (R1a); LFM3 3.3 / 2.3 GB (`p6-numbers-2026-11-15.md`). Ship
+   with the copy and make R1a part of P6 (recommended — it is cheap and drops
+   1.4 GB of charged PSS), leave R1a out, or gate by device RAM?
 6. **`lookup` / draft models.** Refuse them on this backend (recommended, §4.4),
    or re-run the last 33 prompt tokens on the CPU to fill `conv_snap`
    (0.3–1 s for LFM3, nothing for Gemma 4 which has no conv layers)?
-7. **The `HOST_CACHED` cache** (§2.1): A/B it as part of P6, or keep the current
-   memory type and accept a slower copy?
+7. **The `HOST_CACHED` cache** (§2.1): **answered by measurement** — 22.8 GB/s
+   in both types, so keep the current memory type. The copy is 1.93 ms, not a
+   decision point.
 8. **Naming.** `GpuWithCpuDecode` / `aether_open_gpu_cpu_decode` /
    `openGpuCpuDecode`, and the CLI flag `--cpu-decode` (mirroring
    `--cpu-prompt`). Say if you want different names before the C ABI is set,
