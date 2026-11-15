@@ -47,7 +47,7 @@
 //! the few-token pass (lookup), the hybrid CPU prefill.
 
 use super::{AMAX_GROUPS, Mat, gemv_r, parts, per_stage, push};
-use crate::kernels::vulkan::{Bound, Buffer, Commands, Gpu, Kernel, MatQT, Recorder, Result, groups_for};
+use crate::kernels::vulkan::{AttnGemmBinds, AttnGemmShape, Bound, Buffer, Commands, Gpu, Kernel, MatQT, Recorder, Result, groups_for};
 use crate::model::Config;
 use crate::model::transformer::Weights;
 use crate::weight::Weight;
@@ -195,6 +195,10 @@ pub struct GemmaGpu {
     /// `Options::f32_gemm` keeps `qx_gemm.comp` on its own layout instead.
     i8: bool,
     _conv_state: Buffer,
+    /// The prompt's attention as plain products (the default for one K/V
+    /// head with fp16; `Options::attn_flash` keeps the one-pass shader),
+    /// with its five buffers (`Gpu::attn_gemm_sizes`).
+    attn_gemm: Option<(AttnGemmBinds, [Buffer; 5])>,
     logits: Buffer,
     logits_all: Option<Buffer>,
     params: Buffer,
@@ -270,6 +274,7 @@ impl GemmaGpu {
             Ok(b)
         };
         let zeros = |n: usize| f32buf(&vec![0.0; n]);
+        let mut kernels_extra: Vec<Kernel> = Vec::new();
 
         // Activations: one row per token of a batch; decode uses row 0.
         let x = zeros(batch * dim)?;
@@ -411,7 +416,7 @@ impl GemmaGpu {
         let post = Kernel::new(gpu, crate::spirv!("qkv_norm"), 6, 48)?;
         let attn = Kernel::new(gpu, crate::spirv!("attention"), 5, 28)?;
         let merge = Kernel::new(gpu, crate::spirv!("attention_merge"), 3, 12)?;
-        let flash = gpu.attention_flash_gemma_kernel()?;
+        let flash = gpu.attention_flash_gemma_kernel(opt.flash_sub)?;
         let geglu = Kernel::new(gpu, crate::spirv!("geglu"), 3, 16)?;
         let silu = u32::from(c.activation == crate::model::config::Activation::SwiGlu);
         let glu = Kernel::with_spec(gpu, crate::spirv!("geglu"), 3, 16, &[silu])?;
@@ -666,6 +671,18 @@ impl GemmaGpu {
         let (amax_parts, best) = (zeros(2 * AMAX_GROUPS)?, cached(1)?);
         let amax = argmax.bind(gpu, &[&logits, &amax_parts, &best])?;
 
+        // The prototype's buffers: one K/V head (every Gemma 4 layer's),
+        // the batch's query rows by the longest head, every position.
+        let attn_gemm = if !opt.attn_flash && c.n_kv_heads == 1 && gpu.info.fp16 {
+            let ks = gpu.attn_gemm_kernels()?;
+            let sizes = Gpu::attn_gemm_sizes(batch, c.n_heads, max_hs, c.seq_len);
+            let bufs: [Buffer; 5] = [gpu.buffer(sizes[0])?, gpu.buffer(sizes[1])?, gpu.buffer(sizes[2])?, gpu.buffer(sizes[3])?, gpu.buffer(sizes[4])?];
+            let binds = gpu.bind_attn_gemm(&ks, &qkv, &kc, &vc, &bufs, &att)?;
+            kernels_extra.extend(ks);
+            Some((binds, bufs))
+        } else {
+            None
+        };
         let mut keep = vec![xb, att, tmp, qkv, hb12, hg, pg, pg2, kc, vc, parts_buf, final_norm, amax_parts];
         keep.extend(keep_norms);
         keep.extend(gain);
@@ -674,6 +691,7 @@ impl GemmaGpu {
         kernels.extend(gemm_ks.into_iter().map(|(_, k)| k));
         kernels.extend(gemm_i8);
         kernels.extend(ple_kernels);
+        kernels.extend(kernels_extra);
         let mut m = GemmaGpu {
             config,
             batch,
@@ -689,6 +707,7 @@ impl GemmaGpu {
             qx_pg2,
             i8,
             _conv_state: conv_state,
+            attn_gemm,
             logits,
             logits_all,
             params,
@@ -835,12 +854,27 @@ impl GemmaGpu {
                         // so the shader divides q·k by √hs, as attention.comp
                         // does; attn_scale is not applied twice.
                         let scale = 1.0 / (a.hs as f32).sqrt();
-                        let mut p = push(&[c.n_heads as u32, c.n_kv_heads as u32, a.hs as u32, a.cache_off as u32, a.qkv_dim as u32, nt, a.window as u32]);
-                        p.extend(scale.to_le_bytes());
-                        let tq = Gpu::flash_tq(a.hs, c.n_heads / c.n_kv_heads);
-                        debug_assert!(tq > 0, "the guard admits no zero-token workgroup");
-                        r.dispatch(&a.flash, &p, [c.n_kv_heads as u32, (n as u32).div_ceil(tq as u32), 1]);
-                        end(r, "attention");
+                        if let Some((ag, _)) = &self.attn_gemm {
+                            let shape = AttnGemmShape {
+                                hs: a.hs,
+                                g: c.n_heads,
+                                qstride: a.qkv_dim,
+                                kv_dim: a.hs,
+                                cache_off: a.cache_off,
+                                pos: pos0,
+                                ntok: n,
+                                window: a.window,
+                                scale,
+                            };
+                            Gpu::record_attn_gemm(r, ag, &shape, &mut end);
+                        } else {
+                            let mut p = push(&[c.n_heads as u32, c.n_kv_heads as u32, a.hs as u32, a.cache_off as u32, a.qkv_dim as u32, nt, a.window as u32]);
+                            p.extend(scale.to_le_bytes());
+                            let tq = Gpu::flash_tq(a.hs, c.n_heads / c.n_kv_heads);
+                            debug_assert!(tq > 0, "the guard admits no zero-token workgroup");
+                            r.dispatch(&a.flash, &p, [c.n_kv_heads as u32, (n as u32).div_ceil(tq as u32), 1]);
+                            end(r, "attention");
+                        }
                     }
                     if let Some((gb, goff)) = &a.gate {
                         r.dispatch(gb, &push(&[a.hs as u32, a.qkv_dim as u32, *goff as u32, max_q as u32]), [c.n_heads as u32, nt, 1]);
@@ -1115,6 +1149,12 @@ impl GemmaGpu {
         })
     }
 
+    /// Whether a prompt's attention runs as plain products (else the
+    /// one-pass shader).
+    pub fn attn_products(&self) -> bool {
+        self.attn_gemm.is_some()
+    }
+
     /// GPU seconds of the last [`GemmaGpu::forward`] per kind of stage;
     /// empty unless made with `profile`.
     pub fn profile(&self, gpu: &Gpu) -> Result<Vec<(&'static str, f64)>> {
@@ -1277,15 +1317,20 @@ mod tests {
         let Ok(gpu) = Gpu::new() else { return };
         let Some(path) = crate::testutil::golden("gguf/gemma-4-E2B-it-Q4_0.gguf") else { return };
         let ids: Vec<usize> = (0..6).map(|i| 100 + (i * 37) % 5000).collect();
-        for (f32_gemm, bound) in [(false, 5e-2f32), (true, 1e-3f32)] {
+        // The attention as plain products (the default: f16 q and P
+        // besides the f16 K/V of the one-pass shader; measured 5-7e-4
+        // against the one-pass shader's 2-4e-4 with f32 products) and
+        // through the one-pass shader, against the same f32 decode.
+        for (f32_gemm, attn_flash, bound) in [(false, false, 5e-2f32), (true, false, 1e-3f32), (true, true, 1e-3f32)] {
             let (c, w, _) = crate::model::gguf::load(&path, 64).unwrap();
-            let mut m = GemmaGpu::with(&gpu, c.clone(), w, crate::model::gpu::Options { all_logits: true, f32_gemm, ..Default::default() }).unwrap();
+            let opt = crate::model::gpu::Options { all_logits: true, f32_gemm, attn_flash, ..Default::default() };
+            let mut m = GemmaGpu::with(&gpu, c.clone(), w, opt).unwrap();
             let batch = m.forward_batch(&gpu, &ids, 0).unwrap().to_vec();
             let v = c.vocab_size;
             for (p, &t) in ids.iter().enumerate() {
                 let one = m.forward(&gpu, t, p).unwrap().to_vec();
                 let (_, rel) = crate::testutil::max_errors(&one, &batch[p * v..(p + 1) * v]);
-                assert!(rel < bound, "f32_gemm {f32_gemm}, pos {p}: rel {rel:.2e}");
+                assert!(rel < bound, "f32_gemm {f32_gemm}, attn_flash {attn_flash}, pos {p}: rel {rel:.2e}");
             }
         }
     }

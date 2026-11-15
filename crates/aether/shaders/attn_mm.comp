@@ -1,0 +1,95 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+// The prompt's attention as plain products (a prototype beside
+// attention_flash_gemma.comp): with both operands in f16, k-major,
+//
+//   o[c · ldo + r] = Σ_k A[k][r] · B[k][c]
+//
+// A[k][r] at a[k · rq + r / 4] (rq = A's row length / 4), B[k][c] at
+// b[k · npad / 4 + c / 4]. The thread shape is q4_0_gemm_h.comp's: 4 rows ×
+// 8 columns a thread, 64 threads (256 rows) a workgroup, no shared memory;
+// the 8 columns of an input are two loads, the same for the whole
+// workgroup. ACC32: every product added in f32 (an f16 × f16 product is
+// exact in f32, so only the inputs are rounded; the scores); else summed
+// in f16 over 16 inputs, then in f32 (the output, where P ≤ 1).
+//
+// Columns are a batch's query rows, c = token · g + head (g query heads a
+// K/V head), the token at position pos + c / g. A token at position p sees
+// positions lo(p) .. p, lo(p) = p − window + 1 with a window (≥ 0), else 0;
+// positions start at jlo (the first one any token of the batch sees).
+//
+// MODE 0, the scores S = K · Q: rows are positions (row r = jlo + r), k the
+//   head's values. A workgroup whose 256 positions no token of its 8
+//   columns sees writes nothing (the softmax never reads them).
+// MODE 1, the output O = P · V: rows are the head's values, k positions
+//   (k = jlo + k). A workgroup sums only over the positions its 8 columns'
+//   tokens see together; P is 0 for the rest of that range.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { f16vec4 a[]; };
+layout(std430, binding = 1) readonly buffer B { f16vec4 b[]; };
+layout(std430, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P {
+    uint rows; uint kdim; uint cols; uint npad; uint ldo; uint rq; uint pos; uint jlo; uint window; uint g;
+};
+layout(constant_id = 0) const uint MODE = 0;
+layout(constant_id = 1) const bool ACC32 = false;
+
+uint lo_of(uint p) { return (window > 0 && p + 1 > window) ? p + 1 - window : 0; }
+
+void main() {
+    uint quad = gl_GlobalInvocationID.x;
+    uint c0 = gl_WorkGroupID.y * 8, n4 = npad / 4;
+    uint cl = min(c0 + 7, cols - 1);
+    uint pmin = pos + c0 / g, pmax = pos + cl / g;
+    uint k0 = 0, k1 = kdim;
+    if (MODE == 0) {
+        uint r0 = gl_WorkGroupID.x * 256;
+        if (jlo + r0 > pmax || jlo + r0 + 255 < lo_of(pmin)) return;
+    } else {
+        k0 = max(lo_of(pmin), jlo) - jlo;
+        k1 = min(kdim, pmax + 1 - jlo);
+    }
+    if (4 * quad >= rows) return;
+    vec4 acc[8];
+    for (uint t = 0; t < 8; t++) acc[t] = vec4(0.0);
+    if (ACC32) {
+        for (uint k = k0; k < k1; k++) {
+            vec4 w = vec4(a[k * rq + quad]);
+            vec4 xa = vec4(b[k * n4 + c0 / 4]), xb = vec4(b[k * n4 + c0 / 4 + 1]);
+            acc[0] += w * xa.x;
+            acc[1] += w * xa.y;
+            acc[2] += w * xa.z;
+            acc[3] += w * xa.w;
+            acc[4] += w * xb.x;
+            acc[5] += w * xb.y;
+            acc[6] += w * xb.z;
+            acc[7] += w * xb.w;
+        }
+    } else for (uint kb = k0; kb < k1; kb += 16) {
+        uint ke = min(kb + 16, k1);
+        f16vec4 part[8];
+        for (uint t = 0; t < 8; t++) part[t] = f16vec4(0.0);
+        for (uint k = kb; k < ke; k++) {
+            f16vec4 w = a[k * rq + quad];
+            f16vec4 xa = b[k * n4 + c0 / 4], xb = b[k * n4 + c0 / 4 + 1];
+            part[0] += w * xa.x;
+            part[1] += w * xa.y;
+            part[2] += w * xa.z;
+            part[3] += w * xa.w;
+            part[4] += w * xb.x;
+            part[5] += w * xb.y;
+            part[6] += w * xb.z;
+            part[7] += w * xb.w;
+        }
+        for (uint t = 0; t < 8; t++) acc[t] += vec4(part[t]);
+    }
+    for (uint t = 0; t < 8; t++) {
+        uint c = c0 + t;
+        if (c >= cols) break;
+        for (uint e = 0; e < 4; e++) {
+            uint row = 4 * quad + e;
+            if (row < rows) o[c * ldo + row] = acc[t][e];
+        }
+    }
+}
