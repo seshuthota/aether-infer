@@ -935,10 +935,16 @@ impl Gpu {
     }
 
     /// Gemma 4's prompt attention in one pass
-    /// (`shaders/attention_flash_gemma.comp`): 64 threads, five bindings,
-    /// and pushes n_heads, n_kv, hs, layer_off, qstride, ntok, window and
-    /// the score scale (32 bytes).
+    /// (`shaders/attention_flash_gemma.comp`): 256 threads over pairs of
+    /// (token, query head), five bindings, and pushes n_heads, n_kv, hs,
+    /// layer_off, qstride, ntok, window and the score scale (32 bytes). The
+    /// score reduction spans `hs / 16` lanes, so the caller must keep that at
+    /// most the device's subgroup size ([`GemmaGpu`] refuses the layer
+    /// otherwise); the kernel itself needs subgroup shuffles.
     pub fn attention_flash_gemma_kernel(&self) -> Result<Kernel> {
+        if !self.info.subgroup_ops.contains(vk::SubgroupFeatureFlags::SHUFFLE) {
+            return Err(format!("Gemma's flash attention needs subgroup shuffles ({:?})", self.info.subgroup_ops));
+        }
         Kernel::new(self, crate::spirv!("attention_flash_gemma"), 5, 32)
     }
 
@@ -2209,6 +2215,9 @@ mod tests {
                 continue;
             };
             let (nh, nkv, hs, pos0, nt, window) = case;
+            if (hs / 16) as u32 > gpu.info.subgroup_size {
+                continue;
+            }
             let (_, q) = crate::testutil::read_npy(&dir.join("q.npy"));
             let (_, k) = crate::testutil::read_npy(&dir.join("k.npy"));
             let (_, v) = crate::testutil::read_npy(&dir.join("v.npy"));
@@ -2533,6 +2542,9 @@ mod tests {
                 continue;
             };
             let (nh, nkv, hs, pos0, nt, window) = case;
+            if (hs / 16) as u32 > gpu.info.subgroup_size {
+                continue;
+            }
             let (_, q) = crate::testutil::read_npy(&dir.join("q.npy"));
             let (_, kb) = crate::testutil::read_npy(&dir.join("k.npy"));
             let (_, vb) = crate::testutil::read_npy(&dir.join("v.npy"));

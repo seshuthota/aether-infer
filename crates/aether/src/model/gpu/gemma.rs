@@ -20,12 +20,13 @@
 //!   the A/B. (A row-major sibling of the GEMM was measured at 1.6-6.5x
 //!   slower on the Adreno for these shapes and is not kept.)
 //! - attention: a prompt in one pass through `attention_flash_gemma.comp`
-//!   (online softmax, f16 K/V in shared memory, 64 threads covering 8 or 4
-//!   tokens at head size 256 / 512), so its batch is 256 at any depth;
-//!   decode through `attention.comp` + `attention_merge.comp` (one
-//!   workgroup per head, 64-position chunk and token). The sliding window
-//!   is a start position on a full-length cache (no ring), and layers 15–34
-//!   read the cache of their source layer;
+//!   (online softmax, f16 K/V in shared memory, 256 threads over pairs of
+//!   (token, query head): 16 values a thread, and all `n_heads / n_kv`
+//!   query heads of a K/V head share the staged positions), so its batch
+//!   is 256 at any depth; decode through `attention.comp` +
+//!   `attention_merge.comp` (one workgroup per head, 64-position chunk and
+//!   token). The sliding window is a start position on a full-length cache
+//!   (no ring), and layers 15–34 read the cache of their source layer;
 //! - Gemma's own steps through `qkv_norm.comp`, `geglu.comp`,
 //!   `norm_add.comp` and `softcap.comp`.
 //!
@@ -297,8 +298,9 @@ impl GemmaGpu {
         // (48 bytes a 32-value piece), with the tuned path's nibble-pair
         // order, into the `MatQ4_0T` product.
         let max_width = dim.max(max_hid).max(max_q).max(pd);
-        // Rows padded to a multiple of 8: the int8 GEMM reads a token group's
-        // eight rows even when the batch is 63 (as at 2048 positions).
+        // Rows padded to a multiple of 8: the int8 GEMM reads a token
+        // group's eight rows even when the last batch is not a multiple of
+        // 8.
         let xq = zeros(Gpu::f16t_pad(batch) * max_width.div_ceil(32) * 12)?;
         let quant_k = gpu.quant_xp_kernel(false)?;
         let qx_xb = quant_k.bind(gpu, &[&xb, &xq])?;
@@ -463,8 +465,13 @@ impl GemmaGpu {
                     // head group (256 threads / (hs/16) pairs, its
                     // n_heads/n_kv query heads).
                     let (hs_l, g) = (c.head_dim_of(l), c.n_heads / c.n_kv_heads);
-                    if !hs_l.is_multiple_of(16) || hs_l > 512 || g == 0 || !(256 / (hs_l / 16)).is_multiple_of(g) {
-                        return Err(what(&format!("head size {hs_l} with {g} query heads a K/V head is not covered by the flash shader")));
+                    // The score reduction spans hs / 16 lanes of one subgroup.
+                    let lanes = (hs_l / 16) as u32;
+                    if !hs_l.is_multiple_of(16) || hs_l > 512 || g == 0 || !(256 / lanes as usize).is_multiple_of(g) || lanes > gpu.info.subgroup_size {
+                        return Err(what(&format!(
+                            "head size {hs_l} with {g} query heads a K/V head is not covered by the flash shader (subgroup {} lanes)",
+                            gpu.info.subgroup_size
+                        )));
                     }
                     let (hs, qd, kvd, own) = (c.head_dim_of(l), c.q_dim(l), c.kv_dim_of(l), c.owns_kv(l));
                     let mut ws = vec![(&a.wq, qd)];
