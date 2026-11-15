@@ -1309,6 +1309,26 @@ impl GpuNet {
             GpuNet::Gemma(_) => Err("the per-layer GPU path runs its prompt on the GPU (no CPU prefill yet)".into()),
         }
     }
+
+    /// Copies a GPU prompt's KV cache (positions `0..n`) and LFM3's conv
+    /// states into a CPU [`crate::model::transformer::Transformer`] of the
+    /// same file, so it decodes from `n`. Built for the per-layer path;
+    /// [`GpuNet::Uniform`] returns an error (its GPU decode is the reason to
+    /// use it at all).
+    pub fn download_cache(&mut self, cpu: &mut crate::model::transformer::Transformer, n: usize) -> Result<()> {
+        match self {
+            GpuNet::Uniform(_) => Err("the CPU-decode handover is for the per-layer GPU path (Gemma 4, LFM3)".into()),
+            GpuNet::Gemma(m) => m.download_cache(cpu, n),
+        }
+    }
+
+    /// See [`GemmaGpu::release_uploaded`]. A no-op on the uniform path,
+    /// which is not used with a CPU decode copy.
+    pub fn release_uploaded(&self) {
+        if let GpuNet::Gemma(m) = self {
+            m.release_uploaded();
+        }
+    }
 }
 
 /// Workgroups of the argmax's first pass.

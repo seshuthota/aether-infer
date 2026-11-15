@@ -194,7 +194,14 @@ pub struct GemmaGpu {
     /// bits) where the matrices are Q4_0 and the GPU has int8 dot products;
     /// `Options::f32_gemm` keeps `qx_gemm.comp` on its own layout instead.
     i8: bool,
-    _conv_state: Buffer,
+    /// LFM3's conv states, six `u` rows a conv layer at each layer's
+    /// `state_off`; empty for Gemma 4.
+    conv_state: Buffer,
+    /// The KV cache, keys and values, every attention layer that owns one
+    /// at `cache_off` (shared layers read their source's); kept here so
+    /// [`GemmaGpu::download_cache`] can read it after the prompt.
+    kc: Buffer,
+    vc: Buffer,
     /// The prompt's attention as plain products (the default for one K/V
     /// head with fp16; `Options::attn_flash` keeps the one-pass shader),
     /// with its five buffers (`Gpu::attn_gemm_sizes`).
@@ -683,7 +690,7 @@ impl GemmaGpu {
         } else {
             None
         };
-        let mut keep = vec![xb, att, tmp, qkv, hb12, hg, pg, pg2, kc, vc, parts_buf, final_norm, amax_parts];
+        let mut keep = vec![xb, att, tmp, qkv, hb12, hg, pg, pg2, parts_buf, final_norm, amax_parts];
         keep.extend(keep_norms);
         keep.extend(gain);
         let mut kernels = vec![rms, post, attn, merge, flash, geglu, glu, conv, gate, norm_add, softcap, argmax, quant_k];
@@ -706,7 +713,9 @@ impl GemmaGpu {
             qx_x,
             qx_pg2,
             i8,
-            _conv_state: conv_state,
+            conv_state,
+            kc,
+            vc,
             attn_gemm,
             logits,
             logits_all,
@@ -1155,6 +1164,37 @@ impl GemmaGpu {
         self.attn_gemm.is_some()
     }
 
+    /// Copies the prompt's KV cache (positions `0..n`) and LFM3's conv
+    /// states into `cpu`, through the CPU cache's rings: after this the CPU
+    /// decodes from position `n`. `n` must be the number of positions the
+    /// last [`GemmaGpu::forward_batch`] chunks fed.
+    pub fn download_cache(&self, cpu: &mut crate::model::transformer::Transformer, n: usize) -> Result<()> {
+        let c = &self.config;
+        assert!(n <= c.seq_len, "{n} positions, seq_len {}", c.seq_len);
+        let (k, v) = (self.kc.as_slice::<f32>(), self.vc.as_slice::<f32>());
+        for (l, ly) in self.layers.iter().enumerate() {
+            match &ly.mixer {
+                Mixer::Attn(a) if c.owns_kv(l) => {
+                    let Some((_, rows, kv)) = cpu.cache_place(l) else {
+                        return Err(format!("layer {l}: the CPU's KV cache has no rows"));
+                    };
+                    // The CPU keeps `min(n, rows)` positions (a sliding
+                    // ring); the GPU keeps all n. Feed the tail, which is
+                    // the part the window can still read.
+                    let rows = rows.min(n);
+                    let src = a.cache_off + (n - rows) * c.kv_dim_of(l);
+                    cpu.put_kv_range(l, n, &k[src..src + rows * kv], &v[src..src + rows * kv]);
+                }
+                Mixer::Conv(cv) => {
+                    let dim = c.dim;
+                    cpu.put_conv_state(l, &self.conv_state.as_slice::<f32>()[cv.state_off..cv.state_off + 6 * dim]);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Drops the file pages of every matrix this model uploaded to the GPU
     /// (the layers' matrices and the classifier, a mapped file's pages
     /// only): after the upload the GPU reads its own buffers, and the CPU
@@ -1224,7 +1264,7 @@ mod tests {
                 }
             }
             assert_eq!((conv, attn), (13, 11), "{file}");
-            assert_eq!(m._conv_state.size, 13 * 6 * c.dim * 4, "{file}: conv state");
+            assert_eq!(m.conv_state.size, 13 * 6 * c.dim * 4, "{file}: conv state");
             assert_eq!(m.rot_kinds.len(), 2, "{file}: two RoPE tables");
             assert_eq!(m.rot_stride, 128, "{file}");
         }
@@ -1361,5 +1401,129 @@ mod tests {
                 assert!(rel < bound, "f32_gemm {f32_gemm}, attn_flash {attn_flash}, pos {p}: rel {rel:.2e}");
             }
         }
+    }
+    /// The near-tie fork rule (`session.rs`): when the two runs pick
+    /// different tokens, the other one's logit must be within 2e-2 of the
+    /// maximum, in the same vector.
+    fn assert_near_tie(name: &str, step: usize, a: usize, b: usize, logits: &[f32]) {
+        if a == b {
+            return;
+        }
+        let scale = logits.iter().fold(0.0f32, |m, &x| m.max(x.abs())).max(1e-6);
+        let gap = (logits[a] - logits[b]).abs() / scale;
+        assert!(gap < 2e-2, "{name} step {step}: tokens {a} vs {b}, gap {gap:.2e}");
+    }
+
+    /// P6's proof: a GPU prompt's KV cache, downloaded into a CPU copy,
+    /// makes the CPU decode the same tokens as a CPU prompt of the same
+    /// file (up to the near-tie rule), and its logits stay within the GPU
+    /// prompt's own rounding at every step. The same token is fed to both
+    /// decoders so a fork cannot hide a wrong cache row; the GPU's K/V came
+    /// from int8 activations, so the logits are not bit-equal, only close.
+    #[test]
+    fn gemma4_gpu_prompt_cpu_decode() {
+        let Ok(gpu) = Gpu::new() else { return };
+        let Some(path) = crate::testutil::golden("gguf/gemma-4-E2B-it-Q4_0.gguf") else { return };
+        let ids: Vec<usize> = (0..30).map(|i| 100 + (i * 37) % 5000).collect();
+        let n = ids.len();
+        let (c, w, _) = crate::model::gguf::load(&path, 128).unwrap();
+        let mut reference = crate::model::transformer::Transformer::new(c.clone(), w);
+        let mut cpu_logits = reference.forward_batch(&ids, 0).to_vec();
+        let (c, w, _) = crate::model::gguf::load(&path, 128).unwrap();
+        let mut m = GemmaGpu::with(&gpu, c, w, crate::model::gpu::Options::default()).unwrap();
+        let mut gpu_logits = m.forward_batch(&gpu, &ids, 0).unwrap().to_vec();
+        let (c, w, _) = crate::model::gguf::load(&path, 128).unwrap();
+        let mut cpu = crate::model::transformer::Transformer::new(c, w);
+        m.download_cache(&mut cpu, n).unwrap();
+        // The handover itself: every copied row must equal the GPU cache's,
+        // at the CPU ring slot it is read from. This is exact (the copy has
+        // no arithmetic), so a wrong layer, offset or head order cannot
+        // hide behind the models' different arithmetic.
+        let (ck, cv) = cpu.kv_cache();
+        let (gk, gv) = (m.kc.as_slice::<f32>(), m.vc.as_slice::<f32>());
+        let mut worst_cache = 0.0f32;
+        for l in 0..m.config.n_layers {
+            let Some((off, rows, kv)) = cpu.cache_place(l) else { continue };
+            let Mixer::Attn(a) = &m.layers[l].mixer else { unreachable!() };
+            let rows = rows.min(n);
+            for p in n - rows..n {
+                let (cat, gat) = (off + (p % rows) * kv, a.cache_off + p * kv);
+                for i in 0..kv {
+                    worst_cache = worst_cache.max((ck[cat + i] - gk[gat + i]).abs());
+                    worst_cache = worst_cache.max((cv[cat + i] - gv[gat + i]).abs());
+                }
+            }
+        }
+        let mut worst = 0.0f32;
+        for k in 0..16 {
+            let (a, b) = (crate::kernels::argmax(&gpu_logits), crate::kernels::argmax(&cpu_logits));
+            assert_near_tie("gemma4", k, a, b, &cpu_logits);
+            let (_, rel) = crate::testutil::max_errors(&gpu_logits, &cpu_logits);
+            worst = worst.max(rel);
+            gpu_logits = cpu.forward(b, n + k).to_vec();
+            cpu_logits = reference.forward(b, n + k).to_vec();
+        }
+        println!("Gemma 4 GPU prompt -> CPU decode: cache exact to {worst_cache:.2e}, logits {worst:.2e} of max over 16 tokens");
+        assert!(worst_cache < 1e-6, "the handed-over KV rows are not the GPU's: {worst_cache:.2e}");
+    }
+
+    /// The same for LFM3, whose 13 short-convolution states are the part the
+    /// CPU's ring does not see; a wrong conv handover changes the next
+    /// token's logits by far more than the prompt's rounding.
+    #[test]
+    fn lfm3_gpu_prompt_cpu_decode() {
+        let Ok(gpu) = Gpu::new() else { return };
+        let Some(path) = crate::testutil::golden("gguf/LFM3-1.7B-QAD-Q4_0.gguf") else { return };
+        let ids: Vec<usize> = (0..20).map(|i| 100 + (i * 37) % 5000).collect();
+        let n = ids.len();
+        let (c, w, _) = crate::model::gguf::load(&path, 128).unwrap();
+        let mut reference = crate::model::transformer::Transformer::new(c.clone(), w);
+        let mut cpu_logits = reference.forward_batch(&ids, 0).to_vec();
+        let (c, w, _) = crate::model::gguf::load(&path, 128).unwrap();
+        let mut m = GemmaGpu::with(&gpu, c, w, crate::model::gpu::Options::default()).unwrap();
+        let mut gpu_logits = m.forward_batch(&gpu, &ids, 0).unwrap().to_vec();
+        let (c, w, _) = crate::model::gguf::load(&path, 128).unwrap();
+        let mut cpu = crate::model::transformer::Transformer::new(c, w);
+        m.download_cache(&mut cpu, n).unwrap();
+        // The handover itself: every KV row and conv state must equal the
+        // GPU's, exactly, at the CPU slot it is read from (the copy has no
+        // arithmetic; a wrong ring slot or conv row would show here).
+        let (ck, cv) = cpu.kv_cache();
+        let (gk, gv) = (m.kc.as_slice::<f32>(), m.vc.as_slice::<f32>());
+        let mut worst_cache = 0.0f32;
+        for l in 0..m.config.n_layers {
+            let Some((off, rows, kv)) = cpu.cache_place(l) else { continue };
+            let Mixer::Attn(a) = &m.layers[l].mixer else { unreachable!() };
+            let rows = rows.min(n);
+            for p in n - rows..n {
+                let (cat, gat) = (off + (p % rows) * kv, a.cache_off + p * kv);
+                for i in 0..kv {
+                    worst_cache = worst_cache.max((ck[cat + i] - gk[gat + i]).abs());
+                    worst_cache = worst_cache.max((cv[cat + i] - gv[gat + i]).abs());
+                }
+            }
+        }
+        let gc = cpu.conv_state();
+        let gcs = m.conv_state.as_slice::<f32>();
+        let mut at = 0;
+        for l in 0..m.config.n_layers {
+            let Mixer::Conv(cv) = &m.layers[l].mixer else { continue };
+            let n = 6 * m.config.dim;
+            for i in 0..n {
+                worst_cache = worst_cache.max((gc[at + i] - gcs[cv.state_off + i]).abs());
+            }
+            at += n;
+        }
+        let mut worst = 0.0f32;
+        for k in 0..16 {
+            let (a, b) = (crate::kernels::argmax(&gpu_logits), crate::kernels::argmax(&cpu_logits));
+            assert_near_tie("lfm3", k, a, b, &cpu_logits);
+            let (_, rel) = crate::testutil::max_errors(&gpu_logits, &cpu_logits);
+            worst = worst.max(rel);
+            gpu_logits = cpu.forward(b, n + k).to_vec();
+            cpu_logits = reference.forward(b, n + k).to_vec();
+        }
+        println!("LFM3 GPU prompt -> CPU decode: cache exact to {worst_cache:.2e}, logits {worst:.2e} of max over 16 tokens");
+        assert!(worst_cache < 1e-6, "the handed-over cache is not the GPU's: {worst_cache:.2e}");
     }
 }

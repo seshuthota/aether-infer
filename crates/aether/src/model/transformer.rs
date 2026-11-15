@@ -1001,6 +1001,22 @@ fn gate_len(c: &Config) -> usize {
     if c.q_gate { c.max_q_dim() } else { c.n_heads }
 }
 
+/// Copies `min(n, cap)` K/V rows (position `n - rows` first, contiguous in
+/// `src`) into a ring of `cap` rows of `kv` floats, at slot `pos % cap`; the
+/// run wraps at most once. `dst` starts at the layer's first float.
+fn put_ring(dst: &mut [f32], cap: usize, kv: usize, n: usize, src: &[f32]) {
+    let rows = n.min(cap);
+    let (mut done, mut p) = (0, n - rows);
+    while done < rows {
+        let slot = p % cap;
+        let take = (cap - slot).min(rows - done);
+        let (d, s) = (slot * kv, done * kv);
+        dst[d..d + take * kv].copy_from_slice(&src[s..s + take * kv]);
+        done += take;
+        p += take;
+    }
+}
+
 impl Batch {
     fn new(c: &Config, cap: usize) -> Batch {
         let z = |n: usize| AlignedBuf::zeros(cap * n);
@@ -1177,6 +1193,39 @@ impl Transformer {
     /// the GPU decode path.
     pub fn kv_cache(&self) -> (&[f32], &[f32]) {
         (&self.state.key_cache, &self.state.value_cache)
+    }
+
+    /// Where `layer`'s rows live in the KV cache: `(first float, rows,
+    /// kv_dim)`, or `None` for a layer that reads another's cache. `rows` is
+    /// the ring's size for a sliding layer, `seq_len` for a full one.
+    pub fn cache_place(&self, layer: usize) -> Option<(usize, usize, usize)> {
+        let rows = self.state.cache_rows[layer];
+        (rows > 0).then_some((self.state.cache_off[layer], rows, self.config.kv_dim_of(layer)))
+    }
+
+    /// Copies K and V of positions `n - rows .. n` (a device cache's rows:
+    /// position `p` at `p * kv_dim`) into `layer`'s cache, at the ring slot
+    /// `p % rows`. `rows` is `min(n, cache_place(layer).1)`, so a full layer
+    /// is a contiguous copy and a sliding ring wraps at most once.
+    pub fn put_kv_range(&mut self, layer: usize, n: usize, keys: &[f32], values: &[f32]) {
+        let Some((off, cap, kv)) = self.cache_place(layer) else { return };
+        let rows = n.min(cap);
+        assert!(keys.len() >= rows * kv && values.len() >= rows * kv, "put_kv_range: {rows} rows of {kv}");
+        for (dst, src) in [(&mut self.state.key_cache, keys), (&mut self.state.value_cache, values)] {
+            put_ring(&mut dst[off..off + cap * kv], cap, kv, n, &src[..rows * kv]);
+        }
+    }
+
+    /// Copies one conv layer's six `u` rows (oldest first) into its CPU
+    /// state. A non-conv layer is a no-op.
+    pub fn put_conv_state(&mut self, layer: usize, state: &[f32]) {
+        if !matches!(self.config.kind(layer), LayerKind::Conv { .. }) {
+            return;
+        }
+        let n = 6 * self.config.dim;
+        assert_eq!(state.len(), n, "a conv state is 6 rows of {}", self.config.dim);
+        let off = self.state.conv_off[layer];
+        self.state.conv_state[off..off + n].copy_from_slice(state);
     }
 
     /// Runs `token` at position `pos` and returns the logits for the next
@@ -1802,5 +1851,37 @@ impl Transformer {
             par_chunks_mut(pool, &mut b.logits, v, &|_, r| k::softcap(r, cap));
         }
         &b.logits
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::put_ring;
+
+    /// The handover's one arithmetic hazard: a sliding layer's ring wraps,
+    /// and the rows must land at `pos % rows` while the untaken slots stay
+    /// as they were. The full layer is the same function with `cap >= n`.
+    #[test]
+    fn device_cache_lands_in_the_ring() {
+        let (cap, kv, n) = (16, 2, 8);
+        let src: Vec<f32> = (0..n * kv).map(|i| i as f32).collect();
+        let mut dst = vec![0.0; cap * kv];
+        put_ring(&mut dst, cap, kv, n, &src);
+        assert_eq!(&dst[..n * kv], &src[..], "a full layer is contiguous");
+
+        // 2048 positions into a 768-slot ring (Gemma 4's sliding case), in
+        // miniature: 8 into 3. Position p goes to slot p % 3.
+        let (cap, kv, n) = (3, 1, 8);
+        let src: Vec<f32> = (0..n * kv).map(|i| i as f32).collect();
+        let mut dst = vec![-1.0; cap * kv];
+        put_ring(&mut dst, cap, kv, n, &src);
+        for p in n - cap..n {
+            assert_eq!(dst[(p % cap) * kv], src[(p - (n - cap)) * kv], "position {p}");
+        }
+
+        // Fewer tokens than slots: 0..n, the rest untouched.
+        let mut dst = vec![-1.0; 4];
+        put_ring(&mut dst, 4, 1, 2, &[7.0, 8.0]);
+        assert_eq!(dst, vec![7.0, 8.0, -1.0, -1.0]);
     }
 }
