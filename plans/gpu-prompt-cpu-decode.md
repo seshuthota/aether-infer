@@ -7,7 +7,7 @@ variant, P6a only (GPU prompt at position 0; later turns on the CPU),
 refused, the proposed names). Mechanism: `8d01b29` (the cache handover and
 the two model proofs); surface: `b02646d` (`Backend::GpuWithCpuDecode`,
 `aether_open_gpu_cpu_decode`, `Aether.openGpuCpuDecode`, `--cpu-decode`);
-docs `a589af4`; review fixes `d580120` (the C fallback only in a build
+docs `a589af4`; review fixes `5a6f0bb` (the C fallback only in a build
 without vulkan, `eval`'s GPU first pass, and the ring-wrap proof). The two
 proofs compare every handed-over KV row and LFM3 conv state with the GPU's
 buffer at the CPU ring slot (exact), then 16 decode steps against a CPU

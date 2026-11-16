@@ -41,12 +41,16 @@ def main():
     phone = Phone(args.serial, args.cool, args.min_cap)
     # Hold the screen on for the session (screen-off drops wireless adb and
     # the vendor's clock cap), and put both settings back on every exit,
-    # including the battery-floor return. A previous aborted run's "never"
-    # is not the user's setting: restore 30 s instead of it.
-    old_timeout = phone.shell("settings get system screen_off_timeout", 60).strip() or "30000"
-    if old_timeout in ("null", "2147483647"):
+    # including the battery-floor return. A previous aborted run's values
+    # ("never" and stay-on) are not the user's settings: restore the
+    # defaults (30 s, off) instead of them. "null" (unset) is kept, and
+    # deleted again on exit.
+    old_timeout = phone.shell("settings get system screen_off_timeout", 60).strip() or "null"
+    if old_timeout == "2147483647":
         old_timeout = "30000"
-    old_stayon = phone.shell("settings get global stay_on_while_plugged_in", 60).strip() or "0"
+    old_stayon = phone.shell("settings get global stay_on_while_plugged_in", 60).strip() or "null"
+    if old_stayon not in ("0", "null"):
+        old_stayon = "0"
     logf = open(args.out, "a", buffering=1)
 
     def log(s):

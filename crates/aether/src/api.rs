@@ -4040,6 +4040,7 @@ mod tests {
         eprintln!("no language named: {:?}", auto.text);
         assert!(auto.text.contains("Paris"), "{:?}", auto.text);
     }
+
     /// The uniform GPU path is refused by the Rust surface too, before any
     /// GPU work: its CPU prompt is slower and its GPU decode is the reason
     /// to use the GPU (the C ABI's test checks the same refusal there).

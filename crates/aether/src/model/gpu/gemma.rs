@@ -1535,6 +1535,7 @@ mod tests {
         // 3.95e-2); a wrong cache row would be >= 0.5.
         assert!(worst < 1.5e-1, "the handed-over cache's logits drift: {worst:.2e}");
     }
+
     /// The ring wrap on a real model: a 900-token prompt in a 1024-position
     /// context, so the sliding layers' 768-row rings (window 512 + the
     /// prefill chunk) wrap 132 rows to their start, and the GPU prompt takes
