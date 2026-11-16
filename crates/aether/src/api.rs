@@ -1646,8 +1646,17 @@ impl Session {
             (Engine::Cpu(s), _) => s.model.forward_batch(&ids, pos).to_vec(),
             #[cfg(feature = "vulkan")]
             (Engine::Gpu(s), _) => {
-                if let Some(cpu) = &mut s.decode {
-                    if let &[t] = &ids[..] { cpu.forward(t, pos).to_vec() } else { cpu.forward_batch(&ids, pos).to_vec() }
+                if s.decode.is_some() {
+                    // `prefill`'s two branches: a pass from 0 is the GPU
+                    // prompt (then the handover); later positions prompt
+                    // (and decode) on the CPU copy, whose cache is the
+                    // live one.
+                    if pos == 0 {
+                        s.prefill(&ids, 0).map_err(Error::backend)?
+                    } else {
+                        let cpu = s.decode.as_mut().unwrap();
+                        if let &[t] = &ids[..] { cpu.forward(t, pos).to_vec() } else { cpu.forward_batch(&ids, pos).to_vec() }
+                    }
                 } else if let &[t] = &ids[..] {
                     s.model.forward(&s.gpu, t, pos).map_err(Error::backend)?.to_vec()
                 } else {
@@ -4031,6 +4040,18 @@ mod tests {
         eprintln!("no language named: {:?}", auto.text);
         assert!(auto.text.contains("Paris"), "{:?}", auto.text);
     }
+    /// The uniform GPU path is refused by the Rust surface too, before any
+    /// GPU work: its CPU prompt is slower and its GPU decode is the reason
+    /// to use the GPU (the C ABI's test checks the same refusal there).
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn uniform_model_is_refused_for_cpu_decode() {
+        let Some(path) = optional_golden("gguf/qwen2.5-0.5b-q4_0.gguf") else { return };
+        let load = LoadOptions { backend: Backend::GpuWithCpuDecode { cores: vec![0] }, context: 64, ..Default::default() };
+        let Err(err) = Model::load(&path, &load) else { panic!("a uniform model loaded on the CPU-decode backend") };
+        assert_eq!(err.kind(), ErrorKind::Unsupported, "{err}");
+    }
+
     /// P6 through the API: [`Backend::GpuWithCpuDecode`] runs the prompt on
     /// the GPU, hands the cache (and LFM3's conv states) to its CPU copy,
     /// and decodes there. Its logits follow a CPU session's, it prompts a
@@ -4063,7 +4084,11 @@ mod tests {
             lc = cs.eval(&[b as u32], ids.len() + k).unwrap();
             worst = worst.max(max_errors(&lg, &lc).1);
         }
-        assert!(worst < 5e-2, "the handed-over cache's logits drift: {worst:.2e}");
+        // The two prompts are not bit-equal by design (the GPU's 8-bit
+        // activations against the CPU's Q4_0); the model-level proof measured
+        // 1.10e-1 over 16 steps, and a misplaced cache row is >= 0.5.
+        println!("GPU prompt -> CPU decode through eval: {worst:.2e} of max over 4 steps");
+        assert!(worst < 1.5e-1, "the handed-over cache's logits drift: {worst:.2e}");
         drop(gs);
         // Greedy chat through the API, and a second turn that prompts on
         // the CPU's live cache (the CPU is the only cache after the

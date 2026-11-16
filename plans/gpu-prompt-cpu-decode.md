@@ -6,10 +6,13 @@ variant, P6a only (GPU prompt at position 0; later turns on the CPU),
 (uniform models refused, the GPU's logits for the first token, lookup/draft
 refused, the proposed names). Mechanism: `8d01b29` (the cache handover and
 the two model proofs); surface: `b02646d` (`Backend::GpuWithCpuDecode`,
-`aether_open_gpu_cpu_decode`, `Aether.openGpuCpuDecode`, `--cpu-decode`).
-The two proofs compare every handed-over KV row and LFM3 conv state with
-the GPU's buffer at the CPU ring slot (exact), then 16 decode steps against
-a CPU prompt (greedy up to near-ties). Phone numbers are next; the
+`aether_open_gpu_cpu_decode`, `Aether.openGpuCpuDecode`, `--cpu-decode`);
+docs `a589af4`; review fixes `d580120` (the C fallback only in a build
+without vulkan, `eval`'s GPU first pass, and the ring-wrap proof). The two
+proofs compare every handed-over KV row and LFM3 conv state with the GPU's
+buffer at the CPU ring slot (exact), then 16 decode steps against a CPU
+prompt (greedy up to near-ties); a 900-token prompt in a 1024 context
+checks the sliding rings' wrap on a real model. Phone numbers are next; the
 measurements behind the decisions are in
 `../Aether/results/prompt-speed/p6-numbers-2026-11-15.md`.
 
@@ -417,8 +420,8 @@ against the 4-argument `aether_open_gpu` would leave x4 undefined
 /* Loads for the GPU prompt and the CPU decode: the prompt batched on the
  * GPU, its KV cache (and LFM3's conv states) copied to a CPU copy of the
  * model on `cores`, which then decodes. Twice the weights in memory.
- * A CPU session when the build has no vulkan feature or the phone has no
- * usable GPU. */
+ * A CPU session when the build has no vulkan feature. A Vulkan build with
+ * no usable GPU, or a uniform model, fails with AETHER_ERR_LOAD. */
 int aether_open_gpu_cpu_decode(const char *path, const char *cores,
                                uint32_t max_seq, AetherSession **out);
 ```
@@ -428,10 +431,16 @@ int aether_open_gpu_cpu_decode(const char *path, const char *cores,
   is on the CPU" so nobody reads it as "everything is on the GPU".
 * `aether_eval` needs no signature change; it must route through the new
   dispatch (§3.6).
-* Open with the existing fallback mechanism —
-  `open(path, out, max_seq, Backend::GpuWithCpuDecode { cores }, Some(Backend::Cpu { cores }))`
-  (`crates/aether-capi/src/lib.rs:330–406`) — so a phone with no Vulkan gets a
-  CPU session and the app keeps working, as `aether_open_gpu` does today.
+* Fall back to a CPU session on `cores` **only when the build has no
+  `vulkan` feature** — `Some(Backend::Cpu { cores })` behind
+  `cfg(not(feature = "vulkan"))`. A Vulkan build must not fall back: the
+  uniform-model refusal is also `Unsupported`, and falling back on it would
+  silently switch a Qwen/SmolLM2/Llama session to the CPU, which the API and
+  the header promise to refuse. A Vulkan build with no usable GPU fails with
+  `AETHER_ERR_LOAD`, as `aether_open_gpu` does; the caller can open a CPU
+  session itself. (The first version of this design said "or no usable GPU",
+  which the C ABI never implemented: `Gpu::new` fails with `Load`, not
+  `Unsupported`.)
 
 ### 3.4 AAR / Kotlin
 

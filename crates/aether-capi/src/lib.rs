@@ -766,9 +766,10 @@ pub unsafe extern "C" fn aether_open_gpu(path: *const c_char, cores: *const c_ch
 /// sessions. Costs a second copy of the weights in memory (the GPU's mapped
 /// weight pages are released after the upload). Gemma 4 and LFM3 only: a
 /// uniform model (Qwen, SmolLM2, Llama) returns `AETHER_ERR_LOAD` with an
-/// "unsupported" message. `max_seq` as in `aether_open`. Falls back to a
-/// plain CPU session on `cores` when the library was built without the
-/// `vulkan` feature or the phone has no usable GPU.
+/// "unsupported" message. `max_seq` as in `aether_open`. A build without the
+/// `vulkan` feature falls back to a plain CPU session on `cores`; a Vulkan
+/// build with no usable GPU fails with `AETHER_ERR_LOAD`, as
+/// `aether_open_gpu` does (the caller can open a CPU session then).
 ///
 /// # Safety
 /// As for `aether_open`.
@@ -784,9 +785,16 @@ pub unsafe extern "C" fn aether_open_gpu_cpu_decode(path: *const c_char, cores: 
             }
             Err(code) => return code,
         };
-        let fallback = Backend::Cpu { cores: Some(cores.clone()) };
+        // A build without the feature has no GPU path at all: a CPU session
+        // keeps an app working. A Vulkan build with no usable GPU fails with
+        // AETHER_ERR_LOAD (as aether_open_gpu does), and so does a model this
+        // backend refuses (the uniform path): neither is silently switched.
+        #[cfg(not(feature = "vulkan"))]
+        let fallback = Some(Backend::Cpu { cores: Some(cores.clone()) });
+        #[cfg(feature = "vulkan")]
+        let fallback = None;
         // SAFETY: caller's contract.
-        unsafe { open(path, out, max_seq, Backend::GpuWithCpuDecode { cores }, Some(fallback)) }
+        unsafe { open(path, out, max_seq, Backend::GpuWithCpuDecode { cores }, fallback) }
     })
 }
 
@@ -2469,9 +2477,27 @@ mod tests {
 
     /// The GPU prompt / CPU decode symbol: a Gemma-4-path file (LFM3 here)
     /// opens, reports `aether_prompt_on_cpu` 0 and `aether_decode_on_cpu` 1,
-    /// and generates; a uniform model (Qwen) is refused as unsupported.
+    /// and generates. A uniform model (Qwen) is refused before any GPU work,
+    /// with no CPU fallback in a Vulkan build: refused, not silently
+    /// switched. A build without vulkan is a CPU session by design and is
+    /// not this test's subject.
     #[test]
     fn c_abi_gpu_cpu_decode() {
+        if !cfg!(feature = "vulkan") {
+            return;
+        }
+        // The refusal needs no GPU (the guard is before `Gpu::new`), so it
+        // runs even on a host with no usable Vulkan device.
+        let Some(qwen) = golden("gguf/qwen2.5-0.5b-q4_0.gguf") else { return };
+        let qpath = CString::new(qwen.to_str().unwrap()).unwrap();
+        let mut s: *mut AetherSession = std::ptr::null_mut();
+        unsafe {
+            let code = aether_open_gpu_cpu_decode(qpath.as_ptr(), c"0-1".as_ptr(), 128, &mut s);
+            if code == AETHER_OK {
+                aether_close(s);
+            }
+            assert_eq!(code, AETHER_ERR_LOAD, "a uniform model must be refused, not switched: {:?}", CStr::from_ptr(aether_last_error()));
+        }
         let Some(model) = golden("gguf/LFM3-1.7B-QAD-Q4_0.gguf") else { return };
         let path = CString::new(model.to_str().unwrap()).unwrap();
         let mut s: *mut AetherSession = std::ptr::null_mut();
@@ -2488,17 +2514,6 @@ mod tests {
             assert_eq!(aether_decode_on_cpu(s), 1);
             aether_close(s);
             assert!(!out.is_empty() && stats.decode_tokens > 0, "decode {} out {}", stats.decode_tokens, out.len());
-        }
-        // A uniform model's CPU prompt is slower and its GPU decode is the
-        // reason for the GPU: refused, not silently switched.
-        let Some(qwen) = golden("gguf/qwen2.5-0.5b-q4_0.gguf") else { return };
-        let qpath = CString::new(qwen.to_str().unwrap()).unwrap();
-        let mut s: *mut AetherSession = std::ptr::null_mut();
-        unsafe {
-            let code = aether_open_gpu_cpu_decode(qpath.as_ptr(), c"0-1".as_ptr(), 128, &mut s);
-            if cfg!(all(feature = "vulkan", target_os = "android")) {
-                assert_eq!(code, AETHER_ERR_LOAD, "{:?}", CStr::from_ptr(aether_last_error()));
-            }
         }
     }
 

@@ -104,9 +104,10 @@ int aether_open_gpu(const char *path, const char *cores, uint32_t max_seq, Aethe
  * aether_prompt_on_cpu stays 0; aether_decode_on_cpu is 1. Twice the
  * weights in memory (the GPU's mapped pages are released after the upload).
  * Gemma 4 and LFM3 only; a uniform model (Qwen, SmolLM2, Llama) returns
- * AETHER_ERR_LOAD. Falls back to a CPU session on cores when built without
- * vulkan or with no usable GPU. Fails with AETHER_ERR_LOAD on a unreadable
- * format, as aether_open_gpu. */
+ * AETHER_ERR_LOAD. A build without vulkan falls back to a CPU session on
+ * cores; a Vulkan build with no usable GPU fails with AETHER_ERR_LOAD, as
+ * aether_open_gpu does. Fails with AETHER_ERR_LOAD on a unreadable format,
+ * as aether_open_gpu. */
 int aether_open_gpu_cpu_decode(const char *path, const char *cores, uint32_t max_seq, AetherSession **out);
 
 /* Loads a --pure Q4_0 .gguf (or a Q4_K_M one) for the Hexagon DSP: prompts

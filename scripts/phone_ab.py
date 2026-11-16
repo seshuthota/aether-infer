@@ -41,22 +41,25 @@ def main():
     phone = Phone(args.serial, args.cool, args.min_cap)
     # Hold the screen on for the session (screen-off drops wireless adb and
     # the vendor's clock cap), and put both settings back on every exit,
-    # including the battery-floor return.
+    # including the battery-floor return. A previous aborted run's "never"
+    # is not the user's setting: restore 30 s instead of it.
     old_timeout = phone.shell("settings get system screen_off_timeout", 60).strip() or "30000"
+    if old_timeout in ("null", "2147483647"):
+        old_timeout = "30000"
     old_stayon = phone.shell("settings get global stay_on_while_plugged_in", 60).strip() or "0"
-    phone.sh("settings put system screen_off_timeout 2147483647", 60)
-    phone.sh("svc power stayon true", 60)
     logf = open(args.out, "a", buffering=1)
 
     def log(s):
         print(s, flush=True)
         logf.write(s + "\n")
 
-    log(f"# phone-ab {time.strftime('%Y-%m-%dT%H:%M:%S%z')}: {os.path.basename(args.out)}; {args.rounds} rounds, alternated")
-    for name, cmd in runs:
-        log(f"# {name}: {cmd}")
-    log(f"# cool below {args.cool:.0f} C (zone0); cap floor {args.min_cap / 1e6:.2f} GHz; screen on")
     try:
+        phone.sh("settings put system screen_off_timeout 2147483647", 60)
+        phone.sh("svc power stayon true", 60)
+        log(f"# phone-ab {time.strftime('%Y-%m-%dT%H:%M:%S%z')}: {os.path.basename(args.out)}; {args.rounds} rounds, alternated")
+        for name, cmd in runs:
+            log(f"# {name}: {cmd}")
+        log(f"# cool below {args.cool:.0f} C (zone0); cap floor {args.min_cap / 1e6:.2f} GHz; screen on")
         for r in range(args.rounds):
             order = runs if r % 2 == 0 else list(reversed(runs))
             for name, cmd in order:

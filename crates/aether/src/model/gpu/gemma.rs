@@ -1465,6 +1465,12 @@ mod tests {
         }
         println!("Gemma 4 GPU prompt -> CPU decode: cache exact to {worst_cache:.2e}, logits {worst:.2e} of max over 16 tokens");
         assert!(worst_cache < 1e-6, "the handed-over KV rows are not the GPU's: {worst_cache:.2e}");
+        // Not a model equality: the GPU prompt's 8-bit activations against
+        // the CPU's Q4_0, accumulated over 16 steps (measured 1.10e-1; the
+        // same rows through a wrong layer or offset would be >= 0.5). The
+        // exact cache check above is the handover's proof; this bounds the
+        // decode's drift so a wrong cache cannot pass as rounding.
+        assert!(worst < 1.5e-1, "the handed-over cache's logits drift: {worst:.2e}");
     }
 
     /// The same for LFM3, whose 13 short-convolution states are the part the
@@ -1525,5 +1531,48 @@ mod tests {
         }
         println!("LFM3 GPU prompt -> CPU decode: cache exact to {worst_cache:.2e}, logits {worst:.2e} of max over 16 tokens");
         assert!(worst_cache < 1e-6, "the handed-over cache is not the GPU's: {worst_cache:.2e}");
+        // As Gemma 4's: the GPU prompt's rounding, accumulated (measured
+        // 3.95e-2); a wrong cache row would be >= 0.5.
+        assert!(worst < 1.5e-1, "the handed-over cache's logits drift: {worst:.2e}");
+    }
+    /// The ring wrap on a real model: a 900-token prompt in a 1024-position
+    /// context, so the sliding layers' 768-row rings (window 512 + the
+    /// prefill chunk) wrap 132 rows to their start, and the GPU prompt takes
+    /// four 256-token chunks before the download. No CPU prompt or decode:
+    /// the copy is compared with the GPU's own buffer, which is exact.
+    #[test]
+    fn gemma4_download_cache_wraps() {
+        let Ok(gpu) = Gpu::new() else { return };
+        let Some(path) = crate::testutil::golden("gguf/gemma-4-E2B-it-Q4_0.gguf") else { return };
+        let (n, ctx) = (900usize, 1024usize);
+        let ids: Vec<usize> = (0..n).map(|i| 100 + (i * 37) % 5000).collect();
+        let (c, w, _) = crate::model::gguf::load(&path, ctx).unwrap();
+        let mut m = GemmaGpu::with(&gpu, c, w, crate::model::gpu::Options::default()).unwrap();
+        for (i, part) in ids.chunks(m.batch).enumerate() {
+            m.forward_batch(&gpu, part, i * m.batch).unwrap();
+        }
+        let (c, w, _) = crate::model::gguf::load(&path, ctx).unwrap();
+        let mut cpu = crate::model::transformer::Transformer::new(c, w);
+        m.download_cache(&mut cpu, n).unwrap();
+        let (ck, cv) = cpu.kv_cache();
+        let (gk, gv) = (m.kc.as_slice::<f32>(), m.vc.as_slice::<f32>());
+        let mut copied = 0usize;
+        for l in 0..m.config.n_layers {
+            let Some((off, rows, kv)) = cpu.cache_place(l) else { continue };
+            let want = if m.config.window(l).is_some() { 768 } else { ctx };
+            assert_eq!(rows, want, "layer {l}");
+            let Mixer::Attn(a) = &m.layers[l].mixer else { unreachable!() };
+            let rows = rows.min(n);
+            for p in n - rows..n {
+                let (cat, gat) = (off + (p % rows) * kv, a.cache_off + p * kv);
+                for i in 0..kv {
+                    assert_eq!(ck[cat + i], gk[gat + i], "layer {l} pos {p}");
+                    assert_eq!(cv[cat + i], gv[gat + i], "layer {l} pos {p}");
+                }
+                copied += 1;
+            }
+        }
+        assert!(copied > 0);
+        println!("Gemma 4 {n} tokens, {ctx} context: {copied} ring rows exact (the 768-row rings wrap)");
     }
 }
