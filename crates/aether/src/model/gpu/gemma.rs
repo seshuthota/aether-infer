@@ -1208,18 +1208,25 @@ impl GemmaGpu {
         let mut profile: Vec<(&'static str, f64)> = Vec::new();
         // One submission per layer (a whole pass in one is what the PC's
         // Intel GPU watchdog stopped part-way). The CPU records the next
-        // buffer while this one runs, but waits for this one's fence before
-        // *submitting* the next: a queue has no implicit dependency between
-        // submissions, and P4's four-deep queue read stale rows on the PC's
-        // Intel GPU (Q4_K_M's f32 prompt 392–8194 against 51).
+        // buffer while the GPU runs the ones queued; before submitting it
+        // waits until fewer than `depth` are in flight. On the PC's Intel
+        // GPU (i915) a submission that waits behind slow layers (Q4_K_M's
+        // f32 prompt, seconds a layer) hits the kernel's "Fence expiration
+        // time out" and runs before the one it depends on: PPL 392–8235
+        // against 51 four deep (not a barrier problem: an all-commands
+        // barrier at both ends of every buffer read the same), so it takes
+        // one in flight. The Adreno has no such timeout, and four deep is
+        // ~9 % faster there (Gemma 4 Q4_0 pp512/1024/2048: 325/316/306
+        // against 295/287/281 tok/s, 2026-11-21).
+        let depth = if gpu.info.vendor_id == 0x8086 { 1 } else { 4 };
         let mut queued: Vec<(Commands, Vec<&'static str>)> = Vec::new();
-        let mut last: Option<usize> = None;
+        let mut waited = 0usize;
         let mut push = |cmds: Commands, stages: Vec<&'static str>| -> Result<()> {
-            if let Some(i) = last {
-                gpu.wait(&queued[i].0)?;
+            while queued.len() - waited >= depth {
+                gpu.wait(&queued[waited].0)?;
+                waited += 1;
             }
             gpu.submit_async(&cmds)?;
-            last = Some(queued.len());
             queued.push((cmds, stages));
             Ok(())
         };
@@ -1250,8 +1257,9 @@ impl GemmaGpu {
             let cmds = if self.profile { gpu.record_timed(rec)? } else { gpu.record(rec)? };
             push(cmds, stages)?;
         }
-        if let Some(i) = last {
-            gpu.wait(&queued[i].0)?;
+        while waited < queued.len() {
+            gpu.wait(&queued[waited].0)?;
+            waited += 1;
         }
         if self.profile {
             for (cmds, stages) in &queued {

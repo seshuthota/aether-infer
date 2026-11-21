@@ -58,6 +58,8 @@ pub struct Info {
     pub name: String,
     pub api_version: (u32, u32, u32),
     pub driver_version: u32,
+    /// PCI vendor id (0x8086 Intel, 0x5143 Qualcomm).
+    pub vendor_id: u32,
     /// Invocations that run in lockstep (a "wave"); 64 or 128 on Adreno.
     pub subgroup_size: u32,
     /// The subgroup size every pipeline asks for, on devices that may
@@ -177,6 +179,7 @@ impl Gpu {
                 name: CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned(),
                 api_version: (vk::api_version_major(v), vk::api_version_minor(v), vk::api_version_patch(v)),
                 driver_version: props.driver_version,
+                vendor_id: props.vendor_id,
                 subgroup_size: required_subgroup_size.unwrap_or(sub.subgroup_size),
                 required_subgroup_size,
                 subgroup_ops: sub.supported_operations,
@@ -713,8 +716,9 @@ impl Gpu {
             rec.stamp();
             f(&mut rec);
             cmds.queries = rec.queries;
-            // Writes are made visible to a later submission too (the caller
-            // waits for this one's fence before submitting what reads them).
+            // Writes are made visible to later submissions too: a barrier's
+            // scopes reach commands earlier and later in submission order on
+            // the queue, across command buffers.
             let next = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
@@ -755,10 +759,12 @@ impl Gpu {
 
     /// Queues recorded commands without waiting, so the CPU records the next
     /// submission while this one runs; [`Gpu::wait`] must be called before
-    /// any of its writes are read or its buffers are rewritten. The queue has
-    /// no implicit dependency between submissions, so the caller waits for
-    /// one before submitting the next that reads its writes (P4's four-deep
-    /// queue read stale rows on the PC's Intel GPU).
+    /// any of its writes are read or its buffers are rewritten. Each buffer's
+    /// closing barrier orders it before the next submission, but the PC's
+    /// i915 driver times out a submission left waiting behind long ones and
+    /// runs it early ("Fence expiration time out"), so the prompt pass keeps
+    /// one submission in flight there and four elsewhere
+    /// (`GemmaGpu::forward_batch`).
     pub fn submit_async(&self, c: &Commands) -> Result<()> {
         let cbs = [c.cb];
         // SAFETY: the command buffer is fully recorded and not running (its
