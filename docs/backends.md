@@ -34,6 +34,13 @@ error; so does a model the backend has no path for.
 - **What runs there.** Decode (one token a step), the prompt as batched
   passes, and few-token checking passes for prompt lookup. Greedy decoding
   takes the GPU's argmax instead of reading back the logits.
+- **Prompt submissions.** A prompt is one command buffer per layer, and
+  they are queued four deep instead of waited for one at a time, so the CPU
+  records the next layer while the GPU runs this one (`Gpu::submit_async`).
+  On the Adreno 830 that share fell from 10–12 % of the pass's wall to
+  **2 %** (Gemma 4, 512 tokens: 278.8 → 325.0 tok/s at 2.40/2.44 GHz). A
+  whole pass in one submission is not sent: the PC's Intel GPU watchdog
+  stops it part-way (kept per layer for that reason).
 - **GPU prompt, CPU decode.** `GpuWithCpuDecode` runs the prompt on the
   GPU, copies its KV cache — and LFM3's 13 conv states — into a CPU copy
   of the model, and decodes there (Gemma 4 and LFM3 only). The copy is
@@ -43,6 +50,10 @@ error; so does a model the backend has no path for.
   the GPU's mapped weight pages released (`GemmaGpu::release_uploaded`,
   done by this backend), and 3.3 / 2.3 GB for LFM3. Later turns prompt on
   the CPU, whose cache is the live one; lookup/draft decoding is refused.
+  Measured on the phone (3 rounds, 2.00/2.25 GHz caps): the prompt is
+  3.5–4.2 % below `Gpu`'s (the second model's 1.1 GB on a 13/15 GB phone,
+  not the pass), and decode is the CPU's — Gemma 4 35.2 against the GPU's
+  18.8 tok/s, LFM3 53.1 against 32.9.
 - **Accuracy.** Decode rounds activations to 8 bits where the GPU has int8
   dot products; greedy text can part from the CPU's at a near tie a few
   tokens on. Perplexity and KL are checked against llama.cpp's.

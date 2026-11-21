@@ -1105,6 +1105,23 @@ impl GemmaGpu {
         let all = self.logits_all.is_some();
         let nl = self.layers.len();
         let mut profile: Vec<(&'static str, f64)> = Vec::new();
+        // Submissions are queued without a wait between them, so the CPU
+        // records the next buffer while the GPU runs this one; the fence of
+        // the one four behind is waited for. Four is enough: a layer's GPU
+        // time is an order of magnitude above its recording time. (All 37 at
+        // once lost the PC's Intel RPL-P device, "timestamps: the logical
+        // device has been lost"; the bound keeps the queue small there.)
+        const WINDOW: usize = 4;
+        let mut queued: Vec<(Commands, Vec<&'static str>)> = Vec::new();
+        let mut waited = 0usize;
+        let mut push = |cmds: Commands, stages: Vec<&'static str>| -> Result<()> {
+            queued.push((cmds, stages));
+            if queued.len() - waited == WINDOW {
+                gpu.wait(&queued[waited].0)?;
+                waited += 1;
+            }
+            Ok(())
+        };
         if let Some(ple) = &self.ple {
             // The table is 1.3 GB and stays on the CPU; the batch's rows go
             // to the finish shader dequantized.
@@ -1118,15 +1135,8 @@ impl GemmaGpu {
             let mut stages = Vec::new();
             let rec = |r: &mut Recorder| self.record_ple(r, n, &mut stages);
             let cmds = if self.profile { gpu.record_timed(rec)? } else { gpu.record(rec)? };
-            gpu.submit(&cmds, self.spin)?;
-            if self.profile {
-                for (name, t) in per_stage(&stages, &gpu.stamps(&cmds)?) {
-                    match profile.iter_mut().find(|(k, _)| *k == name) {
-                        Some(e) => e.1 += t,
-                        None => profile.push((name, t)),
-                    }
-                }
-            }
+            gpu.submit_async(&cmds)?;
+            push(cmds, stages)?;
         }
         // One submission per layer, then one for the classifier: a whole
         // prompt pass in one command buffer outlasts the driver's watchdog
@@ -1138,17 +1148,22 @@ impl GemmaGpu {
             let mut stages = Vec::new();
             let rec = |r: &mut Recorder| self.record_pass(r, n, pos, all, l.min(nl)..(l + 1).min(nl), l == nl, &mut stages);
             let cmds = if self.profile { gpu.record_timed(rec)? } else { gpu.record(rec)? };
-            gpu.submit(&cmds, self.spin)?;
-            if self.profile {
-                for (name, t) in per_stage(&stages, &gpu.stamps(&cmds)?) {
+            gpu.submit_async(&cmds)?;
+            push(cmds, stages)?;
+        }
+        while waited < queued.len() {
+            gpu.wait(&queued[waited].0)?;
+            waited += 1;
+        }
+        if self.profile {
+            for (cmds, stages) in &queued {
+                for (name, t) in per_stage(stages, &gpu.stamps(cmds)?) {
                     match profile.iter_mut().find(|(n, _)| *n == name) {
                         Some(e) => e.1 += t,
                         None => profile.push((name, t)),
                     }
                 }
             }
-        }
-        if self.profile {
             self.batch_profile = profile;
         }
         let v = self.config.vocab_size;

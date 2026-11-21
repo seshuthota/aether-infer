@@ -713,6 +713,21 @@ impl Gpu {
             rec.stamp();
             f(&mut rec);
             cmds.queries = rec.queries;
+            // Writes reach the next submission too: command buffers queued
+            // back to back (`Gpu::submit_async`) have no host wait between
+            // them to order their memory accesses.
+            let next = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+            d.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &next,
+                &[],
+                &[],
+            );
             let host_out = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ)];
             d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &host_out, &[], &[]);
             d.end_command_buffer(cb).map_err(vkr("end"))?;
@@ -736,6 +751,27 @@ impl Gpu {
             }
             d.wait_for_fences(&[c.fence], true, u64::MAX).map_err(vkr("wait"))?;
             d.reset_fences(&[c.fence]).map_err(vkr("reset fence"))
+        }
+    }
+
+    /// Queues recorded commands without waiting, so the CPU records the next
+    /// submission while this one runs; [`Gpu::wait`] must be called before
+    /// any of its writes are read or its buffers are rewritten. Submissions
+    /// on this queue run in order, and each command buffer ends with a
+    /// barrier that makes its writes visible to the next.
+    pub fn submit_async(&self, c: &Commands) -> Result<()> {
+        let cbs = [c.cb];
+        // SAFETY: the command buffer is fully recorded and not running (its
+        // fence is reset by `wait` after each submit).
+        unsafe { self.device.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], c.fence).map_err(vkr("submit")) }
+    }
+
+    /// Waits for a [`Gpu::submit_async`] and resets its fence.
+    pub fn wait(&self, c: &Commands) -> Result<()> {
+        // SAFETY: `c` was submitted and its fence is live.
+        unsafe {
+            self.device.wait_for_fences(&[c.fence], true, u64::MAX).map_err(vkr("wait"))?;
+            self.device.reset_fences(&[c.fence]).map_err(vkr("reset fence"))
         }
     }
 }
