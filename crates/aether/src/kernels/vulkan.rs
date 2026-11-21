@@ -713,9 +713,8 @@ impl Gpu {
             rec.stamp();
             f(&mut rec);
             cmds.queries = rec.queries;
-            // Writes reach the next submission too: command buffers queued
-            // back to back (`Gpu::submit_async`) have no host wait between
-            // them to order their memory accesses.
+            // Writes are made visible to a later submission too (the caller
+            // waits for this one's fence before submitting what reads them).
             let next = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
@@ -756,9 +755,10 @@ impl Gpu {
 
     /// Queues recorded commands without waiting, so the CPU records the next
     /// submission while this one runs; [`Gpu::wait`] must be called before
-    /// any of its writes are read or its buffers are rewritten. Submissions
-    /// on this queue run in order, and each command buffer ends with a
-    /// barrier that makes its writes visible to the next.
+    /// any of its writes are read or its buffers are rewritten. The queue has
+    /// no implicit dependency between submissions, so the caller waits for
+    /// one before submitting the next that reads its writes (P4's four-deep
+    /// queue read stale rows on the PC's Intel GPU).
     pub fn submit_async(&self, c: &Commands) -> Result<()> {
         let cbs = [c.cb];
         // SAFETY: the command buffer is fully recorded and not running (its
