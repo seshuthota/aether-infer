@@ -33,7 +33,9 @@
 //!   token). The sliding window is a start position on a full-length cache
 //!   (no ring), and layers 15–34 read the cache of their source layer;
 //! - Gemma's own steps through `qkv_norm.comp`, `geglu.comp`,
-//!   `norm_add.comp` and `softcap.comp`.
+//!   `norm_add.comp` and `softcap.comp`. Where `down`'s product is int8,
+//!   `geglu_q8.comp` writes the gated activations as its codes and scale
+//!   directly (the fused `geglu` + `quant_x`), in prompt passes only.
 //!
 //! The CPU does per token what it can do cheaply and the GPU cannot hold:
 //! the embedding row (× √dim), written into the shared buffers with the
@@ -130,6 +132,10 @@ struct Layer {
     gate_up_m: Vec<Bound>,
     gate_up_i8: Vec<Option<Bound>>,
     glu: Bound,
+    /// The FFN's gated activations already quantized to 8 bits
+    /// (`geglu_q8.comp`), for `down`'s int8 product; `None` when that
+    /// product is not int8 (or for decode, which reads `glu`'s f32 row).
+    glu_q8: Option<Bound>,
     down_v: Bound,
     down_m: Bound,
     down_i8: Option<Bound>,
@@ -455,6 +461,9 @@ impl GemmaGpu {
         let geglu = Kernel::new(gpu, crate::spirv!("geglu"), 3, 16)?;
         let silu = u32::from(c.activation == crate::model::config::Activation::SwiGlu);
         let glu = Kernel::with_spec(gpu, crate::spirv!("geglu"), 3, 16, &[silu])?;
+        // The same activations written as `down`'s int8 codes (P4's last
+        // fusion): one dispatch instead of GeGLU then `quant_x`.
+        let glu_q8 = i8.then(|| Kernel::with_spec(gpu, crate::spirv!("geglu_q8"), 3, 16, &[silu])).transpose()?;
         let conv = Kernel::new(gpu, crate::spirv!("short_conv"), 5, 16)?;
         let gate = Kernel::new(gpu, crate::spirv!("gate_heads"), 2, 16)?;
         let norm_add = Kernel::new(gpu, crate::spirv!("norm_add"), 3, 12)?;
@@ -547,6 +556,10 @@ impl GemmaGpu {
             let down_v = gemv(&down, &hg, (&tmp, 0))?;
             let down_m = gemm(&down, &hg, (&tmp, 0))?;
             let down_i8 = i8b(&down, (&tmp, 0), dim)?;
+            let glu_q8_b = match (&glu_q8, &down_i8) {
+                (Some(k), Some(_)) => Some(k.bind_at(gpu, &[(&hb12, 0), (&hb12, 4 * hid), (&xq, 0)])?),
+                _ => None,
+            };
 
             let mixer = match c.kind(l) {
                 crate::model::config::LayerKind::Attention { .. } => {
@@ -657,6 +670,7 @@ impl GemmaGpu {
                 gate_up_m,
                 gate_up_i8,
                 glu: glu_b,
+                glu_q8: glu_q8_b,
                 down_v,
                 down_m,
                 down_i8,
@@ -737,6 +751,7 @@ impl GemmaGpu {
         keep.extend(keep_norms);
         keep.extend(gain);
         let mut kernels = vec![rms, post, attn, merge, flash, geglu, glu, conv, gate, norm_add, softcap, argmax, quant_k];
+        kernels.extend(glu_q8);
         kernels.extend(gemv_ks.into_iter().map(|(_, k)| k));
         kernels.extend(gemm_ks.into_iter().map(|(_, k)| k));
         kernels.extend(gemm_i8);
@@ -820,11 +835,11 @@ impl GemmaGpu {
         // With int8, the input is quantized once (`q`, bound to that input)
         // and the Q4_0 parts (`MatQ4_0T`) go through `q4_0_gemm_q8`; the
         // rest keep the f32 GEMM.
-        let product = |r: &mut Recorder, q: &Bound, v: &[Bound], g: &[Bound], i8: &[Option<Bound>], ms: &[&Mat], stride: usize| {
+        let product = |r: &mut Recorder, q: &Bound, v: &[Bound], g: &[Bound], i8: &[Option<Bound>], ms: &[&Mat], stride: usize, quantized: bool| {
             if n == 1 {
                 // The paired layout's decode GEMV reads the token's codes
                 // from `xq`: quantize this product's input once.
-                if self.i8 && ms.iter().any(|m| matches!(m, Mat::Qt(_))) {
+                if self.i8 && !quantized && ms.iter().any(|m| matches!(m, Mat::Qt(_))) {
                     Gpu::record_quant_x(r, q, 32 * ms[0].nb(), 1);
                     r.barrier();
                 }
@@ -841,7 +856,7 @@ impl GemmaGpu {
                 return;
             }
             let any_i8 = self.i8 && i8.iter().any(Option::is_some);
-            if any_i8 {
+            if any_i8 && !quantized {
                 Gpu::record_quant_x(r, q, 32 * ms[0].nb(), n);
                 r.barrier();
             }
@@ -880,7 +895,7 @@ impl GemmaGpu {
             end(r, "rmsnorm");
             match &ly.mixer {
                 Mixer::Attn(a) => {
-                    product(r, &self.qx_xb, &a.qkv_v, &a.qkv_m, &a.qkv_i8, &mats(&a.qkv), a.qkv_dim);
+                    product(r, &self.qx_xb, &a.qkv_v, &a.qkv_m, &a.qkv_i8, &mats(&a.qkv), a.qkv_dim, false);
                     end(r, "q/k/v");
                     let qscale = c.attn_scale.map_or(1.0, |s| s * (a.hs as f32).sqrt());
                     let heads = c.n_heads + if a.own { 2 * c.n_kv_heads } else { 0 };
@@ -945,7 +960,16 @@ impl GemmaGpu {
                         r.dispatch(gb, &push(&[a.hs as u32, a.qkv_dim as u32, *goff as u32, max_q as u32]), [c.n_heads as u32, nt, 1]);
                         end(r, "output gate");
                     }
-                    product(r, &self.qx_att, std::slice::from_ref(&a.wo_v), std::slice::from_ref(&a.wo_m), std::slice::from_ref(&a.wo_i8), &[&a.wo], dim);
+                    product(
+                        r,
+                        &self.qx_att,
+                        std::slice::from_ref(&a.wo_v),
+                        std::slice::from_ref(&a.wo_m),
+                        std::slice::from_ref(&a.wo_i8),
+                        &[&a.wo],
+                        dim,
+                        false,
+                    );
                     end(r, "wo");
                 }
                 Mixer::Conv(cv) => {
@@ -957,6 +981,7 @@ impl GemmaGpu {
                         std::slice::from_ref(&cv.in_i8),
                         &[&cv.inp],
                         3 * dim,
+                        false,
                     );
                     end(r, "in_proj");
                     r.dispatch(&cv.conv, &push(&[dim as u32, cv.width as u32, nt, cv.state_off as u32]), [dim.div_ceil(256) as u32, 1, 1]);
@@ -969,6 +994,7 @@ impl GemmaGpu {
                         std::slice::from_ref(&cv.out_i8),
                         &[&cv.out],
                         dim,
+                        false,
                     );
                     end(r, "out_proj");
                 }
@@ -977,12 +1003,28 @@ impl GemmaGpu {
             end(r, "post-attention norm + add");
             norm(r, &ly.norm2);
             end(r, "rmsnorm");
-            product(r, &self.qx_xb, &ly.gate_up_v, &ly.gate_up_m, &ly.gate_up_i8, &mats(&ly.gate_up), 2 * ly.hidden);
+            product(r, &self.qx_xb, &ly.gate_up_v, &ly.gate_up_m, &ly.gate_up_i8, &mats(&ly.gate_up), 2 * ly.hidden, false);
             end(r, "gate/up");
             let h = ly.hidden as u32;
-            r.dispatch(&ly.glu, &push(&[h, 2 * h, 2 * h, h]), [h.div_ceil(256), nt, 1]);
+            // With `down`'s int8 product the GeGLU writes its codes and
+            // scale straight into `xq`; `product` then skips `quant_x`.
+            // Decode keeps the f32 row (`glu`) for its own products.
+            let fused = n > 1 && ly.glu_q8.is_some();
+            match &ly.glu_q8 {
+                Some(b) if fused => r.dispatch(b, &push(&[h, 2 * h, 2 * h, h / 32]), [h.div_ceil(256), nt, 1]),
+                _ => r.dispatch(&ly.glu, &push(&[h, 2 * h, 2 * h, h]), [h.div_ceil(256), nt, 1]),
+            }
             end(r, if c.activation == crate::model::config::Activation::SwiGlu { "silu" } else { "gelu" });
-            product(r, &self.qx_hg, std::slice::from_ref(&ly.down_v), std::slice::from_ref(&ly.down_m), std::slice::from_ref(&ly.down_i8), &[&ly.down], dim);
+            product(
+                r,
+                &self.qx_hg,
+                std::slice::from_ref(&ly.down_v),
+                std::slice::from_ref(&ly.down_m),
+                std::slice::from_ref(&ly.down_i8),
+                &[&ly.down],
+                dim,
+                fused,
+            );
             end(r, "down");
             add(r, &ly.add_ffn, 1.0);
             end(r, "post-FFN norm + add");
@@ -995,6 +1037,7 @@ impl GemmaGpu {
                     std::slice::from_ref(&ly.pg_i8),
                     &[ly.inp_gate.as_ref().unwrap()],
                     pd,
+                    false,
                 );
                 end(r, "per-layer gate");
                 let p = pd as u32;
@@ -1008,6 +1051,7 @@ impl GemmaGpu {
                     std::slice::from_ref(&ly.proj_i8),
                     &[ly.proj.as_ref().unwrap()],
                     dim,
+                    false,
                 );
                 end(r, "per-layer proj");
                 add(r, ly.add_ple.as_ref().unwrap(), ly.out_scale);
@@ -1458,7 +1502,8 @@ mod tests {
     /// bound; with `f32_gemm` only the per-layer inputs' product order
     /// differs (3.4e-4 measured).
     #[test]
-    fn gemma4_prompt_matches_decode() {        let Ok(gpu) = Gpu::new() else { return };
+    fn gemma4_prompt_matches_decode() {
+        let Ok(gpu) = Gpu::new() else { return };
         let Some(path) = crate::testutil::golden("gguf/gemma-4-E2B-it-Q4_0.gguf") else { return };
         let ids: Vec<usize> = (0..6).map(|i| 100 + (i * 37) % 5000).collect();
         // The attention as plain products (the default: f16 q and P

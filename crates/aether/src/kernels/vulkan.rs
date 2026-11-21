@@ -2629,6 +2629,35 @@ mod tests {
             run(&geglu.bind(&gpu, &[&gb, &ub, &ob]).unwrap(), &push_u32(&[len, len, len, len]), [len.div_ceil(256), 1, 1]);
             let (_, rel) = crate::testutil::max_errors(ob.as_slice::<f32>(), &want);
             assert!(rel < 1e-6, "{}: rel {rel:.2e}", d.display());
+            // The fused GeGLU + quantize (`geglu_q8.comp`) writes exactly
+            // the codes, scale and sums of `geglu` then `quant_x` (PAIRS).
+            // It takes whole 32-value pieces, as the model's FFN widths are.
+            if len >= 32 && len.is_multiple_of(32) {
+                let nb = len / 32;
+                let q8 = Kernel::with_spec(&gpu, crate::spirv!("geglu_q8"), 3, 16, &[0]).unwrap();
+                let (fused, pair) = (gpu.buffer(nb as usize * 48).unwrap(), gpu.buffer(nb as usize * 48).unwrap());
+                run(&q8.bind(&gpu, &[&gb, &ub, &fused]).unwrap(), &push_u32(&[len, len, len, nb]), [len.div_ceil(256), 1, 1]);
+                let qx = gpu.quant_xp_kernel(false).unwrap();
+                gpu.quant_x(&qx, &ob, nb as usize, 1, &pair, 1).unwrap();
+                assert_eq!(fused.as_slice::<u8>(), &pair.as_slice::<u8>()[..nb as usize * 48], "{}: fused codes differ", d.display());
+            }
+            n += 1;
+        }
+        // A row that fills its 256-value workgroup only part-way (224 = 7
+        // pieces): the fused shader must stop at `nb`, not at the tile.
+        {
+            let len = 224usize;
+            let g: Vec<f32> = (0..len).map(|i| ((i * 37) % 101) as f32 / 17.0 - 3.0).collect();
+            let u: Vec<f32> = (0..len).map(|i| ((i * 53) % 89) as f32 / 13.0 - 3.0).collect();
+            let (gb, ub, ob) = (buf(&g), buf(&u), buf(&vec![f32::NAN; len]));
+            run(&geglu.bind(&gpu, &[&gb, &ub, &ob]).unwrap(), &push_u32(&[len as u32, len as u32, len as u32, len as u32]), [1, 1, 1]);
+            let nb = len as u32 / 32;
+            let q8 = Kernel::with_spec(&gpu, crate::spirv!("geglu_q8"), 3, 16, &[0]).unwrap();
+            let (fused, pair) = (gpu.buffer(nb as usize * 48).unwrap(), gpu.buffer(nb as usize * 48).unwrap());
+            run(&q8.bind(&gpu, &[&gb, &ub, &fused]).unwrap(), &push_u32(&[len as u32, len as u32, len as u32, nb]), [1, 1, 1]);
+            let qx = gpu.quant_xp_kernel(false).unwrap();
+            gpu.quant_x(&qx, &ob, nb as usize, 1, &pair, 1).unwrap();
+            assert_eq!(fused.as_slice::<u8>(), pair.as_slice::<u8>(), "a partial tile: fused codes differ");
             n += 1;
         }
         let softcap = Kernel::new(&gpu, crate::spirv!("softcap"), 1, 8).unwrap();

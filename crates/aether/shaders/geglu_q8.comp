@@ -1,0 +1,78 @@
+#version 450
+// The gated activations of `geglu.comp`, quantized to 8 bits in place as
+// `quant_x.comp` (PAIRS) would: the fused GeGLU + quantize for `down`'s
+// int8 product, so the prompt needs neither the f32 row in between nor a
+// second dispatch. The codes, scale and sums are bit-identical to the two
+// dispatches it replaces.
+//
+// Workgroup (g, t): values 256g .. 256g + 255 of token t. Every thread
+// computes one value's activation into shared memory; then the first 8
+// threads take a 32-value piece each, find its scale, round and pack it as
+// `quant_x.comp` does (PAIRS: group of 8 values, the even ones then the
+// odd). Rows start `as_`, `bs` floats after token t − 1's; the codes of a
+// token are `nb` pieces long (24 bytes a piece, three uvec4s).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer A { float a[]; };
+layout(std430, binding = 1) readonly buffer B { float b[]; };
+layout(std430, binding = 2) writeonly buffer O { uvec4 oq[]; };
+layout(push_constant) uniform P { uint n; uint as_; uint bs; uint nb; };
+// 0: GELU (tanh form), 1: SiLU (LFM3's FFN).
+layout(constant_id = 0) const uint ACT = 0;
+
+shared float sy[256];
+
+// gguf-py's np_roundf: half away from zero.
+ivec4 roundf(vec4 v) {
+    vec4 a = abs(v), f = floor(a);
+    return ivec4(sign(v) * (f + floor(2.0 * (a - f))));
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y, lid = gl_LocalInvocationID.x;
+    float y = 0.0;
+    if (i < n) {
+        float x = a[t * as_ + i];
+        if (ACT == 0) {
+            float z = 0.7978846 * x * (1.0 + 0.044715 * x * x);
+            y = x / (1.0 + exp(-2.0 * z));
+        } else {
+            y = x / (1.0 + exp(-x));
+        }
+        y *= b[t * bs + i];
+    }
+    sy[lid] = y;
+    barrier();
+    // The 8 pieces this workgroup covers; `nb` is the row's whole pieces.
+    uint p = gl_WorkGroupID.x * 8 + lid;
+    if (lid >= 8 || p >= nb) return;
+    vec4 v[8];
+    float m = 0.0;
+    for (uint k = 0; k < 8; k++) {
+        v[k] = vec4(sy[32 * lid + 4 * k], sy[32 * lid + 4 * k + 1], sy[32 * lid + 4 * k + 2], sy[32 * lid + 4 * k + 3]);
+        m = max(m, max(max(abs(v[k].x), abs(v[k].y)), max(abs(v[k].z), abs(v[k].w))));
+    }
+    float d = m / 127.0, inv = d == 0.0 ? 0.0 : 1.0 / d;
+    ivec4 qv[8];
+    int s[2] = int[2](0, 0);
+    for (uint k = 0; k < 8; k++) {
+        qv[k] = roundf(v[k] * inv);
+        s[k / 4] += qv[k].x + qv[k].y + qv[k].z + qv[k].w;
+    }
+    uint w[8];
+    for (uint k = 0; k < 8; k++) {
+        ivec4 q = qv[k];
+        if ((k & 1u) == 0) {
+            ivec4 e = qv[k], o = qv[k | 1u];
+            q = ivec4(e.x, e.z, o.x, o.z);
+        } else {
+            ivec4 e = qv[k & ~1u], o = qv[k];
+            q = ivec4(e.y, e.w, o.y, o.w);
+        }
+        uvec4 u = uvec4(q) & 255u;
+        w[k] = u.x | u.y << 8 | u.z << 16 | u.w << 24;
+    }
+    uint id = 3 * (t * nb + p);
+    oq[id] = uvec4(w[0], w[1], w[2], w[3]);
+    oq[id + 1] = uvec4(w[4], w[5], w[6], w[7]);
+    oq[id + 2] = uvec4(floatBitsToUint(d), uint(s[0]), uint(s[1]), 0);
+}
