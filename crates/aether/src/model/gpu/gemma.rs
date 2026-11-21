@@ -54,7 +54,7 @@
 //! the few-token pass (lookup), the hybrid CPU prefill.
 
 use super::{AMAX_GROUPS, Mat, gemv_r, parts, per_stage, push, stacked};
-use crate::kernels::vulkan::{AttnGemmBinds, AttnGemmShape, Bound, Buffer, Commands, Gpu, Kernel, MatQT, Recorder, Result, groups_for};
+use crate::kernels::vulkan::{AttnGemmBinds, AttnGemmShape, Bound, Buffer, Commands, Gpu, Kernel, MatQT, Recorder, Result, groups_for, q8t_split};
 use crate::model::Config;
 use crate::model::transformer::Weights;
 use crate::weight::Weight;
@@ -478,13 +478,13 @@ impl GemmaGpu {
                 Mat::Qt(_) => 2,
                 _ => 0,
             };
-            let key = (m.ty(), gemv_r(m.rows()), kind);
+            let key = (m.ty(), if kind == 2 { q8t_split(m.rows()) } else { gemv_r(m.rows()) }, kind);
             let i = match gemv_ks.iter().position(|(k, _)| *k == key) {
                 Some(i) => i,
                 None => {
                     let k = match kind {
                         1 => gpu.q4_0_gemv_t_kernel()?,
-                        2 => gpu.qx_gemv_q8t_kernel(key.0, false)?,
+                        2 => gpu.qx_gemv_q8t_kernel(key.0, false, key.1)?,
                         _ => gpu.qx_gemv_kernel(key.0, key.1, false, false, false)?,
                     };
                     gemv_ks.push((key, k));
@@ -845,10 +845,11 @@ impl GemmaGpu {
                 }
                 for (k, m) in v.iter().zip(ms) {
                     // A MatQ4_0T GEMV is 64 threads (64 rows) a workgroup;
-                    // the paired layout's 16 rows; qx_gemv's 4 · rows_per_32.
+                    // the paired MatQT's 64 / q8t_split rows; qx_gemv's
+                    // 4 · rows_per_32.
                     let (groups, p) = match m {
                         Mat::Q4_0T(_) => ([m.rows().div_ceil(64) as u32, 1, 1], push(&[m.rows() as u32, m.nb() as u32, eps.to_bits()])),
-                        Mat::Qt(_) => (groups_for(m.rows(), 16), push(&[m.rows() as u32, m.nb() as u32])),
+                        Mat::Qt(_) => (groups_for(m.rows(), 64 / q8t_split(m.rows()) as usize), push(&[m.rows() as u32, m.nb() as u32])),
                         _ => (groups_for(m.rows(), 4 * gemv_r(m.rows()) as usize), push(&[m.rows() as u32, m.nb() as u32, eps.to_bits()])),
                     };
                     r.dispatch(k, &p, groups);
