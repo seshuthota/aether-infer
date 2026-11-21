@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Section 6 of plans/prompt-speed.md in one script: Gemma 4 E2B Q4_0 prompt
-# and decode speed for Aether's CPU, GPU and DSP, llama.cpp's CPU and
-# LiteRT-LM's CPU and GPU, in one result file with every run's conditions.
+# and decode speed for Aether's CPU, GPU, GPU prompt + CPU decode and DSP,
+# llama.cpp's CPU and LiteRT-LM's CPU and GPU, in one result file with every
+# run's conditions.
 #
 #   scripts/prompt-speed.sh OUT.txt [MODEL.gguf]
 #
@@ -111,6 +112,7 @@ run "aether CPU warm-up (not timed)" adb shell "cd $REMOTE && ./aether-prompt-sp
 run "aether CPU Q4_0" aether "-dev cpu --cores $CORES"
 run "aether DSP Q4_0" aether "-dev dsp --cores $CORES"
 run "aether GPU Q4_0" aether "-dev gpu --cores $CORES"
+run "aether GPU prompt + CPU decode Q4_0" aether "-dev gpu --cpu-decode --cores $CORES"
 run "llama.cpp CPU Q4_0" llama
 
 for b in cpu gpu; do
