@@ -1,23 +1,32 @@
-//! K-quant decode GEMV benchmark (plans/kquant-decode.md, K0): one matmul
-//! per distinct (format, shape) found in a K-quant GGUF, using the file's
-//! real block bytes, next to the Q4_0 file's matrix at the same shape.
+//! Quantized decode/prefill GEMV benchmark (plans/kquant-decode.md, K0;
+//! plans/one-bit.md, B2): one matmul per distinct (format, shape) found in
+//! a K-quant GGUF, using the file's real block bytes, next to the Q4_0
+//! file's matrix at the same shape, and optionally a Q1_0 model's.
 //!
 //!   cargo run --release --target aarch64-linux-android --example kquant_bench -- \
-//!       testdata/gguf/LFM3-1.7B-Q4_K_M.gguf
+//!       testdata/gguf/LFM3-1.7B-Q4_K_M.gguf --q1_0 hostdata/bonsai/Bonsai-1.7B-Q1_0.gguf
 //!
 //! Flags (all optional):
 //!   --q4_0 FILE   the comparison file (default: the LFM3 QAD-Q4_0 file)
+//!   --q1_0 FILE   also time this Q1_0 model's matrices (printed `q1_0`)
 //!   --cores LIST  the single-thread arm's cores (default 7)
 //!   --pool LIST   the multi-thread arm's cores (default 2-7)
 //!   --only NAME   keep cases whose tensor name contains NAME
 //!   --iters N     timed runs per case (default: ~4 GB of weights per case)
 //!   --max-seq N   config only; the weights are what is measured (default 2048)
+//!   --tokens LIST the token counts to time, comma-separated (default 1):
+//!                 each token is a deterministic activation, so it is the
+//!                 kernel cost of a t-token prompt, not a real prompt
 //!   --repack      also time the 4-row interleaved K-quant layout (phone only)
+//!   --ab          (aarch64) time the Q1_0 `dot4` and `mmla4` kernels with
+//!                 the register sign expansion against the `SIGNS` table,
+//!                 on the largest Q1_0 matrix: `ab,tensor,expansion,tokens,threads,...`
 //!
-//! GB/s = weight bytes / median time. ns/256 = median time divided by the
-//! number of 256-weight super-blocks (rows × cols / 256), so shapes of
-//! different sizes compare: it is the time to stream and dot one super-block
-//! of one row, with the per-call activation quantization included.
+//! GB/s = weight bytes / median time (× tokens: the weights are read once
+//! per matmul call). ns/256 = median time divided by the number of 256-weight
+//! super-blocks (rows × cols / 256 × tokens), so shapes of different sizes
+//! compare: it is the time to stream and dot one super-block of one row,
+//! with the per-call activation quantization and interleaving included.
 //!
 //! The ceiling to compare with is a pure read of the same bytes at the same
 //! working-set size (`bw_sweep` / `bw_sustained`), and the Q4_0 line at the
@@ -101,13 +110,78 @@ fn cases<'a>(ws: &'a Weights, c: &Config, want: &dyn Fn(&Weight) -> bool) -> Vec
     out
 }
 
-/// One case's median and best GB/s, and ns per 256-weight super-block.
-fn measure(c: &Case, x: &[f32], out: &mut [f32], pool: Option<&ThreadPool>, iters: Option<usize>) -> (f64, f64, f64, f64) {
-    let bytes = c.w.bytes() as f64;
+/// One case's median and best GB/s, and ns per 256-weight super-block, for
+/// `t` tokens (each a deterministic activation): the weights stream once
+/// per matmul call, so GB/s counts `t` reads of them.
+fn measure(c: &Case, x: &[f32], out: &mut [f32], pool: Option<&ThreadPool>, iters: Option<usize>, t: usize) -> (f64, f64, f64, f64) {
+    let bytes = c.w.bytes() as f64 * t as f64;
     let n = iters.unwrap_or_else(|| ((4e9 / bytes) as usize).clamp(5, 5000));
-    let s = bench(3, n, || aether::kernels::linear_on(pool, black_box(out), black_box(x), black_box(c.w)));
-    let blocks = (c.rows * c.cols / 256) as f64;
+    let s = bench(3, n, || aether::kernels::linear_batch_on(pool, black_box(out), black_box(x), black_box(c.w), black_box(t)));
+    let blocks = (c.rows * c.cols / 256) as f64 * t as f64;
     (s.median / 1e3, bytes / s.median, bytes / s.min, s.median / blocks)
+}
+
+/// The A/B arm: the Q1_0 sign expansion built in registers
+/// (`dot4`/`mmla4`) against the `SIGNS` table (`_table`), on one matrix.
+/// Printed for the phone session so the choice can be made by measurement.
+#[cfg(target_arch = "aarch64")]
+fn ab(c: &Case, iters: Option<usize>) {
+    use aether::kernels::neon_quant;
+    use aether::quant::{BlockQ8_0, f16_to_f32};
+    let Weight::Q1_0(b) = c.w else { return };
+    if !neon_quant::has_dotprod() || !neon_quant::has_i8mm() {
+        eprintln!("# --ab: this CPU lacks dotprod or i8mm; skipped");
+        return;
+    }
+    let (nb, nq) = (c.cols / 32, c.cols / 128);
+    let x: Vec<f32> = (0..c.cols).map(|j| ((j % 13) as f32 - 6.0) * 0.01).collect();
+    let mut xq = vec![BlockQ8_0 { d: 0, qs: [0; 32] }; nb];
+    neon_quant::quantize_q8_0(&x, &mut xq);
+    let xd: Vec<f32> = xq.iter().map(|b| f16_to_f32(b.d)).collect();
+    let bytes = c.w.bytes() as f64;
+    let groups = c.rows.div_ceil(4);
+    let rows = |g: usize| [0, 1, 2, 3].map(|k| &b[(4 * g + k).min(c.rows - 1) * nq..((4 * g + k).min(c.rows - 1) + 1) * nq]);
+    let n = iters.unwrap_or_else(|| ((4e9 / bytes) as usize).clamp(5, 5000));
+    // SAFETY: i8mm and dotprod are present (checked above); every row group
+    // has nq blocks.
+    unsafe {
+        let run = |table: bool| {
+            let s = bench(3, n, || {
+                for g in 0..groups {
+                    let v = if table { neon_quant::dot4_q1_0_q8_0_table(rows(g), &xq, &xd) } else { neon_quant::dot4_q1_0_q8_0(rows(g), &xq, &xd) };
+                    black_box(v);
+                }
+            });
+            (s.median / 1e3, bytes / s.median)
+        };
+        for (name, table) in [("registers", false), ("table", true)] {
+            let (us, gbps) = run(table);
+            println!("ab,{},{name},1,1,{us:.1},{gbps:.2}", c.name);
+        }
+        // Eight tokens: two NP-wide `smmla` tiles per four rows.
+        let tokens = 8;
+        let mut xq8 = Vec::with_capacity(tokens * nb);
+        for _ in 0..tokens {
+            xq8.extend_from_slice(&xq);
+        }
+        let xd8: Vec<f32> = xq8.iter().map(|b| f16_to_f32(b.d)).collect();
+        let xp = neon_quant::interleave_pairs(None, &xq8, &xd8, tokens);
+        let ps = [0, 1, 2, 3].map(|p| &xp[p * nb..(p + 1) * nb]);
+        let n8 = (n / tokens).max(1);
+        let run = |table: bool| {
+            let s = bench(3, n8, || {
+                for g in 0..groups {
+                    let v = if table { neon_quant::mmla4_q1_0_table::<4>(rows(g), ps) } else { neon_quant::mmla4_q1_0::<4>(rows(g), ps) };
+                    black_box(v);
+                }
+            });
+            (s.median / 1e3, bytes * tokens as f64 / s.median)
+        };
+        for (name, table) in [("registers", false), ("table", true)] {
+            let (us, gbps) = run(table);
+            println!("ab,{},{name},{tokens},1,{us:.1},{gbps:.2}", c.name);
+        }
+    }
 }
 
 fn main() {
@@ -120,15 +194,29 @@ fn main() {
     let mut max_seq = 2048;
     let mut repack = false;
     let mut positional = true;
+    let mut q1: Option<PathBuf> = None;
+    let mut tokens = vec![1usize];
+    #[cfg(target_arch = "aarch64")]
+    let mut ab_arm = false;
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         match flag.as_str() {
             "--q4_0" => q4 = PathBuf::from(it.next().expect("--q4_0 FILE")),
+            "--q1_0" => q1 = Some(PathBuf::from(it.next().expect("--q1_0 FILE"))),
             "--cores" => cores = affinity::parse_cpu_list(&it.next().expect("--cores LIST")).unwrap(),
             "--pool" => pool_cores = affinity::parse_cpu_list(&it.next().expect("--pool LIST")).unwrap(),
             "--only" => only = it.next().expect("--only NAME"),
             "--iters" => iters = Some(it.next().expect("--iters N").parse().expect("number")),
             "--max-seq" => max_seq = it.next().expect("--max-seq N").parse().expect("number"),
+            "--tokens" => tokens = it.next().expect("--tokens LIST").split(',').map(|s| s.parse().expect("token count")).collect(),
+            "--ab" => {
+                #[cfg(target_arch = "aarch64")]
+                {
+                    ab_arm = true;
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                eprintln!("# --ab measures the AArch64 kernels; ignored here");
+            }
             "--repack" => repack = true,
             other if positional && !other.starts_with('-') => {
                 model = PathBuf::from(other);
@@ -140,10 +228,15 @@ fn main() {
 
     let (kc, kw) = load_any(&model, max_seq).expect("load the K-quant model");
     let (qc, qw) = load_any(&q4, max_seq).expect("load the Q4_0 model");
+    let q1_model = q1.as_ref().map(|p| load_any(p, max_seq).expect("load the Q1_0 model"));
     let k_quants = |w: &Weight| matches!(w.format_name(), "q4_k" | "q6_k");
     let q4_0 = |w: &Weight| w.format_name() == "q4_0";
     let k: Vec<Case> = cases(&kw, &kc, &k_quants).into_iter().filter(|c| c.name.contains(&only)).collect();
     let q: Vec<Case> = cases(&qw, &qc, &q4_0).into_iter().filter(|c| c.name.contains(&only)).collect();
+    let q1_cases: Vec<Case> = q1_model
+        .as_ref()
+        .map(|(mc, mw)| cases(mw, mc, &|w: &Weight| w.format_name() == "q1_0").into_iter().filter(|c| c.name.contains(&only)).collect())
+        .unwrap_or_default();
     let q_by_shape: HashMap<(usize, usize), &Case> = q.iter().map(|c| ((c.rows, c.cols), c)).collect();
     // The 4-row interleaved K layout, when the CPU's kernels use it.
     let repacked = (repack && aether::kernels::repack_weights()).then(|| {
@@ -156,10 +249,15 @@ fn main() {
         eprintln!("# --repack: this CPU does not run the 4-row K kernels; skipped");
     }
 
-    println!("# kquant_bench: model {}, q4_0 {}, cores {cores:?}, pool {pool_cores:?}", model.display(), q4.display());
-    println!("# file,tensor,format,rows,cols,weight_bytes,threads,median_us,median_gbps,best_gbps,ns_per_256");
-    let print = |file: &str, c: &Case, threads: usize, m: (f64, f64, f64, f64)| {
-        println!("{file},{},{},{},{},{},{threads},{:.1},{:.2},{:.2},{:.2}", c.name, c.format, c.rows, c.cols, c.w.bytes(), m.0, m.1, m.2, m.3);
+    println!(
+        "# kquant_bench: model {}, q4_0 {}, q1_0 {:?}, cores {cores:?}, pool {pool_cores:?}, tokens {tokens:?}",
+        model.display(),
+        q4.display(),
+        q1.as_ref().map(|p| p.display().to_string())
+    );
+    println!("# file,tensor,format,rows,cols,weight_bytes,threads,tokens,median_us,median_gbps,best_gbps,ns_per_256");
+    let print = |file: &str, c: &Case, threads: usize, t: usize, m: (f64, f64, f64, f64)| {
+        println!("{file},{},{},{},{},{},{threads},{t},{:.1},{:.2},{:.2},{:.3}", c.name, c.format, c.rows, c.cols, c.w.bytes(), m.0, m.1, m.2, m.3);
     };
 
     // Single thread, pinned to `cores`: the kernel's own cost.
@@ -168,28 +266,44 @@ fn main() {
     let mut out = Vec::new();
     let mut q4_printed = HashSet::new();
     for c in &k {
-        x.resize(c.cols, 0.0);
-        for (j, v) in x.iter_mut().enumerate() {
-            *v = ((j % 13) as f32 - 6.0) * 0.01;
-        }
-        out.resize(c.rows, 0.0);
-        let m = measure(c, &x, &mut out, None, iters);
-        print("kquant", c, 1, m);
-        if let Some(q) = q_by_shape.get(&(c.rows, c.cols))
-            && q4_printed.insert((c.rows, c.cols))
-        {
-            let m = measure(q, &x, &mut out, None, iters);
-            print("q4_0", q, 1, m);
+        for &t in &tokens {
+            x.resize(c.cols * t, 0.0);
+            for (j, v) in x.iter_mut().enumerate() {
+                *v = ((j % 13) as f32 - 6.0) * 0.01;
+            }
+            out.resize(c.rows * t, 0.0);
+            let m = measure(c, &x, &mut out, None, iters, t);
+            print("kquant", c, 1, t, m);
+            if t == 1
+                && let Some(q) = q_by_shape.get(&(c.rows, c.cols))
+                && q4_printed.insert((c.rows, c.cols))
+            {
+                let m = measure(q, &x, &mut out, None, iters, 1);
+                print("q4_0", q, 1, 1, m);
+            }
         }
     }
     for c in &kr {
-        x.resize(c.cols, 0.0);
-        for (j, v) in x.iter_mut().enumerate() {
-            *v = ((j % 13) as f32 - 6.0) * 0.01;
+        for &t in &tokens {
+            x.resize(c.cols * t, 0.0);
+            for (j, v) in x.iter_mut().enumerate() {
+                *v = ((j % 13) as f32 - 6.0) * 0.01;
+            }
+            out.resize(c.rows * t, 0.0);
+            let m = measure(c, &x, &mut out, None, iters, t);
+            print("kquant_x4", c, 1, t, m);
         }
-        out.resize(c.rows, 0.0);
-        let m = measure(c, &x, &mut out, None, iters);
-        print("kquant_x4", c, 1, m);
+    }
+    for c in &q1_cases {
+        for &t in &tokens {
+            x.resize(c.cols * t, 0.0);
+            for (j, v) in x.iter_mut().enumerate() {
+                *v = ((j % 13) as f32 - 6.0) * 0.01;
+            }
+            out.resize(c.rows * t, 0.0);
+            let m = measure(c, &x, &mut out, None, iters, t);
+            print("q1_0", c, 1, t, m);
+        }
     }
 
     // The pool arm: the caller plus one worker per listed core, as a model
@@ -197,27 +311,51 @@ fn main() {
     let pool = ThreadPool::new(&pool_cores).expect("create the thread pool");
     let mut q4_printed = HashSet::new();
     for c in &k {
-        x.resize(c.cols, 0.0);
-        for (j, v) in x.iter_mut().enumerate() {
-            *v = ((j % 13) as f32 - 6.0) * 0.01;
-        }
-        out.resize(c.rows, 0.0);
-        let m = measure(c, &x, &mut out, Some(&pool), iters);
-        print("kquant", c, pool_cores.len(), m);
-        if let Some(q) = q_by_shape.get(&(c.rows, c.cols))
-            && q4_printed.insert((c.rows, c.cols))
-        {
-            let m = measure(q, &x, &mut out, Some(&pool), iters);
-            print("q4_0", q, pool_cores.len(), m);
+        for &t in &tokens {
+            x.resize(c.cols * t, 0.0);
+            for (j, v) in x.iter_mut().enumerate() {
+                *v = ((j % 13) as f32 - 6.0) * 0.01;
+            }
+            out.resize(c.rows * t, 0.0);
+            let m = measure(c, &x, &mut out, Some(&pool), iters, t);
+            print("kquant", c, pool_cores.len(), t, m);
+            if t == 1
+                && let Some(q) = q_by_shape.get(&(c.rows, c.cols))
+                && q4_printed.insert((c.rows, c.cols))
+            {
+                let m = measure(q, &x, &mut out, Some(&pool), iters, 1);
+                print("q4_0", q, pool_cores.len(), 1, m);
+            }
         }
     }
     for c in &kr {
-        x.resize(c.cols, 0.0);
-        for (j, v) in x.iter_mut().enumerate() {
-            *v = ((j % 13) as f32 - 6.0) * 0.01;
+        for &t in &tokens {
+            x.resize(c.cols * t, 0.0);
+            for (j, v) in x.iter_mut().enumerate() {
+                *v = ((j % 13) as f32 - 6.0) * 0.01;
+            }
+            out.resize(c.rows * t, 0.0);
+            let m = measure(c, &x, &mut out, Some(&pool), iters, t);
+            print("kquant_x4", c, pool_cores.len(), t, m);
         }
-        out.resize(c.rows, 0.0);
-        let m = measure(c, &x, &mut out, Some(&pool), iters);
-        print("kquant_x4", c, pool_cores.len(), m);
+    }
+    for c in &q1_cases {
+        for &t in &tokens {
+            x.resize(c.cols * t, 0.0);
+            for (j, v) in x.iter_mut().enumerate() {
+                *v = ((j % 13) as f32 - 6.0) * 0.01;
+            }
+            out.resize(c.rows * t, 0.0);
+            let m = measure(c, &x, &mut out, Some(&pool), iters, t);
+            print("q1_0", c, pool_cores.len(), t, m);
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if ab_arm {
+        if let Some(c) = q1_cases.iter().max_by_key(|c| c.w.bytes()) {
+            ab(c, iters);
+        } else {
+            eprintln!("# --ab needs --q1_0 FILE");
+        }
     }
 }

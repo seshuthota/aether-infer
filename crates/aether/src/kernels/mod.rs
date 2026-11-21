@@ -399,6 +399,8 @@ fn dot1(w: &Weight, i: usize, nb: usize, x: &[BlockQ8_0], xk: Option<&[BlockQ8_K
         #[cfg(target_arch = "aarch64")]
         Weight::Q5_0(b) => neon_quant::dot_q5_0_q8_0(&b[i * nb..(i + 1) * nb], x),
         #[cfg(target_arch = "aarch64")]
+        Weight::Q1_0(b) => neon_quant::dot_q1_0_q8_0(&b[i * nb / 4..(i + 1) * nb / 4], x),
+        #[cfg(target_arch = "aarch64")]
         Weight::Q4_K(b) => neon_quant::dot_q4_k_q8_k(&b[i * nb / 8..(i + 1) * nb / 8], k()),
         #[cfg(target_arch = "aarch64")]
         Weight::Q6_K(b) => neon_quant::dot_q6_k_q8_k(&b[i * nb / 8..(i + 1) * nb / 8], k()),
@@ -412,7 +414,7 @@ fn dot1(w: &Weight, i: usize, nb: usize, x: &[BlockQ8_0], xk: Option<&[BlockQ8_K
         Weight::Q4_K(b) => crate::quant::scalar::dot_q4_k_q8_k(&b[i * nb / 8..(i + 1) * nb / 8], k()),
         #[cfg(not(target_arch = "aarch64"))]
         Weight::Q6_K(b) => crate::quant::scalar::dot_q6_k_q8_k(&b[i * nb / 8..(i + 1) * nb / 8], k()),
-        // Any CPU: no SIMD kernel yet.
+        #[cfg(not(target_arch = "aarch64"))]
         Weight::Q1_0(b) => crate::quant::scalar::dot_q1_0_q8_0(&b[i * nb / 4..(i + 1) * nb / 4], x),
         Weight::F32(_) => unreachable!(),
         Weight::Q8_0x4(_) | Weight::Q4_0x4(_) | Weight::Q5_0x4(_) | Weight::Q4_Kx4(_) | Weight::Q6_Kx4(_) => unreachable!("repacked rows go four at a time"),
@@ -444,6 +446,7 @@ fn dot4(w: &Weight, i: usize, nb: usize, x: &[BlockQ8_0], xd: &[f32], xk: Option
                 Weight::Q8_0(b) => neon_quant::dot4_q8_0_q8_0([0, 1, 2, 3].map(|k| &b[rows(k)]), x, xd),
                 Weight::Q4_0(b) => neon_quant::dot4_q4_0_q8_0([0, 1, 2, 3].map(|k| &b[rows(k)]), x, xd),
                 Weight::Q5_0(b) => neon_quant::dot4_q5_0_q8_0([0, 1, 2, 3].map(|k| &b[rows(k)]), x, xd),
+                Weight::Q1_0(b) => neon_quant::dot4_q1_0_q8_0([0, 1, 2, 3].map(|k| &b[(i + k) * nb / 4..(i + k + 1) * nb / 4]), x, xd),
                 Weight::Q4_K(b) => neon_quant::dot4_q4_k_q8_k([0, 1, 2, 3].map(|k| &b[(i + k) * nb / 8..(i + k + 1) * nb / 8]), k()),
                 Weight::Q6_K(b) => neon_quant::dot4_q6_k_q8_k([0, 1, 2, 3].map(|k| &b[(i + k) * nb / 8..(i + k + 1) * nb / 8]), k()),
                 Weight::Q8_0x4(b) => neon_quant::gemv4_q8_0x4(&b[group(i, nb)], x, xd),
@@ -451,7 +454,6 @@ fn dot4(w: &Weight, i: usize, nb: usize, x: &[BlockQ8_0], xd: &[f32], xk: Option
                 Weight::Q5_0x4(b) => neon_quant::gemv4_q5_0x4(&b[group(i, nb)], x, xd),
                 Weight::Q4_Kx4(b) => neon_quant::dot4_q4_k_q8_k_x4(&b[group(i, nb / 8)], k()),
                 Weight::Q6_Kx4(b) => neon_quant::dot4_q6_k_q8_k_x4(&b[group(i, nb / 8)], k()),
-                Weight::Q1_0(_) => [0, 1, 2, 3].map(|k| dot1(w, i + k, nb, x, None)),
                 Weight::F32(_) => unreachable!(),
             }
         }
@@ -464,13 +466,6 @@ fn dot4(w: &Weight, i: usize, nb: usize, x: &[BlockQ8_0], xd: &[f32], xk: Option
 #[cfg(target_arch = "aarch64")]
 fn has_mmla() -> bool {
     neon_quant::has_i8mm()
-}
-
-/// [`has_mmla`] for a format that has an `smmla` kernel (Q1_0 has none
-/// yet: its prompt products take the `sdot` path).
-#[cfg(target_arch = "aarch64")]
-fn has_mmla_for(w: &Weight) -> bool {
-    has_mmla() && !matches!(w, Weight::Q1_0(_))
 }
 
 /// Whether models should repack their quantized matrices four rows at a
@@ -509,7 +504,7 @@ fn mmla4<const P: usize>(w: &Weight, rows: [usize; 4], ps: [usize; P], xp: &[neo
             Weight::Q8_0x4(b) => neon_quant::mmla4_q8_0x4(&b[group4(rows, nb)], x),
             Weight::Q4_0x4(b) => neon_quant::mmla4_q4_0x4(&b[group4(rows, nb)], x),
             Weight::Q5_0x4(b) => neon_quant::mmla4_q5_0x4(&b[group4(rows, nb)], x),
-            Weight::Q1_0(_) => unreachable!("Q1_0 has no smmla kernel (has_mmla_for)"),
+            Weight::Q1_0(b) => neon_quant::mmla4_q1_0(rows.map(|i| &b[i * nb / 4..(i + 1) * nb / 4]), x),
             Weight::F32(_) => unreachable!(),
         }
     }
@@ -733,7 +728,7 @@ pub fn linear_batch_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w:
     let Weight::F32(f) = w else {
         assert_eq!((x.len(), out.len()), (t * n, t * d), "shapes");
         #[cfg(target_arch = "aarch64")]
-        let mmla = t > 1 && has_mmla_for(w);
+        let mmla = t > 1 && has_mmla();
         #[cfg(not(target_arch = "aarch64"))]
         let mmla = false;
         // A K-quant-only product needs Q8_K, not Q8_0; the `smmla` prefill
@@ -791,7 +786,7 @@ pub fn linear_many_batch_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], 
     let p = p.unwrap();
     let n = x.len() / t;
     #[cfg(target_arch = "aarch64")]
-    let mmla = t > 1 && ws.iter().all(|w| has_mmla_for(w));
+    let mmla = t > 1 && has_mmla();
     #[cfg(not(target_arch = "aarch64"))]
     let mmla = false;
     // Q8_0 is needed only for a non-K-quant matrix or the `smmla` prefill
@@ -1150,6 +1145,50 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// The Q1_0 A/B expansion: the `SIGNS`-table variant computes exactly
+    /// the register variant's sums in all three kernels.
+    #[cfg(all(target_arch = "aarch64", feature = "internals"))]
+    #[test]
+    fn q1_0_table_expansion_matches_registers() {
+        use crate::quant::{QK, blocks_from_bytes, f16_to_f32};
+        use neon_quant::{dot_q1_0_q8_0, dot_q1_0_q8_0_table, dot4_q1_0_q8_0, dot4_q1_0_q8_0_table, interleave_pairs, mmla4_q1_0, mmla4_q1_0_table};
+        if !neon_quant::has_dotprod() || !neon_quant::has_i8mm() {
+            return;
+        }
+        let Some(root) = golden("quant_q1_0") else { return };
+        for dir in std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path()) {
+            let (xs, x) = read_npy(&dir.join("x.npy"));
+            let (t, n) = (xs[0], xs[1]);
+            let (ds, _) = read_npy(&dir.join("deq_q1_0.npy"));
+            let d = ds[0];
+            let w = blocks_from_bytes::<crate::quant::BlockQ1_0>(&std::fs::read(dir.join("w_q1_0.bin")).unwrap());
+            // SAFETY: i8mm and dotprod are present (checked above).
+            unsafe {
+                let (nb, nq) = (n / QK, n / crate::quant::QK1);
+                let xq = quantize_activations(None, &x, t);
+                let xd: Vec<f32> = xq.iter().map(|b| f16_to_f32(b.d)).collect();
+                let rows = |i: usize| [0, 1, 2, 3].map(|k| &w[((i + k).min(d - 1)) * nq..((i + k).min(d - 1) + 1) * nq]);
+                let full = d / 4 * 4;
+                for i in (0..full).step_by(4) {
+                    let (a, b) = (dot4_q1_0_q8_0(rows(i), &xq[..nb], &xd[..nb]), dot4_q1_0_q8_0_table(rows(i), &xq[..nb], &xd[..nb]));
+                    assert!(a == b, "{} rows {i}..: dot4 A/B differ", dir.display());
+                }
+                for r in full..d {
+                    let row = &w[r * nq..(r + 1) * nq];
+                    let (a, b) = (dot_q1_0_q8_0(row, &xq[..nb]), dot_q1_0_q8_0_table(row, &xq[..nb]));
+                    assert_eq!(a, b, "{} row {r}: dot1 A/B differ", dir.display());
+                }
+                let xp = interleave_pairs(None, &xq, &xd, t);
+                let pair = |p: usize| &xp[p * nb..(p + 1) * nb];
+                assert!(mmla4_q1_0::<1>(rows(0), [pair(0)]) == mmla4_q1_0_table::<1>(rows(0), [pair(0)]), "{}: mmla A/B differ", dir.display());
+                if t >= 8 {
+                    let ps = [0, 1, 2, 3].map(pair);
+                    assert!(mmla4_q1_0::<4>(rows(0), ps) == mmla4_q1_0_table::<4>(rows(0), ps), "{}: mmla/4 A/B differ", dir.display());
+                }
+            }
+        }
     }
 
     #[test]

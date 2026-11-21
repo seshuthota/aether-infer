@@ -1246,7 +1246,8 @@ pub mod scalar {
     }
 
     /// Byte `b` of Q1_0 sign bits as eight ±1 values (bit j: value j).
-    static SIGNS: [[i8; 8]; 256] = {
+    /// The NEON kernel's table variant reads it too (`q1_signs`).
+    pub(crate) static SIGNS: [[i8; 8]; 256] = {
         let mut t = [[0i8; 8]; 256];
         let mut b = 0;
         while b < 256 {

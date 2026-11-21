@@ -24,7 +24,7 @@ import numpy as np  # noqa: E402
 from gguf import GGMLQuantizationType as T  # noqa: E402
 from gguf import quants  # noqa: E402
 
-CASES = [(1, 128, 1), (5, 256, 1), (17, 2048, 3), (8, 6144, 2), (64, 1024, 5)]
+CASES = [(1, 128, 1), (5, 256, 1), (17, 2048, 3), (8, 6144, 2), (64, 1024, 5), (12, 512, 9)]
 
 
 def main():

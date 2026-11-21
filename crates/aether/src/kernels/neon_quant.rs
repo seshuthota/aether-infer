@@ -16,8 +16,8 @@
 //! tokens.
 
 use crate::quant::{
-    BlockQ4_0, BlockQ4_0x4, BlockQ4_K, BlockQ4_Kx4, BlockQ5_0, BlockQ5_0x4, BlockQ6_K, BlockQ6_Kx4, BlockQ8_0, BlockQ8_0x4, BlockQ8_K, QK, f16_to_f32,
-    q4_k_scales_mins,
+    BlockQ1_0, BlockQ4_0, BlockQ4_0x4, BlockQ4_K, BlockQ4_Kx4, BlockQ5_0, BlockQ5_0x4, BlockQ6_K, BlockQ6_Kx4, BlockQ8_0, BlockQ8_0x4, BlockQ8_K, QK,
+    f16_to_f32, q4_k_scales_mins,
 };
 use std::arch::aarch64::*;
 
@@ -244,6 +244,135 @@ unsafe fn dot_q5_0_q8_0_sdot(row: &[BlockQ5_0], x: &[BlockQ8_0]) -> f32 {
     vaddvq_f32(acc)
 }
 
+// --- Q1_0: sign bits to int8 --------------------------------------------
+//
+// A Q1_0 block is 128 signs and one f16 scale: bit j % 8 of byte j / 8 set
+// gives +d, clear −d. Each 32-value quarter of the block is one Q8_0
+// activation block, so the kernel expands four sign bytes to 32 `±1` int8s
+// and `sdot`s them with the activation. Expanding in registers leaves the
+// data in L1 for the weights; the `SIGNS` table variant loads eight bytes
+// per bit byte instead (kept for the phone A/B, see `q1_signs`).
+
+/// Index vectors for [`q1_signs_bits`]: each sign byte copied to the eight
+/// lanes whose weight it holds, for the block's four quarters (two vectors
+/// of 16 values each).
+const Q1_IDX: [[u8; 16]; 8] = [
+    [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1],
+    [2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3],
+    [4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5],
+    [6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7],
+    [8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9],
+    [10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11],
+    [12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13, 13, 13],
+    [14, 14, 14, 14, 14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15],
+];
+
+/// Bit `j % 8` of a lane's byte: the sign bit of value `j` of a quarter.
+const Q1_BIT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+
+/// `cmtst v, a, b`: 0xFF in each lane where `a & b` is nonzero, else 0.
+/// Written with `asm!` because LLVM lowers `vtstq_u8` to and + cmeq + orn,
+/// three instructions where the architecture has one.
+#[inline(always)]
+fn cmtst(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
+    let mut r = a;
+    // SAFETY: a register-to-register instruction; touches no memory.
+    unsafe { std::arch::asm!("cmtst {0:v}.16b, {1:v}.16b, {2:v}.16b", inout(vreg) r, in(vreg) a, in(vreg) b, options(pure, nomem, nostack)) };
+    r
+}
+
+/// Quarter `k` (values 32k..32k + 32) of a Q1_0 block's signs as int8, the
+/// opposite of the weights' sign: `cmtst` gives 0xFF where a bit is set, and
+/// OR 1 makes that −1 and a clear bit +1. The callers negate their sums, so
+/// this needs no lookup table and no subtraction. Returns (values 0..16,
+/// 16..32).
+#[inline(always)]
+fn q1_signs_bits(qs: uint8x16_t, k: usize) -> (int8x16_t, int8x16_t) {
+    // SAFETY: `qs` is one 16-byte vector and each index row 16 bytes.
+    unsafe {
+        let (bit, one) = (vld1q_u8(Q1_BIT.as_ptr()), vdupq_n_u8(1));
+        let half = |i: usize| vreinterpretq_s8_u8(vorrq_u8(cmtst(vqtbl1q_u8(qs, vld1q_u8(Q1_IDX[2 * k + i].as_ptr())), bit), one));
+        (half(0), half(1))
+    }
+}
+
+/// [`q1_signs_bits`] from the scalar kernel's 256×8 `SIGNS` table: four
+/// 8-byte loads per quarter. The register version is the default; this one
+/// is kept so the phone A/B (`kquant_bench --ab`) can time both.
+#[inline(always)]
+fn q1_signs_table(w: &BlockQ1_0, k: usize) -> (int8x16_t, int8x16_t) {
+    // SAFETY: `SIGNS` holds 256 rows of 8 int8s and `4k + i < 16`.
+    unsafe {
+        let t = crate::quant::scalar::SIGNS.as_ptr().cast::<i8>();
+        // Negated to match `q1_signs_bits`' convention.
+        let half = |i: usize| vnegq_s8(vcombine_s8(vld1_s8(t.add(8 * w.qs[4 * k + i] as usize)), vld1_s8(t.add(8 * w.qs[4 * k + i + 1] as usize))));
+        (half(0), half(2))
+    }
+}
+
+/// The 32 signs of quarter `k`: expanded in registers, or loaded from the
+/// table (`TABLE`).
+#[inline(always)]
+fn q1_signs<const TABLE: bool>(w: &BlockQ1_0, qs: uint8x16_t, k: usize) -> (int8x16_t, int8x16_t) {
+    if TABLE { q1_signs_table(w, k) } else { q1_signs_bits(qs, k) }
+}
+
+/// (b) Q1_0 row · Q8_0 x with `sdot`. Each 128-weight block spans four
+/// activation blocks; their integer sums are scaled by the weight block's
+/// `d` and their own, and the final sum is negated (see [`q1_signs_bits`]).
+pub fn dot_q1_0_q8_0(row: &[BlockQ1_0], x: &[BlockQ8_0]) -> f32 {
+    assert_eq!(row.len() * 4, x.len());
+    if !has_dotprod() {
+        return crate::quant::scalar::dot_q1_0_q8_0(row, x);
+    }
+    // SAFETY: dotprod is present (checked above).
+    unsafe { dot_q1_0_q8_0_sdot::<false>(row, x) }
+}
+
+/// [`dot_q1_0_q8_0`] with the `SIGNS` table (the A/B variant).
+#[cfg(feature = "internals")]
+pub fn dot_q1_0_q8_0_table(row: &[BlockQ1_0], x: &[BlockQ8_0]) -> f32 {
+    assert_eq!(row.len() * 4, x.len());
+    if !has_dotprod() {
+        return crate::quant::scalar::dot_q1_0_q8_0(row, x);
+    }
+    // SAFETY: dotprod is present (checked above).
+    unsafe { dot_q1_0_q8_0_sdot::<true>(row, x) }
+}
+
+#[target_feature(enable = "dotprod")]
+unsafe fn dot_q1_0_q8_0_sdot<const TABLE: bool>(row: &[BlockQ1_0], x: &[BlockQ8_0]) -> f32 {
+    let (mut acc0, mut acc1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+    let block = |w: &BlockQ1_0, xs: &[BlockQ8_0]| -> float32x4_t {
+        // SAFETY: 16 sign bytes per weight block; 32 int8s per activation
+        // block.
+        unsafe {
+            let qs = vld1q_u8(w.qs.as_ptr());
+            let dw = f16_to_f32(w.d);
+            let mut a = vdupq_n_f32(0.0);
+            for k in 0..4 {
+                let v = xs.get_unchecked(k);
+                let (lo, hi) = q1_signs::<TABLE>(w, qs, k);
+                let z = vdupq_n_s32(0);
+                let s = vdotq_s32(vdotq_s32(z, lo, vld1q_s8(v.qs.as_ptr())), hi, vld1q_s8(v.qs.as_ptr().add(16)));
+                a = vfmaq_n_f32(a, vcvtq_f32_s32(s), dw * f16_to_f32(v.d));
+            }
+            a
+        }
+    };
+    let xs = x.as_chunks::<4>().0;
+    for i in 0..row.len() / 2 {
+        let a0 = block(&row[2 * i], &xs[2 * i]);
+        let a1 = block(&row[2 * i + 1], &xs[2 * i + 1]);
+        acc0 = vaddq_f32(acc0, a0);
+        acc1 = vaddq_f32(acc1, a1);
+    }
+    if row.len() % 2 == 1 {
+        acc0 = vaddq_f32(acc0, block(&row[row.len() - 1], &xs[row.len() - 1]));
+    }
+    -vaddvq_f32(vaddq_f32(acc0, acc1))
+}
+
 /// Four f16 values (raw bits) → four f32 with one `fcvtl` instruction
 /// (base ARMv8 NEON; no fp16 extension needed).
 #[inline(always)]
@@ -343,7 +472,99 @@ pub unsafe fn dot4_q5_0_q8_0(rows: [&[BlockQ5_0]; 4], x: &[BlockQ8_0], xd: &[f32
     acc.map(|a| vaddvq_f32(a))
 }
 
-// --- K-quants with Q8_K (`sdot`) ---------------------------------------
+/// [`dot4_q8_0_q8_0`] for Q1_0 rows: each quarter's signs are expanded four
+/// rows at a time and dotted with the shared activation block.
+///
+/// # Safety
+/// The CPU must have `dotprod`; every row must have `x.len() / 4` blocks.
+#[target_feature(enable = "dotprod")]
+pub unsafe fn dot4_q1_0_q8_0(rows: [&[BlockQ1_0]; 4], x: &[BlockQ8_0], xd: &[f32]) -> [f32; 4] {
+    // SAFETY: the caller guarantees dotprod and the row lengths.
+    unsafe { dot4_q1_0_q8_0_impl::<false>(rows, x, xd) }
+}
+
+/// [`dot4_q1_0_q8_0`] with the `SIGNS` table (the A/B variant).
+///
+/// # Safety
+/// As for [`dot4_q1_0_q8_0`].
+#[cfg(feature = "internals")]
+#[target_feature(enable = "dotprod")]
+pub unsafe fn dot4_q1_0_q8_0_table(rows: [&[BlockQ1_0]; 4], x: &[BlockQ8_0], xd: &[f32]) -> [f32; 4] {
+    // SAFETY: as for the register version.
+    unsafe { dot4_q1_0_q8_0_impl::<true>(rows, x, xd) }
+}
+
+#[target_feature(enable = "dotprod")]
+unsafe fn dot4_q1_0_q8_0_impl<const TABLE: bool>(rows: [&[BlockQ1_0]; 4], x: &[BlockQ8_0], xd: &[f32]) -> [f32; 4] {
+    assert_eq!(rows[0].len() * 4, x.len());
+    let mut acc = [vdupq_n_f32(0.0); 4];
+    for (b, xs) in x.as_chunks::<4>().0.iter().enumerate() {
+        // SAFETY: every row has x.len() / 4 blocks; each activation block
+        // holds 32 int8s; `xd` has one scale per activation block.
+        unsafe {
+            let w = rows.map(|r| r.get_unchecked(b));
+            let qs = w.map(|w| vld1q_u8(w.qs.as_ptr()));
+            let dw = f16x4_to_f32(w.map(|w| w.d));
+            for (k, v) in xs.iter().enumerate() {
+                let (xl, xh) = (vld1q_s8(v.qs.as_ptr()), vld1q_s8(v.qs.as_ptr().add(16)));
+                let z = vdupq_n_s32(0);
+                let d = std::array::from_fn(|r| {
+                    let (lo, hi) = q1_signs::<TABLE>(w[r], qs[r], k);
+                    vdotq_s32(vdotq_s32(z, lo, xl), hi, xh)
+                });
+                let scales = vmulq_n_f32(dw, *xd.get_unchecked(4 * b + k));
+                fold4(&mut acc, d, scales);
+            }
+        }
+    }
+    // q1_signs gives −sign.
+    acc.map(|a| -vaddvq_f32(a))
+}
+
+/// Four Q1_0 rows · the tokens of pairs `x` with `smmla`; block column `b`
+/// is quarter `b % 4` of the rows' Q1_0 block `b / 4`, whose scale they all
+/// share. See [`mmla4`].
+///
+/// # Safety
+/// As for [`mmla4`], every row with `x[0].len() / 4` blocks.
+#[target_feature(enable = "i8mm")]
+pub unsafe fn mmla4_q1_0<const P: usize>(rows: [&[BlockQ1_0]; 4], x: [&[PairQ8]; P]) -> Tiles<P> {
+    // SAFETY: the caller guarantees i8mm and the block counts.
+    unsafe { mmla4_q1_0_impl::<false, P>(rows, x) }
+}
+
+/// [`mmla4_q1_0`] with the `SIGNS` table (the A/B variant).
+///
+/// # Safety
+/// As for [`mmla4_q1_0`].
+#[cfg(feature = "internals")]
+#[target_feature(enable = "i8mm")]
+pub unsafe fn mmla4_q1_0_table<const P: usize>(rows: [&[BlockQ1_0]; 4], x: [&[PairQ8]; P]) -> Tiles<P> {
+    // SAFETY: as for the register version.
+    unsafe { mmla4_q1_0_impl::<true, P>(rows, x) }
+}
+
+#[target_feature(enable = "i8mm")]
+unsafe fn mmla4_q1_0_impl<const TABLE: bool, const P: usize>(rows: [&[BlockQ1_0]; 4], x: [&[PairQ8]; P]) -> Tiles<P> {
+    // SAFETY: `b / 4` indexes the rows' blocks (one Q1_0 per four Q8_0
+    // blocks) and the caller guarantees every pair slice has `x[0]`'s
+    // number of blocks.
+    let mut v = unsafe {
+        mmla4::<0, P>(x[0].len(), x, |b| {
+            let (qb, k) = (b / 4, b % 4);
+            let r = rows.map(|r| r.get_unchecked(qb));
+            interleave4(r.map(|r| <[int8x16_t; 2]>::from(q1_signs::<TABLE>(r, vld1q_u8(r.qs.as_ptr()), k))), r.map(|r| r.d))
+        })
+    };
+    // q1_signs gives −sign.
+    for tile in v.iter_mut().flatten() {
+        for value in tile.iter_mut() {
+            *value = -*value;
+        }
+    }
+    v
+}
+
 //
 // One Q8_K activation block covers a whole 256-weight super-block: a single
 // f32 scale and the sums of each 16 values. A Q4_K sub-block's scale and min
