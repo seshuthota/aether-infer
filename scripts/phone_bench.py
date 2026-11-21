@@ -87,14 +87,24 @@ class Phone:
         env = os.environ.get("ANDROID_SERIAL")
         if env:
             return env
+        # Mid-session (the phone is off the network for a while): keep the
+        # serial and let the caller retry, rather than end the session.
+        if getattr(self, "serial", None):
+            return self.serial
         raise SystemExit("no adb device: set ANDROID_SERIAL or enable wireless debugging")
 
     def sh(self, cmd, timeout=600, check=False):
         for _ in range(3):
             rc, out, err = run(cmd, self.serial, timeout, check)
-            if rc != 124 and "device offline" not in err and "device not found" not in err:
+            # adb says "device offline", "device 'SERIAL' not found" or "no
+            # devices/emulators found" when the transport is gone; any of them
+            # means reconnect, not a failed command.
+            gone = re.search(r"^(adb|error): .*(offline|device .*not found|no devices)", err, re.M) is not None
+            if rc != 124 and not gone:
                 return rc, out, err
             time.sleep(3)
+            if ":" in self.serial:
+                host(f"adb connect {self.serial} >/dev/null 2>&1 || true")
             new = self.discover()
             if new != self.serial:
                 self.serial = new
