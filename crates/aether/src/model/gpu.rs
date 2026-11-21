@@ -57,6 +57,11 @@ enum Mat {
     Q4_0(MatQ4_0),
     Q4_0T(MatQ4_0T),
     Qx(MatQ),
+    /// Any format of a Q4_K_M file in `qx_gemm_q8`'s transposed layout
+    /// ([`MatQT::new_paired`]): one copy for the int8 prompt GEMM and the
+    /// paired decode GEMV. Gemma's path uses it where the f32 path keeps
+    /// `Qx`.
+    Qt(MatQT),
 }
 
 /// The matrices `ws` (all the same format), one under the other, as one
@@ -132,6 +137,7 @@ impl Mat {
             Mat::Q4_0(m) => m.rows,
             Mat::Q4_0T(m) => m.rows,
             Mat::Qx(m) => m.rows,
+            Mat::Qt(m) => m.rows,
         }
     }
 
@@ -140,6 +146,7 @@ impl Mat {
             Mat::Q4_0(m) => m.nb,
             Mat::Q4_0T(m) => m.nb,
             Mat::Qx(m) => m.nb,
+            Mat::Qt(m) => m.nb,
         }
     }
 
@@ -148,6 +155,7 @@ impl Mat {
         match self {
             Mat::Q4_0(_) | Mat::Q4_0T(_) => 2,
             Mat::Qx(m) => m.ty,
+            Mat::Qt(m) => m.ty,
         }
     }
 
@@ -157,6 +165,7 @@ impl Mat {
             Mat::Q4_0(m) => [&m.qs, &m.d],
             Mat::Q4_0T(m) => [&m.q, &m.d],
             Mat::Qx(m) => [&m.qs, &m.sc],
+            Mat::Qt(m) => [&m.q, &m.s],
         }
     }
 

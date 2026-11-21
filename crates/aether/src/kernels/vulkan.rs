@@ -1256,6 +1256,35 @@ impl Gpu {
         let push: Vec<u8> = [w.rows as u32, w.nb as u32, tokens as u32, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
         self.run(kernel, &[&w.qs, &w.sc, xq, out], &push, groups_for(w.rows, 16), reps)
     }
+
+    /// `qx_gemv_q8t.comp`: one token's product of a [`MatQT::new_paired`]
+    /// with x quantized to 8 bits ([`Gpu::quant_x`], PAIRS), in int8 dot
+    /// products: the decode GEMV for the transposed layout that
+    /// [`Gpu::qx_gemm_q8_kernel`] reads. Needs [`Info::int_dot`]. Pushes
+    /// rows and nb.
+    pub fn qx_gemv_q8t_kernel(&self, ty: u32, accum: bool) -> Result<Kernel> {
+        assert!([2, 6, 8, 12, 14].contains(&ty), "ggml type {ty} has no GPU kernel");
+        if !self.info.int_dot {
+            return Err("qx_gemv_q8t needs int8 dot products (VK_KHR_shader_integer_dot_product)".into());
+        }
+        if self.info.subgroup_size < 32 || !self.info.subgroup_ops.contains(vk::SubgroupFeatureFlags::SHUFFLE) {
+            return Err(format!(
+                "qx_gemv_q8t needs subgroup shuffles and subgroups of at least 32 lanes ({} lanes, {:?})",
+                self.info.subgroup_size, self.info.subgroup_ops
+            ));
+        }
+        MatQT::words(ty);
+        Kernel::with_spec(self, crate::spirv!("qx_gemv_q8t"), 4, 8, &[accum.into(), ty])
+    }
+
+    /// `out[r] = W[r] · x` for one token's quantized activations `xq` and a
+    /// [`MatQT`], `reps` times. Returns the GPU time.
+    pub fn qx_gemv_q8t(&self, kernel: &Kernel, w: &MatQT, xq: &Buffer, out: &Buffer, reps: u32) -> Result<f64> {
+        assert!(xq.size >= w.nb * 48 && out.size >= w.rows * 4);
+        assert_eq!(kernel.spec[1], w.ty, "a kernel for another format");
+        let push: Vec<u8> = [w.rows as u32, w.nb as u32].iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.run(kernel, &[&w.q, &w.s, xq, out], &push, groups_for(w.rows, 16), reps)
+    }
 }
 
 impl Gpu {
@@ -1898,6 +1927,22 @@ mod tests {
                     gpu.qx_gemv_q8(&k, &m, &part, n, &out, 1).unwrap();
                     let (_, rel) = crate::testutil::max_errors(&out.as_slice::<f32>()[..n * rows], &want[t0 * rows..(t0 + n) * rows]);
                     assert!(rel < tol, "{} {name} gemv, {nt} a dispatch, tokens {t0}..{}: rel {rel:.2e}", dir.display(), t0 + n);
+                }
+            }
+            // qx_gemv_q8t.comp on the paired layout, one token a dispatch.
+            {
+                let mp = MatQT::new_paired(&gpu, &w, rows).unwrap();
+                let xp = pieces(dir, tokens, nb, true);
+                let k = gpu.qx_gemv_q8t_kernel(mp.ty, false).unwrap();
+                // As qx_gemm_q8's: a K-quant's scales are f16 per piece.
+                let bound = if mp.ty >= 12 { 1e-2 } else { tol };
+                for t in 0..tokens {
+                    let mut part = gpu.buffer(nb * 48).unwrap();
+                    part.as_mut_slice::<u8>().copy_from_slice(&xp.as_slice::<u8>()[t * nb * 48..(t + 1) * nb * 48]);
+                    let out = gpu.buffer(rows * 4).unwrap();
+                    gpu.qx_gemv_q8t(&k, &mp, &part, &out, 1).unwrap();
+                    let (_, rel) = crate::testutil::max_errors(&out.as_slice::<f32>()[..rows], &want[t * rows..(t + 1) * rows]);
+                    assert!(rel < bound, "{} {name} paired gemv token {t}: rel {rel:.2e}", dir.display());
                 }
             }
             // qx_gemm_q8.comp on every format, set and accumulating, with

@@ -1,0 +1,118 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_spirv_intrinsics : require
+// out = W x for one token, with W in `MatQT::new_paired` (the layout
+// `qx_gemm_q8.comp` reads) and x quantized to 8 bits by `quant_x.comp` with
+// PAIRS: the decode GEMV for the matrices Gemma keeps in the prompt's
+// transposed layout, so one copy of the weights serves the prompt's int8
+// GEMM and decode (`q4_0_gemv_t.comp` is the same idea for the Q4_0
+// layout; `qx_gemv_q8.comp` is this product over `qx_gemv`'s row-major
+// `MatQ`).
+//
+// The work is split as in `qx_gemv_q8.comp`: 4 rows × a token per 32 lanes,
+// lane l taking pieces l, l + 32, …; the transposed layout puts the four
+// rows' words of a piece next to each other, so a lane's piece is a
+// uvec4 of the four rows' word h (and a uvec2 of their two f16 scales),
+// exactly as `qx_gemm_q8.comp` reads it. The x codes are the paired order
+// of `quant_x.comp` (PAIRS): group h's even values, then its odd ones, so
+// the low nibbles of word h multiply the even values and the high ones the
+// odd, with the same offsets as there.
+//
+// Workgroup: 128 threads, 4 rows a subgroup, 16 rows a workgroup; dispatch
+// ceil(rows / 16). Push: rows, nb.
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Q { uvec4 q[]; };
+layout(std430, binding = 1) readonly buffer S { uvec2 s[]; };
+layout(std430, binding = 2) readonly buffer X { uvec4 xq[]; };
+layout(std430, binding = 3) buffer O { float o[]; };
+layout(push_constant) uniform P { uint rows; uint nb; };
+
+layout(constant_id = 0) const bool ACCUM = false;
+layout(constant_id = 1) const uint FMT = 2;
+
+spirv_instruction(extensions = ["SPV_KHR_integer_dot_product"], capabilities = [6019, 6018], id = 4450)
+int sdot(uint a, uint b, spirv_literal int fmt);
+int dot4(uint a, uint b) { return sdot(a, b, 0); }
+
+const uint M = 0x0f0f0f0fu;
+const uint NW = FMT == 8 ? 8 : FMT == 6 ? 5 : FMT == 14 ? 6 : 4;
+const uint NS = FMT >= 12 ? 2 : 1;
+
+// Four bits (a nibble) as bit 4 of four bytes.
+uint spread1(uint b) { return ((b * 0x00204081u) & 0x01010101u) << 4; }
+// Four 2-bit fields (a byte) as bits 4–5 of four bytes.
+uint spread2(uint f) { return ((f & 3u) | (f << 6 & 0x300u) | (f << 12 & 0x30000u) | (f << 18 & 0x3000000u)) << 4; }
+
+void main() {
+    uint lane = gl_LocalInvocationID.x & 31;
+    uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint row0 = (wg * (gl_WorkGroupSize.x / 32) + gl_LocalInvocationID.x / 32) * 4;
+    uint rq = (rows + 3) / 4, quad = row0 / 4;
+    uint nr = min(4, rows - min(rows, row0));
+    if (nr == 0) return;
+    vec4 acc = vec4(0.0);
+    for (uint b = lane; b < nb; b += 32) {
+        uint at = 3 * b;
+        uvec4 xa = xq[at], xb = xq[at + 1], xm = xq[at + 2];
+        int sum0 = int(xm.y), sum1 = int(xm.z);
+        float dx = uintBitsToFloat(xm.x);
+        uvec2 sa = s[NS * b * rq + quad];
+        vec4 a = vec4(unpackHalf2x16(sa.x), unpackHalf2x16(sa.y));
+        vec4 c = a;
+        if (NS == 2) {
+            uvec2 sc = s[(NS * b + 1) * rq + quad];
+            c = vec4(unpackHalf2x16(sc.x), unpackHalf2x16(sc.y));
+        }
+        uint base = NW * b * rq + quad;
+        // The weights as bytes, per group h of 8 values: lo for the even
+        // values, hi for the odd.
+        uvec4 lo[4], hi[4];
+        for (uint h = 0; h < 4; h++) {
+            if (FMT == 8) {
+                lo[h] = q[base + 2 * h * rq];
+                hi[h] = q[base + (2 * h + 1) * rq];
+            } else {
+                uvec4 w = q[base + h * rq];
+                lo[h] = w & M;
+                hi[h] = (w >> 4) & M;
+            }
+        }
+        if (FMT == 6) {
+            uvec4 h5 = q[base + 4 * rq];
+            for (uint h = 0; h < 4; h++) {
+                for (uint r = 0; r < 4; r++) {
+                    lo[h][r] |= spread1((h5[r] >> (8 * h)) & 15u);
+                    hi[h][r] |= spread1((h5[r] >> (8 * h + 4)) & 15u);
+                }
+            }
+        }
+        if (FMT == 14) {
+            uvec4 h0 = q[base + 4 * rq], h1 = q[base + 5 * rq];
+            for (uint h = 0; h < 4; h++) {
+                for (uint r = 0; r < 4; r++) {
+                    uint f = h < 2 ? h0[r] : h1[r];
+                    lo[h][r] |= spread2((f >> (16 * (h % 2))) & 255u);
+                    hi[h][r] |= spread2((f >> (16 * (h % 2) + 8)) & 255u);
+                }
+            }
+        }
+        for (uint r = 0; r < 4; r++) {
+            int s0 = dot4(lo[0][r], xa.x) + dot4(hi[0][r], xa.y) + dot4(lo[1][r], xa.z) + dot4(hi[1][r], xa.w);
+            int s1 = dot4(lo[2][r], xb.x) + dot4(hi[2][r], xb.y) + dot4(lo[3][r], xb.z) + dot4(hi[3][r], xb.w);
+            float v;
+            if (FMT == 2) v = a[r] * float(s0 + s1 - 8 * (sum0 + sum1));
+            else if (FMT == 6) v = a[r] * float(s0 + s1 - 16 * (sum0 + sum1));
+            else if (FMT == 8) v = a[r] * float(s0 + s1);
+            else if (FMT == 12) v = a[r] * float(s0 + s1) - c[r] * float(sum0 + sum1);
+            else v = a[r] * float(s0 - 32 * sum0) + c[r] * float(s1 - 32 * sum1);
+            acc[r] += dx * v;
+        }
+    }
+    for (uint m = 16; m > 0; m >>= 1) acc += subgroupShuffleXor(acc, m);
+    if (lane == 0) {
+        for (uint r = 0; r < nr; r++) {
+            uint i = row0 + r;
+            o[i] = ACCUM ? o[i] + acc[r] : acc[r];
+        }
+    }
+}
