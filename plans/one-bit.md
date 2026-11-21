@@ -1,0 +1,77 @@
+# Plan: 1-bit models (PrismML's Bonsai, ggml Q1_0)
+
+Started 2026-11-22 on branch `one-bit` from `main` at `cfcf36c`. Model
+facts come from the Hugging Face cards of `prism-ml/Bonsai-*-gguf` and
+`prism-ml/Ternary-Bonsai-*-gguf` (read 2026-11-21). Format facts come
+from upstream llama.cpp's `ggml-common.h` and gguf-py's `quants.py` at
+`d02b4c0d6` (2026-11-02). Results go to
+`../Aether/results/one-bit/`.
+
+## Why
+
+Decode on the phone is limited by memory bandwidth, so its speed is set
+by bytes read per token, not by parameter count. A Q1_0 weight is 1.125
+bits (one sign bit, plus one f16 scale per 128 weights), against 4.5 for
+Q4_0. An 8B model in Q1_0 (1.16 GB) reads about as many bytes per token as
+Gemma 4 E2B in Q4_0 does today. The models are trained for the format.
+Squeezing an ordinary model to 1 bit after training (llama.cpp's IQ1_S)
+is not the target.
+
+| Model (PrismML) | File | Architecture | Quality (card) |
+| --- | --- | --- | --- |
+| Bonsai 1.7B / 4B / 8B, Q1_0 | 0.25 / 0.57 / 1.16 GB | `qwen3` | 8B: 70.5 avg vs Qwen3 8B's 79.3 |
+| Ternary Bonsai 1.7B / 4B, Q2_0 (g64) | 0.49 / 1.14 GB | `qwen3` (unverified) | — |
+| Bonsai 27B Q1_0, Ternary 27B Q2_0 | 3.9 / 7.2 GB | Qwen3.6 (hybrid attention) | 89.5 % / 94.6 % of FP16 |
+
+The only phone number published is llama.cpp's OpenCL build on an S25
+Ultra: 8B decode 19.6 tok/s, prompt pp512 30.4 tok/s. That prompt speed
+is the gap Aether's int8 GPU prompt path closes for Gemma.
+
+## Format
+
+- **Q1_0** (ggml type 41): 128 weights a block, 18 bytes: f16 `d`, then 16
+  bytes of bits. Bit `j % 8` of byte `j / 8` set: `+d`, clear: `−d`.
+  llama.cpp pairs it with Q8_0 activations. A 32-value activation block
+  `k` of the 128 gives `Σ sign·q = 2·Σ_set q − Σ q`.
+- **Q2_0** (type 42, the ternary files): 64 weights a block, 18 bytes: f16
+  `d`, then 2-bit codes, value `(code − 1)·d`, four codes per byte from the
+  low bits. The PrismML fork's `PQ2_0` is a 128-group variant. Upstream
+  runs the `Q2_0_g64` file.
+
+## Steps
+
+| # | Step | Where | State |
+| --- | --- | --- | --- |
+| B1 | Q1_0 load + scalar kernel, YaRN RoPE; Bonsai 1.7B runs on the CPU, checked against llama.cpp | PC | done |
+| B2 | NEON `sdot` Q1_0 × Q8_0 GEMV (sign bytes from a table or `vtst`) and a 4-row variant; then `smmla` for the prompt | phone | |
+| B3 | Phone measurements, 1.7B then 8B: decode/prompt tok/s against Gemma 4 E2B Q4_0 and llama.cpp's CPU build; PPL/KL against llama.cpp | phone | |
+| B4 | Q1_0 on the GPU (decode GEMV and the int8 prompt GEMM, the formats of `qx_gemm_q8`) | phone | |
+| B5 | Q2_0 (ternary) on CPU and GPU, Ternary Bonsai 1.7B → 4B | PC, phone | |
+| B6 | The 27B models (Qwen3.6 architecture: check against the Qwen3.5 support first) | PC, phone | |
+
+## B1 results (2026-11-22, PC: i7-13620H, CPU)
+
+On `hostdata/bonsai/Bonsai-1.7B-Q1_0.gguf` (231 MiB, every matrix Q1_0
+including the tied embedding/classifier; `qwen3` with YaRN factor 4 over
+8192):
+
+- Greedy "The capital of France is" gives the same first 26 tokens as
+  `llama-completion`. After that the outputs differ at a near-tie.
+- wikitext-2 test, 16 chunks of 512: Aether PPL 27.175 against llama.cpp's
+  logits on the same file (base PPL 27.090). **KLD 0.000291**, same top
+  token 98.95 %. (Qwen3 1.7B Q8_0 measured 0.0020 against llama.cpp
+  before, `phase-qwen3-gemma3-phone.md`.)
+- Quality on the same chunks (llama-perplexity): Bonsai 1.7B Q1_0 27.20,
+  Qwen3 0.6B Q8_0 (610 MB) 25.22, Qwen3 1.7B Q8_0 (1.8 GB) 19.21.
+- PC speed: decode ~10 tok/s (portable scalar kernel) against llama.cpp's
+  53 tok/s. The NEON kernel is B2.
+
+Tests: `kernels::tests::q1_0_matches_gguf_py` (`tools/gen_q1_0.py`:
+dequantization exact, products against float64) and
+`model::gguf::tests::yarn_matches_transformers` (`tools/gen_yarn.py`).
+
+Noted, not part of B1: peak RSS is 1.2 GB at the default 4096-token
+context and 412 MB at `-c 512`. The difference is the f32 KV cache (28
+layers · K and V · 1024 · 4 bytes · 4096 ≈ 940 MB). The f16 cache (T3, PR
+#9) would halve it, which matters more for a 240 MB model than for a
+2.7 GB one.

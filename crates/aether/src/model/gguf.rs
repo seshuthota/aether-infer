@@ -75,10 +75,9 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
     };
     let theta_full = key("rope.freq_base").and_then(Value::as_f64).unwrap_or(10000.0) as f32;
     let theta_swa = key("rope.freq_base_swa").and_then(Value::as_f64).map(|v| v as f32).or(a.local_rope_theta).unwrap_or(theta_full);
-    if let Some(kind) = key("rope.scaling.type").and_then(Value::as_str)
-        && !matches!(kind, "none" | "llama3")
-    {
-        return Err(bad(format!("rope scaling {kind:?} is not supported (llama3)")));
+    let scaling = key("rope.scaling.type").and_then(Value::as_str).unwrap_or("none");
+    if !matches!(scaling, "none" | "llama3" | "yarn") {
+        return Err(bad(format!("rope scaling {scaling:?} is not supported (llama3, yarn)")));
     }
     // llama.cpp's converter bakes scaling into `rope_freqs.weight`: per-pair
     // divisors of the rotary frequency (1 is no scaling), which Llama 3's
@@ -97,7 +96,19 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
     // `pairs` stops before it, but a stray read must not divide by 1e30.
     // These are the divisors of every attention layer; a family whose layers
     // scale differently (Gemma 3) builds its own per layer.
-    let rope_freqs: Vec<f32> = raw_freqs.map(|f| f.iter().map(|&v| if v.is_finite() && v < 1e29 { v } else { 1.0 }).collect()).unwrap_or_default();
+    let mut rope_freqs: Vec<f32> = raw_freqs.map(|f| f.iter().map(|&v| if v.is_finite() && v < 1e29 { v } else { 1.0 }).collect()).unwrap_or_default();
+    // YaRN (Bonsai's Qwen3 files): per-pair divisors on top of any baked
+    // ones, and a score scale (see `yarn`).
+    let mut yarn_scale = 1.0f32;
+    if scaling == "yarn" {
+        let factor = key("rope.scaling.factor").and_then(Value::as_f64).ok_or_else(|| bad(format!("yarn: missing {arch}.rope.scaling.factor")))? as f32;
+        let orig = num("rope.scaling.original_context_length")?;
+        let beta = |k: &str, d: f32| key(k).and_then(Value::as_f64).map_or(d, |v| v as f32);
+        let (div, m) = yarn(head_dim, theta_full, factor, orig, beta("rope.scaling.yarn_beta_fast", 32.0), beta("rope.scaling.yarn_beta_slow", 1.0));
+        rope_freqs.resize(head_dim / 2, 1.0);
+        rope_freqs.iter_mut().zip(&div).for_each(|(f, d)| *f *= d);
+        yarn_scale = m * m;
+    }
     // Qwen3.5: which layers are Gated DeltaNet, and their shapes. llama.cpp
     // calls the q/k heads `ssm.group_count`, the v heads
     // `ssm.time_step_rank`, the q/k head width `ssm.state_size` and the v
@@ -203,7 +214,8 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
         } else {
             Vec::new()
         },
-        attn_scale: a.attn_scale,
+        // YaRN's magnitude scale multiplies both q and k, so the scores.
+        attn_scale: if yarn_scale != 1.0 { Some(a.attn_scale.unwrap_or(1.0 / (head_dim as f32).sqrt()) * yarn_scale) } else { a.attn_scale },
         embed_scale: a.embed_scale.of(dim),
         logit_softcap: if a.logit_softcap { key("final_logit_softcapping").and_then(Value::as_f64).map(|v| v as f32).filter(|&v| v > 0.0) } else { None },
         v_norm: a.norms.v,
@@ -354,10 +366,36 @@ pub(crate) fn matrix(g: &Gguf, name: &str, rows: usize, cols: usize) -> io::Resu
         GgmlType::Q5_0 => Weight::Q5_0(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 32)?)),
         GgmlType::Q4_K => Weight::Q4_K(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 256)?)),
         GgmlType::Q6_K => Weight::Q6_K(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 256)?)),
+        GgmlType::Q1_0 => Weight::Q1_0(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 128)?)),
         GgmlType::F16 | GgmlType::BF16 => Weight::from(widen(g.data(t)?, t.ty, n)),
         GgmlType::Q5_K => return Err(bad(format!("{name}: Q5_K is only supported for lookup tables"))),
         GgmlType::Other(id) => return Err(bad(format!("{name}: ggml type {id} is not supported"))),
     })
+}
+
+/// YaRN's rotary scaling for a head of `head_dim` (Peng et al. 2023, as
+/// llama.cpp's `rope_yarn` and transformers' `_compute_yarn_parameters`
+/// apply it, with ext_factor 1 and attn_factor 1): pair `i`'s frequency
+/// blends from the original (pairs below `low`, which turn many times
+/// within the original context) to the original divided by `factor`
+/// (pairs above `high`), linearly in between, where `low`/`high` are the
+/// pairs that make `beta_fast`/`beta_slow` turns over `orig` tokens. Also
+/// returns the magnitude scale `1 + 0.1 ln(factor)` that cos and sin are
+/// multiplied by (so q and k each by it). Returns (per-pair divisors,
+/// scale).
+pub(crate) fn yarn(head_dim: usize, theta: f32, factor: f32, orig: usize, beta_fast: f32, beta_slow: f32) -> (Vec<f32>, f32) {
+    let n = head_dim as f32;
+    let corr = |turns: f32| n * (orig as f32 / (turns * 2.0 * std::f32::consts::PI)).ln() / (2.0 * theta.ln());
+    let low = corr(beta_fast).floor().max(0.0);
+    let high = corr(beta_slow).ceil().min(n - 1.0);
+    let div = (0..head_dim / 2)
+        .map(|i| {
+            // 1: keep the original frequency; 0: divide it by `factor`.
+            let keep = 1.0 - ((i as f32 - low) / (high - low).max(0.001)).clamp(0.0, 1.0);
+            1.0 / (keep + (1.0 - keep) / factor)
+        })
+        .collect();
+    (div, if factor > 1.0 { 1.0 + 0.1 * factor.ln() } else { 1.0 })
 }
 
 /// A small f32 vector, copied (norm gains, biases); `None` if absent.
@@ -403,6 +441,21 @@ fn widen(bytes: &[u8], ty: GgmlType, n: usize) -> AlignedBuf {
 mod tests {
     use super::*;
     use crate::format::safetensors::SafeTensors;
+
+    /// `yarn`'s frequencies and scale against transformers' "yarn" rope
+    /// initializer (`tools/gen_yarn.py`): inv_freq is θ^(−2i/d) / divisor.
+    #[test]
+    fn yarn_matches_transformers() {
+        let Some(root) = crate::testutil::golden("rope") else { return };
+        for (head_dim, theta, factor, orig) in [(128usize, 1_000_000.0f32, 4.0f32, 8192usize), (64, 10_000.0, 8.0, 2048)] {
+            let (_, want) = crate::testutil::read_npy(&root.join(format!("yarn_{head_dim}_{}_{}_{orig}.npy", theta as u64, factor as u64)));
+            let (div, scale) = yarn(head_dim, theta, factor, orig, 32.0, 1.0);
+            let got: Vec<f32> = div.iter().enumerate().map(|(i, d)| 1.0 / theta.powf((2 * i) as f32 / head_dim as f32) / d).collect();
+            let (_, rel) = crate::testutil::max_errors(&got, &want[..head_dim / 2]);
+            assert!(rel < 1e-5, "head {head_dim}: inv_freq rel {rel:.2e}");
+            assert!((scale - want[head_dim / 2]).abs() < 1e-6, "head {head_dim}: scale {scale} against {}", want[head_dim / 2]);
+        }
+    }
     use crate::model::Observer;
     use crate::model::Transformer;
     use crate::model::config::RopeLayout;

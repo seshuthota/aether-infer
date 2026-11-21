@@ -81,6 +81,8 @@ pub enum GgmlType {
     Q5_K,
     #[allow(non_camel_case_types)]
     Q6_K,
+    /// 1 bit a weight, 128 to a block ([`crate::quant::BlockQ1_0`]).
+    Q1_0,
     /// Any other type, by its ggml id (refused when its data is requested).
     Other(u32),
 }
@@ -97,6 +99,7 @@ impl GgmlType {
             14 => GgmlType::Q6_K,
             8 => GgmlType::Q8_0,
             30 => GgmlType::BF16,
+            41 => GgmlType::Q1_0,
             other => GgmlType::Other(other),
         }
     }
@@ -113,6 +116,7 @@ impl GgmlType {
             GgmlType::Q5_K => 13,
             GgmlType::Q6_K => 14,
             GgmlType::BF16 => 30,
+            GgmlType::Q1_0 => 41,
             GgmlType::Other(id) => id,
         }
     }
@@ -128,6 +132,7 @@ impl GgmlType {
             GgmlType::Q4_K => Some(n / 256 * 144),
             GgmlType::Q5_K => Some(n / 256 * 176),
             GgmlType::Q6_K => Some(n / 256 * 210),
+            GgmlType::Q1_0 => Some(n / 128 * 18),
             GgmlType::Other(_) => None,
         }
     }

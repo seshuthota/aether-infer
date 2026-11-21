@@ -412,6 +412,8 @@ fn dot1(w: &Weight, i: usize, nb: usize, x: &[BlockQ8_0], xk: Option<&[BlockQ8_K
         Weight::Q4_K(b) => crate::quant::scalar::dot_q4_k_q8_k(&b[i * nb / 8..(i + 1) * nb / 8], k()),
         #[cfg(not(target_arch = "aarch64"))]
         Weight::Q6_K(b) => crate::quant::scalar::dot_q6_k_q8_k(&b[i * nb / 8..(i + 1) * nb / 8], k()),
+        // Any CPU: no SIMD kernel yet.
+        Weight::Q1_0(b) => crate::quant::scalar::dot_q1_0_q8_0(&b[i * nb / 4..(i + 1) * nb / 4], x),
         Weight::F32(_) => unreachable!(),
         Weight::Q8_0x4(_) | Weight::Q4_0x4(_) | Weight::Q5_0x4(_) | Weight::Q4_Kx4(_) | Weight::Q6_Kx4(_) => unreachable!("repacked rows go four at a time"),
     }
@@ -449,6 +451,7 @@ fn dot4(w: &Weight, i: usize, nb: usize, x: &[BlockQ8_0], xd: &[f32], xk: Option
                 Weight::Q5_0x4(b) => neon_quant::gemv4_q5_0x4(&b[group(i, nb)], x, xd),
                 Weight::Q4_Kx4(b) => neon_quant::dot4_q4_k_q8_k_x4(&b[group(i, nb / 8)], k()),
                 Weight::Q6_Kx4(b) => neon_quant::dot4_q6_k_q8_k_x4(&b[group(i, nb / 8)], k()),
+                Weight::Q1_0(_) => [0, 1, 2, 3].map(|k| dot1(w, i + k, nb, x, None)),
                 Weight::F32(_) => unreachable!(),
             }
         }
@@ -461,6 +464,13 @@ fn dot4(w: &Weight, i: usize, nb: usize, x: &[BlockQ8_0], xd: &[f32], xk: Option
 #[cfg(target_arch = "aarch64")]
 fn has_mmla() -> bool {
     neon_quant::has_i8mm()
+}
+
+/// [`has_mmla`] for a format that has an `smmla` kernel (Q1_0 has none
+/// yet: its prompt products take the `sdot` path).
+#[cfg(target_arch = "aarch64")]
+fn has_mmla_for(w: &Weight) -> bool {
+    has_mmla() && !matches!(w, Weight::Q1_0(_))
 }
 
 /// Whether models should repack their quantized matrices four rows at a
@@ -499,6 +509,7 @@ fn mmla4<const P: usize>(w: &Weight, rows: [usize; 4], ps: [usize; P], xp: &[neo
             Weight::Q8_0x4(b) => neon_quant::mmla4_q8_0x4(&b[group4(rows, nb)], x),
             Weight::Q4_0x4(b) => neon_quant::mmla4_q4_0x4(&b[group4(rows, nb)], x),
             Weight::Q5_0x4(b) => neon_quant::mmla4_q5_0x4(&b[group4(rows, nb)], x),
+            Weight::Q1_0(_) => unreachable!("Q1_0 has no smmla kernel (has_mmla_for)"),
             Weight::F32(_) => unreachable!(),
         }
     }
@@ -722,7 +733,7 @@ pub fn linear_batch_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w:
     let Weight::F32(f) = w else {
         assert_eq!((x.len(), out.len()), (t * n, t * d), "shapes");
         #[cfg(target_arch = "aarch64")]
-        let mmla = t > 1 && has_mmla();
+        let mmla = t > 1 && has_mmla_for(w);
         #[cfg(not(target_arch = "aarch64"))]
         let mmla = false;
         // A K-quant-only product needs Q8_K, not Q8_0; the `smmla` prefill
@@ -780,7 +791,7 @@ pub fn linear_many_batch_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], 
     let p = p.unwrap();
     let n = x.len() / t;
     #[cfg(target_arch = "aarch64")]
-    let mmla = t > 1 && has_mmla();
+    let mmla = t > 1 && ws.iter().all(|w| has_mmla_for(w));
     #[cfg(not(target_arch = "aarch64"))]
     let mmla = false;
     // Q8_0 is needed only for a non-K-quant matrix or the `smmla` prefill
@@ -1090,6 +1101,52 @@ mod tests {
                     }
                 }
             }
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Q1_0 (1 bit a weight) against gguf-py (`tools/gen_q1_0.py`): the
+    /// row lookup equals gguf-py's dequantization exactly, and the product
+    /// with Q8_0 activations (one token and batched, one thread and three)
+    /// equals dequant(Q8_0(x)) @ dequant(W)ᵀ in float64 up to f32 rounding.
+    #[test]
+    fn q1_0_matches_gguf_py() {
+        use crate::quant::blocks_from_bytes;
+        use crate::weight::Store;
+        let Some(root) = golden("quant_q1_0") else { return };
+        std::thread::spawn(move || {
+            let online = crate::sys::affinity::online_cpus().unwrap();
+            let pool = ThreadPool::new(&online[..3.min(online.len())]).unwrap();
+            let mut cases = 0;
+            for dir in std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path()) {
+                let (xs, x) = read_npy(&dir.join("x.npy"));
+                let (t, n) = (xs[0], xs[1]);
+                let (ds, deq) = read_npy(&dir.join("deq_q1_0.npy"));
+                let d = ds[0];
+                let w = Weight::Q1_0(Store::Owned(blocks_from_bytes(&std::fs::read(dir.join("w_q1_0.bin")).unwrap())));
+                for r in 0..d {
+                    let mut row = vec![f32::NAN; n];
+                    w.row_f32(r, &mut row);
+                    assert!(row == deq[r * n..(r + 1) * n], "{} row {r}: dequantization differs", dir.display());
+                }
+                let want = arr(&dir, "out");
+                let bound = 1e-6 * (n as f32).sqrt();
+                for p in [None, Some(&pool)] {
+                    let mut all = vec![f32::NAN; t * d];
+                    linear_batch_on(p, &mut all, &x, &w, t);
+                    let (_, rel) = max_errors(&all, &want);
+                    assert!(rel < bound, "{} batch: rel {rel:.2e}", dir.display());
+                    for tt in 0..t {
+                        let mut one = vec![f32::NAN; d];
+                        linear_on(p, &mut one, &x[tt * n..(tt + 1) * n], &w);
+                        let (_, rel) = max_errors(&one, &want[tt * d..(tt + 1) * d]);
+                        assert!(rel < bound, "{} token {tt}: rel {rel:.2e}", dir.display());
+                    }
+                }
+                cases += 1;
+            }
+            assert!(cases >= 5, "only {cases} Q1_0 cases");
         })
         .join()
         .unwrap();

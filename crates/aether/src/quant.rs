@@ -1,5 +1,6 @@
 //! Block quantization, byte-compatible with llama.cpp / GGUF: Q8_0, Q4_0,
-//! Q5_0, and the K-quants Q4_K and Q6_K (read from GGUF files only).
+//! Q5_0, and the K-quants Q4_K and Q6_K and the 1-bit Q1_0 (read from GGUF
+//! files only).
 //!
 //! Decode reads every weight once per token, so its speed is set by bytes
 //! per weight. f32 is 4 bytes; Q8_0 is 34 bytes per 32 weights (8.5 bits
@@ -66,7 +67,22 @@ pub struct BlockQ5_0 {
     pub qs: [u8; QK / 2],
 }
 
+/// Weights per [`BlockQ1_0`].
+pub const QK1: usize = 128;
+
+/// 128 weights as one sign bit each plus one f16 scale: 18 bytes (1.125
+/// bits a weight), ggml's Q1_0 (PrismML's 1-bit Bonsai models). Bit `j % 8`
+/// of byte `j / 8` set: weight `j` is `+d`, clear: `−d`. Read from GGUF
+/// files only (the models are trained for it; there is no quantizer here).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockQ1_0 {
+    pub d: u16,
+    pub qs: [u8; QK1 / 8],
+}
+
 // The layouts must match GGUF's exactly (no padding).
+const _: () = assert!(std::mem::size_of::<BlockQ1_0>() == 18);
 const _: () = assert!(std::mem::size_of::<BlockQ8_0>() == 34);
 const _: () = assert!(std::mem::size_of::<BlockQ4_0>() == 18);
 const _: () = assert!(std::mem::size_of::<BlockQ5_0>() == 22);
@@ -203,6 +219,16 @@ pub fn dequantize_q5_0(blocks: &[BlockQ5_0], out: &mut [f32]) {
         let d = f16_to_f32(blk.d);
         for (j, v) in o.iter_mut().enumerate() {
             *v = q5_0_value(blk, j) as f32 * d;
+        }
+    }
+}
+
+pub fn dequantize_q1_0(blocks: &[BlockQ1_0], out: &mut [f32]) {
+    assert_eq!(out.len(), blocks.len() * QK1);
+    for (blk, o) in blocks.iter().zip(out.as_chunks_mut::<QK1>().0.iter_mut()) {
+        let d = f16_to_f32(blk.d);
+        for (j, v) in o.iter_mut().enumerate() {
+            *v = if blk.qs[j / 8] >> (j % 8) & 1 != 0 { d } else { -d };
         }
     }
 }
@@ -1194,6 +1220,45 @@ pub mod scalar {
         }
         acc
     }
+
+    /// (b) Q1_0 row · Q8_0 `x`: each 128-weight block spans four
+    /// activation blocks; a weight only adds or subtracts its x, so block
+    /// k's integer sum is 2 · (the codes whose bit is set) − (all codes),
+    /// scaled by d_x, and the four sums by the weight block's d.
+    pub fn dot_q1_0_q8_0(row: &[BlockQ1_0], x: &[BlockQ8_0]) -> f32 {
+        assert_eq!(row.len() * 4, x.len());
+        let mut acc = 0.0f32;
+        for (w, xs) in row.iter().zip(x.as_chunks::<4>().0) {
+            let mut s = 0.0f32;
+            for (k, v) in xs.iter().enumerate() {
+                // The block's 32 signs as ±1 bytes, then a plain int8 dot
+                // (Σ sign·q = 2 · Σ_set q − Σ q), which vectorizes.
+                let mut sg = [0i8; QK];
+                for (c, o) in sg.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                    *o = SIGNS[w.qs[4 * k + c] as usize];
+                }
+                let isum: i32 = sg.iter().zip(&v.qs).map(|(&a, &b)| a as i32 * b as i32).sum();
+                s += isum as f32 * f16_to_f32(v.d);
+            }
+            acc += f16_to_f32(w.d) * s;
+        }
+        acc
+    }
+
+    /// Byte `b` of Q1_0 sign bits as eight ±1 values (bit j: value j).
+    static SIGNS: [[i8; 8]; 256] = {
+        let mut t = [[0i8; 8]; 256];
+        let mut b = 0;
+        while b < 256 {
+            let mut j = 0;
+            while j < 8 {
+                t[b][j] = if b >> j & 1 != 0 { 1 } else { -1 };
+                j += 1;
+            }
+            b += 1;
+        }
+        t
+    };
 
     /// (a) Q5_0 row · f32 `x`.
     pub fn dot_q5_0_f32(row: &[BlockQ5_0], x: &[f32]) -> f32 {
