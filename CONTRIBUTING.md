@@ -70,8 +70,15 @@ cargo test --release --features vulkan,hexagon -p aether-infer --lib gemma4_matc
   `testdata/models` (stories15M kept) and `testdata/gguf`, and without
   `hostdata/`. That is GitHub CI's old scope: about 95 tests check something,
   the rest print `SKIP`, and the whole script takes about 2 minutes.
-  `--full` runs every model, one test at a time, in about an hour: run it
-  before merging work that changes a model's code.
+  `--changed` adds the model tests of what the branch changed against its
+  merge base with `origin/main` (one model's file: that model's tests; GPU
+  code: the GPU tests; docs, plans and scripts: none), and falls back to
+  `--full` when a file every model goes through changed (the session, the
+  API, the CPU kernels, the shared model code, `Cargo.toml`). Use it for
+  each step. `--full` runs every model, one test at a time, in about an
+  hour: run it once before merging a branch that changed shared code.
+  Both run the GPU tests with the `vulkan` feature, which the workspace's
+  default build leaves out; the DSP's tests need the phone.
 
 On the phone (iQOO 13, over adb), `.cargo/config.toml` sets the NDK linker
 and `scripts/adb-run.sh` as the runner:
