@@ -16,7 +16,7 @@ use std::io;
 use std::path::Path;
 
 use super::gguf::{floats, matrix, vector};
-use super::lfm_stack::{Block, LfmStack, Mask, Operator, Shape};
+use super::lfm_stack::{Block, LfmStack, Mask, Operator, Shape, StackState};
 use super::vision::{bad, gelu_erf, layer_norm};
 use crate::aligned::AlignedBuf;
 use crate::format::gguf::Gguf;
@@ -83,6 +83,20 @@ pub(crate) struct AudioEncoder {
     proj2: Linear,
     /// The LM's width.
     pub lm_dim: usize,
+}
+
+/// A streaming encoder's carry ([`AudioEncoder::stream`]): the feature
+/// frames from the last complete token on (the downsampler's left context),
+/// the clip's counts, and the LFM stack's causal state.
+pub(crate) struct AudioEncoderStream {
+    /// `[frames][mels]` from `offset` on.
+    features: Vec<f32>,
+    /// The clip frame `features[0]` is.
+    offset: usize,
+    num_frames: usize,
+    num_tokens: usize,
+    state: StackState,
+    finished: bool,
 }
 
 fn u32_key(g: &Gguf, key: &str) -> io::Result<usize> {
@@ -237,6 +251,15 @@ impl AudioEncoder {
     /// downsampler's rows (`down`), each block (`blk{l}`), the final norm
     /// (`out`) and the projector's rows (`proj`).
     pub(crate) fn encode(&self, features: &[f32], pool: Option<&ThreadPool>, tap: &mut dyn FnMut(&str, &[f32])) -> Vec<f32> {
+        let mut rows = self.downsample(features, pool);
+        tap("down", &rows);
+        self.stack.run(&mut rows, None, pool, tap);
+        self.project(&rows, pool, tap)
+    }
+
+    /// The front half: three stride-2 3 × 3 convolutions over the (mel,
+    /// time) plane and `lin_out`, `[tokens][dim]` rows.
+    fn downsample(&self, features: &[f32], pool: Option<&ThreadPool>) -> Vec<f32> {
         let mels = self.mels;
         let frames = features.len() / mels;
         // The (mel, time) plane with one channel: [mel][frame].
@@ -261,9 +284,52 @@ impl AudioEncoder {
         let dim = self.stack.shape.dim;
         let mut rows = vec![0f32; w * dim];
         self.lin_out.run(pool, &mut rows, &flat, w);
-        tap("down", &rows);
-        self.stack.run(&mut rows, None, pool, tap);
-        self.project(&rows, pool, tap)
+        rows
+    }
+
+    /// A fresh streaming encoder (H10): [`AudioEncoder::stream_push`] takes
+    /// feature frames and returns the rows of the tokens now complete.
+    #[cfg_attr(not(test), allow(dead_code))] // the ASR path's wiring is H10's next step
+    pub(crate) fn stream(&self) -> AudioEncoderStream {
+        AudioEncoderStream { features: Vec::new(), offset: 0, num_frames: 0, num_tokens: 0, state: self.stack.state(), finished: false }
+    }
+
+    /// [`AudioEncoder::encode`] in pieces, as the reference's `stream()`:
+    /// complete stride-8 windows with seven frames of lookahead, the last
+    /// complete token's eight frames kept as the downsampler's left context,
+    /// and the stack's causal state carried between calls. `is_final`
+    /// flushes the clip's last partial token. The returned rows are the
+    /// projector's, one per new token, in order.
+    #[cfg_attr(not(test), allow(dead_code))] // the ASR path's wiring is H10's next step
+    pub(crate) fn stream_push(&self, st: &mut AudioEncoderStream, features: &[f32], is_final: bool, pool: Option<&ThreadPool>) -> Vec<f32> {
+        assert!(features.len().is_multiple_of(self.mels), "{} feature frames' values, {} mels", features.len(), self.mels);
+        if st.finished {
+            return Vec::new();
+        }
+        let mut kept = st.features.clone();
+        kept.extend_from_slice(features);
+        let num_frames = st.num_frames + features.len() / self.mels;
+        let num_tokens = (num_frames + usize::from(is_final) * 7) / 8;
+        let count = num_tokens.saturating_sub(st.num_tokens);
+        let dim = self.stack.shape.dim;
+        let mut out = Vec::new();
+        if count > 0 {
+            let rows = self.downsample(&kept, pool);
+            // The first row (when there was a previous token) is that token
+            // recomputed with the kept left context; the new tokens start
+            // after it.
+            let start = st.num_tokens - st.offset / 8;
+            let mut part = rows[start * dim..(start + count) * dim].to_vec();
+            self.stack.run(&mut part, Some(&mut st.state), pool, &mut |_, _| {});
+            out = self.project(&part, pool, &mut |_, _| {});
+        }
+        let offset = num_tokens.saturating_sub(1) * 8;
+        st.features = if is_final { Vec::new() } else { kept[(offset - st.offset) * self.mels..].to_vec() };
+        st.offset = offset;
+        st.num_frames = num_frames;
+        st.num_tokens = num_tokens;
+        st.finished = is_final;
+        out
     }
 
     /// The projector over the encoder's rows.
@@ -980,6 +1046,42 @@ mod tests {
     #[test]
     fn lfm3_audio_encoder_q8_0_matches_transformers() {
         check("lfm3-audio/gguf/mmproj-LFM3-Audio-2B-Q8_0.gguf", 5e-2, 5e-2);
+    }
+
+    /// H10: the streaming encoder's rows equal the whole clip's, on the four
+    /// ASR clips, both in one push (the whole clip with `is_final`) and with
+    /// uneven chunks (100, 1, 7, 8, 9 frames) so every boundary is crossed.
+    #[test]
+    fn lfm3_audio_encoder_stream_matches_the_whole() {
+        let (Some(p), Some(mm)) = (golden("lfm3-audio/asr.safetensors"), host_golden(F16)) else { return };
+        let st = SafeTensors::open(p).unwrap();
+        let enc = AudioEncoder::open(&mm).unwrap();
+        let (mel, pool) = (LogMel::lfm3_audio(), pool());
+        for i in 0..4 {
+            let samples = get(&st, &format!("clip{i}.samples"));
+            let feats = mel.features_clip(&samples, Some(&pool));
+            let want = get(&st, &format!("clip{i}.proj"));
+            let frames = feats.len() / 128;
+            let mut one = enc.stream();
+            let whole = enc.stream_push(&mut one, &feats, true, Some(&pool));
+            assert_eq!(whole.len(), want.len(), "clip {i}: one push");
+            let e1 = rel(&whole, &want);
+            let mut s = enc.stream();
+            let mut got = Vec::new();
+            let (mut pos, mut k) = (0usize, 0usize);
+            let sizes = [100usize, 1, 7, 8, 9];
+            while pos < frames {
+                let n = sizes[k % sizes.len()].min(frames - pos);
+                got.extend(enc.stream_push(&mut s, &feats[pos * 128..(pos + n) * 128], false, Some(&pool)));
+                pos += n;
+                k += 1;
+            }
+            got.extend(enc.stream_push(&mut s, &[], true, Some(&pool)));
+            assert_eq!(got.len(), want.len(), "clip {i}: {} rows, the whole has {}", got.len() / enc.lm_dim, want.len() / enc.lm_dim);
+            let e = rel(&got, &want);
+            eprintln!("clip {i}: {frames} frames, one push {e1:.1e}, {k} pushes + final {e:.1e}");
+            assert!(e1 < 1e-5 && e < 1e-5, "clip {i}: the stream is off the whole by {e:.2e} ({e1:.2e} in one push)");
+        }
     }
 
     fn ints(st: &SafeTensors, name: &str) -> Vec<usize> {
