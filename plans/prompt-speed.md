@@ -430,6 +430,28 @@ the CPU (Qwen 695 → 464 from 512 to 2048 today).
 - Measure: `aether bench -p 128,512,1024,2048` on Gemma 4 Q4_0 and Qwen
   Q4_0; target in section 2.
 
+**Measured, not shipped: the tile is slower.** A tiled flash kernel
+(`attention_tile`, 8 query tokens a tile, 64-position blocks, NEON, the
+online softmax between them; scalar fallback) passes all 99 numpy cases
+(head sizes 64/128/256/512, groups 1/7/8, tile and window edges; 3.5e-6 on
+the phone's NEON) and every model's transformers goldens — but it is
+slower. At matched 2.00/2.25 GHz caps, `aether bench -dev cpu`:
+Gemma 4 Q4_0 pp2048 **80.92 → 77.69** tok/s (pp512 126.88 → 122.28),
+Qwen2.5-0.5B Q4_0 pp2048 **448.07 → 291.03** (pp1024 617.9 → 442.6,
+pp512 687.3 → 587.0); decode unchanged, as it does not use the path.
+The attention is **f32-compute-bound, not K/V-bandwidth-bound** at these
+shapes: the old `group_fixed` already reads a K row once for all `g` query
+heads of a token, and the depth scaling is ~31 GFLOP/s (Gemma) / 46
+(Qwen) of f32 work. The tile moves the repeated reads from DRAM to L1/L2
+and adds the block rescale without saving arithmetic, so it loses 3–4 %
+where the old path was generic and 35 % where `group_fixed` was strong.
+Reverted. What would pay is the GPU's shape on the CPU: `S = K·Qᵀ` and
+`O = P·V` as GEMMs with register blocking over several query rows (one K
+load serves 4–8 queries), or i8mm/f16 scores under the accuracy gate —
+a different kernel, not a tiling of this one. Results:
+`../Aether/results/prompt-speed/p7-cpu-phone-2026-11-21.{txt,md}`. The
+per-token path stays and section 2's CPU ratio target is open.
+
 ### P8. The DSP (later; plan it when P1–P7 are done)
 
 Profile the HMX prompt pass the same way, with the attention and the
@@ -485,4 +507,5 @@ products split, and write the next plan from what it shows.
 | P4 | Done: one submission per layer still (a whole pass in one buffer trips the PC's Intel watchdog), but queued four deep without waits (`Gpu::submit_async`/`wait`, a compute→compute barrier per buffer), so the CPU records the next layer while the GPU runs this one. Gemma 4 Q4_0, one session alternated: one warm pass at 512 278.8 → 325.0 tok/s (rest 214 → 35 ms, 11.7 → 2.2 % of wall), 2048 268.8 → 305.9 (812 → 145 ms, 10.7 → 2.2 %), wall 2 % over the GPU stages; at 2.00/2.25 GHz 512 267.5 → 292.5, 2048 261.7 → 283.4. Bench (2.00): 512 265.9 → 290.1, 1024 267.6 → 288.7, 2048 257.7 → 284.1; the ≥ 300 checkpoint at 1024 holds on the 2.40 reference caps by interpolation, not measured there today (battery 58 % pinned the cap at 2.00). Decode unchanged. `vk_gemma` bit-identical 43.6921 / 0.342415; 9 GPU tests pass. P4's fusions were already in place; GeGLU + `quant_x` (~1.5 %) left |
 | P5 | Done (P5a `8992a93`, P5b `f04ad47`): the per-layer projection as int8 (222 → 45.6 ms at 2048), and the attention as plain products where one K/V head and fp16 (now the default; LFM3 and no-fp16 keep the one-pass shader): 2048 attention 4697 → 798 ms (5.9×) and 174 → 285 tok/s, 512 476 → 102 ms and 233 → 300 tok/s. SUB 8 no gain (4744 against 4697); f16 score sums no faster. Accuracy 4 chunks PPL 43.6921 / KLD 0.342415 against 43.6280 / 0.344709; 30 MiB of buffers at 2048, 58 at 4096. Tiles were not the problem (the products already ran at 90–99 % of the isolated shader): gate/up + down are 59 % of the 7.18 s pass at 2048 |
 | P6 | P6a done (`8d01b29`, `b02646d`, `a589af4`, reviews `5a6f0bb`/`5777432`): `Backend::GpuWithCpuDecode { cores }`, `aether_open_gpu_cpu_decode`, `Aether.openGpuCpuDecode`, `--cpu-decode`; every handed-over KV row and LFM3 conv state exact, 16 decode steps follow a CPU prompt up to near-ties; uniform models and lookup/draft refused. The 2026-11-16 3× prompt slowdown was `Session::batch` still returning the GPU's 256: the later chunks went to the CPU. Fixed (`1c56478`): 84.1 → 243.6 tok/s at 2048. Phone 2026-11-21, 3 rounds, 2.00/2.25 GHz, 40–43 °C: Gemma 4 pp2048 261.8 → 252.6 (plain → CPU decode), tg128 18.8 → **35.2**, pp2048+tg128 119.2 → 164.3; LFM3 291.4 → 279.0, 32.9 → **53.1**, 181.5 → 213.3. The prompt is 3.5–4.2 % under plain GPU (the second model's 1.1 GB, not the pass); later turns prompt on the CPU |
-| P7–P8 | not started |
+| P7 | Measured, not shipped: a tiled flash-attention kernel (8 tokens a tile, 64-position blocks, online softmax, NEON) is correct (99 numpy cases, 3.5e-6) but slower at matched 2.00/2.25 GHz caps: Gemma 4 pp2048 80.9 → 77.7 tok/s, Qwen2.5-0.5B pp2048 448.1 → 291.0 (pp1024 617.9 → 442.6). The CPU attention is f32-compute-bound, not K/V-bandwidth-bound; `group_fixed` already reads a K row once per token for all query heads. Reverted. The next shape is `S = K·Qᵀ` / `O = P·V` as GEMMs with register blocking over query rows, or i8mm/f16 scores; section 2's ratio is open |
+| P8 | not started |
