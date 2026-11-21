@@ -58,6 +58,8 @@ pub struct Info {
     pub name: String,
     pub api_version: (u32, u32, u32),
     pub driver_version: u32,
+    /// PCI vendor id (0x8086 Intel, 0x5143 Qualcomm).
+    pub vendor_id: u32,
     /// Invocations that run in lockstep (a "wave"); 64 or 128 on Adreno.
     pub subgroup_size: u32,
     /// The subgroup size every pipeline asks for, on devices that may
@@ -177,6 +179,7 @@ impl Gpu {
                 name: CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned(),
                 api_version: (vk::api_version_major(v), vk::api_version_minor(v), vk::api_version_patch(v)),
                 driver_version: props.driver_version,
+                vendor_id: props.vendor_id,
                 subgroup_size: required_subgroup_size.unwrap_or(sub.subgroup_size),
                 required_subgroup_size,
                 subgroup_ops: sub.supported_operations,
@@ -760,7 +763,8 @@ impl Gpu {
     /// closing barrier orders it before the next submission, but the PC's
     /// i915 driver times out a submission left waiting behind long ones and
     /// runs it early ("Fence expiration time out"), so the prompt pass keeps
-    /// one submission in flight (`GemmaGpu::forward_batch`).
+    /// one submission in flight there and four elsewhere
+    /// (`GemmaGpu::forward_batch`).
     pub fn submit_async(&self, c: &Commands) -> Result<()> {
         let cbs = [c.cb];
         // SAFETY: the command buffer is fully recorded and not running (its
