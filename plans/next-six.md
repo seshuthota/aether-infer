@@ -495,16 +495,46 @@ loads the 1.4 GB once for chat, ASR and TTS; the C ABI mirrors it with
 `*_from_session`. `chat_speech` replaces the session's cache (no reuse
 across calls yet). Audio-model chats map `thinking` to the card's prefills
 (`<think>`, `<think></think>`, nothing by default). `/v1/chat/completions`
-takes `input_audio` parts (base64 WAV, 16 kHz). Not done: the encoder's
-streaming input (H10), llama.cpp's mtmd as the second reference. On the PC
-the x86 path runs any LFM3 at about 8 tokens a second, and TTS at 0.2× real
-time; the phone's numbers are H9's.
+takes `input_audio` parts (base64 WAV, 16 kHz). Not done: H10's
+`TranscribeStream` wiring (the encoder stream itself is done; see below),
+and llama.cpp's mtmd was checked and run as the second reference (below). On
+the PC the x86 path runs any LFM3 at about 8 tokens a second, and TTS at
+0.2× real time; the phone's numbers are H9's.
 
 The iQOO 13's vendor freezer (`fast_freezer` in the events log) freezes an
 instrumentation process about 10 s after it starts and ignores `am unfreeze
 --sticky`; a longer AAR test never reports and later dies. `AudioChatTest`
 is therefore three tests, each run as its own `am instrument -e class
 dev.aether.AudioChatTest#NAME`.
+
+### H10 findings (2026-11-21)
+
+- **The encoder stream.** `AudioEncoder::stream()` + `stream_push(features,
+  is_final)` keeps the last complete token's 8 mel frames as the
+  downsampler's left context, emits `(num_frames + 7 if final) / 8` tokens,
+  and carries the LFM stack's causal state (conv caches and the window-32
+  keys). The test `lfm3_audio_encoder_stream_matches_the_whole` runs the four
+  ASR clips through it, once as a single final push and once with uneven
+  chunks (100, 1, 7, 8, 9 frames), against the whole-clip rows: worst
+  1.2e-6 (F16). (A first version sliced the kept frames by values rather
+  than by `mels`; the 100-frame boundary showed it as 0.59 of the largest
+  row.)
+- **`TranscribeStream` is not wired.** For `Speech::Chat` it still re-runs
+  `Transcribe` on the whole prefix. Using the encoder stream in ASR needs
+  the chat path (`Session::chat_audio`, `PromptImage`/`Media::Audio`) to
+  take precomputed projector rows instead of samples, which is an `api.rs`
+  change; the rules say to ask first. The encoder itself is ready.
+- **llama.cpp's mtmd is the second reference.** `llama-mtmd-cli`
+  (build-nodl, `d02b4c0d6`) with `LFM3-Audio-2B-Q4_K_M.gguf` and
+  `mmproj-...-Q8_0.gguf` transcribes all four clips, matching the reference
+  transcript (`testdata/lfm3-audio/meta.json`) and our engine's H4/H5
+  output: jfk, librispeech-1 (only its "flour-fattened" hyphen differs), zh
+  and fr. Commands and raw output: `../Aether/results/next-six/
+  t2-lfm3-audio/h10-2026-11-21.md`.
+- **Phone to-do (not run):** time `stream_push` in 1 s chunks against the
+  whole clip on the Adreno with the Q8_0 mmproj (H9's setup); the stream's
+  saving is the downsampler and stack work per push, and the ASR decode is
+  still the whole prompt until `TranscribeStream` is wired.
 
 ### What exists to reuse
 
@@ -561,7 +591,7 @@ dev.aether.AudioChatTest#NAME`.
 | H7 | LiquidCodec decoder: FSQ decode, projections, ×6 upsampling, the 8-layer LFM3 with window 30, iSTFT with envelope division; streaming in chunks | waveform SNR ≥ 100 dB against the reference for the same codes (f32); the streamed audio equals the whole decode ≤ 1e-6 |
 | H8 | Speech out (API phase 2): TTS through `Synthesizer`; audio frames fed back to the LM as summed codebook rows; end of audio; sampling with audio top-k 128 and repetition penalty 1.1/4096. Then phase 3: interleaved replies (the 6/12 blocks), the event callback, C ABI, AAR, `aether speak -m`, `/v1/audio/speech` | greedy codes equal to the reference for the 3 TTS prompts (f32, fixed orders); Whisper-small intelligibility on 24 sampled clips no worse than the reference's own audio by more than G6's margins; interleaved: the reference's text and codes for 2 prompts with fixed orders |
 | H9 | Phone: ASR real-time factor; TTS real-time factor and first-audio latency; interleaved reply latency; peak RSS; on Q4_K_M | numbers with conditions; AAR tests for audio in and speech out pass on the phone |
-| H10 (optional) | Streaming input: the encoder's streaming cache (7-frame lookahead, bounded left context), `TranscribeStream` on LFM3-Audio | streamed encoder rows equal to the whole-clip rows (the reference's `stream()` as the golden) |
+| H10 (optional) | Encoder stream done (`AudioEncoder::stream`/`stream_push`: one previous token's 8 frames as left context, 7-frame lookahead, the stack's causal state); `TranscribeStream` wiring **not done** (needs an api.rs path for precomputed rows; see below). llama.cpp `mtmd` supports the model and transcribed all 4 clips | rows equal the whole clip to 1.2e-6 (F16, 4 clips, uneven chunks) |
 
 **Done when** H0–H9 pass and `docs/speech.md` and
 `docs/text-to-speech.md` cover LFM3-Audio: what to ship, the sizes, the
