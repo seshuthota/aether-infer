@@ -1494,7 +1494,9 @@ impl Session {
     }
 
     /// The most tokens one [`Session::eval`] call takes: the GPU's and the
-    /// DSP's prompt batch; on the CPU there is no fixed limit.
+    /// DSP's prompt batch; on the CPU, and with
+    /// [`Backend::GpuWithCpuDecode`] (whose GPU prompt is the one pass from
+    /// position 0, so the whole prompt belongs in it), no fixed limit.
     pub fn batch(&self) -> usize {
         self.engine.batch()
     }
@@ -2569,6 +2571,12 @@ impl Engine {
     fn batch(&self) -> usize {
         match self {
             Engine::Cpu(_) => usize::MAX,
+            // GPU prompt / CPU decode: only a pass from position 0 runs on
+            // the GPU (then the handover), so a caller that split the prompt
+            // at the GPU's batch would prompt all but its first chunk on the
+            // CPU. `prefill` splits it on the GPU itself; no limit here.
+            #[cfg(feature = "vulkan")]
+            Engine::Gpu(s) if s.decode.is_some() => usize::MAX,
             #[cfg(feature = "vulkan")]
             Engine::Gpu(s) => s.model.batch(),
             #[cfg(feature = "hexagon")]
@@ -4071,6 +4079,8 @@ mod tests {
         let mut cs = cm.session().unwrap();
         assert!(!gs.prompt_on_cpu() && gs.decode_on_cpu());
         assert!(cs.prompt_on_cpu() && !cs.decode_on_cpu());
+        // The whole prompt is one eval: only a pass from 0 runs on the GPU.
+        assert_eq!(gs.batch(), usize::MAX);
         let ids = gs.tokenize("The capital of France is");
         let (mut lg, mut lc) = (gs.eval(&ids, 0).unwrap(), cs.eval(&ids, 0).unwrap());
         let (_, mut worst) = max_errors(&lg, &lc);
