@@ -18,7 +18,8 @@ keeps the old single process, where the long sizes were always measured hot
 after the short ones). The job order is reversed on
 every other round, so drift lands on both ends. Before each job the phone is
 woken and cooled (screen on: sleeping drops adb and the vendor's clock cap)
-until zone0 is below --cool and the performance core's cap is back at
+until zone0 is below --cool, the board (quiet_therm, which the vendor's
+caps follow) below --board-cool, and the performance core's cap is back at
 --min-cap; the start/end temperature, the caps and the battery are written
 around every run. Values are parsed from the tools' own output and the
 median is printed per (variant, kind, size); the raw log and a CSV stay next
@@ -67,10 +68,17 @@ def host(cmd, timeout=3600):
 
 
 class Phone:
-    def __init__(self, serial, cool_c, min_cap):
+    def __init__(self, serial, cool_c, min_cap, board_c=37.0):
         self.serial = serial or self.discover()
         self.cool_c = cool_c
         self.min_cap = min_cap
+        # The vendor's clock caps follow the board, not the SoC: on battery
+        # they step 2.75/2.65 -> 2.40/2.44 -> 2.00/2.25 -> 1.79/1.96 GHz as
+        # quiet_therm passes ~38, ~41 and ~43 C, while zone0 (the SoC) sits
+        # at 50-60 C and cools in seconds (../Aether/results/one-bit/
+        # cap-drop-probe-2026-11-22.txt). So a run waits for both.
+        self.board_c = board_c
+        self.board_zone = None
 
     def discover(self):
         # An online transport first (wireless adb exposes `ip:port`), then
@@ -117,6 +125,17 @@ class Phone:
         v = self.shell("cat /sys/class/thermal/thermal_zone0/temp", 60)
         return int(v) / 1000.0 if v.isdigit() else 999.0
 
+    def board(self):
+        """The board temperature (the thermal zone named quiet_therm), 0 if
+        the phone has none."""
+        if self.board_zone is None:
+            v = self.shell("grep -l '^quiet_therm$' /sys/class/thermal/thermal_zone*/type", 60).split()
+            self.board_zone = v[0].rsplit("/", 1)[0] if v else ""
+        if not self.board_zone:
+            return 0.0
+        v = self.shell(f"cat {self.board_zone}/temp", 60)
+        return int(v) / 1000.0 if v.isdigit() else 999.0
+
     def caps(self):
         v = self.shell("cat /sys/devices/system/cpu/cpu2/cpufreq/scaling_max_freq /sys/devices/system/cpu/cpu6/cpufreq/scaling_max_freq", 60)
         try:
@@ -141,9 +160,9 @@ class Phone:
     def cool(self, log):
         deadline = time.time() + 1800
         while time.time() < deadline:
-            t, (p, q) = self.temp(), self.caps()
-            log(f"# cooling {time.strftime('%H:%M:%S')} {t:.0f} C caps {p / 1e6:.2f}/{q / 1e6:.2f} GHz")
-            if t < self.cool_c and p >= self.min_cap:
+            t, b, (p, q) = self.temp(), self.board(), self.caps()
+            log(f"# cooling {time.strftime('%H:%M:%S')} {t:.0f} C board {b:.1f} C caps {p / 1e6:.2f}/{q / 1e6:.2f} GHz")
+            if t < self.cool_c and b < self.board_c and p >= self.min_cap:
                 return True
             self.wake()
             time.sleep(20)
@@ -225,6 +244,7 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--cool", type=float, default=40.0, help="zone0 °C the run must start below (default 40)")
+    ap.add_argument("--board-cool", type=float, default=37.0, help="quiet_therm (board) °C the run must start below (default 37): the vendor caps follow it")
     ap.add_argument("--min-cap", type=int, default=2_400_000, help="performance core's scaling_max_freq floor (default 2.40 GHz)")
     ap.add_argument("--variants", default=",".join(DEVS))
     ap.add_argument("--prompts", default=",".join(map(str, PROMPTS)))
@@ -240,7 +260,7 @@ def main():
     variants = [v for v in args.variants.split(",") if v and (not args.only or v in args.only.split(","))]
     if not variants:
         raise SystemExit("no variants")
-    phone = Phone(args.serial, args.cool, args.min_cap)
+    phone = Phone(args.serial, args.cool, args.min_cap, args.board_cool)
     # Keep the screen on for the whole session: screen-off drops wireless
     # adb and the vendor's clock caps, and this script can run for hours.
     old_timeout = phone.shell("settings get system screen_off_timeout", 60)
@@ -263,7 +283,7 @@ def main():
 
     log(f"# phone-bench {time.strftime('%Y-%m-%dT%H:%M:%S%z')}: {os.path.basename(args.out)}")
     log(f"# model {MODEL}; variants {','.join(variants)}; prompts {args.prompts}; gen {args.gen}; {args.rounds} rounds")
-    log(f"# cool below {args.cool:.0f} C (zone0); cap floor {args.min_cap / 1e6:.2f} GHz; screen on")
+    log(f"# cool below {args.cool:.0f} C (zone0) and {args.board_cool:.0f} C (board, quiet_therm); cap floor {args.min_cap / 1e6:.2f} GHz; screen on")
     csv.write("variant,kind,size,round,value,temp_c,cap_perf_ghz,cap_prime_ghz,end_temp_c,end_cap_perf_ghz,end_cap_prime_ghz\n")
     samples = {}
 
@@ -284,13 +304,13 @@ def main():
                 log(f"# not cool enough, skipping {variant} {size or ''} round {r}")
                 continue
             phone.wake()
-            t, (p, q) = phone.temp(), phone.caps()
+            t, b, (p, q) = phone.temp(), phone.board(), phone.caps()
             bat = phone.battery().replace("\n", "; ")
-            log(f"\n## {variant}{'' if size is None else f' {size}'} round {r} {time.strftime('%H:%M:%S')} start {t:.0f} C caps {p / 1e6:.2f}/{q / 1e6:.2f} GHz; {bat}")
+            log(f"\n## {variant}{'' if size is None else f' {size}'} round {r} {time.strftime('%H:%M:%S')} start {t:.0f} C board {b:.1f} C caps {p / 1e6:.2f}/{q / 1e6:.2f} GHz; {bat}")
             rc, text = adb_cmd(phone, cmd)
             log(text)
-            end_t, (ep, eq) = phone.temp(), phone.caps()
-            log(f"# end {time.strftime('%H:%M:%S')} {end_t:.0f} C caps {ep / 1e6:.2f}/{eq / 1e6:.2f} GHz")
+            end_t, eb, (ep, eq) = phone.temp(), phone.board(), phone.caps()
+            log(f"# end {time.strftime('%H:%M:%S')} {end_t:.0f} C board {eb:.1f} C caps {ep / 1e6:.2f}/{eq / 1e6:.2f} GHz")
             for kind, n, v in parse(text):
                 n = n or (int(size[1:]) if size and size.startswith("p") else 0)
                 samples.setdefault((variant, kind, n), []).append(v)

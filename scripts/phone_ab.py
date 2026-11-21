@@ -5,7 +5,8 @@
 
 Each round runs every command once; the order is reversed on every other
 round (A B, B A, A B, ...), so drift lands on both sides. Before each run
-the phone is woken and cooled until zone0 is below --cool and the
+the phone is woken and cooled until zone0 is below --cool, the board
+(quiet_therm, which the vendor's caps follow) below --board-cool and the
 performance core's cap is back at --min-cap (phone_bench.py's cooldown);
 the start/end temperature, both caps and the battery are logged around
 every run with its raw output. The session holds /tmp/aether-phone.lock
@@ -49,6 +50,7 @@ def main():
     ap.add_argument("--run", action="append", required=True, help="NAME=command (run in /data/local/tmp/aether)")
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--cool", type=float, default=40.0)
+    ap.add_argument("--board-cool", type=float, default=37.0, help="quiet_therm (board) °C the run must start below (default 37): the vendor caps follow it")
     ap.add_argument("--min-cap", type=int, default=2_400_000)
     ap.add_argument("--min-battery", type=int, default=45)
     ap.add_argument("--serial", default=os.environ.get("ANDROID_SERIAL"))
@@ -60,7 +62,7 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     lock = open("/tmp/aether-phone.lock", "w")
     fcntl.flock(lock, fcntl.LOCK_EX)
-    phone = Phone(args.serial, args.cool, args.min_cap)
+    phone = Phone(args.serial, args.cool, args.min_cap, args.board_cool)
     # Hold the screen on for the session (screen-off drops wireless adb and
     # the vendor's clock cap), and put both settings back on every exit,
     # including the battery-floor return. A previous aborted run's values
@@ -96,7 +98,7 @@ def main():
         log(f"# phone-ab {time.strftime('%Y-%m-%dT%H:%M:%S%z')}: {os.path.basename(args.out)}; {args.rounds} rounds, alternated")
         for name, cmd in runs:
             log(f"# {name}: {cmd}")
-        log(f"# cool below {args.cool:.0f} C (zone0); cap floor {args.min_cap / 1e6:.2f} GHz; screen on")
+        log(f"# cool below {args.cool:.0f} C (zone0) and {args.board_cool:.0f} C (board, quiet_therm); cap floor {args.min_cap / 1e6:.2f} GHz; screen on")
         for r in range(args.rounds):
             order = runs if r % 2 == 0 else list(reversed(runs))
             for name, cmd in order:
@@ -108,13 +110,13 @@ def main():
                     log(f"# not cool enough, skipping {name} round {r}")
                     continue
                 phone.wake()
-                t, (p, q) = phone.temp(), phone.caps()
+                t, b, (p, q) = phone.temp(), phone.board(), phone.caps()
                 bat = phone.battery().replace("\n", "; ")
-                log(f"\n## {name} round {r} {time.strftime('%H:%M:%S')} start {t:.0f} C caps {p / 1e6:.2f}/{q / 1e6:.2f} GHz; {bat}")
+                log(f"\n## {name} round {r} {time.strftime('%H:%M:%S')} start {t:.0f} C board {b:.1f} C caps {p / 1e6:.2f}/{q / 1e6:.2f} GHz; {bat}")
                 rc, text = detached(phone, cmd)
                 log(text.rstrip())
-                et, (ep, eq) = phone.temp(), phone.caps()
-                log(f"# end {time.strftime('%H:%M:%S')} {et:.0f} C caps {ep / 1e6:.2f}/{eq / 1e6:.2f} GHz; exit {rc}")
+                et, eb, (ep, eq) = phone.temp(), phone.board(), phone.caps()
+                log(f"# end {time.strftime('%H:%M:%S')} {et:.0f} C board {eb:.1f} C caps {ep / 1e6:.2f}/{eq / 1e6:.2f} GHz; exit {rc}")
     finally:
         if pinger:
             pinger.terminate()
