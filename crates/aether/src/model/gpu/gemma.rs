@@ -1108,9 +1108,15 @@ impl GemmaGpu {
         // One submission per layer (a whole pass in one is what the PC's
         // Intel GPU watchdog stopped part-way). The CPU records the next
         // buffer while this one runs, but waits for this one's fence before
-        // *submitting* the next: a queue has no implicit dependency between
-        // submissions, and P4's four-deep queue read stale rows on the PC's
-        // Intel GPU (Q4_K_M's f32 prompt 392–8194 against 51).
+        // *submitting* the next. P4 queued four deep, and on the PC's Intel
+        // GPU (i915) a submission that waits that long behind slow layers
+        // (Q4_K_M's f32 prompt, seconds a layer) hits the kernel's "Fence
+        // expiration time out" and runs before the one it depends on: PPL
+        // 392–8235 against 51. Not a barrier problem: the end-of-buffer
+        // barrier orders queued submissions, and an all-commands barrier at
+        // both ends of every buffer read the same (2026-11-21). The phone's
+        // Adreno did not show it; the deep queue there is a device switch
+        // to re-time first.
         let mut queued: Vec<(Commands, Vec<&'static str>)> = Vec::new();
         let mut last: Option<usize> = None;
         let mut push = |cmds: Commands, stages: Vec<&'static str>| -> Result<()> {

@@ -713,8 +713,9 @@ impl Gpu {
             rec.stamp();
             f(&mut rec);
             cmds.queries = rec.queries;
-            // Writes are made visible to a later submission too (the caller
-            // waits for this one's fence before submitting what reads them).
+            // Writes are made visible to later submissions too: a barrier's
+            // scopes reach commands earlier and later in submission order on
+            // the queue, across command buffers.
             let next = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
@@ -755,10 +756,11 @@ impl Gpu {
 
     /// Queues recorded commands without waiting, so the CPU records the next
     /// submission while this one runs; [`Gpu::wait`] must be called before
-    /// any of its writes are read or its buffers are rewritten. The queue has
-    /// no implicit dependency between submissions, so the caller waits for
-    /// one before submitting the next that reads its writes (P4's four-deep
-    /// queue read stale rows on the PC's Intel GPU).
+    /// any of its writes are read or its buffers are rewritten. Each buffer's
+    /// closing barrier orders it before the next submission, but the PC's
+    /// i915 driver times out a submission left waiting behind long ones and
+    /// runs it early ("Fence expiration time out"), so the prompt pass keeps
+    /// one submission in flight (`GemmaGpu::forward_batch`).
     pub fn submit_async(&self, c: &Commands) -> Result<()> {
         let cbs = [c.cb];
         // SAFETY: the command buffer is fully recorded and not running (its
