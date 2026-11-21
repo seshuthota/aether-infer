@@ -1443,15 +1443,15 @@ mod tests {
     }
 
     /// LFM3's prompt pass and decode step agree: the same 29 tokens through
-    /// `forward_batch` and one at a time, position by position. Both the
-    /// f32 products (`f32_gemm`) and the int8 ones, whose 8-bit
-    /// activations are the wider bound.
+    /// `forward_batch` and one at a time, position by position: the f32
+    /// products (`f32_gemm`) within 2e-3, the int8 ones by
+    /// `assert_same_pick`.
     #[test]
     fn lfm3_prompt_matches_decode() {
         let Ok(gpu) = Gpu::new() else { return };
         let Some(path) = crate::testutil::golden("gguf/LFM3-1.7B-Q4_K_M.gguf") else { return };
         let ids: Vec<usize> = (0..29).map(|i| 100 + (i * 37) % 5000).collect();
-        for (f32_gemm, bound) in [(true, 2e-3f32), (false, 5e-2f32)] {
+        for (f32_gemm, bound) in [(true, Some(2e-3f32)), (false, None)] {
             let (c, w, _) = crate::model::gguf::load(&path, 64).unwrap();
             let opt = crate::model::gpu::Options { all_logits: true, f32_gemm, ..Default::default() };
             let mut m = GemmaGpu::with(&gpu, c.clone(), w, opt).unwrap();
@@ -1459,8 +1459,13 @@ mod tests {
             let v = c.vocab_size;
             for (p, &t) in ids.iter().enumerate() {
                 let one = m.forward(&gpu, t, p).unwrap().to_vec();
-                let (_, rel) = crate::testutil::max_errors(&one, &batch[p * v..(p + 1) * v]);
-                assert!(rel < bound, "f32_gemm {f32_gemm}, pos {p}: rel {rel:.2e}");
+                match bound {
+                    Some(bound) => {
+                        let (_, rel) = crate::testutil::max_errors(&one, &batch[p * v..(p + 1) * v]);
+                        assert!(rel < bound, "f32_gemm {f32_gemm}, pos {p}: rel {rel:.2e}");
+                    }
+                    None => assert_same_pick(&format!("lfm3 int8 pos {p}"), &one, &batch[p * v..(p + 1) * v]),
+                }
             }
         }
     }
@@ -1499,9 +1504,9 @@ mod tests {
     /// Gemma 4's prompt pass and decode step agree on the same tokens: the
     /// batch path (one-pass attention, GPU per-layer inputs, shared K/V and
     /// the window) against one token at a time (per-token attention, CPU
-    /// per-layer inputs). The int8 products' 8-bit activations are the
-    /// bound; with `f32_gemm` only the per-layer inputs' product order
-    /// differs (3.4e-4 measured).
+    /// per-layer inputs). The int8 products by `assert_same_pick`; with
+    /// `f32_gemm` only the per-layer inputs' product order differs (3.4e-4
+    /// measured, bound 1e-3).
     #[test]
     fn gemma4_prompt_matches_decode() {
         let Ok(gpu) = Gpu::new() else { return };
@@ -1511,7 +1516,7 @@ mod tests {
         // besides the f16 K/V of the one-pass shader; measured 5-7e-4
         // against the one-pass shader's 2-4e-4 with f32 products) and
         // through the one-pass shader, against the same f32 decode.
-        for (f32_gemm, attn_flash, bound) in [(false, false, 5e-2f32), (true, false, 1e-3f32), (true, true, 1e-3f32)] {
+        for (f32_gemm, attn_flash, bound) in [(false, false, None), (true, false, Some(1e-3f32)), (true, true, Some(1e-3f32))] {
             let (c, w, _) = crate::model::gguf::load(&path, 64).unwrap();
             let opt = crate::model::gpu::Options { all_logits: true, f32_gemm, attn_flash, ..Default::default() };
             let mut m = GemmaGpu::with(&gpu, c.clone(), w, opt).unwrap();
@@ -1519,13 +1524,19 @@ mod tests {
             let v = c.vocab_size;
             for (p, &t) in ids.iter().enumerate() {
                 let one = m.forward(&gpu, t, p).unwrap().to_vec();
-                let (_, rel) = crate::testutil::max_errors(&one, &batch[p * v..(p + 1) * v]);
-                assert!(rel < bound, "f32_gemm {f32_gemm}, attn_flash {attn_flash}, pos {p}: rel {rel:.2e}");
+                match bound {
+                    Some(bound) => {
+                        let (_, rel) = crate::testutil::max_errors(&one, &batch[p * v..(p + 1) * v]);
+                        assert!(rel < bound, "f32_gemm {f32_gemm}, attn_flash {attn_flash}, pos {p}: rel {rel:.2e}");
+                    }
+                    None => assert_same_pick(&format!("gemma4 q4_0 int8 pos {p}"), &one, &batch[p * v..(p + 1) * v]),
+                }
             }
         }
     }
-    /// The same for the Q4_K_M file: its Q4_K/Q6_K matrices are the ones
-    /// the int8 path takes now, and Q4_0's test cannot see them.
+    /// The same for the Q4_K_M file (int8, `assert_same_pick`): its
+    /// Q4_K/Q6_K matrices are the ones the int8 path takes now, and Q4_0's
+    /// test cannot see them.
     #[test]
     fn gemma4_q4_k_m_prompt_matches_decode() {
         let Ok(gpu) = Gpu::new() else { return };
@@ -1538,9 +1549,24 @@ mod tests {
         let v = c.vocab_size;
         for (p, &t) in ids.iter().enumerate() {
             let one = m.forward(&gpu, t, p).unwrap().to_vec();
-            let (_, rel) = crate::testutil::max_errors(&one, &batch[p * v..(p + 1) * v]);
-            assert!(rel < 5e-2, "pos {p}: rel {rel:.2e}");
+            assert_same_pick(&format!("gemma4 q4_k_m pos {p}"), &one, &batch[p * v..(p + 1) * v]);
         }
+    }
+
+    /// The int8 prompt pass against the int8 decode step, one position: the
+    /// two pick the same token, or each pick is a near tie in both vectors
+    /// (`assert_near_tie`). Not a max-relative bound: both paths quantize x
+    /// to 8 bits before every product, and a 1e-7 change in a product can
+    /// flip a code, which 35 layers carry to 1–6 % of the logits (two
+    /// decode GEMV splits whose products agree to 1e-7 differ by 2.3 %).
+    /// The measured max-rel is printed.
+    fn assert_same_pick(name: &str, one: &[f32], batch: &[f32]) {
+        let pick = |l: &[f32]| l.iter().enumerate().fold(0, |b, (i, &x)| if x > l[b] { i } else { b });
+        let (a, b) = (pick(one), pick(batch));
+        let (_, rel) = crate::testutil::max_errors(one, batch);
+        println!("{name}: tokens {a} / {b}, max rel {rel:.2e}");
+        assert_near_tie(name, 0, a, b, one);
+        assert_near_tie(name, 0, a, b, batch);
     }
 
     /// The near-tie fork rule (`session.rs`): when the two runs pick
