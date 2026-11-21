@@ -1105,21 +1105,21 @@ impl GemmaGpu {
         let all = self.logits_all.is_some();
         let nl = self.layers.len();
         let mut profile: Vec<(&'static str, f64)> = Vec::new();
-        // Submissions are queued without a wait between them, so the CPU
-        // records the next buffer while the GPU runs this one; the fence of
-        // the one four behind is waited for. Four is enough: a layer's GPU
-        // time is an order of magnitude above its recording time. (All 37 at
-        // once lost the PC's Intel RPL-P device, "timestamps: the logical
-        // device has been lost"; the bound keeps the queue small there.)
-        const WINDOW: usize = 4;
+        // One submission per layer (a whole pass in one is what the PC's
+        // Intel GPU watchdog stopped part-way). The CPU records the next
+        // buffer while this one runs, but waits for this one's fence before
+        // *submitting* the next: a queue has no implicit dependency between
+        // submissions, and P4's four-deep queue read stale rows on the PC's
+        // Intel GPU (Q4_K_M's f32 prompt 392–8194 against 51).
         let mut queued: Vec<(Commands, Vec<&'static str>)> = Vec::new();
-        let mut waited = 0usize;
+        let mut last: Option<usize> = None;
         let mut push = |cmds: Commands, stages: Vec<&'static str>| -> Result<()> {
-            queued.push((cmds, stages));
-            if queued.len() - waited == WINDOW {
-                gpu.wait(&queued[waited].0)?;
-                waited += 1;
+            if let Some(i) = last {
+                gpu.wait(&queued[i].0)?;
             }
+            gpu.submit_async(&cmds)?;
+            last = Some(queued.len());
+            queued.push((cmds, stages));
             Ok(())
         };
         if let Some(ple) = &self.ple {
@@ -1135,7 +1135,6 @@ impl GemmaGpu {
             let mut stages = Vec::new();
             let rec = |r: &mut Recorder| self.record_ple(r, n, &mut stages);
             let cmds = if self.profile { gpu.record_timed(rec)? } else { gpu.record(rec)? };
-            gpu.submit_async(&cmds)?;
             push(cmds, stages)?;
         }
         // One submission per layer, then one for the classifier: a whole
@@ -1148,12 +1147,10 @@ impl GemmaGpu {
             let mut stages = Vec::new();
             let rec = |r: &mut Recorder| self.record_pass(r, n, pos, all, l.min(nl)..(l + 1).min(nl), l == nl, &mut stages);
             let cmds = if self.profile { gpu.record_timed(rec)? } else { gpu.record(rec)? };
-            gpu.submit_async(&cmds)?;
             push(cmds, stages)?;
         }
-        while waited < queued.len() {
-            gpu.wait(&queued[waited].0)?;
-            waited += 1;
+        if let Some(i) = last {
+            gpu.wait(&queued[i].0)?;
         }
         if self.profile {
             for (cmds, stages) in &queued {
