@@ -1084,6 +1084,84 @@ mod tests {
         }
     }
 
+    fn ids_from(s: &str) -> Vec<usize> {
+        s.split_whitespace().map(|v| v.parse().unwrap()).collect()
+    }
+
+    /// Bonsai 1.7B's Q1_0 file against llama.cpp (`tools/gen_bonsai_golden.sh`):
+    /// the prompt's token ids and a 16-token greedy continuation, both
+    /// recorded from `llama-tokenize` / `llama-completion` at `d02b4c0d6`
+    /// (16: this file's two engines diverge at a near-tie after token 30).
+    /// This is the end-to-end check the hand-run KLD passes never had: it
+    /// goes through the real load, repack and CPU dispatch of Q1_0.
+    #[test]
+    fn bonsai_q1_0_greedy_matches_llama() {
+        let (Some(p), Some(g)) = (host_golden("bonsai/Bonsai-1.7B-Q1_0.gguf"), crate::testutil::golden("bonsai/q1_0_1.7b_greedy.txt")) else {
+            return;
+        };
+        let text = std::fs::read_to_string(g).unwrap();
+        let field = |name: &str| text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix('=')).unwrap_or_else(|| panic!("golden has no {name}"));
+        let prompt_text = field("prompt");
+        let prompt_ids = ids_from(field("prompt_ids"));
+        let want = ids_from(field("completion_ids"));
+
+        let (c, w, gg) = load(p, 512).unwrap();
+        let text = crate::session::Text::from_gguf(&gg).unwrap();
+        assert_eq!(text.encode(prompt_text), prompt_ids, "the tokenizer's prompt ids differ from llama.cpp's");
+        let mut t = Transformer::new(c.clone(), w);
+        let mut logits = t.forward_batch(&prompt_ids, 0).to_vec();
+        for (k, &want) in want.iter().enumerate() {
+            let next = crate::kernels::argmax(&logits);
+            assert_eq!(next, want, "greedy token {k} ({} before it) against llama.cpp", prompt_ids.len() + k);
+            logits.copy_from_slice(t.forward(next, prompt_ids.len() + k));
+        }
+        println!("Bonsai 1.7B Q1_0: {} prompt ids and {} greedy tokens match llama.cpp", prompt_ids.len(), want.len());
+    }
+
+    /// Bonsai 1.7B's KL against llama.cpp's log-probabilities on two
+    /// wikitext-2 chunks (`llama-perplexity --kl-divergence-base` at
+    /// `d02b4c0d6`). The measured value is 0.000264; the bound leaves room
+    /// for a kernel's float order, not for a wrong decode or dispatch.
+    #[test]
+    fn bonsai_q1_0_kl_matches_llama() {
+        let (Some(p), Some(basep)) = (host_golden("bonsai/Bonsai-1.7B-Q1_0.gguf"), host_golden("bonsai/kl-base-llama-q1_0-wiki2.bin")) else {
+            return;
+        };
+        let mut base = crate::eval::BaseFile::open(&basep).unwrap();
+        let (c, w, gg) = load(&p, base.n_ctx).unwrap();
+        assert_eq!(base.n_vocab, c.vocab_size, "the base file's vocabulary");
+        let text = crate::session::Text::from_gguf(&gg).unwrap();
+        let mut t = Transformer::new(c, w);
+        let s = crate::eval::perplexity_vs_base(&mut base, text.chunk_bos(), 2, |chunk, first| t.forward_batch_logits(chunk, 0, first).to_vec(), |_, _| {})
+            .unwrap();
+        assert!(s.mean_kld() < 0.001, "KLD {:.6} against llama.cpp (measured 0.000264)", s.mean_kld());
+        assert!(s.same_top_pct() > 99.0, "same top token {:.3} %", s.same_top_pct());
+        println!("Bonsai 1.7B Q1_0: PPL {:.4} (base {:.4}), KLD {:.6}, same top {:.3} %", s.ppl(), s.ppl_base(), s.mean_kld(), s.same_top_pct());
+    }
+
+    /// An untied classifier's embedding table stays in the mapped file when
+    /// the matrices are repacked: it is only looked up, never multiplied
+    /// (`Weights::repack`). Bonsai 8B is the local model with a separate
+    /// `output.weight`; no Q4_0 or Q8_0 file here has one, so this covers the
+    /// branch with Q1_0 (the classifier becomes `Q1_0t`, the table does not).
+    #[test]
+    fn untied_embedding_stays_mapped() {
+        use crate::weight::Weight;
+        let Some(p) = host_golden("bonsai/Bonsai-8B-Q1_0.gguf") else { return };
+        let (c, w, _) = load(&p, 512).unwrap();
+        assert!(w.classifier.is_some(), "the 8B has a separate output.weight");
+        assert!(matches!(w.token_embedding, Weight::Q1_0(_)));
+        let mut before = vec![0f32; c.dim];
+        w.token_embedding.row_f32(1234, &mut before);
+        let w = w.repack(&c);
+        assert!(matches!(w.token_embedding, Weight::Q1_0(_)), "an untied table must not be repacked");
+        assert!(matches!(w.classifier, Some(Weight::Q1_0t(_))), "the classifier is multiplied and is repacked");
+        let mut after = vec![0f32; c.dim];
+        w.token_embedding.row_f32(1234, &mut after);
+        assert_eq!(before, after, "the lookup changed when the other matrices were repacked");
+        println!("Bonsai 8B Q1_0: untied embedding stays mapped, classifier repacked");
+    }
+
     /// Qwen3's Q8_0 GGUF against the HF dump of the same checkpoint's f32
     /// weights: the short prompt's logits and the same 16 greedy tokens.
     /// 8-bit weights move the logits by 2.1e-2–9.7e-2 per position, except
