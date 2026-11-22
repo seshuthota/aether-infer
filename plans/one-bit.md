@@ -44,7 +44,7 @@ is the gap Aether's int8 GPU prompt path closes for Gemma.
 | --- | --- | --- | --- |
 | B1 | Q1_0 load + scalar kernel, YaRN RoPE; Bonsai 1.7B runs on the CPU, checked against llama.cpp | PC | done |
 | B2 | NEON `sdot` Q1_0 × Q8_0 GEMV (sign bytes from a table or `vtst`) and a 4-row variant; then `smmla` for the prompt | PC, phone | done: pp128 210.05, tg64 53.15 vs llama 235.18 / 55.42 |
-| B3 | Phone measurements, 1.7B then 8B: decode/prompt tok/s against Gemma 4 E2B Q4_0 and llama.cpp's CPU build; PPL/KL against llama.cpp | phone | |
+| B3 | Phone measurements, 4B then 8B (1.7B in B2): decode/prompt tok/s against Gemma 4 E2B Q4_0 and llama.cpp's CPU build; PPL/KL against llama.cpp | phone | PC part done: both load, KL 0.000188 / 0.000192; phone speed/KL owed |
 | B4 | Q1_0 on the GPU (decode GEMV and the int8 prompt GEMM, the formats of `qx_gemm_q8`) | phone | |
 | B5 | Q2_0 (ternary) on CPU and GPU, Ternary Bonsai 1.7B → 4B | PC, phone | |
 | B6 | The 27B models (Qwen3.6 architecture: check against the Qwen3.5 support first) | PC, phone | |
@@ -123,3 +123,32 @@ Raw notes: `../Aether/results/one-bit/b2-pc-2026-11-22.md`.
   shared code): 243 CPU tests (1 ignored), 23 Vulkan tests, fmt and clippy
   on host and `aarch64-linux-android`. The aarch64 kernels themselves were
   tested under qemu (above).
+
+## B3 results, PC part (2026-11-22)
+
+Raw notes: `../Aether/results/one-bit/b3-pc-2026-11-22.md`.
+
+- **4B** (`Bonsai-4B-Q1_0.gguf`, 572,270,624 B): `qwen3`, hidden 2560,
+  FFN 9728, 36 layers, 32/8 heads, YaRN factor 4 over 8192, theta 5e6,
+  classifier tied (398 tensors: 253 Q1_0, 145 F32).
+- **8B** (`Bonsai-8B-Q1_0.gguf`, 1,158,654,496 B): hidden 4096, FFN
+  12288, 36 layers, 32/8 heads, YaRN factor 4 over 16384, theta 1e6, and
+  **`output.weight` is a separate Q1_0 tensor** (399 tensors: 254 Q1_0).
+  No engine change was needed: `Weights.classifier` already exists and the
+  logit path uses it; the 8B greedy run confirms it.
+- Accuracy, wikitext-2, 2 chunks of 512, against llama.cpp's
+  `--kl-divergence-base`: 4B PPL(Q) 14.5282 (base 14.3550),
+  **KLD 0.000188**, same top 99.020 %; 8B PPL(Q) 13.1726 (base 13.0465),
+  **KLD 0.000192**, same top 98.824 %. llama-perplexity's final estimates
+  are 14.5341 and 13.1558. Both match B2's 1.7B level (0.000264).
+- Greedy "The capital of France is" agrees with
+  `llama-completion --no-conversation` on both files (same repeated
+  completion).
+- Host speed only, not the target: with the portable scalar kernel (the
+  NEON paths are aarch64-only) Aether is pp128/tg64 4.97/4.33 (4B) and
+  2.41/2.44 (8B) against llama.cpp's AVX2 50.59/28.01 and 27.20/17.53.
+- Peak RSS at `-c 512`: 1.30 GB (4B) and 1.83 GB (8B).
+- Owed: the phone CPU runs (pp128/tg64, phone KL, Gemma 4 E2B comparison).
+  The models and the two KL base files are in `hostdata/bonsai/`, and the
+  aarch64 `aether` build is ready; the phone was not reachable in this
+  session.
