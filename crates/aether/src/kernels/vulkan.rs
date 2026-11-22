@@ -782,9 +782,11 @@ impl MatQ4_0 {
 }
 
 /// A matrix in any of the formats of a llama.cpp Q4_K_M file (Q4_0, Q5_0,
-/// Q8_0, Q4_K, Q6_K), in the layout `shaders/qx_gemv.comp` reads: every
-/// 32-value piece as 16 bytes of nibble pairs (32 int8s for Q8_0), then
-/// the Q5_0 fifth bits or Q6_K high bits, and the scales in `sc`.
+/// Q8_0, Q4_K, Q6_K) or Q1_0, in the layout `shaders/qx_gemv.comp` reads:
+/// every 32-value piece as 16 bytes of nibble pairs (32 int8s for Q8_0),
+/// then the Q5_0 fifth bits or Q6_K high bits, and the scales in `sc`.
+/// Q1_0 keeps its file bytes: a piece is the block's four-byte bit word, and
+/// `sc` holds one f16 scale per 128-value block.
 pub struct MatQ {
     /// ggml's type id (the shader's FMT).
     pub ty: u32,
@@ -809,6 +811,7 @@ impl MatQ {
             Weight::Q8_0(b) => (8, b.len()),
             Weight::Q4_K(b) => (12, 8 * b.len()),
             Weight::Q6_K(b) => (14, 8 * b.len()),
+            Weight::Q1_0(b) => (41, 4 * b.len()),
             _ => return Err(format!("{} matrices are not supported on the GPU", w.format_name())),
         };
         assert!(rows > 0 && pieces.is_multiple_of(rows));
@@ -816,9 +819,16 @@ impl MatQ {
             6 => pieces * 20,
             8 => pieces * 32,
             14 => pieces * 24,
+            41 => pieces * 4,
             _ => pieces * 16,
         };
-        let sc_words = if ty >= 12 { 5 * pieces / 8 } else { pieces.div_ceil(2) };
+        let sc_words = if ty == 41 {
+            pieces.div_ceil(8)
+        } else if ty >= 12 {
+            5 * pieces / 8
+        } else {
+            pieces.div_ceil(2)
+        };
         let (mut qs, mut sc) = (gpu.buffer(qs_bytes)?, gpu.buffer(sc_words * 4)?);
         let (q, s) = (qs.as_mut_slice::<u8>(), sc.as_mut_slice::<u32>());
         // The f16 scales of the 32-value formats, two per u32 (a new
@@ -859,6 +869,14 @@ impl MatQ {
                         word(&mins[..4]),
                         word(&mins[4..]),
                     ]);
+                }
+            }
+            Weight::Q1_0(b) => {
+                // The file's 16 bit bytes a block, and two f16 scales a word.
+                s.fill(0);
+                for (k, blk) in b.iter().enumerate() {
+                    q[16 * k..16 * k + 16].copy_from_slice(&blk.qs);
+                    s[k / 2] |= (blk.d as u32) << (16 * (k % 2));
                 }
             }
             Weight::Q6_K(b) => {
@@ -1048,7 +1066,7 @@ impl Gpu {
     /// rows, nb, tokens and the output row length (0: rows).
     pub fn qx_gemv_q8_kernel(&self, ty: u32, accum: bool, max_tokens: u32) -> Result<Kernel> {
         assert!((1..=8).contains(&max_tokens), "1 to 8 tokens");
-        assert!([2, 6, 8, 12, 14].contains(&ty), "ggml type {ty} has no GPU kernel");
+        assert!([2, 6, 8, 12, 14, 41].contains(&ty), "ggml type {ty} has no GPU kernel");
         if !self.info.int_dot {
             return Err("qx_gemv_q8 needs int8 dot products (VK_KHR_shader_integer_dot_product)".into());
         }
@@ -1775,6 +1793,54 @@ mod tests {
             cases += 1;
         }
         assert!(cases >= 20, "only {cases} golden cases");
+    }
+
+    /// Q1_0's int8 decode shader on gguf-py's blocks (`tools/gen_q1_0.py`):
+    /// dequant(Q8_0(x)) @ dequant(W)ᵀ in float64, the reference the CPU
+    /// kernels use. Q1_0 keeps its file bytes, so a piece is the block's
+    /// four-byte bit word; `quant_x` makes the same Q8_0 codes as gguf-py.
+    #[test]
+    fn q1_0_gemv_q8_matches_gguf_py() {
+        use crate::quant::{BlockQ1_0, blocks_from_bytes};
+        let Some(root) = crate::testutil::golden("quant_q1_0") else { return };
+        let Ok(gpu) = Gpu::new() else { return };
+        if !gpu.info.int_dot {
+            return;
+        }
+        let quant = gpu.quant_x_kernel(false).unwrap();
+        let mut cases = 0;
+        for dir in std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path()) {
+            let (ws, _) = crate::testutil::read_npy(&dir.join("deq_q1_0.npy"));
+            let (xs, xv) = crate::testutil::read_npy(&dir.join("x.npy"));
+            let (_, want) = crate::testutil::read_npy(&dir.join("out.npy"));
+            let bytes = std::fs::read(dir.join("w_q1_0.bin")).unwrap();
+            let w = Weight::Q1_0(crate::weight::Store::Owned(blocks_from_bytes::<BlockQ1_0>(&bytes)));
+            let (rows, cols) = (ws[0], ws[1]);
+            let tokens = xs[0];
+            let m = MatQ::new(&gpu, &w, rows).unwrap();
+            cases += 1;
+            for t0 in (0..tokens).step_by(8) {
+                let n = (tokens - t0).min(8);
+                let mut x = gpu.buffer(n * cols * 4).unwrap();
+                x.as_mut_slice::<f32>().copy_from_slice(&xv[t0 * cols..(t0 + n) * cols]);
+                let mut xq = gpu.buffer(n * (cols / 32) * 48).unwrap();
+                gpu.quant_x(&quant, &x, cols / 32, n, &xq, 1).unwrap();
+                // The reference's Q8_0 keeps d as f16 (gguf-py does, and so
+                // does the CPU's BlockQ8_0); this shader keeps it f32, so
+                // round each piece's d down to f16 for the comparison.
+                for p in 0..n * (cols / 32) {
+                    let at = 48 * p + 32;
+                    let d = f32::from_le_bytes(xq.as_slice::<u8>()[at..at + 4].try_into().unwrap());
+                    xq.as_mut_slice::<u8>()[at..at + 4].copy_from_slice(&crate::quant::f16_to_f32(crate::quant::f32_to_f16(d)).to_le_bytes());
+                }
+                let k = gpu.qx_gemv_q8_kernel(m.ty, false, n as u32).unwrap();
+                let out = gpu.buffer(n * rows * 4).unwrap();
+                gpu.qx_gemv_q8(&k, &m, &xq, n, &out, 1).unwrap();
+                let (_, rel) = crate::testutil::max_errors(&out.as_slice::<f32>()[..n * rows], &want[t0 * rows..(t0 + n) * rows]);
+                assert!(rel < 1e-6 * (cols as f32).sqrt().max(4.0), "{}: tokens {t0}..{}: rel {rel:.2e}", dir.display(), t0 + n);
+            }
+        }
+        assert!(cases >= 6, "only {cases} Q1_0 golden cases");
     }
 
     /// The int8 path (`quant_x`, `qx_gemv_q8`). First, x's codes and

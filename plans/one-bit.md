@@ -46,7 +46,7 @@ is the gap Aether's int8 GPU prompt path closes for Gemma.
 | B2 | NEON `sdot` Q1_0 × Q8_0 GEMV (sign bytes from a table or `vtst`) and a 4-row variant; then `smmla` for the prompt | PC, phone | done: pp128 210.05, tg64 53.15 vs llama 235.18 / 55.42 |
 | B3 | Phone measurements, 4B then 8B (1.7B in B2): decode/prompt tok/s against Gemma 4 E2B Q4_0 and llama.cpp's CPU build; PPL/KL against llama.cpp | PC, phone | done: 4B 77.13/21.44, 8B 41.08/11.63 vs llama 82.58/23.92, 46.75/13.13; phone KLD 0.000169 / 0.000186 |
 | B2b | Q1_0 decode: load-time bit transpose (H1), activation sums shared across rows (H2), dynamic/static split check (H3) | phone | done: 1.7B 227.49/68.33, 8B 43.67/16.53 at 2.75/2.65 vs llama 235.58/56.09, 45.29/12.84 |
-| B4 | Q1_0 on the GPU (decode GEMV and the int8 prompt GEMM, the formats of `qx_gemm_q8`) | phone | |
+| B4 | Q1_0 on the GPU: decode GEMV first (the gate), then a Qwen3 path | phone | done: gate 23.75–24.42 tok/s / 25.3–26.0 GB/s (cold), 1.62–1.67× the CPU at 2.40; below the 25 tok/s gate, no model path built |
 | B5 | Q2_0 (ternary) on CPU and GPU, Ternary Bonsai 1.7B → 4B | PC, phone | |
 | B6 | The 27B models (Qwen3.6 architecture: check against the Qwen3.5 support first) | PC, phone | |
 
@@ -264,3 +264,125 @@ Raw notes: `../Aether/results/one-bit/b2b-micro-2026-11-22.md`,
   suite (`ci-local --changed`, which escalates to `--full` because the CPU
   kernels are shared) was stopped at the user's request; it had passed fmt
   and every clippy step and was in the C-ABI tests.
+
+## B4: Q1_0 on the GPU (2026-11-22)
+
+### Phase 0: what the GPU path has, and what Qwen3 needs
+
+The engine has two whole-model Vulkan paths: `GpuModel` (`model/gpu.rs`,
+the uniform path: Llama, Qwen2.5, LFM3 dense) and `GemmaGpu`
+(`model/gpu/gemma.rs`, Gemma 4's per-layer shapes). `GpuNet::with` sends a
+model to the first only when `Config::uniform()` holds, and that predicate
+excludes `qk_norm`, so **Qwen3 (Bonsai) has no GPU path today**: it falls
+to `GemmaGpu`, which refuses it (Gemma's sandwich norms, PLE, soft-cap).
+
+Shared with the uniform path and working for Qwen3 unchanged:
+
+- RMSNorm (`rmsnorm.comp`), SwiGLU (`swiglu.comp`) and the residual adds.
+- GQA: q/k/v stacked into one dispatch, K/V heads shared by n_heads/n_kv
+  query heads, the CPU's grouping.
+- RoPE: the rotation table is built on the CPU by `Config::rope` into the
+  `params` buffer, so YaRN's baked per-pair frequencies (Bonsai's factor 4)
+  need no shader change.
+- The f32 KV cache, and its copy from a CPU prefill (`GpuModel::load_kv`).
+- The Q1_0 matrices: `MatQ` uploads `Weight::Q1_0` as its file bytes (a
+  32-value piece is the block's four-byte bit word) and `qx_gemv_q8.comp`
+  decodes it (Phase 1). A separate Q1_0 `output.weight` (the 8B) is the
+  classifier matrix like any other.
+
+Missing for a Qwen3 decode path:
+
+1. **Per-head QK RMSNorm.** `qkv_post.comp` adds the biases, rotates and
+   stores K/V but has no norm between the projection and RoPE; Qwen3 needs
+   one over each 128-value q and k head, with q_norm / k_norm per layer
+   (the CPU's `rmsnorm_heads`).
+2. **Head size 128.** Decode (`attention.comp`) already sums a head in
+   64-value rounds, up to 512, so decode is covered. The prompt shaders
+   (`attention_flash.comp`, `attention_tile.comp`) are 64-wide and
+   `GpuModel::with` refuses hs > 64; the hybrid path (CPU prefill, GPU
+   decode) leaves the prompt on the CPU.
+3. **Q1_0 in the f32 and prompt shaders.** `qx_gemv_q8` (decode, int8) is
+   done; `qx_gemv`, `qx_gemv_n`, `qx_gemm`, `qx_gemm_q8` and `qx_gemm_h`
+   still take only the five K-quant ids, and `GpuModel::with` builds some
+   of them eagerly.
+
+The three Bonsai files are all `qwen3` with 128-value heads (16/8 heads on
+the 1.7B, 32/8 on the 4B and 8B), YaRN factor 4, and Q1_0 everywhere; the
+8B's classifier is a separate tensor, the other two tie it.
+
+The device answers the shader's needs: Adreno 830 at Vulkan 1.3.284
+(driver `0x80320050`), subgroups of **64** lanes with BASIC, VOTE,
+ARITHMETIC, BALLOT, SHUFFLE, SHUFFLE_RELATIVE, QUAD and ROTATE,
+`VK_EXT_subgroup_size_control`, `VK_KHR_shader_integer_dot_product`
+(`OpSDot`), and `VK_KHR_8bit_storage` / `VK_KHR_16bit_storage` /
+`VK_KHR_shader_float16_int8`. `qx_gemv_q8` asks for 32-lane groups inside
+the 64-lane subgroup, which the existing shaders already do.
+
+### B4 Phase A: the CPU baseline (2026-11-22)
+
+The top clock step was not reachable this session (the phone idled at
+37.9–38.5 °C board with the screen off; the room was warmer than during
+B2b). Every job below started and ended at **2.40/2.44 GHz**, n=3:
+1.7B 186.16/61.63, 4B 82.30/27.82, 8B 41.59/14.64 against llama.cpp's
+206.76/51.01, 85.33/23.71, 45.03/13.03 (pp128/tg64). Aether is 90.0 /
+96.4 / 92.4 % of llama.cpp's prompt and 120.8 / 117.3 / 112.4 % of its
+decode. Cooling the *SoC* (zone0 < 43 °C) before each job, not just the
+board, is what the 13–14 % higher rates than B2b's second-step runs come
+from. Details: `../Aether/results/one-bit/b4-cpu-baseline-2026-11-22.md`.
+
+### B4 Phase 1: the Q1_0 GEMV on the Adreno (the gate)
+
+- **Format.** `qx_gemv_q8.comp` gained FMT 41: Q1_0 keeps the file's bytes
+  (`MatQ::new` copies each block's 16 sign bytes and two f16 scales a
+  word), and a 32-value piece is the block's four-byte bit word, whose bit
+  `p` is weight `32i + p`. One nibble becomes four `0x01`/`0xFF` (+1/−1)
+  bytes with IMAD + AND + IMAD + IADD, then one `OpSDot` per group of four
+  against `quant_x.comp`'s Q8_0 codes: eight sign expansions and eight
+  sdots a piece. No activation sums are needed (the signs are already
+  ±1, unlike the nibble formats' offset). MatQ's scale indexing is one f16
+  per 128-value block.
+- **Correctness.** `q1_0_gemv_q8_matches_gguf_py` (six cases from
+  `tools/gen_q1_0.py`) passes on the PC's Intel GPU; on the phone the
+  shader's output matches the CPU's `linear_on` on the same Q8_0 codes
+  within 5.2e-7 relative on every shape (the integer sums are equal; only
+  f32 accumulation order differs).
+- **Speed** (Adreno 830, Vulkan 1.3.284, subgroup 64, int8 dot; 6-thread
+  CPU arm cores 2–7; cold = median of 5 after 0.3 s; sustained = 30 s by
+  wall clock):
+
+  | shape | CPU GB/s | GPU cold | GPU sustained |
+  | --- | ---: | ---: | ---: |
+  | 1024×4096 (k+v) | 14.14 | 17.67 | 14.55 |
+  | 4096×4096 (q+o) | 16.57 | 24.95 | 22.00 |
+  | 4096×12288 (down) | 17.45 | 26.95 | 21.23 |
+  | 12288×4096 (gate+up) | 15.10 | 26.56 | 22.03 |
+  | 151669×4096 (output) | 15.30 | 28.20 | 22.75 |
+
+  The device's plain read bandwidth is 66–68 GB/s (4–64 MB) and 57.3 GB/s
+  at 256 MB, so 26.0 GB/s cold / 22 GB/s sustained is 39 / 33 % of the
+  stream: the kernel is ALU-bound (8 nibble expansions + 8 `OpSDot`s a
+  piece), not memory-bound. The model's 36 layers' matrices + classifier
+  total 1.064 GB: **40.95 ms of cold GPU time per token, 24.42 tok/s at
+  26.0 GB/s** (the CPU's
+  per-shape sum is 67.3 ms, 14.86 tok/s; its measured whole decode is
+  14.64). The GPU is 1.5–1.8× the CPU on every shape, 1.67× at the same
+  clock step, but sustained it falls to 21–23 GB/s as the GPU zone goes
+  44→65 °C and the board 38.9→43.4 °C (about 85 % of the cold rate).
+- **Gate: not passed in the strict sense.** 24.42 tok/s (23.75 on the
+  second, colder run) is 2–5 % under the 25 tok/s (29 GB/s) matrix-only
+  target, and 1.44–1.48× the top-step CPU (16.53 tok/s) — inside the
+  1.0–1.5× band the plan says to report rather than build on. It is
+  1.62–1.67× the CPU measured at the same 2.40 step.
+  **No Qwen3 GPU model path was built.** What it would need (per-head QK
+  norm, 128-wide prompt attention, Q1_0 in the f32/prompt shaders) is
+  listed under Phase 0 above; a real decode would also pay attention,
+  norms and 36 layers of launches, so 24.42 is an upper bound.
+- **What would change the answer**: a tiled 8-row GEMV (the current one
+  reloads each piece's codes per 4 rows), f16 scales (one add), or the
+  int8 prompt GEMM (`qx_gemm_q8`) where the GPU's advantage is larger at
+  8+ tokens. The sustained ~22 GB/s is the stream the GPU can hold on
+  this phone under load, ~14 % over the CPU's ~19 GB/s at the top step;
+  the margin is too thin to pay for the missing model stages.
+
+Raw: `../Aether/results/one-bit/b4-phone-gpu-2026-11-22.md`,
+`b4-cpu-baseline-2026-11-22.md`, `b4-phone-gpu-2026-11-22.txt`.
