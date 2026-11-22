@@ -288,10 +288,13 @@ impl Weights {
         Ok(q4_k_m_six(self.layers.len(), &with_v, self.classifier.is_none()))
     }
 
-    /// Repacks every quantized matrix four rows at a time for the `smmla`
-    /// kernels (see [`Weight::repack`]).
+    /// Repacks every quantized matrix for the kernels that need it (see
+    /// [`Weight::repack`]). An untied embedding table is only row-looked-up,
+    /// never multiplied, so it stays in the mapped file: repacking it would
+    /// turn its whole table into anonymous memory for one row per token.
     pub fn repack(self, c: &Config) -> Weights {
-        self.map_matrices(c, |w, cols, _| w.repack(cols))
+        let tied = self.classifier.is_none();
+        self.map_matrices(c, move |w, cols, name| if name == "token_embd.weight" && !tied { w } else { w.repack(cols) })
     }
 
     /// Applies `f(matrix, columns, llama.cpp tensor name)` to every matrix,

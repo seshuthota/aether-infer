@@ -45,6 +45,7 @@ is the gap Aether's int8 GPU prompt path closes for Gemma.
 | B1 | Q1_0 load + scalar kernel, YaRN RoPE; Bonsai 1.7B runs on the CPU, checked against llama.cpp | PC | done |
 | B2 | NEON `sdot` Q1_0 × Q8_0 GEMV (sign bytes from a table or `vtst`) and a 4-row variant; then `smmla` for the prompt | PC, phone | done: pp128 210.05, tg64 53.15 vs llama 235.18 / 55.42 |
 | B3 | Phone measurements, 4B then 8B (1.7B in B2): decode/prompt tok/s against Gemma 4 E2B Q4_0 and llama.cpp's CPU build; PPL/KL against llama.cpp | PC, phone | done: 4B 77.13/21.44, 8B 41.08/11.63 vs llama 82.58/23.92, 46.75/13.13; phone KLD 0.000169 / 0.000186 |
+| B2b | Q1_0 decode: load-time bit transpose (H1), activation sums shared across rows (H2), dynamic/static split check (H3) | phone | done: 1.7B 227.49/68.33, 8B 43.67/16.53 at 2.75/2.65 vs llama 235.58/56.09, 45.29/12.84 |
 | B4 | Q1_0 on the GPU (decode GEMV and the int8 prompt GEMM, the formats of `qx_gemm_q8`) | phone | |
 | B5 | Q2_0 (ternary) on CPU and GPU, Ternary Bonsai 1.7B → 4B | PC, phone | |
 | B6 | The 27B models (Qwen3.6 architecture: check against the Qwen3.5 support first) | PC, phone | |
@@ -188,3 +189,78 @@ Raw notes: `../Aether/results/one-bit/b3-phone-2026-11-22.md` and
 - 8B Aether pp128's first round (35.98) is 15 % below its next two (41.33,
   41.08); llama.cpp stayed at 46.69–46.77 and the caps did not change, so
   the median is used.
+
+## B2b results (2026-11-22)
+
+Raw notes: `../Aether/results/one-bit/b2b-micro-2026-11-22.md`,
+`b2b-phone-speed-2026-11-22.md`, `b2b-phone-2026-11-22.md`.
+
+- **H1, kept.** `BlockQ1_0t` / `Weight::Q1_0t`: at load, each block's 8×16
+  bit matrix is transposed (two 8×8 `transpose8x8`, 3 steps each); byte
+  `i` bit `k` is weight `16·k + i`. One 16-byte load and eight `cmtst`
+  against `1 << k` replace the `tbl` + `cmtst` + `orr 1` expansion, and
+  `sum(sign·q) = −2·sdot(mask, q) − sum(q)`. `dot4_q1_0t_q8_0` and
+  `mmla4_q1_0t` are wired into `dot4`/`mmla1`/`mmla4`; `dot1` uses the
+  scalar transposed kernel for the ≤3 tail rows. On 8B `attn_q`
+  4096×4096 at 2.40/2.44 GHz: dot4 t=1 603.8 → 527.8 µs (+14.4 %),
+  full `linear` 616.2 → 543.1 µs single (+13.5 %) and 176.9 → 153.4 µs on
+  6 threads (+13.3 %); `mmla4` t=8 1346.6 → 1277.3 µs (+5.4 %). The
+  gate was +10 % on the 4096×4096 GEMV; it passed.
+- **H2, kept in the activation-sum form.** `q8_0_sums` computes `Σq` once
+  per matvec and `dot4_q1_0t_q8_0_sums` reuses it for every group of four
+  rows, removing two `vaddlvq_s8` per quarter per group. Paired at
+  2.40/2.44 GHz, H1 591.7/590.6 → H1+H2 515.6/500.3 µs single (+16.4 %)
+  and 172.8/173.6 → 146.2/146.8 µs on 6 threads (+18.2 %) on the same
+  4096×4096 GEMV. At the top step the full `linear` is 616.2 → 460.5 µs
+  single (+25.3 %) and 176.9 → 133.4 µs on 6 threads (+24.6 %) from the
+  original. `mmla4` is unchanged (the sums are not computed on that path). 8-row tiles were dropped:
+  after H2 only one scale multiply and one FMA per quarter are shared,
+  ~2 of ~28 instructions per block per row (~7 %), against 8 accumulators
+  + 8 weight-vector registers.
+- **H3, already done.** Every kernel already uses `ThreadPool::for_blocks`
+  (atomic dynamic row blocks); a temporary static `for_ranges` build was
+  3 alternated cooled rounds at 2.40/2.44: Bonsai 1.7B tg64 **53.88
+  dynamic vs 44.07 static (+22.3 %)**, Gemma 4 E2B Q4_0 34.95 vs 34.49
+  (+1.3 %). The static build was reverted.
+- **H4, not tried.** Popcount only computes `sign(w)·sign(x)` with 1-bit
+  activations, which changes the model; keeping Q8 activations and
+  popcounting bit planes costs more than `sdot`'s 16 MACs per
+  instruction.
+- **Speed, top step 2.75/2.65 (H1+H2), 6 threads, cores 2–7** (1.7B n=2,
+  8B pp n=3, 8B tg Aether n=3 / llama n=2; every job started and ended at
+  the top step, board 35.4–37.0 °C):
+
+  | model | Aether pp128 / tg64 | llama.cpp | ratio |
+  | --- | --- | --- | --- |
+  | 1.7B | 227.49 / **68.33** | 235.58 / 56.09 | 96.6 % / **121.8 %** |
+  | 8B | 43.67 / **16.53** | 45.29 / 12.84 | 96.4 % / **128.8 %** |
+
+  Decode is now ALU-bound and clock-sensitive: 8B tg64 is 12.98 at
+  2.40/2.44 and 16.53 at 2.75/2.65, while llama.cpp's is 13.19 and 12.84.
+- **Second step 2.40/2.44, H1 only, 3 full rounds** (the like-for-like
+  comparison with B3): 1.7B pp128/tg64 189.32/53.88 against llama
+  205.35/51.53; 8B 43.27/12.98 against 46.75/13.19. Against B3 at the same
+  step, 8B pp128 41.08 → 43.27 (+5.3 %) and tg64 11.63 → 12.98 (+11.6 %).
+- **Correctness.** KLD unchanged to every printed digit (1.7B 0.000264,
+  4B 0.000169, 8B 0.000186, same top 99.608/99.216/98.824 %); greedy
+  output byte-identical to the pre-repack binary and llama-completion.
+  Integer sums are exact; the float order differs by at most 1.05e-6
+  relative on the goldens (test bound 1e-5). Tests: `q1_0_matches_gguf_py`
+  now runs both layouts on the host and phone, plus
+  `q1_0_transposed_matches_row_major` for `dot4`/`mmla4`.
+- **Load/repartition.** Repacking costs +0.16 s (1.7B), +0.33 s (4B) and
+  +0.99 s (8B), in 1.18 MB chunks with each source chunk `madvise`d
+  behind it. Peak RSS after a run: 1.7B 410 → 405 MB, 4B 759 → 754 MB,
+  8B 1,247 → 1,252 MB (+4.4 MB). The 8B's untied token embedding stays
+  mapped (it is only row-looked-up, never multiplied).
+- **Next.** The remaining cost is the eight `cmtst` and eight `sdot` per
+  block per row plus the fold; the next candidates are an 8-row tile
+  (register pressure) and a different sign-mask representation that lets
+  `sdot` do the identity without the activation-sum FMA.
+- **Checks.** `cargo fmt --all --check` and clippy (host and
+  `aarch64-linux-android`, workspace/all targets) clean; the Q1_0 goldens
+  pass for both layouts on the host and on the phone, and
+  `q1_0_transposed_matches_row_major` passes on the phone. The full model
+  suite (`ci-local --changed`, which escalates to `--full` because the CPU
+  kernels are shared) was stopped at the user's request; it had passed fmt
+  and every clippy step and was in the C-ABI tests.

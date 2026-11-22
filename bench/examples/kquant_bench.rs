@@ -67,7 +67,7 @@ fn per_row_bytes(w: &Weight, cols: usize) -> usize {
         // keeps its size (840 for four rows).
         Weight::Q4_Kx4(_) => cols / 256 * 148,
         Weight::Q6_Kx4(_) => cols / 256 * 210,
-        Weight::Q1_0(_) => cols / 128 * 18,
+        Weight::Q1_0(_) | Weight::Q1_0t(_) => cols / 128 * 18,
     }
 }
 
@@ -158,6 +158,21 @@ fn ab(c: &Case, iters: Option<usize>) {
             let (us, gbps) = run(table);
             println!("ab,{},{name},1,1,{us:.1},{gbps:.2}", c.name);
         }
+        // The transposed layout: the same rows, repacked in memory here so
+        // one run measures both.
+        let bt = aether::quant::repack_q1_0(b);
+        let rows_t = |g: usize| {
+            [0, 1, 2, 3].map(|k| {
+                let r = (4 * g + k).min(c.rows - 1);
+                &bt[r * nq..(r + 1) * nq]
+            })
+        };
+        let s = bench(3, n, || {
+            for g in 0..groups {
+                black_box(neon_quant::dot4_q1_0t_q8_0(rows_t(g), &xq, &xd));
+            }
+        });
+        println!("ab,{},transposed,1,1,{:.1},{:.2}", c.name, s.median / 1e3, bytes / s.median);
         // Eight tokens: two NP-wide `smmla` tiles per four rows.
         let tokens = 8;
         let mut xq8 = Vec::with_capacity(tokens * nb);
@@ -181,6 +196,12 @@ fn ab(c: &Case, iters: Option<usize>) {
             let (us, gbps) = run(table);
             println!("ab,{},{name},{tokens},1,{us:.1},{gbps:.2}", c.name);
         }
+        let s = bench(3, n8, || {
+            for g in 0..groups {
+                black_box(neon_quant::mmla4_q1_0t::<4>(rows_t(g), ps));
+            }
+        });
+        println!("ab,{},transposed,{tokens},1,{:.1},{:.2}", c.name, s.median / 1e3, bytes * tokens as f64 / s.median);
     }
 }
 
@@ -195,6 +216,7 @@ fn main() {
     let mut repack = false;
     let mut positional = true;
     let mut q1: Option<PathBuf> = None;
+    let mut q1_repack = false;
     let mut tokens = vec![1usize];
     #[cfg(target_arch = "aarch64")]
     let mut ab_arm = false;
@@ -203,6 +225,7 @@ fn main() {
         match flag.as_str() {
             "--q4_0" => q4 = PathBuf::from(it.next().expect("--q4_0 FILE")),
             "--q1_0" => q1 = Some(PathBuf::from(it.next().expect("--q1_0 FILE"))),
+            "--q1-repack" => q1_repack = true,
             "--cores" => cores = affinity::parse_cpu_list(&it.next().expect("--cores LIST")).unwrap(),
             "--pool" => pool_cores = affinity::parse_cpu_list(&it.next().expect("--pool LIST")).unwrap(),
             "--only" => only = it.next().expect("--only NAME"),
@@ -228,7 +251,11 @@ fn main() {
 
     let (kc, kw) = load_any(&model, max_seq).expect("load the K-quant model");
     let (qc, qw) = load_any(&q4, max_seq).expect("load the Q4_0 model");
-    let q1_model = q1.as_ref().map(|p| load_any(p, max_seq).expect("load the Q1_0 model"));
+    let q1_model = q1.as_ref().map(|p| {
+        let (c, w) = load_any(p, max_seq).expect("load the Q1_0 model");
+        let w = if q1_repack { w.repack(&c) } else { w };
+        (c, w)
+    });
     let k_quants = |w: &Weight| matches!(w.format_name(), "q4_k" | "q6_k");
     let q4_0 = |w: &Weight| w.format_name() == "q4_0";
     let k: Vec<Case> = cases(&kw, &kc, &k_quants).into_iter().filter(|c| c.name.contains(&only)).collect();
@@ -250,7 +277,7 @@ fn main() {
     }
 
     println!(
-        "# kquant_bench: model {}, q4_0 {}, q1_0 {:?}, cores {cores:?}, pool {pool_cores:?}, tokens {tokens:?}",
+        "# kquant_bench: model {}, q4_0 {}, q1_0 {:?}, repack {q1_repack}, cores {cores:?}, pool {pool_cores:?}, tokens {tokens:?}",
         model.display(),
         q4.display(),
         q1.as_ref().map(|p| p.display().to_string())

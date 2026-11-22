@@ -81,8 +81,20 @@ pub struct BlockQ1_0 {
     pub qs: [u8; QK1 / 8],
 }
 
-// The layouts must match GGUF's exactly (no padding).
+/// [`BlockQ1_0`] with its 8×16 bit matrix transposed, made once at load
+/// (plans/one-bit.md, B2b H1). Byte `i`, bit `k` is weight `16·k + i`, so
+/// one 16-byte load and eight `cmtst` against a splat of `1 << k` give the
+/// eight sign masks directly, without the `tbl` replication and the `orr 1`
+/// of the file layout. The scale is unchanged.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockQ1_0t {
+    pub d: u16,
+    pub qs: [u8; QK1 / 8],
+}
+
 const _: () = assert!(std::mem::size_of::<BlockQ1_0>() == 18);
+const _: () = assert!(std::mem::size_of::<BlockQ1_0t>() == 18);
 const _: () = assert!(std::mem::size_of::<BlockQ8_0>() == 34);
 const _: () = assert!(std::mem::size_of::<BlockQ4_0>() == 18);
 const _: () = assert!(std::mem::size_of::<BlockQ5_0>() == 22);
@@ -229,6 +241,57 @@ pub fn dequantize_q1_0(blocks: &[BlockQ1_0], out: &mut [f32]) {
         let d = f16_to_f32(blk.d);
         for (j, v) in o.iter_mut().enumerate() {
             *v = if blk.qs[j / 8] >> (j % 8) & 1 != 0 { d } else { -d };
+        }
+    }
+}
+
+/// 8×8 bit-matrix transpose of the bytes of `x` (Hacker's Delight 7-3):
+/// output byte `i` bit `k` = input byte `k` bit `i`.
+fn transpose8x8(mut x: u64) -> u64 {
+    let t = (x ^ (x >> 7)) & 0x00AA_00AA_00AA_00AA;
+    x ^= t ^ (t << 7);
+    let t = (x ^ (x >> 14)) & 0x0000_CCCC_0000_CCCC;
+    x ^= t ^ (t << 14);
+    let t = (x ^ (x >> 28)) & 0x0000_0000_F0F0_F0F0;
+    x ^= t ^ (t << 28);
+    x
+}
+
+/// Row-major [`BlockQ1_0`]s → the transposed layout of [`BlockQ1_0t`]. The
+/// even source bytes (weights `16k..16k+8`) and the odd ones form two 8×8
+/// bit matrices, each one 3-step transpose. Same size, one copy: the caller
+/// releases the mapped pages afterwards.
+pub fn repack_q1_0(b: &[BlockQ1_0]) -> Vec<BlockQ1_0t> {
+    let mut out = Vec::with_capacity(b.len());
+    repack_q1_0_into(b, &mut out);
+    out
+}
+
+/// [`repack_q1_0`] appending to an existing vector, so a loader can copy a
+/// chunk at a time and release the source pages behind it.
+pub fn repack_q1_0_into(b: &[BlockQ1_0], out: &mut Vec<BlockQ1_0t>) {
+    for blk in b {
+        let (mut even, mut odd) = (0u64, 0u64);
+        for k in 0..8 {
+            even |= u64::from(blk.qs[2 * k]) << (8 * k);
+            odd |= u64::from(blk.qs[2 * k + 1]) << (8 * k);
+        }
+        let (even, odd) = (transpose8x8(even), transpose8x8(odd));
+        let mut qs = [0u8; QK1 / 8];
+        for i in 0..8 {
+            qs[i] = (even >> (8 * i)) as u8;
+            qs[8 + i] = (odd >> (8 * i)) as u8;
+        }
+        out.push(BlockQ1_0t { d: blk.d, qs });
+    }
+}
+
+pub fn dequantize_q1_0t(blocks: &[BlockQ1_0t], out: &mut [f32]) {
+    assert_eq!(out.len(), blocks.len() * QK1);
+    for (blk, o) in blocks.iter().zip(out.as_chunks_mut::<QK1>().0.iter_mut()) {
+        let d = f16_to_f32(blk.d);
+        for (j, v) in o.iter_mut().enumerate() {
+            *v = if blk.qs[j % 16] >> (j / 16) & 1 != 0 { d } else { -d };
         }
     }
 }
@@ -1238,6 +1301,27 @@ pub mod scalar {
                     *o = SIGNS[w.qs[4 * k + c] as usize];
                 }
                 let isum: i32 = sg.iter().zip(&v.qs).map(|(&a, &b)| a as i32 * b as i32).sum();
+                s += isum as f32 * f16_to_f32(v.d);
+            }
+            acc += f16_to_f32(w.d) * s;
+        }
+        acc
+    }
+
+    /// (b) [`BlockQ1_0t`] row · Q8_0 `x`: the same identity as
+    /// [`dot_q1_0_q8_0`], reading weight `16k + i` from byte `i` bit `k`.
+    pub fn dot_q1_0t_q8_0(row: &[BlockQ1_0t], x: &[BlockQ8_0]) -> f32 {
+        assert_eq!(row.len() * 4, x.len());
+        let mut acc = 0.0f32;
+        for (w, xs) in row.iter().zip(x.as_chunks::<4>().0) {
+            let mut s = 0.0f32;
+            for (k, v) in xs.iter().enumerate() {
+                let mut isum = 0i32;
+                for j in 0..QK {
+                    let wj = 32 * k + j;
+                    let bit = w.qs[wj % 16] >> (wj / 16) & 1;
+                    isum += if bit != 0 { v.qs[j] as i32 } else { -(v.qs[j] as i32) };
+                }
                 s += isum as f32 * f16_to_f32(v.d);
             }
             acc += f16_to_f32(w.d) * s;
