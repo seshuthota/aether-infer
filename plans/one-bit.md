@@ -44,7 +44,7 @@ is the gap Aether's int8 GPU prompt path closes for Gemma.
 | --- | --- | --- | --- |
 | B1 | Q1_0 load + scalar kernel, YaRN RoPE; Bonsai 1.7B runs on the CPU, checked against llama.cpp | PC | done |
 | B2 | NEON `sdot` Q1_0 × Q8_0 GEMV (sign bytes from a table or `vtst`) and a 4-row variant; then `smmla` for the prompt | PC, phone | done: pp128 210.05, tg64 53.15 vs llama 235.18 / 55.42 |
-| B3 | Phone measurements, 4B then 8B (1.7B in B2): decode/prompt tok/s against Gemma 4 E2B Q4_0 and llama.cpp's CPU build; PPL/KL against llama.cpp | phone | PC part done: both load, KL 0.000188 / 0.000192; phone speed/KL owed |
+| B3 | Phone measurements, 4B then 8B (1.7B in B2): decode/prompt tok/s against Gemma 4 E2B Q4_0 and llama.cpp's CPU build; PPL/KL against llama.cpp | PC, phone | done: 4B 77.13/21.44, 8B 41.08/11.63 vs llama 82.58/23.92, 46.75/13.13; phone KLD 0.000169 / 0.000186 |
 | B4 | Q1_0 on the GPU (decode GEMV and the int8 prompt GEMM, the formats of `qx_gemm_q8`) | phone | |
 | B5 | Q2_0 (ternary) on CPU and GPU, Ternary Bonsai 1.7B → 4B | PC, phone | |
 | B6 | The 27B models (Qwen3.6 architecture: check against the Qwen3.5 support first) | PC, phone | |
@@ -148,7 +148,43 @@ Raw notes: `../Aether/results/one-bit/b3-pc-2026-11-22.md`.
   NEON paths are aarch64-only) Aether is pp128/tg64 4.97/4.33 (4B) and
   2.41/2.44 (8B) against llama.cpp's AVX2 50.59/28.01 and 27.20/17.53.
 - Peak RSS at `-c 512`: 1.30 GB (4B) and 1.83 GB (8B).
-- Owed: the phone CPU runs (pp128/tg64, phone KL, Gemma 4 E2B comparison).
-  The models and the two KL base files are in `hostdata/bonsai/`, and the
-  aarch64 `aether` build is ready; the phone was not reachable in this
-  session.
+- The phone runs followed once the phone was reachable; see the next
+  section.
+
+## B3 results, phone (2026-11-22)
+
+Raw notes: `../Aether/results/one-bit/b3-phone-2026-11-22.md` and
+`b3-phone-speed-2026-11-22.md`.
+
+- Both models load and run on the phone: `kernels` are B2's NEON paths, no
+  new code. The 8B's separate Q1_0 `output.weight` is used (greedy output
+  is byte-identical to `llama-completion --no-conversation` on the host).
+- KL on the phone, wikitext-2, 2 chunks of 512, against llama.cpp's base
+  files: 4B PPL(Q) 14.5369 (base 14.3550), **KLD 0.000169**, same top
+  99.216 %; 8B PPL(Q) 13.1675 (base 13.0465), **KLD 0.000186**, same top
+  98.824 %. The PC scalar path gave 0.000188 / 0.000192. Peak RSS at
+  `-c 512`: 757 MB (4B) and 1.25 GB (8B).
+- Speed, 3 alternated cooled rounds, 24 jobs all exit 0, 6 threads, cores
+  2–7, on battery, pp128/tg64 medians:
+
+  | model | Aether | llama.cpp | Aether / llama |
+  | --- | --- | --- | --- |
+  | 4B | 77.13 / 21.44 | 82.58 / 23.92 | 93.4 % / 89.6 % |
+  | 8B | 41.08 / 11.63 | 46.75 / 13.13 | 87.9 % / 88.6 % |
+
+- **Caps caveat.** Every job started and ended at the vendor's second step
+  (2.40/2.44 GHz), not B2's top step (2.75/2.65 GHz): the board stayed at
+  36.8–37.0 °C in this session. After the session, idle, the board fell to
+  35.8 °C and the caps returned to 2.7456/2.6496 GHz. The absolute numbers
+  are therefore ~10–14 % under a top-cap run; the engine ratios are at the
+  same caps. B2's 1.7B, at the top step, was 89.3 % / 95.9 % of llama.
+- Absolute speed scales with parameters, not with Q1_0's byte count: 4B
+  tg64 21.44 and 8B 11.63 (1.84× for 2.03× the bytes). As in B2, the
+  stream is not the limit at these speeds; the sign expansion and `sdot`
+  are. Gemma 4 E2B Q4_0 on the same phone (2026-11-14, top caps) was
+  Aether 156 / 34.5 against llama 91 / 23.9 tok/s (171 % / 144 %), so
+  Bonsai Q1_0 is slower on the CPU than that Q4_0 model even though it
+  reads fewer bytes. The 1-bit win so far is memory size, not CPU speed.
+- 8B Aether pp128's first round (35.98) is 15 % below its next two (41.33,
+  41.08); llama.cpp stayed at 46.69–46.77 and the caps did not change, so
+  the median is used.
