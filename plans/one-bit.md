@@ -43,7 +43,7 @@ is the gap Aether's int8 GPU prompt path closes for Gemma.
 | # | Step | Where | State |
 | --- | --- | --- | --- |
 | B1 | Q1_0 load + scalar kernel, YaRN RoPE; Bonsai 1.7B runs on the CPU, checked against llama.cpp | PC | done |
-| B2 | NEON `sdot` Q1_0 × Q8_0 GEMV (sign bytes from a table or `vtst`) and a 4-row variant; then `smmla` for the prompt | PC, phone | kernels done (PC); phone measurement owed |
+| B2 | NEON `sdot` Q1_0 × Q8_0 GEMV (sign bytes from a table or `vtst`) and a 4-row variant; then `smmla` for the prompt | PC, phone | done; phone pp/tg and the expansion A/B owed |
 | B3 | Phone measurements, 1.7B then 8B: decode/prompt tok/s against Gemma 4 E2B Q4_0 and llama.cpp's CPU build; PPL/KL against llama.cpp | phone | |
 | B4 | Q1_0 on the GPU (decode GEMV and the int8 prompt GEMM, the formats of `qx_gemm_q8`) | phone | |
 | B5 | Q2_0 (ternary) on CPU and GPU, Ternary Bonsai 1.7B → 4B | PC, phone | |
@@ -76,7 +76,7 @@ layers · K and V · 1024 · 4 bytes · 4096 ≈ 940 MB). The f16 cache (T3, PR
 #9) would halve it, which matters more for a 240 MB model than for a
 2.7 GB one.
 
-## B2 results (2026-11-22, PC; aarch64 under qemu)
+## B2 results (2026-11-22, PC and phone; aarch64 under qemu too)
 
 Raw notes: `../Aether/results/one-bit/b2-pc-2026-11-22.md`.
 
@@ -95,19 +95,22 @@ Raw notes: `../Aether/results/one-bit/b2-pc-2026-11-22.md`.
   expansion and the `sdot`s, not by the weight stream; the table would
   add 16 L1 loads per 128-weight block (four rows) on top.
 - Correctness: `q1_0_matches_gguf_py` and the A/B test pass on
-  aarch64-unknown-linux-musl under qemu 8.2.2 with dotprod + i8mm
-  (`-cpu max,sve=off`). The goldens gained a t=9 case so the NP=4 `smmla`
-  tile runs; rows 5 and 17 cover the `dot1` tail.
-- The 2-chunk KL was not rerun: qemu is thousands of times slower than
-  the phone and 510 tokens would take hours. B1's phone KLD 0.000271
-  stands; the kernels match gguf-py exactly per step.
-- Speed not measured (no phone session). `bench/examples/kquant_bench.rs`
-  gained `--q1_0 FILE`, `--tokens` and `--ab`, ready for pp/tg rows and
-  the expansion A/B. For the phone, `phone_bench.py` / `phone_ab.py` from
-  `prompt-speed-2` already wake the screen and cool on zone0 + the board
-  sensor (`quiet_therm`); any hand-run command needs
-  `adb shell svc power stayon true` (a locked screen drops adb and the
-  vendor's clock caps).
+  aarch64-unknown-linux-musl under qemu 8.2.2 (dotprod + i8mm) and **on
+  the phone** (the real `dot4`/`dot1`/`mmla4` dispatch). The goldens
+  gained a t=9 case so the NP=4 `smmla` tile runs; rows 5 and 17 cover
+  the `dot1` tail.
+- Phone KL: wikitext-2, 2 chunks of 512, against llama.cpp's logits —
+  PPL(Q) 20.2117 (base 19.8878), **KLD 0.000264, same top 99.608 %**
+  (B1 scalar: 0.000271 / 99.608 %). 510 tokens in 7.0 s (B1: 222.8 s),
+  an uncooled correctness run, not a benchmark. Notes:
+  `../Aether/results/one-bit/b2-phone-2026-11-22.md`.
+- Speed: pp128/tg64 against llama-bench not measured yet;
+  `bench/examples/kquant_bench.rs` gained `--q1_0 FILE`, `--tokens` and
+  `--ab`, ready for pp/tg rows and the expansion A/B. For the phone,
+  `phone_bench.py` / `phone_ab.py` from `prompt-speed-2` already wake the
+  screen and cool on zone0 + the board sensor (`quiet_therm`); any
+  hand-run command needs `adb shell svc power stayon true` (a locked
+  screen drops adb and the vendor's clock caps).
 - `scripts/ci-local.sh --changed` passes (full scope: the CPU kernels are
   shared code): 243 CPU tests (1 ignored), 23 Vulkan tests, fmt and clippy
   on host and `aarch64-linux-android`. The aarch64 kernels themselves were
