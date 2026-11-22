@@ -43,7 +43,7 @@ is the gap Aether's int8 GPU prompt path closes for Gemma.
 | # | Step | Where | State |
 | --- | --- | --- | --- |
 | B1 | Q1_0 load + scalar kernel, YaRN RoPE; Bonsai 1.7B runs on the CPU, checked against llama.cpp | PC | done |
-| B2 | NEON `sdot` Q1_0 × Q8_0 GEMV (sign bytes from a table or `vtst`) and a 4-row variant; then `smmla` for the prompt | PC, phone | done; phone pp/tg and the expansion A/B owed |
+| B2 | NEON `sdot` Q1_0 × Q8_0 GEMV (sign bytes from a table or `vtst`) and a 4-row variant; then `smmla` for the prompt | PC, phone | done: pp128 210.05, tg64 53.15 vs llama 235.18 / 55.42 |
 | B3 | Phone measurements, 1.7B then 8B: decode/prompt tok/s against Gemma 4 E2B Q4_0 and llama.cpp's CPU build; PPL/KL against llama.cpp | phone | |
 | B4 | Q1_0 on the GPU (decode GEMV and the int8 prompt GEMM, the formats of `qx_gemm_q8`) | phone | |
 | B5 | Q2_0 (ternary) on CPU and GPU, Ternary Bonsai 1.7B → 4B | PC, phone | |
@@ -88,8 +88,8 @@ Raw notes: `../Aether/results/one-bit/b2-pc-2026-11-22.md`.
   eight lanes, `cmtst` against {1,2,4,…,128}, OR 1 for −1/+1. Rust's
   `vtstq_u8` becomes three instructions (and/cmeq/orn), so `cmtst` is
   written with `asm!` (one instruction after `tbl`). The `SIGNS`-table
-  alternative is kept behind `internals` and tested bit-identical; the
-  phone A/B (`kquant_bench --ab`) decides whether it is faster. At
+  alternative is kept behind `internals` and tested bit-identical; on the
+  phone it is slower (below). At
   llama.cpp's 50 tok/s a 248 MB model reads 12.4 GB/s, well under the
   phone's LPDDR bandwidth, so decode is expected to be bound by this
   expansion and the `sdot`s, not by the weight stream; the table would
@@ -104,13 +104,21 @@ Raw notes: `../Aether/results/one-bit/b2-pc-2026-11-22.md`.
   (B1 scalar: 0.000271 / 99.608 %). 510 tokens in 7.0 s (B1: 222.8 s),
   an uncooled correctness run, not a benchmark. Notes:
   `../Aether/results/one-bit/b2-phone-2026-11-22.md`.
-- Speed: pp128/tg64 against llama-bench not measured yet;
-  `bench/examples/kquant_bench.rs` gained `--q1_0 FILE`, `--tokens` and
-  `--ab`, ready for pp/tg rows and the expansion A/B. For the phone,
-  `phone_bench.py` / `phone_ab.py` from `prompt-speed-2` already wake the
-  screen and cool on zone0 + the board sensor (`quiet_therm`); any
-  hand-run command needs `adb shell svc power stayon true` (a locked
-  screen drops adb and the vendor's clock caps).
+- Speed (phone, `phone_ab.py`, 3 alternated cooled rounds, 6 threads,
+  cores 2–7, caps 2.75/2.65 GHz throughout, battery): Aether pp128
+  **210.05** (210.05/210.42/203.32) and tg64 **53.15**
+  (52.95/53.15/53.93) against llama.cpp's **235.18**
+  (238.46/235.18/233.77) and **55.42** (55.42/56.55/55.00) — 89.3 % and
+  95.9 % of llama.cpp, and ~40× / ~13× B1's scalar kernel. The expansion
+  A/B on `ffn_gate` chose registers: 3.89 vs 3.42 GB/s at t=1 (+13.7 %)
+  and 13.74 vs 12.54 GB/s at t=8 (+9.6 %). Notes:
+  `../Aether/results/one-bit/b2-phone-speed-2026-11-22.md`.
+  `kquant_bench` keeps `--q1_0`, `--tokens` and `--ab` for later.
+- For later phone runs, `phone_bench.py` / `phone_ab.py` from
+  `prompt-speed-2` wake the screen, cool on zone0 + `quiet_therm` and
+  restore the settings; a hand-run command needs
+  `adb shell svc power stayon true` (a locked screen drops adb and the
+  vendor's clock caps).
 - `scripts/ci-local.sh --changed` passes (full scope: the CPU kernels are
   shared code): 243 CPU tests (1 ignored), 23 Vulkan tests, fmt and clippy
   on host and `aarch64-linux-android`. The aarch64 kernels themselves were
