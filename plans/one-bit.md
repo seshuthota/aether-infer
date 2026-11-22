@@ -47,7 +47,7 @@ is the gap Aether's int8 GPU prompt path closes for Gemma.
 | B3 | Phone measurements, 4B then 8B (1.7B in B2): decode/prompt tok/s against Gemma 4 E2B Q4_0 and llama.cpp's CPU build; PPL/KL against llama.cpp | PC, phone | done: 4B 77.13/21.44, 8B 41.08/11.63 vs llama 82.58/23.92, 46.75/13.13; phone KLD 0.000169 / 0.000186 |
 | B2b | Q1_0 decode: load-time bit transpose (H1), activation sums shared across rows (H2), dynamic/static split check (H3) | phone | done: 1.7B 227.49/68.33, 8B 43.67/16.53 at 2.75/2.65 vs llama 235.58/56.09, 45.29/12.84 |
 | B4 | Q1_0 on the GPU: decode GEMV first (the gate), then a Qwen3 path | phone | done: gate 23.75–24.42 tok/s / 25.3–26.0 GB/s (cold), 1.62–1.67× the CPU at 2.40; below the 25 tok/s gate, no model path built |
-| B5 | Q2_0 (ternary) on CPU and GPU, Ternary Bonsai 1.7B → 4B | PC, phone | |
+| B5 | Q2_0 (ternary) on the CPU, Ternary Bonsai 1.7B; GPU not built | PC, phone | done: load, NEON/i8mm, KLD 0.000227 (PC) / 0.000240 (phone), second-step 138.24/43.27 vs llama 47.96/37.90 |
 | B6 | The 27B models (Qwen3.6 architecture: check against the Qwen3.5 support first) | PC, phone | |
 
 ## B1 results (2026-11-22, PC: i7-13620H, CPU)
@@ -409,3 +409,139 @@ from. Details: `../Aether/results/one-bit/b4-cpu-baseline-2026-11-22.md`.
 
 Raw: `../Aether/results/one-bit/b4-phone-gpu-2026-11-22.md`,
 `b4-cpu-baseline-2026-11-22.md`, `b4-phone-gpu-2026-11-22.txt`.
+
+## B5: Q2_0 (ternary) on the CPU (2026-11-22)
+
+Raw numbers and conditions: `../Aether/results/one-bit/b5-pc-2026-11-22.md`,
+`b5-micro-2026-11-22.txt`, `b5-phone-2026-11-22.txt`,
+`b5-phone-speed-2026-11-22.txt`.
+
+### The file
+
+`hostdata/bonsai/Ternary-Bonsai-1.7B-Q2_0_g64.gguf`
+(490,163,968 B): `qwen3`, file type 41 (mostly Q2_0), 28 layers, dim
+2048, FFN 6144, 16/8 heads of 128, YaRN factor 4 over 8192, theta 1e6,
+**tied** (there is no `output.weight`), 197 Q2_0 matrices + 113 F32, and
+the token embedding itself is Q2_0. Every shape is the Q1_0 1.7B's.
+
+The 4B and 8B ternary files are the same family: 4B `qwen3`, 36 layers,
+dim 2560, theta 5e6, tied, 253 Q2_0; 8B `qwen3`, 36 layers, dim 4096,
+theta 1e6, and a separate Q2_0 `output.weight`, 254 Q2_0. The
+**Ternary-Bonsai-2** line (2B / 4B / 9B) is `qwen35` (the Qwen3.5 hybrid
+attention, already supported by the engine): 2B 24 layers of dim 2048 tied,
+4B 32 of 2560 tied, 9B 32 of 4096 with `output.weight`; no YaRN, theta
+1e7. The 27B is derived from Qwen3.8-27B per its card and was not
+inspected. None of these was run: 1.7B first, as planned.
+
+**Legacy layout is refused.** PrismML's older group-128 `Q2_0` / `PQ2_0`
+files store type 42 with one scale per 128 weights (34 bytes per 128), not
+the upstream 18 bytes per 64. GGUF has no per-tensor size, so
+`format::gguf` now checks each type-42 tensor's span to the next tensor (or
+EOF) against the aligned 64-weight size and fails with a "legacy
+group-128" message. `format::gguf::tests::legacy_q2_0_layout_is_refused`
+builds such a file. The real 1.7B file passes the check.
+
+### Format and kernels
+
+- `BlockQ2_0` (18 B, 64 weights), `Weight::Q2_0`, GGML type 42, and the
+  scalar `dot_q2_0_q8_0`. Value `(code − 1)·d`; code 3 (`+2d`) is decoded
+  by every kernel and is in every golden case.
+- **No load-time transpose.** The file layout is already the cheap one for
+  `vqtbl1q_u8`: four index vectors replicate the four bytes of a 16-byte
+  group four times, one per-lane `vshlq_u8` picks each 2-bit field, and a
+  mask keeps it. That is 4 `tbl` + 4 shift + 4 and + 4 `sdot` per 64
+  weights per row, against Q1_0t's 4 `cmtst` + 4 `sdot` per 64. There is no
+  repacked `Q2_0t`: a transpose cannot reduce this expansion, and an
+  expanded one-code-per-byte copy would be four times the file.
+- Decode uses the H2 identity `Σ(c − 1)q = Σ c·q − Σ q`; `Σq` is the
+  existing per-activation sum. `dot4_q2_0_q8_0` keeps one accumulator per
+  row and one sum vector for the group of four.
+- The i8mm prompt path is `mmla4_q2_0`: the two 16-byte code vectors of a
+  32-value half, minus one (`vsubq_s8`), go through the existing
+  `interleave4`/`smmla`; no activation sums.
+
+### Microbenchmark, 4096×4096 dot4 (phone, second step 2.40/2.44)
+
+`kquant_bench-b5 --shape 4096x4096 --tokens 1,8`, 3 cooled rounds,
+median; the Q1_0 arm is repacked (`Q1_0t`) exactly as a model is on the
+phone:
+
+| threads | tokens | Q1_0 µs / GB/s | Q2_0 µs / GB/s | Q2 time / Q1 | Q2 GB/s / Q1 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 1 | 518.6 / 4.55 | 731.5 / 6.45 | 1.41× | 1.42× |
+| 1 | 8 | 1538.8 / 12.27 | 2285.6 / 16.52 | 1.49× | 1.35× |
+| 6 | 1 | 147.8 / 15.96 | 205.6 / 22.95 | 1.39× | 1.44× |
+| 6 | 8 | 461.1 / 40.93 | 609.4 / 61.94 | 1.32× | 1.51× |
+
+So Q2_0 decode is slower per token but **faster in bytes per second** at
+every arm (1.35–1.51×): the extra expansion buys enough throughput that
+the 2× bytes are not paid 2× in time.
+
+### Whole model, phone
+
+Second step only: every job started and ended at 2.40/2.44 GHz (board
+36.7–37.2 °C, zone0 37–42 °C, battery 90 % on battery). Cooling to board
+36.9 °C did not restore the top step in this session, so these are
+second-step numbers. 3 alternated rounds, 6 threads on cores 2–7,
+pp128/tg64, medians (all values in the raw file). A later rerun with the
+final binary reached the top step for round 0 and fell back for rounds
+1–2; its mixed cells are recorded but not tabulated (its second-step
+rounds agree within ~1 % prompt, ~1–4 % decode):
+
+| model | engine | pp128 | tg64 |
+| --- | --- | --- | --- |
+| Q1_0 1.7B | Aether | 192.16 (193.44, 191.97, 192.16) | 61.71 (61.71, 61.74, 61.50) |
+| Q1_0 1.7B | llama.cpp | 206.19 (206.19, 205.10, 215.82) | 50.81 (50.81, 50.42, 51.48) |
+| Q2_0 1.7B | Aether | **138.24** (136.79, 139.35, 138.24) | **43.27** (43.27, 43.26, 43.38) |
+| Q2_0 1.7B | llama.cpp | 47.96 (47.96, 48.27, 47.84) | 37.90 (38.04, 37.90, 37.68) |
+
+Aether / llama: Q2_0 **288 % prompt and 114 % decode**. Q2_0 / Q1_0 in
+Aether: 71.9 % / 70.1 % — the same ratio as the bytes (2.00×), and
+Q2_0's effective decode stream is 20.9 GB/s against Q1_0's 15.0 GB/s.
+llama.cpp's Q2_0 prompt path is far slower (48 against its own Q1_0's
+206); Aether's prompt is the i8mm path.
+
+### Correctness
+
+- Greedy "The capital of France is", 16 tokens: identical to
+  `llama-completion --no-conversation` at `d02b4c0d6` (16 after which that
+  file's near-ties are not stable; the golden records 16), and the
+  5 prompt ids match `llama-tokenize`.
+- KL, wikitext-2, two chunks of 512, against `llama-perplexity
+  --kl-divergence-base` (the base has 4 chunks): **PC KLD 0.000227**,
+  same top 99.020 %, PPL 15.7179 against the base 15.6167; **phone KLD
+  0.000240**, same top 99.216 %, PPL 15.69588. Both are inside the
+  0.00017–0.00029 band of the 1-bit models and far under the 0.001 flag.
+- Tests: `kernels::tests::q2_0_matches_gguf_py` (`tools/gen_q2_0.py`;
+  dequantization exact, float64 products, one and batched, 1/3 threads,
+  code 3 in every case) passes on the host and on the phone (dot1, dot4
+  and mmla), `format::gguf::tests::legacy_q2_0_layout_is_refused`,
+  `model::gguf::tests::bonsai_q2_0_greedy_matches_llama` and
+  `bonsai_q2_0_kl_matches_llama`.
+
+### Memory
+
+| | Q1_0 1.7B | Q2_0 1.7B |
+| --- | ---: | ---: |
+| file | 248,302,272 B | 490,163,968 B |
+| weights read per token | 242.4 MB | 484.2 MB |
+| peak RSS, phone `-c 512` | 407,380 kB | 648,964 kB |
+| decode, second step | 61.71 tok/s | 43.27 tok/s |
+| effective weight stream | 15.0 GB/s | 20.9 GB/s |
+
+The Q1_0 peak RSS is after its load-time repack; Q2_0 stays in the mapped
+file (no repack), so the extra 242 MB is the file itself.
+
+### Not done / open
+
+- **GPU:** B5's plan row said CPU and GPU; the task's steps stop at the
+  CPU. `MatQ` does not accept `Q2_0`, and no Qwen3 GPU model path exists
+  (B4). A GPU Q2_0 would need the same `MatQ`/shader work plus the repack
+  trap noted under B4.
+- **4B / 8B ternary and Ternary-Bonsai-2** were not run (1.7B first).
+  Their headers are above; the 2-line is `qwen35`, whose engine path
+  already exists.
+- **Ticket:** no Q4_0 or Q8_0 GGUF on this machine has a separate
+  `output.weight`, so the untied-classifier branch is covered only by
+  Bonsai 8B Q1_0 (`model::gguf::tests::untied_embedding_stays_mapped`).
+  Fetch or convert a small untied Q4_0/Q8_0 model when one is wanted.
