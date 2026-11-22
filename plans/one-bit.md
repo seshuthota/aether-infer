@@ -213,10 +213,10 @@ Raw notes: `../Aether/results/one-bit/b2b-micro-2026-11-22.md`,
   and 172.8/173.6 → 146.2/146.8 µs on 6 threads (+18.2 %) on the same
   4096×4096 GEMV. At the top step the full `linear` is 616.2 → 460.5 µs
   single (+25.3 %) and 176.9 → 133.4 µs on 6 threads (+24.6 %) from the
-  original. `mmla4` is unchanged (the sums are not computed on that path). 8-row tiles were dropped:
-  after H2 only one scale multiply and one FMA per quarter are shared,
-  ~2 of ~28 instructions per block per row (~7 %), against 8 accumulators
-  + 8 weight-vector registers.
+  original. `mmla4` is unchanged (the sums are not computed on that path).
+  8-row tiles were tried and dropped: after H2 only one scale multiply and
+  one FMA per quarter are shared, ~2 of ~28 instructions per block per row
+  (~7 %), against 8 accumulators + 8 weight-vector registers.
 - **H3, already done.** Every kernel already uses `ThreadPool::for_blocks`
   (atomic dynamic row blocks); a temporary static `for_ranges` build was
   3 alternated cooled rounds at 2.40/2.44: Bonsai 1.7B tg64 **53.88
@@ -235,12 +235,20 @@ Raw notes: `../Aether/results/one-bit/b2b-micro-2026-11-22.md`,
   | 1.7B | 227.49 / **68.33** | 235.58 / 56.09 | 96.6 % / **121.8 %** |
   | 8B | 43.67 / **16.53** | 45.29 / 12.84 | 96.4 % / **128.8 %** |
 
-  Decode is now ALU-bound and clock-sensitive: 8B tg64 is 12.98 at
-  2.40/2.44 and 16.53 at 2.75/2.65, while llama.cpp's is 13.19 and 12.84.
+  The top-step table is H1+H2; the second-step numbers below are **H1
+  only**, so their ratio mixes H2's gain with the clock step and says
+  nothing on its own about clock sensitivity. The controlled H2 A/B is the
+  paired 4096×4096 kernel measurement above.
 - **Second step 2.40/2.44, H1 only, 3 full rounds** (the like-for-like
-  comparison with B3): 1.7B pp128/tg64 189.32/53.88 against llama
-  205.35/51.53; 8B 43.27/12.98 against 46.75/13.19. Against B3 at the same
-  step, 8B pp128 41.08 → 43.27 (+5.3 %) and tg64 11.63 → 12.98 (+11.6 %).
+  comparison with B3, but on hot starts): 1.7B pp128/tg64 189.32/53.88
+  against llama 205.35/51.53; 8B 43.27/12.98 against 46.75/13.19.
+- **Second step, H1+H2, cooled starts (B4's baseline)** — the model-level
+  gains to quote, not the hot-start pair above: 1.7B 186.16/61.63,
+  8B 41.59/14.64 at 2.40/2.44 against llama's 206.76/51.01 and
+  45.03/13.03. Against B3 at the same step (8B 41.08/11.63) that is
+  +1.2 % prompt and +25.9 % decode, but the decode gain mixes H2 with
+  cooling the SoC before each job (B4: +13–14 % at the same cap); only the
+  paired kernel measurement isolates H2.
 - **Correctness.** KLD unchanged to every printed digit (1.7B 0.000264,
   4B 0.000169, 8B 0.000186, same top 99.608/99.216/98.824 %); greedy
   output byte-identical to the pre-repack binary and llama-completion.
@@ -254,9 +262,10 @@ Raw notes: `../Aether/results/one-bit/b2b-micro-2026-11-22.md`,
   8B 1,247 → 1,252 MB (+4.4 MB). The 8B's untied token embedding stays
   mapped (it is only row-looked-up, never multiplied).
 - **Next.** The remaining cost is the eight `cmtst` and eight `sdot` per
-  block per row plus the fold; the next candidates are an 8-row tile
-  (register pressure) and a different sign-mask representation that lets
-  `sdot` do the identity without the activation-sum FMA.
+  block per row plus the fold. An 8-row tile was tried and dropped (see
+  H2 above); the remaining candidate is a different sign-mask
+  representation that lets `sdot` do the identity without the
+  activation-sum FMA.
 - **Checks.** `cargo fmt --all --check` and clippy (host and
   `aarch64-linux-android`, workspace/all targets) clean; the Q1_0 goldens
   pass for both layouts on the host and on the phone, and
@@ -289,6 +298,15 @@ Shared with the uniform path and working for Qwen3 unchanged:
   32-value piece is the block's four-byte bit word) and `qx_gemv_q8.comp`
   decodes it (Phase 1). A separate Q1_0 `output.weight` (the 8B) is the
   classifier matrix like any other.
+
+**Repack trap for a future GPU path.** On the phone `repack_weights()` is
+true (i8mm and dotprod, `kernels/mod.rs` ~491), so a loaded model's
+matrices are `Q1_0t`, and `MatQ::new` accepts only `Q1_0` and the
+K-quants (`kernels/vulkan.rs` ~815): a GPU model built from the CPU's
+`Weights` refuses every Bonsai matrix. Any Qwen3 GPU path must either skip
+the CPU repack when it will upload to the GPU or un-transpose the bits
+before upload; B4's GEMV bench uploaded the file's `Q1_0` by hand and did
+not go through `Weights`.
 
 Missing for a Qwen3 decode path:
 
@@ -360,23 +378,28 @@ from. Details: `../Aether/results/one-bit/b4-cpu-baseline-2026-11-22.md`.
 
   The device's plain read bandwidth is 66–68 GB/s (4–64 MB) and 57.3 GB/s
   at 256 MB, so 26.0 GB/s cold / 22 GB/s sustained is 39 / 33 % of the
-  stream: the kernel is ALU-bound (8 nibble expansions + 8 `OpSDot`s a
-  piece), not memory-bound. The model's 36 layers' matrices + classifier
+  stream. That was read as ALU-bound (8 nibble expansions + 8 `OpSDot`s a
+  piece) rather than memory-bound, but the kernel was **never profiled**:
+  the inference is from the read ceiling alone. The model's 36 layers'
+  matrices + classifier
   total 1.064 GB: **40.95 ms of cold GPU time per token, 24.42 tok/s at
   26.0 GB/s** (the CPU's
   per-shape sum is 67.3 ms, 14.86 tok/s; its measured whole decode is
   14.64). The GPU is 1.5–1.8× the CPU on every shape, 1.67× at the same
   clock step, but sustained it falls to 21–23 GB/s as the GPU zone goes
   44→65 °C and the board 38.9→43.4 °C (about 85 % of the cold rate).
-- **Gate: not passed in the strict sense.** 24.42 tok/s (23.75 on the
-  second, colder run) is 2–5 % under the 25 tok/s (29 GB/s) matrix-only
-  target, and 1.44–1.48× the top-step CPU (16.53 tok/s) — inside the
-  1.0–1.5× band the plan says to report rather than build on. It is
-  1.62–1.67× the CPU measured at the same 2.40 step.
+- **Gate: not passed.** The gate (25 tok/s, 1.5× the CPU) was written
+  **after** the measurement and compared 24.42 against the top-step CPU
+  16.53 tok/s from another session; that is 1.48×, and 1.44–1.48× over
+  two runs. Against the CPU measured in the same session at the same
+  2.40/2.44 step (14.64 tok/s, `b4-cpu-baseline`), the GPU is
+  1.62–1.67× (24.42 and 23.75) and passes a like-for-like 1.5×. The
+  conclusion — do not build the path — still stands, because 24.42 tok/s
+  is a matrix-only upper bound: a real decode also pays attention, norms
+  and 36 layers of launches. Sustained, the margin is thinner still.
   **No Qwen3 GPU model path was built.** What it would need (per-head QK
   norm, 128-wide prompt attention, Q1_0 in the f32/prompt shaders) is
-  listed under Phase 0 above; a real decode would also pay attention,
-  norms and 36 layers of launches, so 24.42 is an upper bound.
+  listed under Phase 0 above.
 - **What would change the answer**: a tiled 8-row GEMV (the current one
   reloads each piece's codes per 4 rows), f16 scales (one add), or the
   int8 prompt GEMM (`qx_gemm_q8`) where the GPU's advantage is larger at
