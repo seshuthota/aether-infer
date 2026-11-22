@@ -1,6 +1,6 @@
 //! Block quantization, byte-compatible with llama.cpp / GGUF: Q8_0, Q4_0,
-//! Q5_0, and the K-quants Q4_K and Q6_K and the 1-bit Q1_0 (read from GGUF
-//! files only).
+//! Q5_0, and the K-quants Q4_K and Q6_K and the 1-bit Q1_0 / 2-bit Q2_0
+//! (read from GGUF files only).
 //!
 //! Decode reads every weight once per token, so its speed is set by bytes
 //! per weight. f32 is 4 bytes; Q8_0 is 34 bytes per 32 weights (8.5 bits
@@ -95,6 +95,24 @@ pub struct BlockQ1_0t {
 
 const _: () = assert!(std::mem::size_of::<BlockQ1_0>() == 18);
 const _: () = assert!(std::mem::size_of::<BlockQ1_0t>() == 18);
+
+/// Weights per [`BlockQ2_0`].
+pub const QK2: usize = 64;
+
+/// 64 weights as 2-bit codes plus one f16 scale: 18 bytes (2.25 bits a
+/// weight), ggml's Q2_0 (PrismML's ternary Bonsai models). Byte `j` holds
+/// weights `4j..4j + 3` in its bits 0..1, 2..3, 4..5 and 6..7; a code `c`
+/// is the value `(c − 1)·d`, so 0 is `−d`, 1 is 0 and 2 is `+d`. Code 3
+/// (`+2d`) is not used by the ternary models but is part of the format and
+/// the kernels decode it. Read from GGUF files only.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockQ2_0 {
+    pub d: u16,
+    pub qs: [u8; QK2 / 4],
+}
+
+const _: () = assert!(std::mem::size_of::<BlockQ2_0>() == 18);
 const _: () = assert!(std::mem::size_of::<BlockQ8_0>() == 34);
 const _: () = assert!(std::mem::size_of::<BlockQ4_0>() == 18);
 const _: () = assert!(std::mem::size_of::<BlockQ5_0>() == 22);
@@ -292,6 +310,16 @@ pub fn dequantize_q1_0t(blocks: &[BlockQ1_0t], out: &mut [f32]) {
         let d = f16_to_f32(blk.d);
         for (j, v) in o.iter_mut().enumerate() {
             *v = if blk.qs[j % 16] >> (j / 16) & 1 != 0 { d } else { -d };
+        }
+    }
+}
+
+pub fn dequantize_q2_0(blocks: &[BlockQ2_0], out: &mut [f32]) {
+    assert_eq!(out.len(), blocks.len() * QK2);
+    for (blk, o) in blocks.iter().zip(out.as_chunks_mut::<QK2>().0.iter_mut()) {
+        let d = f16_to_f32(blk.d);
+        for (j, v) in o.iter_mut().enumerate() {
+            *v = ((blk.qs[j / 4] >> (2 * (j % 4))) & 3) as i32 as f32 * d - d;
         }
     }
 }
@@ -1321,6 +1349,28 @@ pub mod scalar {
                     let wj = 32 * k + j;
                     let bit = w.qs[wj % 16] >> (wj / 16) & 1;
                     isum += if bit != 0 { v.qs[j] as i32 } else { -(v.qs[j] as i32) };
+                }
+                s += isum as f32 * f16_to_f32(v.d);
+            }
+            acc += f16_to_f32(w.d) * s;
+        }
+        acc
+    }
+
+    /// (b) Q2_0 row · Q8_0 `x`: each 64-weight block spans two activation
+    /// blocks. A code `c` in 0..=3 is `(c − 1)·d`; the integer sum is
+    /// `Σ c·q − Σ q`, so code 3 needs no special case.
+    pub fn dot_q2_0_q8_0(row: &[BlockQ2_0], x: &[BlockQ8_0]) -> f32 {
+        assert_eq!(row.len() * 2, x.len());
+        let mut acc = 0.0f32;
+        for (w, xs) in row.iter().zip(x.as_chunks::<2>().0) {
+            let mut s = 0.0f32;
+            for (k, v) in xs.iter().enumerate() {
+                let mut isum = 0i32;
+                for j in 0..QK {
+                    let j = 32 * k + j;
+                    let code = (w.qs[j / 4] >> (2 * (j % 4))) & 3;
+                    isum += (code as i32 - 1) * v.qs[j % 32] as i32;
                 }
                 s += isum as f32 * f16_to_f32(v.d);
             }

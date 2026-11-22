@@ -367,6 +367,7 @@ pub(crate) fn matrix(g: &Gguf, name: &str, rows: usize, cols: usize) -> io::Resu
         GgmlType::Q4_K => Weight::Q4_K(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 256)?)),
         GgmlType::Q6_K => Weight::Q6_K(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 256)?)),
         GgmlType::Q1_0 => Weight::Q1_0(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 128)?)),
+        GgmlType::Q2_0 => Weight::Q2_0(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 64)?)),
         GgmlType::F16 | GgmlType::BF16 => Weight::from(widen(g.data(t)?, t.ty, n)),
         GgmlType::Q5_K => return Err(bad(format!("{name}: Q5_K is only supported for lookup tables"))),
         GgmlType::Other(id) => return Err(bad(format!("{name}: ggml type {id} is not supported"))),
@@ -1088,17 +1089,13 @@ mod tests {
         s.split_whitespace().map(|v| v.parse().unwrap()).collect()
     }
 
-    /// Bonsai 1.7B's Q1_0 file against llama.cpp (`tools/gen_bonsai_golden.sh`):
-    /// the prompt's token ids and a 16-token greedy continuation, both
-    /// recorded from `llama-tokenize` / `llama-completion` at `d02b4c0d6`
-    /// (16: this file's two engines diverge at a near-tie after token 30).
-    /// This is the end-to-end check the hand-run KLD passes never had: it
-    /// goes through the real load, repack and CPU dispatch of Q1_0.
-    #[test]
-    fn bonsai_q1_0_greedy_matches_llama() {
-        let (Some(p), Some(g)) = (host_golden("bonsai/Bonsai-1.7B-Q1_0.gguf"), crate::testutil::golden("bonsai/q1_0_1.7b_greedy.txt")) else {
-            return;
-        };
+    /// A Bonsai file's prompt ids and greedy continuation against
+    /// llama.cpp's (`tools/gen_bonsai_golden.sh`, `llama-tokenize` /
+    /// `llama-completion` at `d02b4c0d6`). This is the end-to-end check the
+    /// hand-run KLD passes never had: it goes through the real load, repack
+    /// and CPU dispatch.
+    fn bonsai_greedy(model: &str, golden: &str, what: &str) -> bool {
+        let (Some(p), Some(g)) = (host_golden(model), crate::testutil::golden(golden)) else { return false };
         let text = std::fs::read_to_string(g).unwrap();
         let field = |name: &str| text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix('=')).unwrap_or_else(|| panic!("golden has no {name}"));
         let prompt_text = field("prompt");
@@ -1108,25 +1105,23 @@ mod tests {
         let (c, w, gg) = load(p, 512).unwrap();
         let text = crate::session::Text::from_gguf(&gg).unwrap();
         assert_eq!(text.encode(prompt_text), prompt_ids, "the tokenizer's prompt ids differ from llama.cpp's");
-        let mut t = Transformer::new(c.clone(), w);
+        let mut t = Transformer::new(c, w);
         let mut logits = t.forward_batch(&prompt_ids, 0).to_vec();
         for (k, &want) in want.iter().enumerate() {
             let next = crate::kernels::argmax(&logits);
-            assert_eq!(next, want, "greedy token {k} ({} before it) against llama.cpp", prompt_ids.len() + k);
+            assert_eq!(next, want, "{what}: greedy token {k} ({} before it) against llama.cpp", prompt_ids.len() + k);
             logits.copy_from_slice(t.forward(next, prompt_ids.len() + k));
         }
-        println!("Bonsai 1.7B Q1_0: {} prompt ids and {} greedy tokens match llama.cpp", prompt_ids.len(), want.len());
+        println!("{what}: {} prompt ids and {} greedy tokens match llama.cpp", prompt_ids.len(), want.len());
+        true
     }
 
-    /// Bonsai 1.7B's KL against llama.cpp's log-probabilities on two
-    /// wikitext-2 chunks (`llama-perplexity --kl-divergence-base` at
-    /// `d02b4c0d6`). The measured value is 0.000264; the bound leaves room
-    /// for a kernel's float order, not for a wrong decode or dispatch.
-    #[test]
-    fn bonsai_q1_0_kl_matches_llama() {
-        let (Some(p), Some(basep)) = (host_golden("bonsai/Bonsai-1.7B-Q1_0.gguf"), host_golden("bonsai/kl-base-llama-q1_0-wiki2.bin")) else {
-            return;
-        };
+    /// A Bonsai file's KL against llama.cpp's log-probabilities on two
+    /// wikitext-2 chunks (`llama-perplexity --kl-divergence-base`). The
+    /// bound leaves room for a kernel's float order, not for a wrong decode
+    /// or dispatch.
+    fn bonsai_kl(model: &str, base_file: &str, measured: f64, what: &str) -> bool {
+        let (Some(p), Some(basep)) = (host_golden(model), host_golden(base_file)) else { return false };
         let mut base = crate::eval::BaseFile::open(&basep).unwrap();
         let (c, w, gg) = load(&p, base.n_ctx).unwrap();
         assert_eq!(base.n_vocab, c.vocab_size, "the base file's vocabulary");
@@ -1134,9 +1129,41 @@ mod tests {
         let mut t = Transformer::new(c, w);
         let s = crate::eval::perplexity_vs_base(&mut base, text.chunk_bos(), 2, |chunk, first| t.forward_batch_logits(chunk, 0, first).to_vec(), |_, _| {})
             .unwrap();
-        assert!(s.mean_kld() < 0.001, "KLD {:.6} against llama.cpp (measured 0.000264)", s.mean_kld());
-        assert!(s.same_top_pct() > 99.0, "same top token {:.3} %", s.same_top_pct());
-        println!("Bonsai 1.7B Q1_0: PPL {:.4} (base {:.4}), KLD {:.6}, same top {:.3} %", s.ppl(), s.ppl_base(), s.mean_kld(), s.same_top_pct());
+        assert!(s.mean_kld() < 0.001, "{what}: KLD {:.6} against llama.cpp (measured {measured:.6})", s.mean_kld());
+        assert!(s.same_top_pct() > 99.0, "{what}: same top token {:.3} %", s.same_top_pct());
+        println!("{what}: PPL {:.4} (base {:.4}), KLD {:.6}, same top {:.3} %", s.ppl(), s.ppl_base(), s.mean_kld(), s.same_top_pct());
+        true
+    }
+
+    /// Bonsai 1.7B Q1_0 (16 tokens: this file's two engines diverge at a
+    /// near-tie after token 30).
+    #[test]
+    fn bonsai_q1_0_greedy_matches_llama() {
+        bonsai_greedy("bonsai/Bonsai-1.7B-Q1_0.gguf", "bonsai/q1_0_1.7b_greedy.txt", "Bonsai 1.7B Q1_0");
+    }
+
+    #[test]
+    fn bonsai_q1_0_kl_matches_llama() {
+        bonsai_kl("bonsai/Bonsai-1.7B-Q1_0.gguf", "bonsai/kl-base-llama-q1_0-wiki2.bin", 0.000264, "Bonsai 1.7B Q1_0");
+    }
+
+    /// Ternary Bonsai 1.7B: `qwen3`, the same shapes and YaRN as the Q1_0
+    /// file, tied embeddings, all matrices Q2_0 (197) and the norms F32.
+    #[test]
+    fn bonsai_q2_0_greedy_matches_llama() {
+        let Some(p) = host_golden("bonsai/Ternary-Bonsai-1.7B-Q2_0_g64.gguf") else { return };
+        let (c, w, g) = load(&p, 512).unwrap();
+        assert_eq!((c.n_layers, c.dim, c.head_dim, c.n_heads, c.n_kv_heads, c.vocab_size), (28, 2048, 128, 16, 8, 151669));
+        assert_eq!((c.rope_theta, c.rope(0).freqs.len(), c.attn_scale.is_some()), (1e6, 64, true));
+        assert!(w.classifier.is_none() && w.token_embedding.format_name() == "q2_0");
+        assert_eq!(g.get("general.file_type").and_then(crate::format::gguf::Value::as_u64), Some(41), "mostly Q2_0");
+        drop((c, w));
+        bonsai_greedy("bonsai/Ternary-Bonsai-1.7B-Q2_0_g64.gguf", "bonsai/q2_0_1.7b_greedy.txt", "Ternary Bonsai 1.7B Q2_0");
+    }
+
+    #[test]
+    fn bonsai_q2_0_kl_matches_llama() {
+        bonsai_kl("bonsai/Ternary-Bonsai-1.7B-Q2_0_g64.gguf", "bonsai/kl-base-llama-q2_0-wiki2.bin", 0.0003, "Ternary Bonsai 1.7B Q2_0");
     }
 
     /// An untied classifier's embedding table stays in the mapped file when

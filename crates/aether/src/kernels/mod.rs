@@ -409,6 +409,10 @@ fn dot1(w: &Weight, i: usize, nb: usize, x: &[BlockQ8_0], xk: Option<&[BlockQ8_K
         Weight::Q1_0(b) => neon_quant::dot_q1_0_q8_0(&b[i * nb / 4..(i + 1) * nb / 4], x),
         Weight::Q1_0t(b) => crate::quant::scalar::dot_q1_0t_q8_0(&b[i * nb / 4..(i + 1) * nb / 4], x),
         #[cfg(target_arch = "aarch64")]
+        Weight::Q2_0(b) => neon_quant::dot_q2_0_q8_0(&b[i * nb / 2..(i + 1) * nb / 2], x),
+        #[cfg(not(target_arch = "aarch64"))]
+        Weight::Q2_0(b) => crate::quant::scalar::dot_q2_0_q8_0(&b[i * nb / 2..(i + 1) * nb / 2], x),
+        #[cfg(target_arch = "aarch64")]
         Weight::Q4_K(b) => neon_quant::dot_q4_k_q8_k(&b[i * nb / 8..(i + 1) * nb / 8], k()),
         #[cfg(target_arch = "aarch64")]
         Weight::Q6_K(b) => neon_quant::dot_q6_k_q8_k(&b[i * nb / 8..(i + 1) * nb / 8], k()),
@@ -462,6 +466,10 @@ fn dot4(w: &Weight, i: usize, nb: usize, x: &[BlockQ8_0], xd: &[f32], xk: Option
                         Some(s) => neon_quant::dot4_q1_0t_q8_0_sums(rows, x, xd, s),
                         None => neon_quant::dot4_q1_0t_q8_0(rows, x, xd),
                     }
+                }
+                Weight::Q2_0(b) => {
+                    let rows = [0, 1, 2, 3].map(|k| &b[(i + k) * nb / 2..(i + k + 1) * nb / 2]);
+                    neon_quant::dot4_q2_0_q8_0(rows, x, xd, xsum.expect("Q2_0 decode needs the activation sums"))
                 }
                 Weight::Q4_K(b) => neon_quant::dot4_q4_k_q8_k([0, 1, 2, 3].map(|k| &b[(i + k) * nb / 8..(i + k + 1) * nb / 8]), k()),
                 Weight::Q6_K(b) => neon_quant::dot4_q6_k_q8_k([0, 1, 2, 3].map(|k| &b[(i + k) * nb / 8..(i + k + 1) * nb / 8]), k()),
@@ -522,6 +530,7 @@ fn mmla4<const P: usize>(w: &Weight, rows: [usize; 4], ps: [usize; P], xp: &[neo
             Weight::Q5_0x4(b) => neon_quant::mmla4_q5_0x4(&b[group4(rows, nb)], x),
             Weight::Q1_0(b) => neon_quant::mmla4_q1_0(rows.map(|i| &b[i * nb / 4..(i + 1) * nb / 4]), x),
             Weight::Q1_0t(b) => neon_quant::mmla4_q1_0t(rows.map(|i| &b[i * nb / 4..(i + 1) * nb / 4]), x),
+            Weight::Q2_0(b) => neon_quant::mmla4_q2_0(rows.map(|i| &b[i * nb / 2..(i + 1) * nb / 2]), x),
             Weight::F32(_) => unreachable!(),
         }
     }
@@ -761,7 +770,7 @@ pub fn linear_batch_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w:
         } else {
             (Vec::new(), Vec::new())
         };
-        let xsum = (!mmla && matches!(w, Weight::Q1_0t(_))).then(|| q8_0_sums(&xq));
+        let xsum = (!mmla && matches!(w, Weight::Q1_0t(_) | Weight::Q2_0(_))).then(|| q8_0_sums(&xq));
         let o = SharedOut(out.as_mut_ptr());
         #[cfg(target_arch = "aarch64")]
         if mmla {
@@ -819,7 +828,7 @@ pub fn linear_many_batch_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], 
     } else {
         (Vec::new(), Vec::new())
     };
-    let xsum = (!mmla && ws.iter().any(|w| matches!(w, Weight::Q1_0t(_)))).then(|| q8_0_sums(&xq));
+    let xsum = (!mmla && ws.iter().any(|w| matches!(w, Weight::Q1_0t(_) | Weight::Q2_0(_)))).then(|| q8_0_sums(&xq));
     #[cfg(target_arch = "aarch64")]
     let xp = mmla.then(|| neon_quant::interleave_pairs(pool, &xq, &xd, t));
     #[cfg(target_arch = "aarch64")]
@@ -1167,6 +1176,55 @@ mod tests {
                 cases += 1;
             }
             assert!(cases >= 5, "only {cases} Q1_0 cases");
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Q2_0 (2 bits a weight) against gguf-py (`tools/gen_q2_0.py`): the
+    /// row lookup equals gguf-py's dequantization exactly, and the product
+    /// with Q8_0 activations (one token and batched, one thread and three)
+    /// equals dequant(Q8_0(x)) @ dequant(W)ᵀ in float64 up to f32 rounding.
+    /// The first block of every case carries codes 0, 1, 2 and 3, so `+2d`
+    /// is covered on every kernel path.
+    #[test]
+    fn q2_0_matches_gguf_py() {
+        use crate::quant::{BlockQ2_0, blocks_from_bytes};
+        use crate::weight::Store;
+        let Some(root) = golden("quant_q2_0") else { return };
+        std::thread::spawn(move || {
+            let online = crate::sys::affinity::online_cpus().unwrap();
+            let pool = ThreadPool::new(&online[..3.min(online.len())]).unwrap();
+            let mut cases = 0;
+            for dir in std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path()) {
+                let (xs, x) = read_npy(&dir.join("x.npy"));
+                let (t, n) = (xs[0], xs[1]);
+                let (ds, deq) = read_npy(&dir.join("deq_q2_0.npy"));
+                let d = ds[0];
+                let bytes = std::fs::read(dir.join("w_q2_0.bin")).unwrap();
+                let w = Weight::Q2_0(Store::Owned(blocks_from_bytes::<BlockQ2_0>(&bytes)));
+                for r in 0..d {
+                    let mut row = vec![f32::NAN; n];
+                    w.row_f32(r, &mut row);
+                    assert!(row == deq[r * n..(r + 1) * n], "{} row {r}: dequantization differs", dir.display());
+                }
+                let want = arr(&dir, "out");
+                let bound = 1e-6 * (n as f32).sqrt();
+                for p in [None, Some(&pool)] {
+                    let mut all = vec![f32::NAN; t * d];
+                    linear_batch_on(p, &mut all, &x, &w, t);
+                    let (_, rel) = max_errors(&all, &want);
+                    assert!(rel < bound, "{} batch: rel {rel:.2e}", dir.display());
+                    for tt in 0..t {
+                        let mut one = vec![f32::NAN; d];
+                        linear_on(p, &mut one, &x[tt * n..(tt + 1) * n], &w);
+                        let (_, rel) = max_errors(&one, &want[tt * d..(tt + 1) * d]);
+                        assert!(rel < bound, "{} token {tt}: rel {rel:.2e}", dir.display());
+                    }
+                }
+                cases += 1;
+            }
+            assert!(cases >= 6, "only {cases} Q2_0 cases");
         })
         .join()
         .unwrap();

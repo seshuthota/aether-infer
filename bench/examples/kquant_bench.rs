@@ -9,6 +9,9 @@
 //! Flags (all optional):
 //!   --q4_0 FILE   the comparison file (default: the LFM3 QAD-Q4_0 file)
 //!   --q1_0 FILE   also time this Q1_0 model's matrices (printed `q1_0`)
+//!   --q2_0 FILE   also time this Q2_0 model's matrices (printed `q2_0`)
+//!   --shape RxC   also time synthetic Q1_0 and Q2_0 matrices at this shape
+//!                 (e.g. 4096x4096), with the same kernel dispatch as a model
 //!   --cores LIST  the single-thread arm's cores (default 7)
 //!   --pool LIST   the multi-thread arm's cores (default 2-7)
 //!   --only NAME   keep cases whose tensor name contains NAME
@@ -68,11 +71,39 @@ fn per_row_bytes(w: &Weight, cols: usize) -> usize {
         Weight::Q4_Kx4(_) => cols / 256 * 148,
         Weight::Q6_Kx4(_) => cols / 256 * 210,
         Weight::Q1_0(_) | Weight::Q1_0t(_) => cols / 128 * 18,
+        Weight::Q2_0(_) => cols / 64 * 18,
     }
 }
 
 fn rows(w: &Weight, cols: usize) -> usize {
     w.bytes() / per_row_bytes(w, cols)
+}
+
+/// A matrix of one-bit or two-bit blocks with deterministic bytes: the
+/// kernel cost does not depend on which codes are stored, so this is for the
+/// same-shape Q1_0 / Q2_0 comparison only.
+fn synthetic(rows: usize, cols: usize, q2: bool) -> Weight {
+    use aether::quant::{BlockQ1_0, BlockQ2_0, QK1, QK2, f32_to_f16};
+    use aether::weight::Store;
+    let d = f32_to_f16(0.02);
+    let n = rows * cols;
+    if q2 {
+        let mut b = vec![BlockQ2_0 { d, qs: [0; QK2 / 4] }; n / QK2];
+        for (i, w) in b.iter_mut().enumerate() {
+            for (j, q) in w.qs.iter_mut().enumerate() {
+                *q = (i * 37 + j * 13) as u8;
+            }
+        }
+        Weight::Q2_0(Store::Owned(b))
+    } else {
+        let mut b = vec![BlockQ1_0 { d, qs: [0; QK1 / 8] }; n / QK1];
+        for (i, w) in b.iter_mut().enumerate() {
+            for (j, q) in w.qs.iter_mut().enumerate() {
+                *q = (i * 37 + j * 13) as u8;
+            }
+        }
+        Weight::Q1_0(Store::Owned(b))
+    }
 }
 
 struct Case<'a> {
@@ -216,8 +247,10 @@ fn main() {
     let mut repack = false;
     let mut positional = true;
     let mut q1: Option<PathBuf> = None;
+    let mut q2: Option<PathBuf> = None;
     let mut q1_repack = false;
     let mut tokens = vec![1usize];
+    let mut shape: Option<(usize, usize)> = None;
     #[cfg(target_arch = "aarch64")]
     let mut ab_arm = false;
     let mut it = std::env::args().skip(1);
@@ -225,6 +258,7 @@ fn main() {
         match flag.as_str() {
             "--q4_0" => q4 = PathBuf::from(it.next().expect("--q4_0 FILE")),
             "--q1_0" => q1 = Some(PathBuf::from(it.next().expect("--q1_0 FILE"))),
+            "--q2_0" => q2 = Some(PathBuf::from(it.next().expect("--q2_0 FILE"))),
             "--q1-repack" => q1_repack = true,
             "--cores" => cores = affinity::parse_cpu_list(&it.next().expect("--cores LIST")).unwrap(),
             "--pool" => pool_cores = affinity::parse_cpu_list(&it.next().expect("--pool LIST")).unwrap(),
@@ -232,6 +266,11 @@ fn main() {
             "--iters" => iters = Some(it.next().expect("--iters N").parse().expect("number")),
             "--max-seq" => max_seq = it.next().expect("--max-seq N").parse().expect("number"),
             "--tokens" => tokens = it.next().expect("--tokens LIST").split(',').map(|s| s.parse().expect("token count")).collect(),
+            "--shape" => {
+                let a = it.next().expect("--shape RxC");
+                let (r, c) = a.split_once('x').expect("--shape RxC");
+                shape = Some((r.parse().expect("rows"), c.parse().expect("cols")));
+            }
             "--ab" => {
                 #[cfg(target_arch = "aarch64")]
                 {
@@ -256,6 +295,7 @@ fn main() {
         let w = if q1_repack { w.repack(&c) } else { w };
         (c, w)
     });
+    let q2_model = q2.as_ref().map(|p| load_any(p, max_seq).expect("load the Q2_0 model"));
     let k_quants = |w: &Weight| matches!(w.format_name(), "q4_k" | "q6_k");
     let q4_0 = |w: &Weight| w.format_name() == "q4_0";
     let k: Vec<Case> = cases(&kw, &kc, &k_quants).into_iter().filter(|c| c.name.contains(&only)).collect();
@@ -263,6 +303,10 @@ fn main() {
     let q1_cases: Vec<Case> = q1_model
         .as_ref()
         .map(|(mc, mw)| cases(mw, mc, &|w: &Weight| w.format_name() == "q1_0").into_iter().filter(|c| c.name.contains(&only)).collect())
+        .unwrap_or_default();
+    let q2_cases: Vec<Case> = q2_model
+        .as_ref()
+        .map(|(mc, mw)| cases(mw, mc, &|w: &Weight| w.format_name() == "q2_0").into_iter().filter(|c| c.name.contains(&only)).collect())
         .unwrap_or_default();
     let q_by_shape: HashMap<(usize, usize), &Case> = q.iter().map(|c| ((c.rows, c.cols), c)).collect();
     // The 4-row interleaved K layout, when the CPU's kernels use it.
@@ -277,10 +321,11 @@ fn main() {
     }
 
     println!(
-        "# kquant_bench: model {}, q4_0 {}, q1_0 {:?}, repack {q1_repack}, cores {cores:?}, pool {pool_cores:?}, tokens {tokens:?}",
+        "# kquant_bench: model {}, q4_0 {}, q1_0 {:?}, q2_0 {:?}, repack {q1_repack}, cores {cores:?}, pool {pool_cores:?}, tokens {tokens:?}",
         model.display(),
         q4.display(),
-        q1.as_ref().map(|p| p.display().to_string())
+        q1.as_ref().map(|p| p.display().to_string()),
+        q2.as_ref().map(|p| p.display().to_string())
     );
     println!("# file,tensor,format,rows,cols,weight_bytes,threads,tokens,median_us,median_gbps,best_gbps,ns_per_256");
     let print = |file: &str, c: &Case, threads: usize, t: usize, m: (f64, f64, f64, f64)| {
@@ -332,6 +377,33 @@ fn main() {
             print("q1_0", c, 1, t, m);
         }
     }
+    for c in &q2_cases {
+        for &t in &tokens {
+            x.resize(c.cols * t, 0.0);
+            for (j, v) in x.iter_mut().enumerate() {
+                *v = ((j % 13) as f32 - 6.0) * 0.01;
+            }
+            out.resize(c.rows * t, 0.0);
+            let m = measure(c, &x, &mut out, None, iters, t);
+            print("q2_0", c, 1, t, m);
+        }
+    }
+    if let Some((r, c)) = shape {
+        for q2 in [false, true] {
+            let w = synthetic(r, c, q2);
+            let w = if !q2 && aether::kernels::repack_weights() { w.repack(c) } else { w };
+            let case = Case { name: "synthetic".into(), w: &w, rows: r, cols: c, format: if q2 { "q2_0" } else { "q1_0" } };
+            for &t in &tokens {
+                x.resize(c * t, 0.0);
+                for (j, v) in x.iter_mut().enumerate() {
+                    *v = ((j % 13) as f32 - 6.0) * 0.01;
+                }
+                out.resize(r * t, 0.0);
+                let m = measure(&case, &x, &mut out, None, iters, t);
+                print("synthetic", &case, 1, t, m);
+            }
+        }
+    }
 
     // The pool arm: the caller plus one worker per listed core, as a model
     // runs it (`ThreadPool::new` pins the caller to the first core).
@@ -375,6 +447,33 @@ fn main() {
             out.resize(c.rows * t, 0.0);
             let m = measure(c, &x, &mut out, Some(&pool), iters, t);
             print("q1_0", c, pool_cores.len(), t, m);
+        }
+    }
+    for c in &q2_cases {
+        for &t in &tokens {
+            x.resize(c.cols * t, 0.0);
+            for (j, v) in x.iter_mut().enumerate() {
+                *v = ((j % 13) as f32 - 6.0) * 0.01;
+            }
+            out.resize(c.rows * t, 0.0);
+            let m = measure(c, &x, &mut out, Some(&pool), iters, t);
+            print("q2_0", c, pool_cores.len(), t, m);
+        }
+    }
+    if let Some((r, c)) = shape {
+        for q2 in [false, true] {
+            let w = synthetic(r, c, q2);
+            let w = if !q2 && aether::kernels::repack_weights() { w.repack(c) } else { w };
+            let case = Case { name: "synthetic".into(), w: &w, rows: r, cols: c, format: if q2 { "q2_0" } else { "q1_0" } };
+            for &t in &tokens {
+                x.resize(c * t, 0.0);
+                for (j, v) in x.iter_mut().enumerate() {
+                    *v = ((j % 13) as f32 - 6.0) * 0.01;
+                }
+                out.resize(r * t, 0.0);
+                let m = measure(&case, &x, &mut out, Some(&pool), iters, t);
+                print("synthetic", &case, pool_cores.len(), t, m);
+            }
         }
     }
     #[cfg(target_arch = "aarch64")]

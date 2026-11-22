@@ -83,6 +83,8 @@ pub enum GgmlType {
     Q6_K,
     /// 1 bit a weight, 128 to a block ([`crate::quant::BlockQ1_0`]).
     Q1_0,
+    /// 2 bits a weight, 64 to a block ([`crate::quant::BlockQ2_0`]).
+    Q2_0,
     /// Any other type, by its ggml id (refused when its data is requested).
     Other(u32),
 }
@@ -100,6 +102,7 @@ impl GgmlType {
             8 => GgmlType::Q8_0,
             30 => GgmlType::BF16,
             41 => GgmlType::Q1_0,
+            42 => GgmlType::Q2_0,
             other => GgmlType::Other(other),
         }
     }
@@ -117,6 +120,7 @@ impl GgmlType {
             GgmlType::Q6_K => 14,
             GgmlType::BF16 => 30,
             GgmlType::Q1_0 => 41,
+            GgmlType::Q2_0 => 42,
             GgmlType::Other(id) => id,
         }
     }
@@ -133,6 +137,7 @@ impl GgmlType {
             GgmlType::Q5_K => Some(n / 256 * 176),
             GgmlType::Q6_K => Some(n / 256 * 210),
             GgmlType::Q1_0 => Some(n / 128 * 18),
+            GgmlType::Q2_0 => Some(n / 64 * 18),
             GgmlType::Other(_) => None,
         }
     }
@@ -259,6 +264,25 @@ impl Gguf {
                 return Err(bad(format!("{}: data runs past the end of the file", info.name)));
             }
             g.tensors.push(info);
+        }
+        // Q2_0 changed layout once: PrismML also ships an older group-128
+        // Q2_0 / PQ2_0 (a scale per 128 weights) under type 42. GGUF stores
+        // no per-tensor size, so the span to the next tensor (or EOF) is the
+        // only way to see it; a legacy file reads as the wrong weights.
+        let mut starts: Vec<usize> = g.tensors.iter().map(|t| t.offset).collect();
+        starts.sort_unstable();
+        for t in g.tensors.iter().filter(|t| t.ty == GgmlType::Q2_0) {
+            let expected = t.ty.bytes(t.numel()).unwrap().div_ceil(align) * align;
+            let next = starts.partition_point(|&s| s <= t.offset);
+            let end = starts.get(next).copied().unwrap_or(map.len());
+            let gap = end - t.offset;
+            if gap < expected || (next < starts.len() && gap != expected) {
+                return Err(bad(format!(
+                    "{}: Q2_0 spans {gap} bytes, expected {expected} for the 64-weight block layout; \
+                     PrismML's legacy group-128 Q2_0 / PQ2_0 layout is not supported",
+                    t.name
+                )));
+            }
         }
         Ok(g)
     }
@@ -400,5 +424,38 @@ mod tests {
         let ffn = g.tensor("blk.0.ffn_down.weight").unwrap();
         assert_eq!(ffn.dims, [1536, 576]); // [cols, rows]: down maps 1536 → 576
         assert_eq!(g.data(q).unwrap().len(), 576 * 576 / 32 * 34);
+    }
+
+    /// PrismML's older group-128 Q2_0 / PQ2_0 files use type 42 with a
+    /// different block size; the span check must refuse them instead of
+    /// reading 18-byte blocks out of a 17-byte-per-64 layout.
+    #[test]
+    fn legacy_q2_0_layout_is_refused() {
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(2u64.to_le_bytes()); // two tensors
+        b.extend(0u64.to_le_bytes()); // no metadata
+        let mut tensor = |name: &str, dims: &[usize], ty: u32, offset: u64| {
+            put_str(&mut b, name);
+            b.extend((dims.len() as u32).to_le_bytes());
+            dims.iter().for_each(|&d| b.extend((d as u64).to_le_bytes()));
+            b.extend(ty.to_le_bytes());
+            b.extend(offset.to_le_bytes());
+        };
+        // 100 blocks: 1800 bytes (aligned 1824) in the 64-weight layout,
+        // 1700 (aligned 1728) in the legacy 128-weight one.
+        tensor("w", &[6400], 42, 0);
+        tensor("x", &[1], 0, 1728);
+        let head = b.len().div_ceil(32) * 32;
+        b.resize(head, 0);
+        b.resize(head + 4096, 0);
+        let path = std::env::temp_dir().join(format!("aether-legacy-q2_0-{}.gguf", std::process::id()));
+        std::fs::write(&path, &b).unwrap();
+        let err = match Gguf::open(&path) {
+            Ok(_) => panic!("the legacy layout was accepted"),
+            Err(e) => e.to_string(),
+        };
+        let _ = std::fs::remove_file(&path);
+        assert!(err.contains("legacy group-128"), "{err}");
     }
 }

@@ -4,15 +4,16 @@
 # prompt's and the continuation's token ids. The test
 # `model::gguf::tests::bonsai_q1_0_matches_llama` reads this file.
 #
-#   tools/gen_bonsai_golden.sh [MODEL] [OUT]
+#   tools/gen_bonsai_golden.sh [MODEL] [OUT] [TOKENS]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 llama=${LLAMA_BIN:-$HOME/llama.cpp/build/bin}
 model=${1:-hostdata/bonsai/Bonsai-1.7B-Q1_0.gguf}
 out=${2:-testdata/bonsai/q1_0_1.7b_greedy.txt}
+n=${3:-16}
 prompt="The capital of France is"
-completion=$("$llama/llama-completion" -m "$model" -p "$prompt" -n 16 --temp 0 --no-conversation 2>/dev/null |
+completion=$("$llama/llama-completion" -m "$model" -p "$prompt" -n "$n" --temp 0 --no-conversation 2>/dev/null |
     sed -n "/^$prompt/,\$p" | sed "s/^$prompt//")
 [ -n "$completion" ] || { echo "no completion from llama-completion" >&2; exit 1; }
 
