@@ -532,6 +532,18 @@ llama.cpp's Q2_0 prompt path is far slower (48 against its own Q1_0's
 The Q1_0 peak RSS is after its load-time repack; Q2_0 stays in the mapped
 file (no repack), so the extra 242 MB is the file itself.
 
+### Checks
+
+`cargo fmt --all --check` and clippy (workspace/all targets, host and
+`aarch64-linux-android`) clean. `scripts/ci-local.sh --full` on the final
+tree: **250 CPU tests passed, 1 ignored, 24 Vulkan tests passed, 3
+doc-tests**, in 6369 s + 200 s, `all checks passed`
+(`../Aether/results/one-bit/b5-full-2026-11-23.txt`). The first `--full`
+on the Part 1 commits passed the CPU suite (246 tests, 1 ignored) but its
+GPU stage recompiled the then-unfinished Q2_0 edits and failed to build;
+that log is kept as `b5-full-first-run-2026-11-22.txt`. The final run
+above is the clean one that includes both Parts.
+
 ### Not done / open
 
 - **GPU:** B5's plan row said CPU and GPU; the task's steps stop at the
