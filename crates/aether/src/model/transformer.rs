@@ -17,7 +17,7 @@
 //! token's k and v, so a new token costs one pass over the weights plus a
 //! read of the cache, instead of recomputing the whole prefix.
 
-use super::config::{Activation, Config, LayerKind, RopeLayout};
+use super::config::{Activation, Config, DeltaShape, LayerKind, RopeLayout};
 use crate::aligned::AlignedBuf;
 use crate::format::imatrix::Imatrix;
 use crate::kernels as k;
@@ -638,16 +638,29 @@ fn delta_gates(dw: &DeltaNetWeights, a: &mut [f32], b: &mut [f32]) {
 fn delta_head(c: &Config, h: usize, qkv: &[f32], g: f32, beta: f32, state: &mut [f32], out: &mut [f32]) {
     let d = c.delta;
     let (kd, vd, nh) = (d.k_dim, d.v_dim, d.heads);
+    let kh = h % nh;
     let mut q = [0f32; 256];
     let mut kk = [0f32; 256];
     let (q, kk) = (&mut q[..kd], &mut kk[..kd]);
-    q.copy_from_slice(&qkv[h * kd..(h + 1) * kd]);
-    kk.copy_from_slice(&qkv[nh * kd + h * kd..nh * kd + (h + 1) * kd]);
+    q.copy_from_slice(&qkv[kh * kd..(kh + 1) * kd]);
+    kk.copy_from_slice(&qkv[nh * kd + kh * kd..nh * kd + (kh + 1) * kd]);
     let v = &qkv[2 * nh * kd + h * vd..2 * nh * kd + (h + 1) * vd];
     k::l2norm_inplace(q, 1e-6);
     k::l2norm_inplace(kk, 1e-6);
     k::scale_inplace(q, 1.0 / (kd as f32).sqrt());
     k::delta_rule_step(state, q, kk, v, g.exp(), beta, out);
+}
+
+/// A DeltaNet output's v heads are tiled (`k head` fastest, then the repeat);
+/// a folded `ssm_out` whose metadata says `gdn_v_grouped` was folded with the
+/// grouped order (`repeat` fastest), so permute before its transform.
+fn permute_gdn_v(src: &[f32], dst: &mut [f32], d: DeltaShape) {
+    let rep = d.v_heads / d.heads;
+    for v in 0..d.v_heads {
+        let (k, r) = (v % d.heads, v / d.heads);
+        let to = (k * rep + r) * d.v_dim;
+        dst[to..to + d.v_dim].copy_from_slice(&src[v * d.v_dim..(v + 1) * d.v_dim]);
+    }
 }
 
 /// The gated RMSNorm of one token's DeltaNet output, per head:
@@ -670,9 +683,16 @@ fn delta_norm(c: &Config, dw: &DeltaNetWeights, o: &mut [f32], z: &[f32]) {
 #[allow(clippy::too_many_arguments)]
 fn delta_token<O: Observer>(pool: Option<&ThreadPool>, c: &Config, s: &mut State, l: usize, dw: &DeltaNetWeights, width: usize, pos: usize, obs: &mut O) {
     let d = c.delta;
-    let (cd, vdim, nh) = (d.conv_dim(), d.value_dim(), d.heads);
-    let outs: &mut [&mut [f32]] = &mut [&mut s.dqkv[..cd], &mut s.dz[..vdim], &mut s.da[..nh], &mut s.db[..nh]];
-    k::linear_many_on(pool, outs, &s.xb[..c.dim], &[&dw.qkv, &dw.z, &dw.a, &dw.b]);
+    let (cd, vdim, nh) = (d.conv_dim(), d.value_dim(), d.v_heads);
+    if let Some(h) = &c.hadamard {
+        // qkv and z are folded; the F32 alpha/beta read the primal input.
+        h.transform_into(&s.xb[..c.dim], &mut s.xh[..c.dim]);
+        k::linear_many_on(pool, &mut [&mut s.dqkv[..cd], &mut s.dz[..vdim]], &s.xh[..c.dim], &[&dw.qkv, &dw.z]);
+        k::linear_many_on(pool, &mut [&mut s.da[..nh], &mut s.db[..nh]], &s.xb[..c.dim], &[&dw.a, &dw.b]);
+    } else {
+        let outs: &mut [&mut [f32]] = &mut [&mut s.dqkv[..cd], &mut s.dz[..vdim], &mut s.da[..nh], &mut s.db[..nh]];
+        k::linear_many_on(pool, outs, &s.xb[..c.dim], &[&dw.qkv, &dw.z, &dw.a, &dw.b]);
+    }
     let w = match &dw.conv {
         Weight::F32(f) => &f[..],
         _ => panic!("the DeltaNet conv kernel must be f32"),
@@ -690,7 +710,17 @@ fn delta_token<O: Observer>(pool: Option<&ThreadPool>, c: &Config, s: &mut State
     }
     obs.tap("delta_core", Some(l), pos, &s.dout[..vdim]);
     delta_norm(c, dw, &mut s.dout[..vdim], &s.dz[..vdim]);
-    k::linear_on(pool, &mut s.xb2, &s.dout[..vdim], &dw.out);
+    if let Some(h) = &c.hadamard {
+        if h.gdn_v_grouped && d.v_heads != d.heads {
+            permute_gdn_v(&s.dout[..vdim], &mut s.xh[..vdim], d);
+            h.transform(&mut s.xh[..vdim]);
+        } else {
+            h.transform_into(&s.dout[..vdim], &mut s.xh[..vdim]);
+        }
+        k::linear_on(pool, &mut s.xb2, &s.xh[..vdim], &dw.out);
+    } else {
+        k::linear_on(pool, &mut s.xb2, &s.dout[..vdim], &dw.out);
+    }
 }
 
 /// [`delta_token`] for `t` tokens: the projections batched, the conv and
@@ -710,9 +740,17 @@ fn delta_batch<O: Observer>(
     obs: &mut O,
 ) {
     let d = c.delta;
-    let (cd, vdim, nh, dim) = (d.conv_dim(), d.value_dim(), d.heads, c.dim);
-    let outs: &mut [&mut [f32]] = &mut [&mut b.dqkv[..t * cd], &mut b.dz[..t * vdim], &mut b.da[..t * nh], &mut b.db[..t * nh]];
-    k::linear_many_batch_on(pool, outs, &b.xb[..t * dim], &[&dw.qkv, &dw.z, &dw.a, &dw.b], t);
+    let (cd, vdim, nh, dim) = (d.conv_dim(), d.value_dim(), d.v_heads, c.dim);
+    if let Some(h) = &c.hadamard {
+        for i in 0..t {
+            h.transform_into(&b.xb[i * dim..(i + 1) * dim], &mut b.xh[i * dim..(i + 1) * dim]);
+        }
+        k::linear_many_batch_on(pool, &mut [&mut b.dqkv[..t * cd], &mut b.dz[..t * vdim]], &b.xh[..t * dim], &[&dw.qkv, &dw.z], t);
+        k::linear_many_batch_on(pool, &mut [&mut b.da[..t * nh], &mut b.db[..t * nh]], &b.xb[..t * dim], &[&dw.a, &dw.b], t);
+    } else {
+        let outs: &mut [&mut [f32]] = &mut [&mut b.dqkv[..t * cd], &mut b.dz[..t * vdim], &mut b.da[..t * nh], &mut b.db[..t * nh]];
+        k::linear_many_batch_on(pool, outs, &b.xb[..t * dim], &[&dw.qkv, &dw.z, &dw.a, &dw.b], t);
+    }
     let w = match &dw.conv {
         Weight::F32(f) => &f[..],
         _ => panic!("the DeltaNet conv kernel must be f32"),
@@ -748,7 +786,20 @@ fn delta_batch<O: Observer>(
     }
     let z = &b.dz;
     par_chunks_mut(pool, &mut b.dout[..t * vdim], vdim, &|i, r| delta_norm(c, dw, r, &z[i * vdim..(i + 1) * vdim]));
-    k::linear_batch_on(pool, &mut b.xb2[..t * dim], &b.dout[..t * vdim], &dw.out, t);
+    if let Some(h) = &c.hadamard {
+        for i in 0..t {
+            let (src, dst) = (&b.dout[i * vdim..(i + 1) * vdim], &mut b.xh[i * vdim..(i + 1) * vdim]);
+            if h.gdn_v_grouped && d.v_heads != d.heads {
+                permute_gdn_v(src, dst, d);
+                h.transform(dst);
+            } else {
+                h.transform_into(src, dst);
+            }
+        }
+        k::linear_batch_on(pool, &mut b.xb2[..t * dim], &b.xh[..t * vdim], &dw.out, t);
+    } else {
+        k::linear_batch_on(pool, &mut b.xb2[..t * dim], &b.dout[..t * vdim], &dw.out, t);
+    }
 }
 
 /// Splits `t` tokens' q-and-gate rows (`wq`'s output when `config.q_gate`:
@@ -916,6 +967,7 @@ const PREFILL_CHUNK: usize = 256;
 struct State {
     x: AlignedBuf,      // residual stream [dim]
     xb: AlignedBuf,     // normed input [dim] / attention output [q_dim]
+    xh: AlignedBuf,     // Hadamard-folded input [dim] / one projection input
     xb2: AlignedBuf,    // projection output [dim]
     hb: AlignedBuf,     // MLP gate [hidden]
     hb2: AlignedBuf,    // MLP up [hidden]
@@ -967,6 +1019,7 @@ struct Batch {
     logits: Vec<f32>,
     x: AlignedBuf,      // [cap, dim]
     xb: AlignedBuf,     // [cap, dim] / [cap, q_dim]
+    xh: AlignedBuf,     // [cap, dim], Hadamard-folded
     xb2: AlignedBuf,    // [cap, dim]
     q: AlignedBuf,      // [cap, q_dim]
     gate: AlignedBuf,   // [cap, n_heads]
@@ -1012,6 +1065,7 @@ impl Batch {
             logits: Vec::new(),
             x: z(c.dim),
             xb: z(c.dim.max(c.max_q_dim())),
+            xh: z(c.dim.max(c.delta.value_dim())),
             xb2: z(c.dim),
             q: z(q_rows(c)),
             gate: z(gate_len(c)),
@@ -1023,8 +1077,8 @@ impl Batch {
             dqkv: z(c.delta.conv_dim()),
             dmix: z(c.delta.conv_dim()),
             dz: z(c.delta.value_dim()),
-            da: z(c.delta.heads),
-            db: z(c.delta.heads),
+            da: z(c.delta.v_heads),
+            db: z(c.delta.v_heads),
             dout: z(c.delta.value_dim()),
         }
     }
@@ -1097,6 +1151,7 @@ impl Transformer {
         let state = State {
             x: AlignedBuf::zeros(c.dim),
             xb: AlignedBuf::zeros(c.dim.max(c.max_q_dim())),
+            xh: AlignedBuf::zeros(c.dim.max(c.delta.value_dim())),
             xb2: AlignedBuf::zeros(c.dim),
             hb: AlignedBuf::zeros(c.max_hidden()),
             hb2: AlignedBuf::zeros(c.max_hidden()),
@@ -1123,8 +1178,8 @@ impl Transformer {
             dqkv: AlignedBuf::zeros(c.delta.conv_dim()),
             dmix: AlignedBuf::zeros(c.delta.conv_dim()),
             dz: AlignedBuf::zeros(c.delta.value_dim()),
-            da: AlignedBuf::zeros(c.delta.heads),
-            db: AlignedBuf::zeros(c.delta.heads),
+            da: AlignedBuf::zeros(c.delta.v_heads),
+            db: AlignedBuf::zeros(c.delta.v_heads),
             dout: AlignedBuf::zeros(c.delta.value_dim()),
         };
         let batch = Batch::new(&config, 0);
@@ -1233,6 +1288,11 @@ impl Transformer {
             Input::Token(token) => {
                 assert!(token < c.vocab_size, "token {token} beyond vocab {}", c.vocab_size);
                 w.token_embedding.row_f32(token, &mut s.x);
+                if let Some(h) = &c.hadamard
+                    && h.embed_inverse
+                {
+                    h.inverse(&mut s.x);
+                }
                 if c.embed_scale != 1.0 {
                     k::scale_inplace(&mut s.x, c.embed_scale);
                 }
@@ -1257,6 +1317,9 @@ impl Transformer {
 
             match &lw.mixer {
                 Mixer::Attention(a) => {
+                    if let Some(h) = &c.hadamard {
+                        h.transform(&mut s.xb[..dim]);
+                    }
                     let window = c.window(l);
                     // A layer that shares KV reads its source's cache, which
                     // already holds this position (the source runs first).
@@ -1340,6 +1403,9 @@ impl Transformer {
                         s.value_cache[slot..slot + kv_dim].copy_from_slice(&s.slide_v[at..at + kv_dim]);
                     }
 
+                    if let Some(h) = &c.hadamard {
+                        h.transform(&mut s.xb[..qd]);
+                    }
                     k::linear_on(pool, &mut s.xb2, &s.xb[..qd], &a.wo);
                 }
                 Mixer::Conv(cw) => {
@@ -1365,9 +1431,15 @@ impl Transformer {
             let hidden = c.hidden_of(l);
             k::rmsnorm(&mut s.xb[..dim], &s.x, &lw.ffn_norm, c.norm_eps);
             obs.tap("ffn_norm", Some(l), pos, &s.xb[..dim]);
+            if let Some(h) = &c.hadamard {
+                h.transform(&mut s.xb[..dim]);
+            }
             k::linear_many_on(pool, &mut [&mut s.hb[..hidden], &mut s.hb2[..hidden]], &s.xb[..dim], &[&lw.w_gate, &lw.w_up]);
             activate(c, &mut s.hb[..hidden], &s.hb2[..hidden]);
             obs.tap("swiglu", Some(l), pos, &s.hb[..hidden]);
+            if let Some(h) = &c.hadamard {
+                h.transform(&mut s.hb[..hidden]);
+            }
             k::linear_on(pool, &mut s.xb[..dim], &s.hb[..hidden], &lw.w_down);
             if let Some(n) = &lw.post_ffn_norm {
                 k::rmsnorm_inplace(&mut s.xb[..dim], n, c.norm_eps);
@@ -1398,7 +1470,12 @@ impl Transformer {
             return &[];
         }
         let cls = w.classifier.as_ref().unwrap_or(&w.token_embedding);
-        k::linear_on(pool, &mut s.logits, &s.x, cls);
+        if let Some(h) = &c.hadamard {
+            h.transform_into(&s.x, &mut s.xh[..dim]);
+            k::linear_on(pool, &mut s.logits, &s.xh[..dim], cls);
+        } else {
+            k::linear_on(pool, &mut s.logits, &s.x, cls);
+        }
         if let Some(cap) = c.logit_softcap {
             k::softcap(&mut s.logits, cap);
         }
@@ -1570,6 +1647,11 @@ impl Transformer {
                 continue;
             }
             w.token_embedding.row_f32(tok, x);
+            if let Some(h) = &c.hadamard
+                && h.embed_inverse
+            {
+                h.inverse(x);
+            }
             if c.embed_scale != 1.0 {
                 k::scale_inplace(x, c.embed_scale);
             }
@@ -1598,6 +1680,11 @@ impl Transformer {
             }
             match &lw.mixer {
                 Mixer::Attention(a) => {
+                    if let Some(h) = &c.hadamard {
+                        for i in 0..t {
+                            h.transform(&mut b.xb[i * dim..(i + 1) * dim]);
+                        }
+                    }
                     let window = c.window(l);
                     // A layer that shares KV reads its source's cache, which
                     // already holds these positions (the source runs first).
@@ -1683,6 +1770,11 @@ impl Transformer {
                             s.value_cache[slot..slot + kv_dim].copy_from_slice(&s.slide_v[c0 + i * kv_dim..c0 + (i + 1) * kv_dim]);
                         }
                     }
+                    if let Some(h) = &c.hadamard {
+                        for i in 0..t {
+                            h.transform(&mut b.xb[i * qd..(i + 1) * qd]);
+                        }
+                    }
                     k::linear_batch_on(pool, &mut b.xb2[..t * dim], &b.xb[..t * qd], &a.wo, t);
                 }
                 Mixer::Conv(cw) => {
@@ -1715,11 +1807,21 @@ impl Transformer {
             for i in 0..t {
                 obs.tap("ffn_norm", Some(l), start + i, &b.xb[i * dim..(i + 1) * dim]);
             }
+            if let Some(h) = &c.hadamard {
+                for i in 0..t {
+                    h.transform(&mut b.xb[i * dim..(i + 1) * dim]);
+                }
+            }
             k::linear_many_batch_on(pool, &mut [&mut b.hb[..t * hidden], &mut b.hb2[..t * hidden]], &b.xb[..t * dim], &[&lw.w_gate, &lw.w_up], t);
             let hb2 = &b.hb2;
             par_chunks_mut(pool, &mut b.hb[..t * hidden], hidden, &|i, g| activate(c, g, &hb2[i * hidden..(i + 1) * hidden]));
             for i in 0..t {
                 obs.tap("swiglu", Some(l), start + i, &b.hb[i * hidden..(i + 1) * hidden]);
+            }
+            if let Some(h) = &c.hadamard {
+                for i in 0..t {
+                    h.transform(&mut b.hb[i * hidden..(i + 1) * hidden]);
+                }
             }
             k::linear_batch_on(pool, &mut b.xb[..t * dim], &b.hb[..t * hidden], &lw.w_down, t);
             if let Some(n) = &lw.post_ffn_norm {
@@ -1771,7 +1873,15 @@ impl Transformer {
                     let (x, xb) = (&b.x[i * dim..(i + 1) * dim], &mut b.xb[j * dim..(j + 1) * dim]);
                     k::rmsnorm(xb, x, &w.final_norm, c.norm_eps);
                 }
-                k::linear_batch_on(pool, &mut b.logits, &b.xb[..n * dim], cls, n);
+                let x = &b.xb[..n * dim];
+                if let Some(h) = &c.hadamard {
+                    for j in 0..n {
+                        h.transform_into(&x[j * dim..(j + 1) * dim], &mut b.xh[j * dim..(j + 1) * dim]);
+                    }
+                    k::linear_batch_on(pool, &mut b.logits, &b.xh[..n * dim], cls, n);
+                } else {
+                    k::linear_batch_on(pool, &mut b.logits, x, cls, n);
+                }
                 if let Some(cap) = c.logit_softcap {
                     let v = c.vocab_size;
                     par_chunks_mut(pool, &mut b.logits, v, &|_, r| k::softcap(r, cap));
@@ -1785,7 +1895,12 @@ impl Transformer {
             s.x.copy_from_slice(last);
             k::rmsnorm_inplace(&mut s.x, &w.final_norm, c.norm_eps);
             obs.tap("final_norm", None, start + t - 1, &s.x);
-            k::linear_on(pool, &mut s.logits, &s.x, cls);
+            if let Some(h) = &c.hadamard {
+                h.transform_into(&s.x, &mut s.xh[..dim]);
+                k::linear_on(pool, &mut s.logits, &s.xh[..dim], cls);
+            } else {
+                k::linear_on(pool, &mut s.logits, &s.x, cls);
+            }
             if let Some(cap) = c.logit_softcap {
                 k::softcap(&mut s.logits, cap);
             }
@@ -1799,7 +1914,14 @@ impl Transformer {
             k::rmsnorm_inplace(&mut b.x[i * dim..(i + 1) * dim], &w.final_norm, c.norm_eps);
         }
         b.logits.resize(rows * c.vocab_size, 0.0);
-        k::linear_batch_on(pool, &mut b.logits, &b.x[logits_from * dim..t * dim], cls, rows);
+        if let Some(h) = &c.hadamard {
+            for i in 0..rows {
+                h.transform_into(&b.x[(logits_from + i) * dim..(logits_from + i + 1) * dim], &mut b.xh[i * dim..(i + 1) * dim]);
+            }
+            k::linear_batch_on(pool, &mut b.logits, &b.xh[..rows * dim], cls, rows);
+        } else {
+            k::linear_batch_on(pool, &mut b.logits, &b.x[logits_from * dim..t * dim], cls, rows);
+        }
         if let Some(cap) = c.logit_softcap {
             let v = c.vocab_size;
             par_chunks_mut(pool, &mut b.logits, v, &|_, r| k::softcap(r, cap));

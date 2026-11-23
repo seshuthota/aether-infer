@@ -13,8 +13,7 @@ model=${1:-hostdata/bonsai/Bonsai-1.7B-Q1_0.gguf}
 out=${2:-testdata/bonsai/q1_0_1.7b_greedy.txt}
 n=${3:-16}
 prompt="The capital of France is"
-completion=$("$llama/llama-completion" -m "$model" -p "$prompt" -n "$n" --temp 0 --no-conversation 2>/dev/null |
-    sed -n "/^$prompt/,\$p" | sed "s/^$prompt//")
+completion=$("$llama/llama-completion" -m "$model" -p "$prompt" -n "$n" --temp 0 --no-conversation --no-display-prompt 2>/dev/null)
 [ -n "$completion" ] || { echo "no completion from llama-completion" >&2; exit 1; }
 
 ids() { "$llama/llama-tokenize" -m "$model" -p "$1" --ids 2>/dev/null | tr -d '[]' | tr -s ',' ' ' | sed 's/^ *//;s/ *$//'; }

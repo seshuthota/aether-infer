@@ -96,6 +96,7 @@ pub fn load(path: impl AsRef<Path>) -> io::Result<(Config, Weights)> {
         attn_scale: None,
         embed_scale: 1.0,
         logit_softcap: None,
+        hadamard: None,
         v_norm: false,
         activation: Activation::SwiGlu,
         ple_dim: 0,
