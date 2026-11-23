@@ -48,6 +48,7 @@ is the gap Aether's int8 GPU prompt path closes for Gemma.
 | B2b | Q1_0 decode: load-time bit transpose (H1), activation sums shared across rows (H2), dynamic/static split check (H3) | phone | done: 1.7B 227.49/68.33, 8B 43.67/16.53 at 2.75/2.65 vs llama 235.58/56.09, 45.29/12.84 |
 | B4 | Q1_0 on the GPU: decode GEMV first (the gate), then a Qwen3 path | phone | done: gate 23.75–24.42 tok/s / 25.3–26.0 GB/s (cold), 1.62–1.67× the CPU at 2.40; below the 25 tok/s gate, no model path built |
 | B5 | Q2_0 (ternary) on the CPU, Ternary Bonsai 1.7B; GPU not built | PC, phone | done: load, NEON/i8mm, KLD 0.000227 (PC) / 0.000240 (phone), second-step 138.24/43.27 vs llama 47.96/37.90 |
+| B5b | Ternary-Bonsai-2 2B/4B/9B (`qwen35`, folded Hadamard + Q2_0) | PC, phone | done on PC: greedy 16/15/16, KLD 0.000187 / 0.000191; phone pending |
 | B6 | The 27B models (Qwen3.6 architecture: check against the Qwen3.5 support first) | PC, phone | |
 
 ## B1 results (2026-11-22, PC: i7-13620H, CPU)
@@ -557,3 +558,73 @@ above is the clean one that includes both Parts.
   `output.weight`, so the untied-classifier branch is covered only by
   Bonsai 8B Q1_0 (`model::gguf::tests::untied_embedding_stays_mapped`).
   Fetch or convert a small untied Q4_0/Q8_0 model when one is wanted.
+
+## B5b: Ternary-Bonsai-2 (qwen35, folded Hadamard basis)
+
+Files: `prism-ml/Ternary-Bonsai-2-{2B,4B,9B}-gguf`, Q2_0 (type 42):
+546,689,504 / 1,212,103,520 / 2,556,640,128 B. No Q1_0 pack; the repos
+also ship `PTQ1_0` (dense trits, ~1.83 bits/weight) and `PQ2_0`, neither
+tested. All three are `qwen35`, no YaRN (theta 1e7, 64 rotated dims, M-RoPE
+sections [11,11,10]), with `full_attention_interval=4` and Gated DeltaNet
+layers: 2B 24 layers / dim 2048 / 16 v heads; 4B 32 / 2560 / 32 v heads;
+9B 32 / 4096 / 32 v heads. 2B and 4B tie the classifier, 9B has an
+`output.weight`. The 2B is 18 DeltaNet + 6 full layers, ~18.9 MB of
+recurrent state; 4B/9B are 24 + 8, ~50.3 MB, plus the conv rows.
+
+**The blocker was not Q2_0.** The files fold `W_f = W·D·H` into every
+Q2_0 linear matrix (150 in the 2B) and store `token_embd` latent
+(`prism.hadamard`: block 512, explicit signs, 150 names, inverse
+`token_embd`, version 2 tied output; 9B block 4096 and version 1). The
+runtime must apply `H(D x)` at every folded matmul, inverse (`H` then
+`D`) after the embedding lookup, and the classifier input gets the
+forward transform even when the classifier is the tied table. The 4B/9B
+also need the 32 v heads over 16 q/k heads (repeat `h % 16`) and
+`gdn_v_grouped`, which permutes the mixer's v heads from tiled to grouped
+before the folded `ssm_out`.
+
+Engine changes: `Config.hadamard`, `Hadamard` (Sylvester WHT + signs),
+`full_attention_interval` as an alternative to `attention.recurrent_layers`,
+`DeltaShape.v_heads`, the q/k repeat, the grouped permutation, and the
+activation transforms on both the one-token and batched paths.
+`format::gguf` validates the `prism.hadamard` metadata.
+
+### Results, PC
+
+Greedy "The capital of France is", against llama.cpp `d02b4c0d6` (the
+same build; it supports the Hadamard runtime): **2B 16/16, 4B 15/15, 9B
+16/16 tokens**, byte-identical to `llama-completion --no-conversation`.
+
+KL, wikitext-2, 2 chunks of 512 against `llama-perplexity
+--kl-divergence-base` (4-chunk base):
+
+| model | PPL(Q) | PPL(base) | KLD | same top |
+| --- | ---: | ---: | ---: | ---: |
+| 2B | 23.9408 | 23.8700 | **0.000187** | 99.608 % |
+| 2B, 4 chunks | 24.8773 | 24.7436 | **0.000211** | 99.412 % |
+| 4B | 16.6816 | 16.6754 | **0.000191** | 99.216 % |
+
+Memory at `-c 512` on the PC: peak RSS 644,900 / 1,358,392 / 2,392,580 kB
+for 2B/4B/9B; weights read per token 535.7 / 1201.0 / 2545.6 MB.
+
+Tests: `model::gguf::tests::bonsai_2b_q2_0_{greedy,kl}_matches_llama`,
+`bonsai_2b_q2_0_4b_{greedy,kl}_matches_llama`,
+`bonsai_2b_q2_0_9b_greedy_matches_llama`, and the Hadamard unit test in
+`model::config::tests::hadamard_matches_sylvester_and_inverts`. Goldens:
+`testdata/bonsai/q2_0_t2_{2b,4b,9b}_greedy.txt`, bases
+`hostdata/bonsai/kl-base-llama-q2_0-t2-{2b,4b}-wiki2.bin`.
+
+### Checks
+
+`cargo fmt --all --check` and clippy (workspace/all targets, host and
+`aarch64-linux-android`) clean. `scripts/ci-local.sh --full` on the final
+tree: **256 CPU tests passed, 1 ignored, 24 Vulkan tests, 3 doc-tests**,
+in 9808 s + 196 s, `all checks passed`
+(`../Aether/results/one-bit/b5b-full-2026-11-23.txt`).
+
+### Phone: not run
+
+The device was offline for the whole session (no USB device, no mDNS
+record, `192.168.29.11` unreachable), so the 2B/4B phone KLD, memory and
+speed rows and the 1.7B reference in the same session are **not
+measured**. The user chose to skip them rather than wait. Everything
+above is PC only; the phone numbers are still owed.
