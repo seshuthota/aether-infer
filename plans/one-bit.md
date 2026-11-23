@@ -50,6 +50,7 @@ is the gap Aether's int8 GPU prompt path closes for Gemma.
 | B5 | Q2_0 (ternary) on the CPU, Ternary Bonsai 1.7B; GPU not built | PC, phone | done: load, NEON/i8mm, KLD 0.000227 (PC) / 0.000240 (phone), second-step 138.24/43.27 vs llama 47.96/37.90 |
 | B5b | Ternary-Bonsai-2 2B/4B/9B (`qwen35`, folded Hadamard + Q2_0) | PC, phone | done: PC KLD 0.000187/0.000191/0.000222, phone KLD 0.000200/0.000186/0.000214; second-step phone 104.62/43.10/24.97 pp128 |
 | B6 | The 27B models (Qwen3.6 architecture: check against the Qwen3.5 support first) | PC, phone | |
+| B7 | Inkling 2 Mini (AtomicChat AD-IQ1_S, `inkling2_loop`): go/no-go, and the IQ1_S format | PC, phone | done: **no-go** for this phone (6.87 GB of weights against 6.1 GB free, and no MoE or looped layers in the engine); IQ1_S load, dequant and scalar dot with gguf-py goldens, host and phone |
 
 ## B1 results (2026-11-22, PC: i7-13620H, CPU)
 
@@ -650,3 +651,119 @@ Effective decode GB/s: Aether 19.10 / 19.08 / 20.31 / 20.95; llama
 16.31 / 17.03 / 20.34 / 18.28. The hybrid stack does not lose the Q2_0
 picture. Raw: `../Aether/results/one-bit/b5b-phone-{kl,speed}-2026-11-23.txt`
 and the two `.md` records.
+
+## B7: Inkling 2 Mini (go/no-go) and IQ1_S (2026-11-23)
+
+The model is `hostdata/inkling/Inkling-2-Mini-AD-IQ1_S.gguf`
+(AtomicChat's "Atomic Dynamic" build of `thinkingmachines/Inkling-2-Mini`,
+26.4B total / 3.4B active MoE with a looped core). The question was
+whether to build it, and the answer is **no-go for this phone**: it does
+not fit, and the engine work is a project of its own. IQ1_S, the one
+format the engine could not read, was implemented anyway, because it is
+small, isolated, and needed by any later attempt. That does not change
+the "Why" above: IQ1_S is *read*, never produced — the file ships in it
+(as do Unsloth's UD-IQ1_S builds).
+
+### The file
+
+6,881,463,904 bytes: 6,869.5 MB of tensor data behind a 12.0 MB header,
+704 tensors and 62 metadata entries, architecture `inkling2_loop` (the
+`inkling2` architecture plus the loop; the local oracle build
+`d02b4c0d6` has neither — upstream master has `inkling2`, and PR #32695
+at `6196d98` adds the loop. That build would be the correctness oracle).
+
+| fact | value |
+| --- | --- |
+| layers | 24 physical, the middle 12 (6..<18) run 3 times: **48 applications a token** |
+| width / experts | 2304; 128 experts of 1152, 8 routed a token |
+| attention | 24 q / 8 kv heads × 128; sliding window 1024 on 5 of every 6 layers, one full layer; **no RoPE** |
+| positions | learned relative logits (16 × 1024 bias table), a learned sink per head, log-scaled positions (`alpha` 0.1, floor 8192) on full layers |
+| clips and norms | q/k L2 clip 22.627, relative clip 8, V RMS norm, output gate, separate q/k/v input norms on full layers |
+| short convolutions | `l_cache` 4 on K, V, attention output and FFN output; input-dependent taps on full layers |
+| MoE | sigmoid router, 8 of 128, weights normalized and × 8, SiTU β 4 / linear β 25, fused gate+up |
+| residuals | a new residual stream every 6 layers; every layer and the output mix the streams with learned queries |
+| loop messages | rank-64 down/gain/forget controllers for q, k, v and MLP, gated on the previous pass |
+| vocab | 201024 padded / 200058 real, final logit soft cap 30 |
+| quant types | IQ1_S gate+up (3185.0 MB), Q2_0 down (2293.2 MB), Q8_0 attention and controllers (716.5 MB), Q4_K embedding (260.5 MB), Q6_K output (379.9 MB), F32 norms/clips/convs (34.3 MB) |
+
+Every expert down matrix is the supported 64-weight Q2_0 layout (its
+128 × 746,496 bytes land exactly on the next tensor), so after B7 the
+file needs **no new format**: all six types are readable.
+
+### Memory: the gate
+
+- weights 6869 MB;
+- KV is separate per pass: 40 sliding-window caches (× 1024) and 8 full
+  ones, 8 KiB a token a layer → **201 MB at 512**, 604 MB at 4096;
+- convolution state 3.8 MB; scratch ~100–300 MB;
+- RSS at `-c 512` ≈ **7.1 GB**.
+
+The phone has `MemTotal` 15,473,892 kB but **`MemAvailable` 6,128,200 kB**
+(`MemFree` 256,892, `Cached` 4,906,864) with the usual apps; the 28 GB
+swap is not a plan for 2.6 GB of weights a token. The weights alone
+exceed what is available by 0.75 GB, and the run needs ~1 GB more. The
+publishers' own guidance is 18 GB minimum (LM Studio) / 32 GB recommended
+(AtomicChat), and this is a 16 GB phone.
+
+### Speed, if it fit
+
+Decode reads **2.60 GB a token**: 1.53 GB of attention, norms and
+controllers across the 48 applications, 0.69 GB of routed experts
+(8/128 of 1.78 MB a layer a visit) and 0.38 GB of output matrix. At the
+9B's measured 20.3 GB/s that is a **7.8 tok/s ceiling**, i.e. the 9B's
+ballpark (7.98 tok/s at 2.4/2.44 GHz), not a fast model. Prompt traffic
+with all 128 experts live is 12.87 GB a 128-token chunk (~200 tok/s of
+bandwidth alone), so prompt would be compute-bound well below that.
+
+### Why it is not plumbing
+
+Aether has **no MoE at all** (no router, no top-k, no expert gather), no
+looped layers, no attention without RoPE, no relative-position bias, no
+sinks, no short convolutions, no SiTU, no depth attention over residual
+streams. B5b needed two mechanisms (the Hadamard basis, v-head groups)
+inside a dense model whose attention already existed; this is roughly
+ten mechanisms plus a MoE subsystem, and the loop multiplies every
+per-layer state by up to 3. A realistic build is three or four steps of
+the size of B5b, with a new oracle build, and would end at ~8 tok/s on
+a device that cannot hold it.
+
+### IQ1_S groundwork (implemented)
+
+IQ1_S (ggml type 19) is 256 weights in 50 bytes: f16 `d`, 32 bytes `qs`,
+eight u16 `qh`. Every 32 weights carry a 3-bit scale (`dl = d·(2·s + 1)`)
+and a delta sign (±1/8); each 8 weights are one of 2048 learned grids of
+−1/0/+1, found by an 11-bit index (`qs` low 8 bits, 3 more from `qh`).
+
+- `quant.rs`: `BlockIq1S`, `dequantize_iq1_s`, and the scalar reference
+  `dot_iq1_s_q8_0` (a group's integer grid dot plus the delta times the
+  activation's sum);
+- `quant/iq1_s_grid.rs`: the 2048-entry grid, generated from gguf-py;
+- `format/gguf.rs`: type 19, 50 bytes a 256 weights; `Weight::IQ1_S`
+  (row-major, in place in the mapping) with its row lookup and loader;
+- `kernels/mod.rs`: the scalar path on both hosts; no four-row or
+  `smmla` kernel yet (the dispatch keeps IQ1_S off those paths), which is
+  the next piece if the model is ever built;
+- `tools/gen_iq1_s.py`: six golden cases with random blocks (gguf-py has
+  no IQ1_S quantizer, so gguf-py's dequantizer is the reference) and the
+  grid table. The row lookup equals gguf-py bit for bit; the dot matches
+  `dequant(Q8_0(x)) @ dequant(W)ᵀ` in float64 up to f32 rounding; the
+  phone (`aarch64`) runs the same test;
+- a header test opens the real file: all 704 spans are whole blocks of
+  their types, which is the end-to-end check of the mixed layout.
+
+### Checks
+
+`cargo fmt --all --check` and clippy (workspace, all targets, host and
+`aarch64-linux-android`) clean. `scripts/ci-local.sh --full` on this
+tree: **258 CPU tests passed, 1 ignored, 24 Vulkan tests, 3 doc-tests**
+(9995 s + 198 s), `all checks passed`
+(`../Aether/results/one-bit/b7-full-2026-11-24.txt`). The two new tests
+are `iq1_s_matches_gguf_py` and `inkling_2_mini_ad_iq1_s_header`.
+
+### Revisit when
+
+A 16 GB phone cannot run this file. Revisit on a device with ≥ 12 GB
+free (a 24 GB phone would do), or if a smaller quant appears (IQ1_S is
+already the smallest published, 6.88 GB), and budget three or four steps
+for the architecture. The IQ1_S reader stays useful either way: other
+UD-IQ1_S files use the same type.

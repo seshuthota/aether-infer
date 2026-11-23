@@ -408,6 +408,7 @@ fn dot1(w: &Weight, i: usize, nb: usize, x: &[BlockQ8_0], xk: Option<&[BlockQ8_K
         #[cfg(target_arch = "aarch64")]
         Weight::Q1_0(b) => neon_quant::dot_q1_0_q8_0(&b[i * nb / 4..(i + 1) * nb / 4], x),
         Weight::Q1_0t(b) => crate::quant::scalar::dot_q1_0t_q8_0(&b[i * nb / 4..(i + 1) * nb / 4], x),
+        Weight::IQ1_S(b) => crate::quant::scalar::dot_iq1_s_q8_0(&b[i * nb / 8..(i + 1) * nb / 8], x),
         #[cfg(target_arch = "aarch64")]
         Weight::Q2_0(b) => neon_quant::dot_q2_0_q8_0(&b[i * nb / 2..(i + 1) * nb / 2], x),
         #[cfg(not(target_arch = "aarch64"))]
@@ -471,6 +472,9 @@ fn dot4(w: &Weight, i: usize, nb: usize, x: &[BlockQ8_0], xd: &[f32], xk: Option
                     let rows = [0, 1, 2, 3].map(|k| &b[(i + k) * nb / 2..(i + k + 1) * nb / 2]);
                     neon_quant::dot4_q2_0_q8_0(rows, x, xd, xsum.expect("Q2_0 decode needs the activation sums"))
                 }
+                // No four-row IQ1_S kernel yet; `quant_rows` keeps it on the
+                // one-row scalar path.
+                Weight::IQ1_S(b) => [0, 1, 2, 3].map(|k| crate::quant::scalar::dot_iq1_s_q8_0(&b[(i + k) * nb / 8..(i + k + 1) * nb / 8], x)),
                 Weight::Q4_K(b) => neon_quant::dot4_q4_k_q8_k([0, 1, 2, 3].map(|k| &b[(i + k) * nb / 8..(i + k + 1) * nb / 8]), k()),
                 Weight::Q6_K(b) => neon_quant::dot4_q6_k_q8_k([0, 1, 2, 3].map(|k| &b[(i + k) * nb / 8..(i + k + 1) * nb / 8]), k()),
                 Weight::Q8_0x4(b) => neon_quant::gemv4_q8_0x4(&b[group(i, nb)], x, xd),
@@ -531,6 +535,7 @@ fn mmla4<const P: usize>(w: &Weight, rows: [usize; 4], ps: [usize; P], xp: &[neo
             Weight::Q1_0(b) => neon_quant::mmla4_q1_0(rows.map(|i| &b[i * nb / 4..(i + 1) * nb / 4]), x),
             Weight::Q1_0t(b) => neon_quant::mmla4_q1_0t(rows.map(|i| &b[i * nb / 4..(i + 1) * nb / 4]), x),
             Weight::Q2_0(b) => neon_quant::mmla4_q2_0(rows.map(|i| &b[i * nb / 2..(i + 1) * nb / 2]), x),
+            Weight::IQ1_S(_) => unreachable!("IQ1_S has no smmla kernel; linear_* keep it off this path"),
             Weight::F32(_) => unreachable!(),
         }
     }
@@ -725,7 +730,8 @@ unsafe fn quant_rows(
 ) {
     let nb = n / QK;
     let nbk = n / QK_K;
-    let fast = has_dot4();
+    // IQ1_S has no four-row kernel yet: its rows take the scalar path.
+    let fast = has_dot4() && !matches!(w, Weight::IQ1_S(_));
     let mut i = r.start;
     while i < r.end {
         let step = if fast && i + 4 <= r.end { 4 } else { 1 };
@@ -756,7 +762,7 @@ pub fn linear_batch_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w:
     let Weight::F32(f) = w else {
         assert_eq!((x.len(), out.len()), (t * n, t * d), "shapes");
         #[cfg(target_arch = "aarch64")]
-        let mmla = t > 1 && has_mmla();
+        let mmla = t > 1 && has_mmla() && !matches!(w, Weight::IQ1_S(_));
         #[cfg(not(target_arch = "aarch64"))]
         let mmla = false;
         // A K-quant-only product needs Q8_K, not Q8_0; the `smmla` prefill
@@ -815,7 +821,7 @@ pub fn linear_many_batch_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], 
     let p = p.unwrap();
     let n = x.len() / t;
     #[cfg(target_arch = "aarch64")]
-    let mmla = t > 1 && has_mmla();
+    let mmla = t > 1 && has_mmla() && !ws.iter().any(|w| matches!(w, Weight::IQ1_S(_)));
     #[cfg(not(target_arch = "aarch64"))]
     let mmla = false;
     // Q8_0 is needed only for a non-K-quant matrix or the `smmla` prefill
@@ -1225,6 +1231,55 @@ mod tests {
                 cases += 1;
             }
             assert!(cases >= 6, "only {cases} Q2_0 cases");
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// IQ1_S (1.5625 bits a weight) against gguf-py (`tools/gen_iq1_s.py`):
+    /// the row lookup equals gguf-py's dequantization exactly, and the
+    /// product with Q8_0 activations (one token and batched, one thread and
+    /// three) equals dequant(Q8_0(x)) @ dequant(W)ᵀ in float64 up to f32
+    /// rounding. gguf-py has no IQ1_S quantizer, so the blocks are built to
+    /// the format and gguf-py's decoder is the reference.
+    #[test]
+    fn iq1_s_matches_gguf_py() {
+        use crate::quant::{BlockIq1S, blocks_from_bytes};
+        use crate::weight::Store;
+        let Some(root) = golden("quant_iq1_s") else { return };
+        std::thread::spawn(move || {
+            let online = crate::sys::affinity::online_cpus().unwrap();
+            let pool = ThreadPool::new(&online[..3.min(online.len())]).unwrap();
+            let mut cases = 0;
+            for dir in std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path()) {
+                let (xs, x) = read_npy(&dir.join("x.npy"));
+                let (t, n) = (xs[0], xs[1]);
+                let (ds, deq) = read_npy(&dir.join("deq_iq1_s.npy"));
+                let d = ds[0];
+                let bytes = std::fs::read(dir.join("w_iq1_s.bin")).unwrap();
+                let w = Weight::IQ1_S(Store::Owned(blocks_from_bytes::<BlockIq1S>(&bytes)));
+                for r in 0..d {
+                    let mut row = vec![f32::NAN; n];
+                    w.row_f32(r, &mut row);
+                    assert!(row == deq[r * n..(r + 1) * n], "{} row {r}: dequantization differs", dir.display());
+                }
+                let want = arr(&dir, "out");
+                let bound = 1e-6 * (n as f32).sqrt();
+                for p in [None, Some(&pool)] {
+                    let mut all = vec![f32::NAN; t * d];
+                    linear_batch_on(p, &mut all, &x, &w, t);
+                    let (_, rel) = max_errors(&all, &want);
+                    assert!(rel < bound, "{} batch: rel {rel:.2e}", dir.display());
+                    for tt in 0..t {
+                        let mut one = vec![f32::NAN; d];
+                        linear_on(p, &mut one, &x[tt * n..(tt + 1) * n], &w);
+                        let (_, rel) = max_errors(&one, &want[tt * d..(tt + 1) * d]);
+                        assert!(rel < bound, "{} token {tt}: rel {rel:.2e}", dir.display());
+                    }
+                }
+                cases += 1;
+            }
+            assert!(cases >= 6, "only {cases} IQ1_S cases");
         })
         .join()
         .unwrap();

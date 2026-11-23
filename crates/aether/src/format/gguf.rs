@@ -85,6 +85,9 @@ pub enum GgmlType {
     Q1_0,
     /// 2 bits a weight, 64 to a block ([`crate::quant::BlockQ2_0`]).
     Q2_0,
+    /// 1.5625 bits a weight, 256 to a block ([`crate::quant::BlockIq1S`]).
+    #[allow(non_camel_case_types)] // ggml's name
+    IQ1_S,
     /// Any other type, by its ggml id (refused when its data is requested).
     Other(u32),
 }
@@ -101,6 +104,7 @@ impl GgmlType {
             14 => GgmlType::Q6_K,
             8 => GgmlType::Q8_0,
             30 => GgmlType::BF16,
+            19 => GgmlType::IQ1_S,
             41 => GgmlType::Q1_0,
             42 => GgmlType::Q2_0,
             other => GgmlType::Other(other),
@@ -119,6 +123,7 @@ impl GgmlType {
             GgmlType::Q5_K => 13,
             GgmlType::Q6_K => 14,
             GgmlType::BF16 => 30,
+            GgmlType::IQ1_S => 19,
             GgmlType::Q1_0 => 41,
             GgmlType::Q2_0 => 42,
             GgmlType::Other(id) => id,
@@ -136,6 +141,7 @@ impl GgmlType {
             GgmlType::Q4_K => Some(n / 256 * 144),
             GgmlType::Q5_K => Some(n / 256 * 176),
             GgmlType::Q6_K => Some(n / 256 * 210),
+            GgmlType::IQ1_S => Some(n / 256 * 50),
             GgmlType::Q1_0 => Some(n / 128 * 18),
             GgmlType::Q2_0 => Some(n / 64 * 18),
             GgmlType::Other(_) => None,
@@ -424,6 +430,26 @@ mod tests {
         let ffn = g.tensor("blk.0.ffn_down.weight").unwrap();
         assert_eq!(ffn.dims, [1536, 576]); // [cols, rows]: down maps 1536 → 576
         assert_eq!(g.data(q).unwrap().len(), 576 * 576 / 32 * 34);
+    }
+
+    /// The AtomicChat AD-IQ1_S file of the Inkling 2 Mini go/no-go
+    /// (plans/one-bit.md, B7): every tensor's span is a whole number of its
+    /// type's blocks, so the header and the IQ1_S / Q2_0 mixed layout load
+    /// (the architecture itself is not implemented). Header only: the
+    /// mapping is lazy.
+    #[test]
+    fn inkling_2_mini_ad_iq1_s_header() {
+        let Some(p) = crate::testutil::host_golden("inkling/Inkling-2-Mini-AD-IQ1_S.gguf") else { return };
+        let g = Gguf::open(p).unwrap();
+        assert_eq!(g.get("general.architecture").and_then(Value::as_str), Some("inkling2_loop"));
+        assert_eq!(g.get("inkling2_loop.block_count").and_then(Value::as_u64), Some(24));
+        assert_eq!(g.get("inkling2_loop.expert_count").and_then(Value::as_u64), Some(128));
+        assert_eq!(g.tensors.len(), 704);
+        let t = |name: &str| g.tensor(name).unwrap_or_else(|| panic!("no {name}"));
+        assert_eq!((t("blk.0.ffn_gate_up_exps.weight").ty, t("blk.0.ffn_down_exps.weight").ty), (GgmlType::IQ1_S, GgmlType::Q2_0));
+        assert_eq!((t("token_embd.weight").ty, t("output.weight").ty), (GgmlType::Q4_K, GgmlType::Q6_K));
+        // 128 experts of 2304×2304 IQ1_S weights: 50 bytes a 256.
+        assert_eq!(g.data(t("blk.0.ffn_gate_up_exps.weight")).unwrap().len(), 128 * 2304 * 2304 / 256 * 50);
     }
 
     /// PrismML's older group-128 Q2_0 / PQ2_0 files use type 42 with a

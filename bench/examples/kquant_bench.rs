@@ -72,6 +72,7 @@ fn per_row_bytes(w: &Weight, cols: usize) -> usize {
         Weight::Q6_Kx4(_) => cols / 256 * 210,
         Weight::Q1_0(_) | Weight::Q1_0t(_) => cols / 128 * 18,
         Weight::Q2_0(_) => cols / 64 * 18,
+        Weight::IQ1_S(_) => cols / 256 * 50,
     }
 }
 

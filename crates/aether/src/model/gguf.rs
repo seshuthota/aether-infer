@@ -459,6 +459,7 @@ pub(crate) fn matrix(g: &Gguf, name: &str, rows: usize, cols: usize) -> io::Resu
         GgmlType::Q6_K => Weight::Q6_K(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 256)?)),
         GgmlType::Q1_0 => Weight::Q1_0(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 128)?)),
         GgmlType::Q2_0 => Weight::Q2_0(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 64)?)),
+        GgmlType::IQ1_S => Weight::IQ1_S(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 256)?)),
         GgmlType::F16 | GgmlType::BF16 => Weight::from(widen(g.data(t)?, t.ty, n)),
         GgmlType::Q5_K => return Err(bad(format!("{name}: Q5_K is only supported for lookup tables"))),
         GgmlType::Other(id) => return Err(bad(format!("{name}: ggml type {id} is not supported"))),

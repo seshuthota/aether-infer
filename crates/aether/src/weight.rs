@@ -7,8 +7,8 @@
 use crate::aligned::AlignedBuf;
 use crate::format::mmap::Mmap;
 use crate::quant::{
-    self, BlockQ1_0, BlockQ1_0t, BlockQ2_0, BlockQ4_0, BlockQ4_0x4, BlockQ4_K, BlockQ4_Kx4, BlockQ5_0, BlockQ5_0x4, BlockQ5_K, BlockQ6_K, BlockQ6_Kx4,
-    BlockQ8_0, BlockQ8_0x4, QK, QK_K, QK1, QK2,
+    self, BlockIq1S, BlockQ1_0, BlockQ1_0t, BlockQ2_0, BlockQ4_0, BlockQ4_0x4, BlockQ4_K, BlockQ4_Kx4, BlockQ5_0, BlockQ5_0x4, BlockQ5_K, BlockQ6_K,
+    BlockQ6_Kx4, BlockQ8_0, BlockQ8_0x4, QK, QK_K, QK1, QK1S, QK2,
 };
 use std::marker::PhantomData;
 use std::ops::Deref;
@@ -133,6 +133,12 @@ pub enum Weight {
     /// (i+1)·cols/64`. Kept in the file's layout: the NEON kernel's `tbl`
     /// expansion reads it directly, so there is no repacked variant.
     Q2_0(Store<BlockQ2_0>),
+    /// 1.5625 bits a weight (read from GGUF): row `i` is blocks
+    /// `i·cols/256 .. (i+1)·cols/256`. No repacked variant: the scalar
+    /// reference kernel reads the file layout (a NEON kernel would come
+    /// with a transposed copy, as Q1_0's did).
+    #[allow(non_camel_case_types)] // ggml's name
+    IQ1_S(Store<BlockIq1S>),
     /// Q8_0 rows repacked four at a time ([`BlockQ8_0x4`]) for the `smmla`
     /// kernels: group `g` (rows 4g..4g+4) is blocks `g·cols/32 ..
     /// (g+1)·cols/32`.
@@ -272,7 +278,14 @@ impl Weight {
             Weight::Q8_0(_) | Weight::Q8_0x4(_) => Format::Q8_0,
             Weight::Q4_0(_) | Weight::Q4_0x4(_) => Format::Q4_0,
             Weight::Q5_0(_) | Weight::Q5_0x4(_) => Format::Q5_0,
-            Weight::Q4_K(_) | Weight::Q6_K(_) | Weight::Q4_Kx4(_) | Weight::Q6_Kx4(_) | Weight::Q1_0(_) | Weight::Q1_0t(_) | Weight::Q2_0(_) => return None,
+            Weight::Q4_K(_)
+            | Weight::Q6_K(_)
+            | Weight::Q4_Kx4(_)
+            | Weight::Q6_Kx4(_)
+            | Weight::Q1_0(_)
+            | Weight::Q1_0t(_)
+            | Weight::Q2_0(_)
+            | Weight::IQ1_S(_) => return None,
         })
     }
 
@@ -284,7 +297,8 @@ impl Weight {
         }
     }
 
-    /// "f32", "q8_0", "q4_0", "q5_0", "q4_k", "q6_k" or "q1_0".
+    /// "f32", "q8_0", "q4_0", "q5_0", "q4_k", "q6_k", "q1_0", "q2_0" or
+    /// "iq1_s".
     pub fn format_name(&self) -> &'static str {
         match self {
             Weight::F32(_) => "f32",
@@ -295,6 +309,7 @@ impl Weight {
             Weight::Q6_K(_) | Weight::Q6_Kx4(_) => "q6_k",
             Weight::Q1_0(_) | Weight::Q1_0t(_) => "q1_0",
             Weight::Q2_0(_) => "q2_0",
+            Weight::IQ1_S(_) => "iq1_s",
         }
     }
 
@@ -310,6 +325,7 @@ impl Weight {
             Weight::Q1_0(b) => std::mem::size_of_val::<[BlockQ1_0]>(b),
             Weight::Q1_0t(b) => std::mem::size_of_val::<[BlockQ1_0t]>(b),
             Weight::Q2_0(b) => std::mem::size_of_val::<[BlockQ2_0]>(b),
+            Weight::IQ1_S(b) => std::mem::size_of_val::<[BlockIq1S]>(b),
             Weight::Q8_0x4(b) => std::mem::size_of_val::<[BlockQ8_0x4]>(b),
             Weight::Q4_0x4(b) => std::mem::size_of_val::<[BlockQ4_0x4]>(b),
             Weight::Q5_0x4(b) => std::mem::size_of_val::<[BlockQ5_0x4]>(b),
@@ -451,6 +467,7 @@ impl Weight {
             Weight::Q1_0(b) => quant::dequantize_q1_0(&b[i * cols / QK1..(i + 1) * cols / QK1], out),
             Weight::Q1_0t(b) => quant::dequantize_q1_0t(&b[i * cols / QK1..(i + 1) * cols / QK1], out),
             Weight::Q2_0(b) => quant::dequantize_q2_0(&b[i * cols / QK2..(i + 1) * cols / QK2], out),
+            Weight::IQ1_S(b) => quant::dequantize_iq1_s(&b[i * cols / QK1S..(i + 1) * cols / QK1S], out),
             Weight::Q8_0x4(b) => quant::dequantize_q8_0x4(&b[i / 4 * cols / QK..(i / 4 + 1) * cols / QK], i % 4, out),
             Weight::Q4_0x4(b) => quant::dequantize_q4_0x4(&b[i / 4 * cols / QK..(i / 4 + 1) * cols / QK], i % 4, out),
             Weight::Q5_0x4(b) => quant::dequantize_q5_0x4(&b[i / 4 * cols / QK..(i / 4 + 1) * cols / QK], i % 4, out),

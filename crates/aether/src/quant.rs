@@ -1,6 +1,6 @@
 //! Block quantization, byte-compatible with llama.cpp / GGUF: Q8_0, Q4_0,
-//! Q5_0, and the K-quants Q4_K and Q6_K and the 1-bit Q1_0 / 2-bit Q2_0
-//! (read from GGUF files only).
+//! Q5_0, and the K-quants Q4_K and Q6_K and the read-only 1-bit Q1_0,
+//! 2-bit Q2_0 and 1.5625-bit IQ1_S.
 //!
 //! Decode reads every weight once per token, so its speed is set by bytes
 //! per weight. f32 is 4 bytes; Q8_0 is 34 bytes per 32 weights (8.5 bits
@@ -116,6 +116,46 @@ const _: () = assert!(std::mem::size_of::<BlockQ2_0>() == 18);
 const _: () = assert!(std::mem::size_of::<BlockQ8_0>() == 34);
 const _: () = assert!(std::mem::size_of::<BlockQ4_0>() == 18);
 const _: () = assert!(std::mem::size_of::<BlockQ5_0>() == 22);
+
+mod iq1_s_grid;
+
+/// Weights per [`BlockIq1S`].
+pub const QK1S: usize = 256;
+
+/// The offset IQ1_S's grid carries, ±1/8: a grid value 0 becomes −1/8 or
+/// +1/8, so a weight is one of −9/8, −1/8, 1/8 or 9/8 (times `dl`).
+pub const IQ1S_DELTA: f32 = 0.125;
+
+/// 256 weights as 1.5625 bits each, ggml's IQ1_S (Inkling 2 Mini's expert
+/// gate/up matrices): 50 bytes. Every 32 weights share one 3-bit scale and
+/// a delta sign; each 8 weights are one of 2048 learned grids of −1/0/+1.
+///
+/// ```text
+/// f16 d | qs[32] | u16 qh[8]
+/// ```
+///
+/// Group `ib` (of 8): `dl = d·(2·((qh[ib] >> 12) & 7) + 1)`, the delta is
+/// ±[`IQ1S_DELTA`] by bit 15 of `qh[ib]`, and the four 8-weight grids are
+/// `qs[4·ib + l] | (((qh[ib] >> 3·l) & 7) << 8)`, read from
+/// [`iq1_s_grid::GRID`]. Read from GGUF files only.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockIq1S {
+    pub d: u16,
+    /// The low 8 index bits of the 32 weights' four grids.
+    pub qs: [u8; QK1S / 8],
+    /// Per 32 weights: the grids' high 3 index bits in 0..12, the scale in
+    /// 12..15, the delta sign in bit 15.
+    pub qh: [u16; QK1S / 32],
+}
+
+const _: () = assert!(std::mem::size_of::<BlockIq1S>() == 50);
+
+/// Value `j` (0..8) of IQ1_S grid `idx`: −1, 0 or 1.
+#[inline]
+fn iq1_s_grid_value(idx: usize, j: usize) -> i32 {
+    ((iq1_s_grid::GRID[idx] >> (2 * j)) & 3) as i32 - 1
+}
 
 pub use crate::format::safetensors::f16_to_f32;
 
@@ -320,6 +360,23 @@ pub fn dequantize_q2_0(blocks: &[BlockQ2_0], out: &mut [f32]) {
         let d = f16_to_f32(blk.d);
         for (j, v) in o.iter_mut().enumerate() {
             *v = ((blk.qs[j / 4] >> (2 * (j % 4))) & 3) as i32 as f32 * d - d;
+        }
+    }
+}
+
+pub fn dequantize_iq1_s(blocks: &[BlockIq1S], out: &mut [f32]) {
+    assert_eq!(out.len(), blocks.len() * QK1S);
+    for (blk, o) in blocks.iter().zip(out.as_chunks_mut::<QK1S>().0.iter_mut()) {
+        let d = f16_to_f32(blk.d);
+        for (ib, &qh) in blk.qh.iter().enumerate() {
+            let dl = d * (2 * ((qh >> 12) & 7) + 1) as f32;
+            let delta = if qh & 0x8000 != 0 { -IQ1S_DELTA } else { IQ1S_DELTA };
+            for l in 0..4 {
+                let idx = blk.qs[4 * ib + l] as usize | (((qh >> (3 * l)) & 7) as usize) << 8;
+                for (j, v) in o[32 * ib + 8 * l..32 * ib + 8 * l + 8].iter_mut().enumerate() {
+                    *v = dl * (iq1_s_grid_value(idx, j) as f32 + delta);
+                }
+            }
         }
     }
 }
@@ -1375,6 +1432,36 @@ pub mod scalar {
                 s += isum as f32 * f16_to_f32(v.d);
             }
             acc += f16_to_f32(w.d) * s;
+        }
+        acc
+    }
+
+    /// (b) IQ1_S row · Q8_0 `x`: each 256-weight block spans eight
+    /// activation blocks, and its eight groups of 32 are one each. A grid
+    /// value is −1, 0 or 1, so the group's sum is an integer dot plus the
+    /// delta times the activation's sum; both exact in f32.
+    pub fn dot_iq1_s_q8_0(row: &[BlockIq1S], x: &[BlockQ8_0]) -> f32 {
+        assert_eq!(row.len() * 8, x.len());
+        let mut acc = 0.0f32;
+        for (w, xs) in row.iter().zip(x.as_chunks::<8>().0) {
+            let d = f16_to_f32(w.d);
+            let mut s = 0.0f32;
+            for (ib, v) in xs.iter().enumerate() {
+                let qh = w.qh[ib];
+                let dl = d * (2 * ((qh >> 12) & 7) + 1) as f32;
+                let delta = if qh & 0x8000 != 0 { -IQ1S_DELTA } else { IQ1S_DELTA };
+                let (mut gsum, mut qsum) = (0i32, 0i32);
+                for l in 0..4 {
+                    let idx = w.qs[4 * ib + l] as usize | (((qh >> (3 * l)) & 7) as usize) << 8;
+                    for j in 0..8 {
+                        let q = v.qs[8 * l + j] as i32;
+                        gsum += iq1_s_grid_value(idx, j) * q;
+                        qsum += q;
+                    }
+                }
+                s += dl * f16_to_f32(v.d) * (gsum as f32 + delta * qsum as f32);
+            }
+            acc += s;
         }
         acc
     }
