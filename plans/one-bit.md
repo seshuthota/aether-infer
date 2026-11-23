@@ -602,6 +602,8 @@ KL, wikitext-2, 2 chunks of 512 against `llama-perplexity
 | 2B | 23.9408 | 23.8700 | **0.000187** | 99.608 % |
 | 2B, 4 chunks | 24.8773 | 24.7436 | **0.000211** | 99.412 % |
 | 4B | 16.6816 | 16.6754 | **0.000191** | 99.216 % |
+| 4B, 4 chunks | 16.1245 | 16.0902 | **0.000204** | 99.118 % |
+| 9B, 2 chunks | 15.6819 | 15.6717 | **0.000222** | 99.608 % |
 
 Memory at `-c 512` on the PC: peak RSS 644,900 / 1,358,392 / 2,392,580 kB
 for 2B/4B/9B; weights read per token 535.7 / 1201.0 / 2545.6 MB.
@@ -627,4 +629,6 @@ The device was offline for the whole session (no USB device, no mDNS
 record, `192.168.29.11` unreachable), so the 2B/4B phone KLD, memory and
 speed rows and the 1.7B reference in the same session are **not
 measured**. The user chose to skip them rather than wait. Everything
-above is PC only; the phone numbers are still owed.
+above is PC only; the phone numbers are still owed. The exact build,
+push, memory, greedy/KLD and speed commands are in
+`../Aether/results/one-bit/b5b-phone-runbook-2026-11-23.md`.
