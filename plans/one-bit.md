@@ -48,7 +48,7 @@ is the gap Aether's int8 GPU prompt path closes for Gemma.
 | B2b | Q1_0 decode: load-time bit transpose (H1), activation sums shared across rows (H2), dynamic/static split check (H3) | phone | done: 1.7B 227.49/68.33, 8B 43.67/16.53 at 2.75/2.65 vs llama 235.58/56.09, 45.29/12.84 |
 | B4 | Q1_0 on the GPU: decode GEMV first (the gate), then a Qwen3 path | phone | done: gate 23.75–24.42 tok/s / 25.3–26.0 GB/s (cold), 1.62–1.67× the CPU at 2.40; below the 25 tok/s gate, no model path built |
 | B5 | Q2_0 (ternary) on the CPU, Ternary Bonsai 1.7B; GPU not built | PC, phone | done: load, NEON/i8mm, KLD 0.000227 (PC) / 0.000240 (phone), second-step 138.24/43.27 vs llama 47.96/37.90 |
-| B5b | Ternary-Bonsai-2 2B/4B/9B (`qwen35`, folded Hadamard + Q2_0) | PC, phone | done on PC: greedy 16/15/16, KLD 0.000187 / 0.000191; phone pending |
+| B5b | Ternary-Bonsai-2 2B/4B/9B (`qwen35`, folded Hadamard + Q2_0) | PC, phone | done: PC KLD 0.000187/0.000191/0.000222, phone KLD 0.000200/0.000186/0.000214; second-step phone 104.62/43.10/24.97 pp128 |
 | B6 | The 27B models (Qwen3.6 architecture: check against the Qwen3.5 support first) | PC, phone | |
 
 ## B1 results (2026-11-22, PC: i7-13620H, CPU)
@@ -623,12 +623,30 @@ tree: **256 CPU tests passed, 1 ignored, 24 Vulkan tests, 3 doc-tests**,
 in 9808 s + 196 s, `all checks passed`
 (`../Aether/results/one-bit/b5b-full-2026-11-23.txt`).
 
-### Phone: not run
+### Phone results (2026-11-23)
 
-The device was offline for the whole session (no USB device, no mDNS
-record, `192.168.29.11` unreachable), so the 2B/4B phone KLD, memory and
-speed rows and the 1.7B reference in the same session are **not
-measured**. The user chose to skip them rather than wait. Everything
-above is PC only; the phone numbers are still owed. The exact build,
-push, memory, greedy/KLD and speed commands are in
-`../Aether/results/one-bit/b5b-phone-runbook-2026-11-23.md`.
+iQOO 13, 6 threads on cores 2–7, screen kept on, settings restored.
+Greedy is byte-identical to llama.cpp for 2B, 4B and 9B.
+
+KLD, 2 chunks of 512 (phone): 2B **0.000200** (99.608 %), 4B
+**0.000186** (99.216 %), 9B **0.000214** (99.804 %); 510 tokens in
+13.1 / 28.6 / 57.9 s.
+
+Peak RSS at `-c 512`: 652,168 / 1,354,044 / 2,395,672 kB; MemAvailable
+stayed above 6.7 GB. Recurrent state and KV: 18.9 MB + 24 KiB/token
+(2B); 50.3 MB + 64 KiB/token (4B/9B).
+
+Speed, 3 alternated cooled rounds, all 48 jobs at the second step
+2.40/2.44 GHz (board 36.7–39.4 °C start, 36.8–37.5 °C end), pp128/tg64:
+
+| model | Aether | llama.cpp | ratio |
+| --- | --- | --- | --- |
+| 2B | 104.62 / 35.65 | 47.88 / 30.45 | 218.5 % / 117.1 % |
+| 4B | 43.10 / 15.89 | 18.59 / 14.18 | 231.8 % / 112.1 % |
+| 9B | 24.97 / 7.98 | 10.05 / 7.99 | 248.5 % / 99.9 % |
+| 1.7B Q2_0 ref | 137.16 / 43.27 | 48.07 / 37.75 | 285.3 % / 114.6 % |
+
+Effective decode GB/s: Aether 19.10 / 19.08 / 20.31 / 20.95; llama
+16.31 / 17.03 / 20.34 / 18.28. The hybrid stack does not lose the Q2_0
+picture. Raw: `../Aether/results/one-bit/b5b-phone-{kl,speed}-2026-11-23.txt`
+and the two `.md` records.
