@@ -96,6 +96,9 @@ pub struct Device {
     pub cores: Option<Vec<usize>>,
     /// With the GPU: run the prompt on the CPU (`Backend::GpuWithCpuPrompt`).
     pub cpu_prompt: bool,
+    /// With the GPU: run the prompt on the GPU and decode on the CPU
+    /// (`Backend::GpuWithCpuDecode`).
+    pub cpu_decode: bool,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
@@ -174,6 +177,7 @@ impl Device {
                 self.cores = Some(aether::parse_cpu_list(&v).unwrap_or_else(|e| args.fail(&format!("{flag} {v}: {e}"))));
             }
             "--cpu-prompt" => self.cpu_prompt = true,
+            "--cpu-decode" => self.cpu_decode = true,
             _ => return false,
         }
         true
@@ -201,6 +205,7 @@ impl Device {
         match self.kind {
             Kind::Cpu => Backend::Cpu { cores: Some(self.cpu_cores()) },
             Kind::Gpu if self.cpu_prompt => Backend::GpuWithCpuPrompt { cores: self.cpu_cores() },
+            Kind::Gpu if self.cpu_decode => Backend::GpuWithCpuDecode { cores: self.cpu_cores() },
             Kind::Gpu => Backend::Gpu,
             // Six DSP threads are the fastest measured; -t is the CPU's.
             Kind::Dsp => Backend::Dsp { dir: None, threads: 6 },

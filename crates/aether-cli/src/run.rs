@@ -50,6 +50,7 @@ llama.cpp's flags (llama-completion / llama-cli -no-cnv):
 Aether's own:
   --cores LIST              the cores as a list (2-7)
   --cpu-prompt              with the GPU: the prompt on the CPU, decode on the GPU
+  --cpu-decode              with the GPU: the prompt on the GPU, decode on the CPU (Gemma 4, LFM3)
   --hide-reasoning          keep a <think> span out of the output
   --lookup K                prompt-lookup decoding with up to K draft tokens
 

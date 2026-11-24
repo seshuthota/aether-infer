@@ -7,6 +7,16 @@ change between minor versions.
 
 ## Unreleased
 
+- GPU prompt, CPU decode: `Backend::GpuWithCpuDecode { cores }` (with
+  `aether_open_gpu_cpu_decode`, `Aether.openGpuCpuDecode` and
+  `aether --cpu-decode`) runs the prompt batched on the GPU, copies its KV
+  cache (and LFM3's conv states) into a CPU copy of the model, and decodes
+  there — Gemma 4 and LFM3 only. The handover is 1.93 ms for Gemma 4 at
+  2048 tokens; the second copy of the weights peaks at 4.6 GB PSS with the
+  GPU's mapped pages kept, 3.3 GB with them released (the backend releases
+  them), and 3.3 / 2.3 GB for LFM3. Later turns prompt on the CPU; lookup
+  and draft decoding are refused. The Rust `Backend` enum grows a variant
+  (0.x API), the C ABI and the AAR add symbols only.
 - Speech to text: Whisper (tiny, base, small; multilingual), from Hugging
   Face checkpoint directories, on the CPU. `audio.rs` (`Audio`, a
   mixed-radix FFT, Slaney's mel filter bank, Whisper's log-mel for one

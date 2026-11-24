@@ -758,6 +758,46 @@ pub unsafe extern "C" fn aether_open_gpu(path: *const c_char, cores: *const c_ch
     })
 }
 
+/// Loads for the GPU prompt and the CPU decode: the prompt runs batched on
+/// the GPU, then its KV cache (and LFM3's conv states) is copied into a CPU
+/// copy of the model on `cores`, which decodes from there. Later turns
+/// prompt on the CPU (the CPU's cache is the live one).
+/// `aether_prompt_on_cpu` stays 0 and `aether_decode_on_cpu` is 1 for these
+/// sessions. Costs a second copy of the weights in memory (the GPU's mapped
+/// weight pages are released after the upload). Gemma 4 and LFM3 only: a
+/// uniform model (Qwen, SmolLM2, Llama) returns `AETHER_ERR_LOAD` with an
+/// "unsupported" message. `max_seq` as in `aether_open`. A build without the
+/// `vulkan` feature falls back to a plain CPU session on `cores`; a Vulkan
+/// build with no usable GPU fails with `AETHER_ERR_LOAD`, as
+/// `aether_open_gpu` does (the caller can open a CPU session then).
+///
+/// # Safety
+/// As for `aether_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_open_gpu_cpu_decode(path: *const c_char, cores: *const c_char, max_seq: u32, out: *mut *mut AetherSession) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let cores = match unsafe { cores_arg(cores) } {
+            Ok(Some(c)) if !c.is_empty() => c,
+            Ok(_) => {
+                set_error("the GPU-prompt/CPU-decode backend needs cores");
+                return AETHER_ERR_ARGUMENT;
+            }
+            Err(code) => return code,
+        };
+        // A build without the feature has no GPU path at all: a CPU session
+        // keeps an app working. A Vulkan build with no usable GPU fails with
+        // AETHER_ERR_LOAD (as aether_open_gpu does), and so does a model this
+        // backend refuses (the uniform path): neither is silently switched.
+        #[cfg(not(feature = "vulkan"))]
+        let fallback = Some(Backend::Cpu { cores: Some(cores.clone()) });
+        #[cfg(feature = "vulkan")]
+        let fallback = None;
+        // SAFETY: caller's contract.
+        unsafe { open(path, out, max_seq, Backend::GpuWithCpuDecode { cores }, fallback) }
+    })
+}
+
 /// Loads a `--pure` Q4_0 `.gguf` (or a Q4_K_M one) for the Hexagon DSP:
 /// prompts in batches on its matrix unit (HMX; for Q4_K_M, 8 tokens a
 /// call on the vector units), then one DSP call per token. `dir` is a
@@ -889,7 +929,8 @@ pub unsafe extern "C" fn aether_set_lookup(session: *mut AetherSession, k: u32, 
 /// Whether `session` runs its prompts on the CPU: 1 for an `aether_open`
 /// session and for a GPU one opened with `cores` whose model takes a CPU
 /// prompt; 0 where the GPU or the DSP runs the prompt (a GPU session of
-/// Gemma 4 does even with `cores`); `AETHER_ERR_ARGUMENT` for null.
+/// Gemma 4 does even with `cores`, and so does an
+/// `aether_open_gpu_cpu_decode` one); `AETHER_ERR_ARGUMENT` for null.
 ///
 /// # Safety
 /// `session` must come from `aether_open` and not be closed.
@@ -899,6 +940,23 @@ pub unsafe extern "C" fn aether_prompt_on_cpu(session: *const AetherSession) -> 
         // SAFETY: caller's contract (only read).
         match unsafe { session_arg(session.cast_mut()) } {
             Ok(s) => s.session.prompt_on_cpu().into(),
+            Err(code) => code,
+        }
+    })
+}
+
+/// Whether `session` decodes on the CPU behind a GPU prompt
+/// (`aether_open_gpu_cpu_decode`): 0 everywhere else.
+/// `AETHER_ERR_ARGUMENT` for null.
+///
+/// # Safety
+/// `session` must come from `aether_open` and not be closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_decode_on_cpu(session: *const AetherSession) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract (only read).
+        match unsafe { session_arg(session.cast_mut()) } {
+            Ok(s) => s.session.decode_on_cpu().into(),
             Err(code) => code,
         }
     })
@@ -2414,6 +2472,48 @@ mod tests {
             aether_close(s);
             assert!(!out.is_empty() && stats.decode_tokens == 7, "decode {} out {}", stats.decode_tokens, out.len());
             assert!(!out.windows(8).any(|w| w == b"</think"), "the thinking span leaked: {:?}", String::from_utf8_lossy(&out));
+        }
+    }
+
+    /// The GPU prompt / CPU decode symbol: a Gemma-4-path file (LFM3 here)
+    /// opens, reports `aether_prompt_on_cpu` 0 and `aether_decode_on_cpu` 1,
+    /// and generates. A uniform model (Qwen) is refused before any GPU work,
+    /// with no CPU fallback in a Vulkan build: refused, not silently
+    /// switched. A build without vulkan is a CPU session by design and is
+    /// not this test's subject.
+    #[test]
+    fn c_abi_gpu_cpu_decode() {
+        if !cfg!(feature = "vulkan") {
+            return;
+        }
+        // The refusal needs no GPU (the guard is before `Gpu::new`), so it
+        // runs even on a host with no usable Vulkan device.
+        let Some(qwen) = golden("gguf/qwen2.5-0.5b-q4_0.gguf") else { return };
+        let qpath = CString::new(qwen.to_str().unwrap()).unwrap();
+        let mut s: *mut AetherSession = std::ptr::null_mut();
+        unsafe {
+            let code = aether_open_gpu_cpu_decode(qpath.as_ptr(), c"0-1".as_ptr(), 128, &mut s);
+            if code == AETHER_OK {
+                aether_close(s);
+            }
+            assert_eq!(code, AETHER_ERR_LOAD, "a uniform model must be refused, not switched: {:?}", CStr::from_ptr(aether_last_error()));
+        }
+        let Some(model) = golden("gguf/LFM3-1.7B-QAD-Q4_0.gguf") else { return };
+        let path = CString::new(model.to_str().unwrap()).unwrap();
+        let mut s: *mut AetherSession = std::ptr::null_mut();
+        unsafe {
+            if aether_open_gpu_cpu_decode(path.as_ptr(), c"0-3".as_ptr(), 128, &mut s) != AETHER_OK {
+                assert!(!cfg!(all(feature = "vulkan", target_os = "android")), "{:?}", CStr::from_ptr(aether_last_error()));
+                return;
+            }
+            assert_eq!(aether_prompt_on_cpu(s), 0);
+            assert_eq!(aether_decode_on_cpu(s), 1);
+            let (mut out, mut stats) = (Vec::<u8>::new(), AetherStats::default());
+            let prompt = CString::new("Once upon a time").unwrap();
+            assert_eq!(aether_generate(s, prompt.as_ptr(), 0, 0.0, 0.9, 4, 1, collect, &mut out as *mut _ as *mut c_void, &mut stats), AETHER_OK);
+            assert_eq!(aether_decode_on_cpu(s), 1);
+            aether_close(s);
+            assert!(!out.is_empty() && stats.decode_tokens > 0, "decode {} out {}", stats.decode_tokens, out.len());
         }
     }
 

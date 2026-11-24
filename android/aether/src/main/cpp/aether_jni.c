@@ -72,6 +72,21 @@ Java_dev_aether_Aether_nativeOpenGpu(JNIEnv *env, jclass cls, jbyteArray path, j
 }
 
 JNIEXPORT jlong JNICALL
+Java_dev_aether_Aether_nativeOpenGpuCpuDecode(JNIEnv *env, jclass cls, jbyteArray path, jbyteArray cores, jint max_seq) {
+    (void)cls;
+    char *p = cstr(env, path), *c = cstr(env, cores);
+    AetherSession *s = NULL;
+    int code = aether_open_gpu_cpu_decode(p, c, (uint32_t)max_seq, &s);
+    free(p);
+    free(c);
+    if (code != AETHER_OK) {
+        throw_error(env);
+        return 0;
+    }
+    return (jlong)(intptr_t)s;
+}
+
+JNIEXPORT jlong JNICALL
 Java_dev_aether_Aether_nativeOpenDsp(JNIEnv *env, jclass cls, jbyteArray path, jbyteArray dir, jint max_seq) {
     (void)cls;
     char *p = cstr(env, path), *d = cstr(env, dir);
@@ -478,6 +493,13 @@ Java_dev_aether_Aether_nativePromptOnCpu(JNIEnv *env, jclass cls, jlong handle) 
     (void)env;
     (void)cls;
     return aether_prompt_on_cpu((const AetherSession *)(intptr_t)handle) == 1;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_dev_aether_Aether_nativeDecodeOnCpu(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    return aether_decode_on_cpu((const AetherSession *)(intptr_t)handle) == 1;
 }
 
 /* aether_decide: the request's JSON in, the answer's JSON out (UTF-8

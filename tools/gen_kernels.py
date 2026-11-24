@@ -319,7 +319,16 @@ def main():
         save(root, f"attention_causal_8x1x{hs}_p2000_t256", q=q, k=k, v=v, out=attention_causal_ref(q, k, v, 2000))
         q, k, v = f32(4, 8, hs), f32(4, 1, hs), f32(4, 1, hs)
         save(root, f"attention_causal_8x1x{hs}_p0_t4", q=q, k=k, v=v, out=attention_causal_ref(q, k, v, 0))
-    for hs, pos0, nt, window in ((256, 600, 33, 320), (512, 1500, 64, 512), (256, 0, 4, 512)):
+    # The last case spans twice its window: the workgroup's scan is the
+    # union of its tokens' windows, not the whole batch.
+    for hs, pos0, nt, window in ((256, 600, 33, 320), (512, 1500, 64, 512), (256, 0, 4, 512), (256, 600, 256, 128)):
+        q, k, v = f32(nt, 8, hs), f32(pos0 + nt, 1, hs), f32(pos0 + nt, 1, hs)
+        save(root, f"gemma_window_8x1x{hs}_p{pos0}_t{nt}_w{window}", q=q, k=k, v=v,
+             window=np.array(window, np.float32), out=attention_causal_window_ref(q, k, v, pos0, window))
+    # The prompt attention as plain products (attn_mm.comp): a 2048-token
+    # prompt's last sliding batch (256 tokens at 1792, window 512), and a
+    # window at head size 512 that the batch straddles.
+    for hs, pos0, nt, window in ((256, 1792, 256, 512), (512, 300, 256, 128)):
         q, k, v = f32(nt, 8, hs), f32(pos0 + nt, 1, hs), f32(pos0 + nt, 1, hs)
         save(root, f"gemma_window_8x1x{hs}_p{pos0}_t{nt}_w{window}", q=q, k=k, v=v,
              window=np.array(window, np.float32), out=attention_causal_window_ref(q, k, v, pos0, window))

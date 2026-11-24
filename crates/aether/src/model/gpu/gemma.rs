@@ -47,7 +47,7 @@
 //! the few-token pass (lookup), the hybrid CPU prefill.
 
 use super::{AMAX_GROUPS, Mat, gemv_r, parts, per_stage, push};
-use crate::kernels::vulkan::{Bound, Buffer, Commands, Gpu, Kernel, Recorder, Result, groups_for};
+use crate::kernels::vulkan::{AttnGemmBinds, AttnGemmShape, Bound, Buffer, Commands, Gpu, Kernel, MatQT, Recorder, Result, groups_for};
 use crate::model::Config;
 use crate::model::transformer::Weights;
 use crate::weight::Weight;
@@ -150,8 +150,11 @@ struct Layer {
 /// them on the CPU ([`crate::model::transformer::ple_inputs`], one token).
 struct PleGpu {
     /// `[n_layers · ple_dim, dim]` (Q8_0 for the shipping files; a
-    /// re-quantized file keeps its format and runs the f32 `qx_gemm`).
-    proj: Mat,
+    /// re-quantized file keeps its format). With int8 products, in
+    /// `qx_gemm_q8`'s layout (`MatQT::new_paired`, x quantized by `qx_x`),
+    /// else `qx_gemv`'s for the f32 `qx_gemm`. Only the prompt reads it
+    /// (decode's per-layer inputs are the CPU's), so it is one copy either way.
+    proj: PleProj,
     /// `proj · x` over the batch, into the projection's output.
     gemm: Bound,
     finish: Bound,
@@ -162,6 +165,11 @@ struct PleGpu {
     /// `n_layers · ple_dim`: a token's row of both buffers and the
     /// projection's rows.
     row: usize,
+}
+
+enum PleProj {
+    F32(Mat),
+    Q8(MatQT),
 }
 
 pub struct GemmaGpu {
@@ -186,7 +194,18 @@ pub struct GemmaGpu {
     /// bits) where the matrices are Q4_0 and the GPU has int8 dot products;
     /// `Options::f32_gemm` keeps `qx_gemm.comp` on its own layout instead.
     i8: bool,
-    _conv_state: Buffer,
+    /// LFM3's conv states, six `u` rows a conv layer at each layer's
+    /// `state_off`; empty for Gemma 4.
+    conv_state: Buffer,
+    /// The KV cache, keys and values, every attention layer that owns one
+    /// at `cache_off` (shared layers read their source's); kept here so
+    /// [`GemmaGpu::download_cache`] can read it after the prompt.
+    kc: Buffer,
+    vc: Buffer,
+    /// The prompt's attention as plain products (the default for one K/V
+    /// head with fp16; `Options::attn_flash` keeps the one-pass shader),
+    /// with its five buffers (`Gpu::attn_gemm_sizes`).
+    attn_gemm: Option<(AttnGemmBinds, [Buffer; 5])>,
     logits: Buffer,
     logits_all: Option<Buffer>,
     params: Buffer,
@@ -262,6 +281,7 @@ impl GemmaGpu {
             Ok(b)
         };
         let zeros = |n: usize| f32buf(&vec![0.0; n]);
+        let mut kernels_extra: Vec<Kernel> = Vec::new();
 
         // Activations: one row per token of a batch; decode uses row 0.
         let x = zeros(batch * dim)?;
@@ -273,28 +293,6 @@ impl GemmaGpu {
         let hg = zeros(batch * max_hid)?;
         let (pg, pg2) = (zeros(batch * pd)?, zeros(batch * pd)?);
         let ple_in = zeros(batch * nl * pd)?;
-        // Gemma 4's per-layer inputs for a prompt: one Q8_0 product of the
-        // batch's embeddings, then the per-layer norm and table add. The
-        // table stays on the CPU (1.3 GB); its rows for a batch are
-        // dequantized into `table` before the product runs.
-        let mut ple_kernels = Vec::new();
-        let (ple, gain) = match weights.ple.as_ref() {
-            Some(p) if has_ple => {
-                let row = nl * pd;
-                let proj = mat(gpu, &[(&p.proj, row)], "per-layer proj", false)?;
-                let (out, table) = (zeros(batch * row)?, zeros(batch * row)?);
-                let gain = f32buf(&p.proj_norm)?;
-                let gemm_k = gpu.qx_gemm_kernel(proj.ty(), false, false)?;
-                let [q, d] = proj.bufs();
-                let gemm = gemm_k.bind(gpu, &[q, d, &x, &out])?;
-                let finish_k = gpu.ple_finish_kernel()?;
-                let finish = finish_k.bind(gpu, &[&out, &table, &gain, &ple_in])?;
-                ple_kernels.extend([gemm_k, finish_k]);
-                (Some(PleGpu { proj, gemm, finish, table, _out: out, row }), Some(gain))
-            }
-            _ => (None, None),
-        };
-
         // The prompt's int8 products: x quantized to 8 bits into one buffer
         // (48 bytes a 32-value piece), with the tuned path's nibble-pair
         // order, into the `MatQ4_0T` product.
@@ -303,6 +301,42 @@ impl GemmaGpu {
         // group's eight rows even when the last batch is not a multiple of
         // 8.
         let xq = zeros(Gpu::f16t_pad(batch) * max_width.div_ceil(32) * 12)?;
+
+        // Gemma 4's per-layer inputs for a prompt: one Q8_0 product of the
+        // batch's embeddings, then the per-layer norm and table add. The
+        // table stays on the CPU (1.3 GB); its rows for a batch are
+        // dequantized into `table` before the product runs.
+        let mut ple_kernels = Vec::new();
+        let (ple, gain) = match weights.ple.as_ref() {
+            Some(p) if has_ple => {
+                let row = nl * pd;
+                let (out, table) = (zeros(batch * row)?, zeros(batch * row)?);
+                let gain = f32buf(&p.proj_norm)?;
+                // int8 (x quantized by `qx_x`) where the products are; the
+                // f32 `qx_gemm` otherwise (and with `Options::f32_gemm`).
+                let (proj, gemm_k, gemm) = match i8.then(|| MatQT::new_paired(gpu, &p.proj, row)) {
+                    Some(m) => {
+                        let m = m.map_err(|e| format!("per-layer proj: {e}"))?;
+                        let k = gpu.qx_gemm_q8_kernel(m.ty, false)?;
+                        let b = k.bind(gpu, &[&m.q, &m.s, &xq, &out])?;
+                        (PleProj::Q8(m), k, b)
+                    }
+                    None => {
+                        let m = mat(gpu, &[(&p.proj, row)], "per-layer proj", false)?;
+                        let k = gpu.qx_gemm_kernel(m.ty(), false, false)?;
+                        let [q, d] = m.bufs();
+                        let b = k.bind(gpu, &[q, d, &x, &out])?;
+                        (PleProj::F32(m), k, b)
+                    }
+                };
+                let finish_k = gpu.ple_finish_kernel()?;
+                let finish = finish_k.bind(gpu, &[&out, &table, &gain, &ple_in])?;
+                ple_kernels.extend([gemm_k, finish_k]);
+                (Some(PleGpu { proj, gemm, finish, table, _out: out, row }), Some(gain))
+            }
+            _ => (None, None),
+        };
+
         let quant_k = gpu.quant_xp_kernel(false)?;
         let qx_xb = quant_k.bind(gpu, &[&xb, &xq])?;
         let qx_att = quant_k.bind(gpu, &[&att, &xq])?;
@@ -389,7 +423,7 @@ impl GemmaGpu {
         let post = Kernel::new(gpu, crate::spirv!("qkv_norm"), 6, 48)?;
         let attn = Kernel::new(gpu, crate::spirv!("attention"), 5, 28)?;
         let merge = Kernel::new(gpu, crate::spirv!("attention_merge"), 3, 12)?;
-        let flash = gpu.attention_flash_gemma_kernel()?;
+        let flash = gpu.attention_flash_gemma_kernel(opt.flash_sub)?;
         let geglu = Kernel::new(gpu, crate::spirv!("geglu"), 3, 16)?;
         let silu = u32::from(c.activation == crate::model::config::Activation::SwiGlu);
         let glu = Kernel::with_spec(gpu, crate::spirv!("geglu"), 3, 16, &[silu])?;
@@ -644,7 +678,19 @@ impl GemmaGpu {
         let (amax_parts, best) = (zeros(2 * AMAX_GROUPS)?, cached(1)?);
         let amax = argmax.bind(gpu, &[&logits, &amax_parts, &best])?;
 
-        let mut keep = vec![xb, att, tmp, qkv, hb12, hg, pg, pg2, kc, vc, parts_buf, final_norm, amax_parts];
+        // The prototype's buffers: one K/V head (every Gemma 4 layer's),
+        // the batch's query rows by the longest head, every position.
+        let attn_gemm = if !opt.attn_flash && c.n_kv_heads == 1 && gpu.info.fp16 {
+            let ks = gpu.attn_gemm_kernels()?;
+            let sizes = Gpu::attn_gemm_sizes(batch, c.n_heads, max_hs, c.seq_len);
+            let bufs: [Buffer; 5] = [gpu.buffer(sizes[0])?, gpu.buffer(sizes[1])?, gpu.buffer(sizes[2])?, gpu.buffer(sizes[3])?, gpu.buffer(sizes[4])?];
+            let binds = gpu.bind_attn_gemm(&ks, &qkv, &kc, &vc, &bufs, &att)?;
+            kernels_extra.extend(ks);
+            Some((binds, bufs))
+        } else {
+            None
+        };
+        let mut keep = vec![xb, att, tmp, qkv, hb12, hg, pg, pg2, parts_buf, final_norm, amax_parts];
         keep.extend(keep_norms);
         keep.extend(gain);
         let mut kernels = vec![rms, post, attn, merge, flash, geglu, glu, conv, gate, norm_add, softcap, argmax, quant_k];
@@ -652,6 +698,7 @@ impl GemmaGpu {
         kernels.extend(gemm_ks.into_iter().map(|(_, k)| k));
         kernels.extend(gemm_i8);
         kernels.extend(ple_kernels);
+        kernels.extend(kernels_extra);
         let mut m = GemmaGpu {
             config,
             batch,
@@ -666,7 +713,10 @@ impl GemmaGpu {
             qx_x,
             qx_pg2,
             i8,
-            _conv_state: conv_state,
+            conv_state,
+            kc,
+            vc,
+            attn_gemm,
             logits,
             logits_all,
             params,
@@ -813,12 +863,27 @@ impl GemmaGpu {
                         // so the shader divides q·k by √hs, as attention.comp
                         // does; attn_scale is not applied twice.
                         let scale = 1.0 / (a.hs as f32).sqrt();
-                        let mut p = push(&[c.n_heads as u32, c.n_kv_heads as u32, a.hs as u32, a.cache_off as u32, a.qkv_dim as u32, nt, a.window as u32]);
-                        p.extend(scale.to_le_bytes());
-                        let tq = Gpu::flash_tq(a.hs, c.n_heads / c.n_kv_heads);
-                        debug_assert!(tq > 0, "the guard admits no zero-token workgroup");
-                        r.dispatch(&a.flash, &p, [c.n_kv_heads as u32, (n as u32).div_ceil(tq as u32), 1]);
-                        end(r, "attention");
+                        if let Some((ag, _)) = &self.attn_gemm {
+                            let shape = AttnGemmShape {
+                                hs: a.hs,
+                                g: c.n_heads,
+                                qstride: a.qkv_dim,
+                                kv_dim: a.hs,
+                                cache_off: a.cache_off,
+                                pos: pos0,
+                                ntok: n,
+                                window: a.window,
+                                scale,
+                            };
+                            Gpu::record_attn_gemm(r, ag, &shape, &mut end);
+                        } else {
+                            let mut p = push(&[c.n_heads as u32, c.n_kv_heads as u32, a.hs as u32, a.cache_off as u32, a.qkv_dim as u32, nt, a.window as u32]);
+                            p.extend(scale.to_le_bytes());
+                            let tq = Gpu::flash_tq(a.hs, c.n_heads / c.n_kv_heads);
+                            debug_assert!(tq > 0, "the guard admits no zero-token workgroup");
+                            r.dispatch(&a.flash, &p, [c.n_kv_heads as u32, (n as u32).div_ceil(tq as u32), 1]);
+                            end(r, "attention");
+                        }
                     }
                     if let Some((gb, goff)) = &a.gate {
                         r.dispatch(gb, &push(&[a.hs as u32, a.qkv_dim as u32, *goff as u32, max_q as u32]), [c.n_heads as u32, nt, 1]);
@@ -1001,7 +1066,16 @@ impl GemmaGpu {
     fn record_ple(&self, r: &mut Recorder, n: usize, stages: &mut Vec<&'static str>) {
         let Some(ple) = &self.ple else { return };
         let row = ple.row;
-        r.dispatch(&ple.gemm, &push(&[row as u32, ple.proj.nb() as u32, n as u32, 0]), [row.div_ceil(64) as u32, n.div_ceil(64) as u32, 1]);
+        match &ple.proj {
+            PleProj::Q8(m) => {
+                Gpu::record_quant_x(r, &self.qx_x, 32 * m.nb, n);
+                r.barrier();
+                Gpu::record_qx_gemm_h(r, &ple.gemm, m, n, 0);
+            }
+            PleProj::F32(m) => {
+                r.dispatch(&ple.gemm, &push(&[row as u32, m.nb() as u32, n as u32, 0]), [row.div_ceil(64) as u32, n.div_ceil(64) as u32, 1]);
+            }
+        }
         r.barrier();
         r.stamp();
         stages.push("per-layer proj (batch)");
@@ -1031,6 +1105,30 @@ impl GemmaGpu {
         let all = self.logits_all.is_some();
         let nl = self.layers.len();
         let mut profile: Vec<(&'static str, f64)> = Vec::new();
+        // One submission per layer (a whole pass in one is what the PC's
+        // Intel GPU watchdog stopped part-way). The CPU records the next
+        // buffer while the GPU runs the ones queued; before submitting it
+        // waits until fewer than `depth` are in flight. On the PC's Intel
+        // GPU (i915) a submission that waits behind slow layers (Q4_K_M's
+        // f32 prompt, seconds a layer) hits the kernel's "Fence expiration
+        // time out" and runs before the one it depends on: PPL 392–8235
+        // against 51 four deep (not a barrier problem: an all-commands
+        // barrier at both ends of every buffer read the same), so it takes
+        // one in flight. The Adreno has no such timeout, and four deep is
+        // ~9 % faster there (Gemma 4 Q4_0 pp512/1024/2048: 325/316/306
+        // against 295/287/281 tok/s, 2026-11-21).
+        let depth = if gpu.info.vendor_id == 0x8086 { 1 } else { 4 };
+        let mut queued: Vec<(Commands, Vec<&'static str>)> = Vec::new();
+        let mut waited = 0usize;
+        let mut push = |cmds: Commands, stages: Vec<&'static str>| -> Result<()> {
+            while queued.len() - waited >= depth {
+                gpu.wait(&queued[waited].0)?;
+                waited += 1;
+            }
+            gpu.submit_async(&cmds)?;
+            queued.push((cmds, stages));
+            Ok(())
+        };
         if let Some(ple) = &self.ple {
             // The table is 1.3 GB and stays on the CPU; the batch's rows go
             // to the finish shader dequantized.
@@ -1044,15 +1142,7 @@ impl GemmaGpu {
             let mut stages = Vec::new();
             let rec = |r: &mut Recorder| self.record_ple(r, n, &mut stages);
             let cmds = if self.profile { gpu.record_timed(rec)? } else { gpu.record(rec)? };
-            gpu.submit(&cmds, self.spin)?;
-            if self.profile {
-                for (name, t) in per_stage(&stages, &gpu.stamps(&cmds)?) {
-                    match profile.iter_mut().find(|(k, _)| *k == name) {
-                        Some(e) => e.1 += t,
-                        None => profile.push((name, t)),
-                    }
-                }
-            }
+            push(cmds, stages)?;
         }
         // One submission per layer, then one for the classifier: a whole
         // prompt pass in one command buffer outlasts the driver's watchdog
@@ -1064,17 +1154,21 @@ impl GemmaGpu {
             let mut stages = Vec::new();
             let rec = |r: &mut Recorder| self.record_pass(r, n, pos, all, l.min(nl)..(l + 1).min(nl), l == nl, &mut stages);
             let cmds = if self.profile { gpu.record_timed(rec)? } else { gpu.record(rec)? };
-            gpu.submit(&cmds, self.spin)?;
-            if self.profile {
-                for (name, t) in per_stage(&stages, &gpu.stamps(&cmds)?) {
+            push(cmds, stages)?;
+        }
+        while waited < queued.len() {
+            gpu.wait(&queued[waited].0)?;
+            waited += 1;
+        }
+        if self.profile {
+            for (cmds, stages) in &queued {
+                for (name, t) in per_stage(stages, &gpu.stamps(cmds)?) {
                     match profile.iter_mut().find(|(n, _)| *n == name) {
                         Some(e) => e.1 += t,
                         None => profile.push((name, t)),
                     }
                 }
             }
-        }
-        if self.profile {
             self.batch_profile = profile;
         }
         let v = self.config.vocab_size;
@@ -1082,6 +1176,71 @@ impl GemmaGpu {
             Some(l) => &l.as_slice::<f32>()[..n * v],
             None => &self.logits.as_slice::<f32>()[..v],
         })
+    }
+
+    /// Whether a prompt's attention runs as plain products (else the
+    /// one-pass shader).
+    pub fn attn_products(&self) -> bool {
+        self.attn_gemm.is_some()
+    }
+
+    /// Copies the prompt's KV cache (positions `0..n`) and LFM3's conv
+    /// states into `cpu`, through the CPU cache's rings: after this the CPU
+    /// decodes from position `n`. `n` must be the number of positions the
+    /// last [`GemmaGpu::forward_batch`] chunks fed.
+    pub fn download_cache(&self, cpu: &mut crate::model::transformer::Transformer, n: usize) -> Result<()> {
+        let c = &self.config;
+        assert!(n <= c.seq_len, "{n} positions, seq_len {}", c.seq_len);
+        let (k, v) = (self.kc.as_slice::<f32>(), self.vc.as_slice::<f32>());
+        for (l, ly) in self.layers.iter().enumerate() {
+            match &ly.mixer {
+                Mixer::Attn(a) if c.owns_kv(l) => {
+                    let Some((_, rows, kv)) = cpu.cache_place(l) else {
+                        return Err(format!("layer {l}: the CPU's KV cache has no rows"));
+                    };
+                    // The CPU keeps `min(n, rows)` positions (a sliding
+                    // ring); the GPU keeps all n. Feed the tail, which is
+                    // the part the window can still read.
+                    let rows = rows.min(n);
+                    let src = a.cache_off + (n - rows) * c.kv_dim_of(l);
+                    cpu.put_kv_range(l, n, &k[src..src + rows * kv], &v[src..src + rows * kv]);
+                }
+                Mixer::Conv(cv) => {
+                    let dim = c.dim;
+                    cpu.put_conv_state(l, &self.conv_state.as_slice::<f32>()[cv.state_off..cv.state_off + 6 * dim]);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops the file pages of every matrix this model uploaded to the GPU
+    /// (the layers' matrices and the classifier, a mapped file's pages
+    /// only): after the upload the GPU reads its own buffers, and the CPU
+    /// reads only the embedding's and the per-layer table's rows, which page
+    /// back in as they are looked up. (P6's memory measurement.)
+    pub fn release_uploaded(&self) {
+        let w = &self.weights;
+        for lw in &w.layers {
+            for m in [&lw.w_gate, &lw.w_up, &lw.w_down] {
+                m.release();
+            }
+            if let Some(a) = lw.attention() {
+                for m in [Some(&a.wq), a.wk.as_ref(), a.wv.as_ref(), Some(&a.wo), a.gate.as_ref()].into_iter().flatten() {
+                    m.release();
+                }
+            }
+            if let Some(cv) = lw.conv() {
+                cv.in_proj.release();
+                cv.out_proj.release();
+            }
+            if let Some(p) = &lw.ple {
+                p.inp_gate.release();
+                p.proj.release();
+            }
+        }
+        w.classifier.as_ref().unwrap_or(&w.token_embedding).release();
     }
 
     /// GPU seconds of the last [`GemmaGpu::forward`] per kind of stage;
@@ -1125,7 +1284,7 @@ mod tests {
                 }
             }
             assert_eq!((conv, attn), (13, 11), "{file}");
-            assert_eq!(m._conv_state.size, 13 * 6 * c.dim * 4, "{file}: conv state");
+            assert_eq!(m.conv_state.size, 13 * 6 * c.dim * 4, "{file}: conv state");
             assert_eq!(m.rot_kinds.len(), 2, "{file}: two RoPE tables");
             assert_eq!(m.rot_stride, 128, "{file}");
         }
@@ -1246,16 +1405,195 @@ mod tests {
         let Ok(gpu) = Gpu::new() else { return };
         let Some(path) = crate::testutil::golden("gguf/gemma-4-E2B-it-Q4_0.gguf") else { return };
         let ids: Vec<usize> = (0..6).map(|i| 100 + (i * 37) % 5000).collect();
-        for (f32_gemm, bound) in [(false, 5e-2f32), (true, 1e-3f32)] {
+        // The attention as plain products (the default: f16 q and P
+        // besides the f16 K/V of the one-pass shader; measured 5-7e-4
+        // against the one-pass shader's 2-4e-4 with f32 products) and
+        // through the one-pass shader, against the same f32 decode.
+        for (f32_gemm, attn_flash, bound) in [(false, false, 5e-2f32), (true, false, 1e-3f32), (true, true, 1e-3f32)] {
             let (c, w, _) = crate::model::gguf::load(&path, 64).unwrap();
-            let mut m = GemmaGpu::with(&gpu, c.clone(), w, crate::model::gpu::Options { all_logits: true, f32_gemm, ..Default::default() }).unwrap();
+            let opt = crate::model::gpu::Options { all_logits: true, f32_gemm, attn_flash, ..Default::default() };
+            let mut m = GemmaGpu::with(&gpu, c.clone(), w, opt).unwrap();
             let batch = m.forward_batch(&gpu, &ids, 0).unwrap().to_vec();
             let v = c.vocab_size;
             for (p, &t) in ids.iter().enumerate() {
                 let one = m.forward(&gpu, t, p).unwrap().to_vec();
                 let (_, rel) = crate::testutil::max_errors(&one, &batch[p * v..(p + 1) * v]);
-                assert!(rel < bound, "f32_gemm {f32_gemm}, pos {p}: rel {rel:.2e}");
+                assert!(rel < bound, "f32_gemm {f32_gemm}, attn_flash {attn_flash}, pos {p}: rel {rel:.2e}");
             }
         }
+    }
+    /// The near-tie fork rule (`session.rs`): when the two runs pick
+    /// different tokens, the other one's logit must be within 2e-2 of the
+    /// maximum, in the same vector.
+    fn assert_near_tie(name: &str, step: usize, a: usize, b: usize, logits: &[f32]) {
+        if a == b {
+            return;
+        }
+        let scale = logits.iter().fold(0.0f32, |m, &x| m.max(x.abs())).max(1e-6);
+        let gap = (logits[a] - logits[b]).abs() / scale;
+        assert!(gap < 2e-2, "{name} step {step}: tokens {a} vs {b}, gap {gap:.2e}");
+    }
+
+    /// P6's proof: a GPU prompt's KV cache, downloaded into a CPU copy,
+    /// makes the CPU decode the same tokens as a CPU prompt of the same
+    /// file (up to the near-tie rule), and its logits stay within the GPU
+    /// prompt's own rounding at every step. The same token is fed to both
+    /// decoders so a fork cannot hide a wrong cache row; the GPU's K/V came
+    /// from int8 activations, so the logits are not bit-equal, only close.
+    #[test]
+    fn gemma4_gpu_prompt_cpu_decode() {
+        let Ok(gpu) = Gpu::new() else { return };
+        let Some(path) = crate::testutil::golden("gguf/gemma-4-E2B-it-Q4_0.gguf") else { return };
+        let ids: Vec<usize> = (0..30).map(|i| 100 + (i * 37) % 5000).collect();
+        let n = ids.len();
+        let (c, w, _) = crate::model::gguf::load(&path, 128).unwrap();
+        let mut reference = crate::model::transformer::Transformer::new(c.clone(), w);
+        let mut cpu_logits = reference.forward_batch(&ids, 0).to_vec();
+        let (c, w, _) = crate::model::gguf::load(&path, 128).unwrap();
+        let mut m = GemmaGpu::with(&gpu, c, w, crate::model::gpu::Options::default()).unwrap();
+        let mut gpu_logits = m.forward_batch(&gpu, &ids, 0).unwrap().to_vec();
+        let (c, w, _) = crate::model::gguf::load(&path, 128).unwrap();
+        let mut cpu = crate::model::transformer::Transformer::new(c, w);
+        m.download_cache(&mut cpu, n).unwrap();
+        // The handover itself: every copied row must equal the GPU cache's,
+        // at the CPU ring slot it is read from. This is exact (the copy has
+        // no arithmetic), so a wrong layer, offset or head order cannot
+        // hide behind the models' different arithmetic.
+        let (ck, cv) = cpu.kv_cache();
+        let (gk, gv) = (m.kc.as_slice::<f32>(), m.vc.as_slice::<f32>());
+        let mut worst_cache = 0.0f32;
+        for l in 0..m.config.n_layers {
+            let Some((off, rows, kv)) = cpu.cache_place(l) else { continue };
+            let Mixer::Attn(a) = &m.layers[l].mixer else { unreachable!() };
+            let rows = rows.min(n);
+            for p in n - rows..n {
+                let (cat, gat) = (off + (p % rows) * kv, a.cache_off + p * kv);
+                for i in 0..kv {
+                    worst_cache = worst_cache.max((ck[cat + i] - gk[gat + i]).abs());
+                    worst_cache = worst_cache.max((cv[cat + i] - gv[gat + i]).abs());
+                }
+            }
+        }
+        let mut worst = 0.0f32;
+        for k in 0..16 {
+            let (a, b) = (crate::kernels::argmax(&gpu_logits), crate::kernels::argmax(&cpu_logits));
+            assert_near_tie("gemma4", k, a, b, &cpu_logits);
+            let (_, rel) = crate::testutil::max_errors(&gpu_logits, &cpu_logits);
+            worst = worst.max(rel);
+            gpu_logits = cpu.forward(b, n + k).to_vec();
+            cpu_logits = reference.forward(b, n + k).to_vec();
+        }
+        println!("Gemma 4 GPU prompt -> CPU decode: cache exact to {worst_cache:.2e}, logits {worst:.2e} of max over 16 tokens");
+        assert!(worst_cache < 1e-6, "the handed-over KV rows are not the GPU's: {worst_cache:.2e}");
+        // Not a model equality: the GPU prompt's 8-bit activations against
+        // the CPU's Q4_0, accumulated over 16 steps (measured 1.10e-1; the
+        // same rows through a wrong layer or offset would be >= 0.5). The
+        // exact cache check above is the handover's proof; this bounds the
+        // decode's drift so a wrong cache cannot pass as rounding.
+        assert!(worst < 1.5e-1, "the handed-over cache's logits drift: {worst:.2e}");
+    }
+
+    /// The same for LFM3, whose 13 short-convolution states are the part the
+    /// CPU's ring does not see; a wrong conv handover changes the next
+    /// token's logits by far more than the prompt's rounding.
+    #[test]
+    fn lfm3_gpu_prompt_cpu_decode() {
+        let Ok(gpu) = Gpu::new() else { return };
+        let Some(path) = crate::testutil::golden("gguf/LFM3-1.7B-QAD-Q4_0.gguf") else { return };
+        let ids: Vec<usize> = (0..20).map(|i| 100 + (i * 37) % 5000).collect();
+        let n = ids.len();
+        let (c, w, _) = crate::model::gguf::load(&path, 128).unwrap();
+        let mut reference = crate::model::transformer::Transformer::new(c.clone(), w);
+        let mut cpu_logits = reference.forward_batch(&ids, 0).to_vec();
+        let (c, w, _) = crate::model::gguf::load(&path, 128).unwrap();
+        let mut m = GemmaGpu::with(&gpu, c, w, crate::model::gpu::Options::default()).unwrap();
+        let mut gpu_logits = m.forward_batch(&gpu, &ids, 0).unwrap().to_vec();
+        let (c, w, _) = crate::model::gguf::load(&path, 128).unwrap();
+        let mut cpu = crate::model::transformer::Transformer::new(c, w);
+        m.download_cache(&mut cpu, n).unwrap();
+        // The handover itself: every KV row and conv state must equal the
+        // GPU's, exactly, at the CPU slot it is read from (the copy has no
+        // arithmetic; a wrong ring slot or conv row would show here).
+        let (ck, cv) = cpu.kv_cache();
+        let (gk, gv) = (m.kc.as_slice::<f32>(), m.vc.as_slice::<f32>());
+        let mut worst_cache = 0.0f32;
+        for l in 0..m.config.n_layers {
+            let Some((off, rows, kv)) = cpu.cache_place(l) else { continue };
+            let Mixer::Attn(a) = &m.layers[l].mixer else { unreachable!() };
+            let rows = rows.min(n);
+            for p in n - rows..n {
+                let (cat, gat) = (off + (p % rows) * kv, a.cache_off + p * kv);
+                for i in 0..kv {
+                    worst_cache = worst_cache.max((ck[cat + i] - gk[gat + i]).abs());
+                    worst_cache = worst_cache.max((cv[cat + i] - gv[gat + i]).abs());
+                }
+            }
+        }
+        let gc = cpu.conv_state();
+        let gcs = m.conv_state.as_slice::<f32>();
+        let mut at = 0;
+        for l in 0..m.config.n_layers {
+            let Mixer::Conv(cv) = &m.layers[l].mixer else { continue };
+            let n = 6 * m.config.dim;
+            for i in 0..n {
+                worst_cache = worst_cache.max((gc[at + i] - gcs[cv.state_off + i]).abs());
+            }
+            at += n;
+        }
+        let mut worst = 0.0f32;
+        for k in 0..16 {
+            let (a, b) = (crate::kernels::argmax(&gpu_logits), crate::kernels::argmax(&cpu_logits));
+            assert_near_tie("lfm3", k, a, b, &cpu_logits);
+            let (_, rel) = crate::testutil::max_errors(&gpu_logits, &cpu_logits);
+            worst = worst.max(rel);
+            gpu_logits = cpu.forward(b, n + k).to_vec();
+            cpu_logits = reference.forward(b, n + k).to_vec();
+        }
+        println!("LFM3 GPU prompt -> CPU decode: cache exact to {worst_cache:.2e}, logits {worst:.2e} of max over 16 tokens");
+        assert!(worst_cache < 1e-6, "the handed-over cache is not the GPU's: {worst_cache:.2e}");
+        // As Gemma 4's: the GPU prompt's rounding, accumulated (measured
+        // 3.95e-2); a wrong cache row would be >= 0.5.
+        assert!(worst < 1.5e-1, "the handed-over cache's logits drift: {worst:.2e}");
+    }
+
+    /// The ring wrap on a real model: a 900-token prompt in a 1024-position
+    /// context, so the sliding layers' 768-row rings (window 512 + the
+    /// prefill chunk) wrap 132 rows to their start, and the GPU prompt takes
+    /// four 256-token chunks before the download. No CPU prompt or decode:
+    /// the copy is compared with the GPU's own buffer, which is exact.
+    #[test]
+    fn gemma4_download_cache_wraps() {
+        let Ok(gpu) = Gpu::new() else { return };
+        let Some(path) = crate::testutil::golden("gguf/gemma-4-E2B-it-Q4_0.gguf") else { return };
+        let (n, ctx) = (900usize, 1024usize);
+        let ids: Vec<usize> = (0..n).map(|i| 100 + (i * 37) % 5000).collect();
+        let (c, w, _) = crate::model::gguf::load(&path, ctx).unwrap();
+        let mut m = GemmaGpu::with(&gpu, c, w, crate::model::gpu::Options::default()).unwrap();
+        for (i, part) in ids.chunks(m.batch).enumerate() {
+            m.forward_batch(&gpu, part, i * m.batch).unwrap();
+        }
+        let (c, w, _) = crate::model::gguf::load(&path, ctx).unwrap();
+        let mut cpu = crate::model::transformer::Transformer::new(c, w);
+        m.download_cache(&mut cpu, n).unwrap();
+        let (ck, cv) = cpu.kv_cache();
+        let (gk, gv) = (m.kc.as_slice::<f32>(), m.vc.as_slice::<f32>());
+        let mut copied = 0usize;
+        for l in 0..m.config.n_layers {
+            let Some((off, rows, kv)) = cpu.cache_place(l) else { continue };
+            let want = if m.config.window(l).is_some() { 768 } else { ctx };
+            assert_eq!(rows, want, "layer {l}");
+            let Mixer::Attn(a) = &m.layers[l].mixer else { unreachable!() };
+            let rows = rows.min(n);
+            for p in n - rows..n {
+                let (cat, gat) = (off + (p % rows) * kv, a.cache_off + p * kv);
+                for i in 0..kv {
+                    assert_eq!(ck[cat + i], gk[gat + i], "layer {l} pos {p}");
+                    assert_eq!(cv[cat + i], gv[gat + i], "layer {l} pos {p}");
+                }
+                copied += 1;
+            }
+        }
+        assert!(copied > 0);
+        println!("Gemma 4 {n} tokens, {ctx} context: {copied} ring rows exact (the 768-row rings wrap)");
     }
 }

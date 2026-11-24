@@ -1,0 +1,82 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+// The softmax between attn_mm.comp's two products: for each column c
+// (token c / g at position pos + c / g, attn_mm.comp's numbering), over the
+// positions it sees, of the scores s[c · lds + j] (j = position − jlo),
+//
+//   P[j][c] = exp(s − max) / Σ exp(s − max)
+//
+// written as f16, k-major (pt[j · npad + c]), the B operand of the output
+// product, and 0 at the positions inside the 8 columns' common range that
+// column does not see. Workgroup i takes columns 8i .. 8i + 7: each thread
+// keeps a running (max, sum) per column over its positions, the 256 pairs
+// are combined in shared memory, then every position is written once as
+// two f16vec4.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer S { float s[]; };
+layout(std430, binding = 1) writeonly buffer Pt { f16vec4 pt[]; };
+layout(push_constant) uniform P { uint cols; uint lds; uint npad; uint pos; uint jlo; uint window; uint g; };
+
+// The running max before any position: finite, so that no step meets an
+// infinity (exp(NONE - x) is 0 for any score; a driver may not keep
+// infinities through comparisons).
+const float NONE = -3.0e38;
+shared float sm[8 * 256];
+shared float sl[8 * 256];
+
+uint lo_of(uint p) { return (window > 0 && p + 1 > window) ? p + 1 - window : 0; }
+
+void main() {
+    uint id = gl_LocalInvocationID.x, c0 = gl_WorkGroupID.x * 8;
+    uint cl = min(c0 + 7, cols - 1);
+    // The range the 8 columns see together (relative to jlo).
+    uint u0 = max(lo_of(pos + c0 / g), jlo) - jlo, u1 = pos + cl / g + 1 - jlo;
+    uint lo[8], hi[8];
+    float m[8], l[8];
+    for (uint t = 0; t < 8; t++) {
+        uint p = pos + min(c0 + t, cl) / g;
+        lo[t] = max(lo_of(p), jlo) - jlo;
+        hi[t] = c0 + t <= cl ? p + 1 - jlo : 0;
+        m[t] = NONE;
+        l[t] = 0.0;
+    }
+    for (uint j = u0 + id; j < u1; j += 256) {
+        for (uint t = 0; t < 8; t++) {
+            if (j < lo[t] || j >= hi[t]) continue;
+            float x = s[(c0 + t) * lds + j];
+            float m2 = max(m[t], x);
+            l[t] = l[t] * exp(m[t] - m2) + exp(x - m2);
+            m[t] = m2;
+        }
+    }
+    for (uint t = 0; t < 8; t++) {
+        sm[t * 256 + id] = m[t];
+        sl[t * 256 + id] = l[t];
+    }
+    barrier();
+    for (uint half_ = 128; half_ > 0; half_ >>= 1) {
+        if (id < half_) {
+            for (uint t = 0; t < 8; t++) {
+                float ma = sm[t * 256 + id], mb = sm[t * 256 + id + half_];
+                float mx = max(ma, mb);
+                float la = sl[t * 256 + id] * exp(ma - mx);
+                float lb = sl[t * 256 + id + half_] * exp(mb - mx);
+                sm[t * 256 + id] = mx;
+                sl[t * 256 + id] = la + lb;
+            }
+        }
+        barrier();
+    }
+    for (uint t = 0; t < 8; t++) {
+        m[t] = sm[t * 256];
+        l[t] = 1.0 / sl[t * 256];
+    }
+    uint n4 = npad / 4;
+    for (uint j = u0 + id; j < u1; j += 256) {
+        float p[8];
+        for (uint t = 0; t < 8; t++) p[t] = (j < lo[t] || j >= hi[t]) ? 0.0 : exp(s[(c0 + t) * lds + j] - m[t]) * l[t];
+        pt[j * n4 + c0 / 4] = f16vec4(p[0], p[1], p[2], p[3]);
+        pt[j * n4 + c0 / 4 + 1] = f16vec4(p[4], p[5], p[6], p[7]);
+    }
+}

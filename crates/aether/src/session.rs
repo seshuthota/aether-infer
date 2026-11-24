@@ -637,6 +637,12 @@ pub struct GpuSession {
     /// With [`GpuSession::open_hybrid`]: the CPU model that runs the
     /// prompt (batched), whose KV cache is then copied to the GPU.
     pub cpu: Option<Transformer>,
+    /// With [`GpuSession::open_prompt_gpu`]: the CPU model that decodes,
+    /// after the GPU prompt's KV cache (and LFM3's conv states) are copied
+    /// into it.
+    pub decode: Option<Transformer>,
+    /// The cores [`GpuSession::decode`]'s pool runs on (for the summary).
+    pub decode_cores: Vec<usize>,
     /// As [`Session::lookup_fixed`].
     pub lookup_fixed: bool,
 }
@@ -661,7 +667,7 @@ impl GpuSession {
         let text = Text::from_gguf(&g)?;
         let gpu = crate::kernels::vulkan::Gpu::new().map_err(io::Error::other)?;
         let model = crate::model::gpu::GpuNet::with(&gpu, config, weights, opt).map_err(io::Error::other)?;
-        Ok(GpuSession { model, gpu, text: Arc::new(text), cpu: None, lookup_fixed: false })
+        Ok(GpuSession { model, gpu, text: Arc::new(text), cpu: None, decode: None, decode_cores: Vec::new(), lookup_fixed: false })
     }
 
     /// [`GpuSession::open`] plus a CPU copy of the model on `cores` for the
@@ -704,6 +710,36 @@ impl GpuSession {
         Ok(s)
     }
 
+    /// [`GpuSession::open`] for the GPU prompt and the CPU decode: the
+    /// prompt runs batched on the GPU, then its KV cache (and LFM3's conv
+    /// states) is copied into a CPU copy of the model on `cores`, which
+    /// decodes. The GPU's mapped weight pages are released after the upload
+    /// ([`crate::model::gpu::GemmaGpu::release_uploaded`]) because only the
+    /// CPU needs them from then on.
+    ///
+    /// Refused for the uniform GPU path (Qwen, SmolLM2, Llama): the CPU's
+    /// prompt is slower there and its GPU decode is the reason to use the
+    /// GPU at all. Costs a second copy of the weights in memory.
+    pub fn open_prompt_gpu(path: &Path, max_seq: usize, cores: &[usize]) -> io::Result<GpuSession> {
+        let (config, weights, g) = gguf::load(path, max_seq)?;
+        if config.uniform() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the GPU-prompt/CPU-decode backend is for the per-layer GPU path (Gemma 4, LFM3); a uniform model (Qwen, SmolLM2, Llama) decodes faster on the GPU, so use Backend::Gpu",
+            ));
+        }
+        let text = Text::from_gguf(&g)?;
+        let gpu = crate::kernels::vulkan::Gpu::new().map_err(io::Error::other)?;
+        let model = crate::model::gpu::GpuNet::with(&gpu, config, weights, crate::model::gpu::Options::default()).map_err(io::Error::other)?;
+        // The CPU copy wants the memory; after the upload the GPU reads only
+        // its own buffers (and the embedding/table rows the CPU shares).
+        model.release_uploaded();
+        let (config, weights, _) = gguf::load(path, max_seq)?;
+        let mut cpu = Transformer::new(config, weights);
+        cpu.set_pool(ThreadPool::new(cores)?);
+        Ok(GpuSession { model, gpu, text: Arc::new(text), cpu: None, decode: Some(cpu), decode_cores: cores.to_vec(), lookup_fixed: false })
+    }
+
     /// Runs `tokens` from position `start` (the KV cache holds 0..start)
     /// and returns the last token's logits: from 0 on the CPU model if
     /// there is one (batched, then its KV cache is copied to the GPU),
@@ -713,6 +749,20 @@ impl GpuSession {
     /// then); [`GpuSession::hybrid`] tells callers to restart at 0 for
     /// long ones.
     pub fn prefill(&mut self, tokens: &[usize], start: usize) -> Result<Vec<f32>, String> {
+        if let Some(cpu) = &mut self.decode {
+            if start == 0 {
+                let b = self.model.batch();
+                let mut logits = Vec::new();
+                for (i, part) in tokens.chunks(b).enumerate() {
+                    logits = self.model.forward_batch(&self.gpu, part, i * b)?.to_vec();
+                }
+                self.model.download_cache(cpu, tokens.len())?;
+                return Ok(logits);
+            }
+            // The CPU's cache is the live one from the handover on; later
+            // turns prompt on it (P6a: no upload back to the GPU).
+            return Ok(cpu.forward_batch(tokens, start).to_vec());
+        }
         if let Some(cpu) = &mut self.cpu {
             if start == 0 {
                 let logits = cpu.forward_batch(tokens, 0).to_vec();
@@ -759,11 +809,15 @@ impl GpuSession {
                 break;
             }
             token = next;
-            let l = self.model.forward(&self.gpu, token, pos)?;
-            if sampler.temperature == 0.0 {
-                gpu_next = Some(self.model.greedy());
+            if let Some(cpu) = &mut self.decode {
+                logits.copy_from_slice(cpu.forward(token, pos));
             } else {
-                logits.copy_from_slice(l);
+                let l = self.model.forward(&self.gpu, token, pos)?;
+                if sampler.temperature == 0.0 {
+                    gpu_next = Some(self.model.greedy());
+                } else {
+                    logits.copy_from_slice(l);
+                }
             }
             pos += 1;
         }
@@ -779,6 +833,12 @@ impl GpuSession {
     /// Whether prompts run on a CPU copy of the model.
     pub fn hybrid(&self) -> bool {
         self.cpu.is_some()
+    }
+
+    /// Whether the prompt runs on the GPU and decode on a CPU copy of the
+    /// model ([`GpuSession::open_prompt_gpu`]).
+    pub fn decode_on_cpu(&self) -> bool {
+        self.decode.is_some()
     }
 
     /// Prompt lookup decoding as [`Session::generate_lookup`]: up to `k`

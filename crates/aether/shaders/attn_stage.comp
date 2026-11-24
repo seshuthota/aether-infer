@@ -1,0 +1,52 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+// The operands of the prompt's attention as plain products
+// (attn_mm.comp), in f16 and in the k-major layout that shader reads:
+//
+//   y[k · ldo + r] = f16(mul · x[ibase + (r / rg) · irs1 + (r % rg) · irs0 + k · iks])
+//
+// for r < R and k < K, and 0 for R <= r < ldo (the padding the product's
+// 4-row and 8-column loads read). The two strides of r let one dispatch
+// gather a batch's query rows (r = token · g + head: rg = g, irs1 = the
+// q/k/v row, irs0 = hs); keys transposed are rg = 1, irs1 = kv_dim,
+// iks = 1, and values in their own order are irs1 = 1, iks = kv_dim.
+//
+// TILED = false: thread (r, k), r fastest, workgroup (256 r, 1 k): the
+// writes are contiguous, and so are the reads when r is the input's
+// contiguous index (the values). TILED = true, for the transposes (iks =
+// 1: k is the input's contiguous index): a 32 × 32 tile per workgroup
+// through shared memory, read along k and written along r, 4 values a
+// thread.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer Y { float16_t y[]; };
+layout(push_constant) uniform P {
+    uint R; uint K; uint ldo; uint ibase; uint rg; uint irs1; uint irs0; uint iks; float mul;
+};
+layout(constant_id = 0) const bool TILED = false;
+
+shared float tile[32][33];
+
+float at(uint r, uint k) { return r < R ? mul * x[ibase + (r / rg) * irs1 + (r % rg) * irs0 + k * iks] : 0.0; }
+
+void main() {
+    if (!TILED) {
+        uint r = gl_GlobalInvocationID.x, k = gl_GlobalInvocationID.y;
+        if (r >= ldo || k >= K) return;
+        y[k * ldo + r] = float16_t(at(r, k));
+        return;
+    }
+    // Workgroup (i, j): r 32i .. 32i + 31, k 32j .. 32j + 31.
+    uint r0 = gl_WorkGroupID.x * 32, k0 = gl_WorkGroupID.y * 32;
+    uint lx = gl_LocalInvocationID.x % 32, ly = gl_LocalInvocationID.x / 32;
+    for (uint i = ly; i < 32; i += 8) {
+        uint r = r0 + i, k = k0 + lx;
+        tile[i][lx] = k < K ? at(r, k) : 0.0;
+    }
+    barrier();
+    for (uint i = ly; i < 32; i += 8) {
+        uint r = r0 + lx, k = k0 + i;
+        if (r < ldo && k < K) y[k * ldo + r] = float16_t(tile[lx][i]);
+    }
+}

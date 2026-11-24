@@ -202,6 +202,16 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         }
 
     /**
+     * Whether decode runs on the CPU behind a GPU prompt ([openGpuCpuDecode]): false
+     * everywhere else. [promptOnCpu] stays false there.
+     */
+    val decodeOnCpu: Boolean
+        get() {
+            check(handle != 0L) { "session is closed" }
+            return nativeDecodeOnCpu(handle)
+        }
+
+    /**
      * Answers a decision request with a decision model (Intern-Decision): [request] is
      * JSON with a `state` and up to 16 `questions` of type `choice`, `score` or `noul`;
      * the result is JSON with every option's calibrated probability and the decision per
@@ -289,6 +299,15 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         fun openGpu(path: String, cores: String, maxSeq: Int) = Aether(nativeOpenGpu(path.toByteArray(), cores.toByteArray(), maxSeq))
 
         /**
+         * Loads for the GPU prompt and the CPU decode: the prompt batched on the GPU, its KV
+         * cache (and LFM3's conv states) copied into a CPU copy of the model on [cores],
+         * which then decodes. Later turns prompt on the CPU. Gemma 4 and LFM3 only. Twice
+         * the memory of [openGpu] ([decodeOnCpu] tells where decode runs).
+         */
+        fun openGpuCpuDecode(path: String, cores: String, maxSeq: Int) =
+            Aether(nativeOpenGpuCpuDecode(path.toByteArray(), cores.toByteArray(), maxSeq))
+
+        /**
          * Loads a --pure Q4_0 .gguf for the Hexagon DSP: the prompt on its matrix unit, then
          * one DSP call per token. [dir] is a writable directory the DSP's code is written to
          * and loaded from (the app's files directory).
@@ -316,6 +335,8 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         ): Int
 
         @JvmStatic private external fun nativeOpenGpu(path: ByteArray, cores: ByteArray, maxSeq: Int): Long
+
+        @JvmStatic private external fun nativeOpenGpuCpuDecode(path: ByteArray, cores: ByteArray, maxSeq: Int): Long
 
         @JvmStatic private external fun nativeOpenDsp(path: ByteArray, dir: ByteArray, maxSeq: Int): Long
 
@@ -362,6 +383,8 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         @JvmStatic private external fun nativeSetThinking(handle: Long, thinking: Int)
 
         @JvmStatic private external fun nativePromptOnCpu(handle: Long): Boolean
+
+        @JvmStatic private external fun nativeDecodeOnCpu(handle: Long): Boolean
 
         @JvmStatic private external fun nativeDecide(handle: Long, request: ByteArray): ByteArray
 
