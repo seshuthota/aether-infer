@@ -53,6 +53,7 @@ is the gap Aether's int8 GPU prompt path closes for Gemma.
 | B7 | Inkling 2 Mini (AtomicChat AD-IQ1_S, `inkling2_loop`): go/no-go, and the IQ1_S format | PC, phone | done: **no-go** for this phone (6.87 GB of weights against 6.1 GB free, and no MoE or looped layers in the engine); IQ1_S load, dequant and scalar dot with gguf-py goldens, host and phone |
 | B8 | Decode overhead: untie `cmtst`'s output (fix 1), Q8_K activations for Q1_0/Q2_0 decode (fix 2) | PC, phone | done: fix 1 no change; fix 2 decode 1.7B +38/+44 %, 8B +46/+51 %, ternary-2 4B +4 %; PC KLD 1.7B 0.000954 (was 0.000269), all under 0.001 |
 | B9 | Q2_0 regrouped at load (`BlockQ2_0t`: and/ushr unpack instead of tbl/ushl/and) | phone | done: ternary decode 4B 16.53 → 19.70, 1.7B 46.28 → 57.27 tok/s (+19/+24 %); phone KLD unchanged (0.000186 / 0.000240) |
+| B10 | Why 1-bit decode is still slow: profile the 8B, measure the cores' vector pipes | phone | done (measurement): kernel at the performance cores' 2 vector ops/cycle; cores 0–7 vs 2–7 inconclusive (throttled) |
 
 ## B1 results (2026-11-22, PC: i7-13620H, CPU)
 
@@ -838,3 +839,32 @@ Phone (`../Aether/results/one-bit/b9-phone-2026-11-24.md`, every run at
 Ternary-Bonsai-2 4B 16.53 → 19.70 (+19 %), Ternary Bonsai 1.7B 46.28 → 57.27
 (+24 %). Phone KLD unchanged: 0.000186 (4B) and 0.000240 (1.7B), as B5b/B5.
 Prompt speed not measured.
+
+## B10: where 8B decode time goes (2026-11-24, measurement only)
+
+`simpleperf` on Bonsai 8B decode (`aether-b9`, cores 2–7, 6 threads; raw:
+`../Aether/results/one-bit/b10-profile-8b-*.txt`):
+
+- Cycles: 79 % `dot4_q1_0t_q8_k`, 9.7 % thread-pool workers waiting
+  (end-of-matmul tails and the serial parts), 5.3 % `quant_rows` (the
+  per-call slicing around each 4-row kernel call: a call covers only 32
+  blocks per row at dim 4096).
+- Counters, decode only (n=144 minus n=16): IPC 2.92; backend stalls 26 %,
+  frontend 14 % of cycles. Samples spread evenly over the kernel's
+  `cmtst`/`sdot` body, no hot load: execution-bound, not memory-bound.
+- `bench/examples/simd_tput.rs` (independent `sdot` / `cmtst` / `and` /
+  the kernel's mix in `asm!` loops, under `simpleperf stat`): a
+  performance core (core 2) issues **2.0** vector instructions per cycle
+  for all four (even `and`); a prime core (core 6) issues **4.0** (`and`,
+  mix) and 2.67 `sdot` with 8 accumulators (latency 3). The kernel runs at
+  ~2 vector ops/cycle: the four performance cores of `--cores 2-7` are at
+  their issue limit. The 8B streams ~22 GB/s because of that, not memory.
+
+Levers left: more cores (cores 0–1 are performance cores, +2 × 2 issue);
+fewer kernel calls (8-row variant: the 5 % call overhead, the activation
+loads shared by 8 rows); a T-MAC-style lookup kernel (~1.3× with exact
+int16 tables, more only with int8 tables, which coarsen the activations).
+`--cores 0-7 -t 8` vs `--cores 2-7 -t 6` (`b10-cores-8b-2026-11-24.txt`):
+inconclusive. The phone was hot after a long session and five of nine runs
+dropped to the 1.79 GHz cap mid-run; the one same-step pair at 2.75
+(16.09 vs 21.44) has an anomalously low 2–7 run. Rerun cold.
