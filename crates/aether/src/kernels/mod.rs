@@ -394,7 +394,7 @@ fn onebit_q8_k_enabled() -> bool {
 /// the K-quants, and Q1_0 / Q2_0 rows of whole 256-value blocks while
 /// [`onebit_q8_k_enabled`].
 fn wants_q8_k(w: &Weight, n: usize) -> bool {
-    needs_q8_k(w) || (matches!(w, Weight::Q1_0(_) | Weight::Q1_0t(_) | Weight::Q2_0(_)) && n.is_multiple_of(QK_K) && onebit_q8_k_enabled())
+    needs_q8_k(w) || (matches!(w, Weight::Q1_0(_) | Weight::Q1_0t(_) | Weight::Q2_0(_) | Weight::Q2_0t(_)) && n.is_multiple_of(QK_K) && onebit_q8_k_enabled())
 }
 
 /// Quantizes `t` activation vectors to Q8_K (256 values per block), one
@@ -419,6 +419,8 @@ fn dot1(w: &Weight, i: usize, nb: usize, x: &[BlockQ8_0], xk: Option<&[BlockQ8_K
         Weight::Q1_0(b) if xk.is_some() && onebit_q8_k_enabled() => crate::quant::scalar::dot_q1_0_q8_k(&b[i * nb / 4..(i + 1) * nb / 4], k()),
         Weight::Q1_0t(b) if xk.is_some() && onebit_q8_k_enabled() => crate::quant::scalar::dot_q1_0t_q8_k(&b[i * nb / 4..(i + 1) * nb / 4], k()),
         Weight::Q2_0(b) if xk.is_some() && onebit_q8_k_enabled() => crate::quant::scalar::dot_q2_0_q8_k(&b[i * nb / 2..(i + 1) * nb / 2], k()),
+        Weight::Q2_0t(b) if xk.is_some() && onebit_q8_k_enabled() => crate::quant::scalar::dot_q2_0t_q8_k(&b[i * nb / 2..(i + 1) * nb / 2], k()),
+        Weight::Q2_0t(b) => crate::quant::scalar::dot_q2_0t_q8_0(&b[i * nb / 2..(i + 1) * nb / 2], x),
         #[cfg(target_arch = "aarch64")]
         Weight::Q8_0(b) => neon_quant::dot_q8_0_q8_0(&b[i * nb..(i + 1) * nb], x),
         #[cfg(target_arch = "aarch64")]
@@ -503,6 +505,13 @@ fn dot4(w: &Weight, i: usize, nb: usize, x: &[BlockQ8_0], xd: &[f32], xk: Option
                     }
                     neon_quant::dot4_q2_0_q8_0(rows, x, xd, xsum.expect("Q2_0 decode needs the activation sums"))
                 }
+                Weight::Q2_0t(b) => {
+                    let rows = [0, 1, 2, 3].map(|k| &b[(i + k) * nb / 2..(i + k + 1) * nb / 2]);
+                    if let Some(xk) = xk.filter(|_| onebit_q8_k_enabled()) {
+                        return neon_quant::dot4_q2_0_q8_k(rows, xk);
+                    }
+                    neon_quant::dot4_q2_0_q8_0(rows, x, xd, xsum.expect("Q2_0 decode needs the activation sums"))
+                }
                 // No four-row IQ1_S kernel yet; `quant_rows` keeps it on the
                 // one-row scalar path.
                 Weight::IQ1_S(b) => [0, 1, 2, 3].map(|k| crate::quant::scalar::dot_iq1_s_q8_0(&b[(i + k) * nb / 8..(i + k + 1) * nb / 8], x)),
@@ -566,6 +575,7 @@ fn mmla4<const P: usize>(w: &Weight, rows: [usize; 4], ps: [usize; P], xp: &[neo
             Weight::Q1_0(b) => neon_quant::mmla4_q1_0(rows.map(|i| &b[i * nb / 4..(i + 1) * nb / 4]), x),
             Weight::Q1_0t(b) => neon_quant::mmla4_q1_0t(rows.map(|i| &b[i * nb / 4..(i + 1) * nb / 4]), x),
             Weight::Q2_0(b) => neon_quant::mmla4_q2_0(rows.map(|i| &b[i * nb / 2..(i + 1) * nb / 2]), x),
+            Weight::Q2_0t(b) => neon_quant::mmla4_q2_0(rows.map(|i| &b[i * nb / 2..(i + 1) * nb / 2]), x),
             Weight::IQ1_S(_) => unreachable!("IQ1_S has no smmla kernel; linear_* keep it off this path"),
             Weight::F32(_) => unreachable!(),
         }
@@ -807,7 +817,7 @@ pub fn linear_batch_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w:
         } else {
             (Vec::new(), Vec::new())
         };
-        let xsum = (need_q8_0 && !mmla && matches!(w, Weight::Q1_0t(_) | Weight::Q2_0(_))).then(|| q8_0_sums(&xq));
+        let xsum = (need_q8_0 && !mmla && matches!(w, Weight::Q1_0t(_) | Weight::Q2_0(_) | Weight::Q2_0t(_))).then(|| q8_0_sums(&xq));
         let o = SharedOut(out.as_mut_ptr());
         #[cfg(target_arch = "aarch64")]
         if mmla {
@@ -865,7 +875,7 @@ pub fn linear_many_batch_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], 
     } else {
         (Vec::new(), Vec::new())
     };
-    let xsum = (!mmla && ws.iter().any(|w| matches!(w, Weight::Q1_0t(_) | Weight::Q2_0(_)) && !wants_q8_k(w, n))).then(|| q8_0_sums(&xq));
+    let xsum = (!mmla && ws.iter().any(|w| matches!(w, Weight::Q1_0t(_) | Weight::Q2_0(_) | Weight::Q2_0t(_)) && !wants_q8_k(w, n))).then(|| q8_0_sums(&xq));
     #[cfg(target_arch = "aarch64")]
     let xp = mmla.then(|| neon_quant::interleave_pairs(pool, &xq, &xd, t));
     #[cfg(target_arch = "aarch64")]
@@ -1235,13 +1245,14 @@ mod tests {
 
     /// Q2_0 (2 bits a weight) against gguf-py (`tools/gen_q2_0.py`): the
     /// row lookup equals gguf-py's dequantization exactly, and the product
-    /// with Q8_0 activations (one token and batched, one thread and three)
-    /// equals dequant(Q8_0(x)) @ dequant(W)ᵀ in float64 up to f32 rounding.
-    /// The first block of every case carries codes 0, 1, 2 and 3, so `+2d`
-    /// is covered on every kernel path.
+    /// (one token and batched, one thread and three) equals
+    /// dequant(X) @ dequant(W)ᵀ in float64 up to f32 rounding, X being Q8_0
+    /// or Q8_K as [`onebit_want`] says; both for the file layout and the
+    /// regrouped [`Weight::Q2_0t`]. The first block of every case carries
+    /// codes 0, 1, 2 and 3, so `+2d` is covered on every kernel path.
     #[test]
     fn q2_0_matches_gguf_py() {
-        use crate::quant::{BlockQ2_0, blocks_from_bytes};
+        use crate::quant::{BlockQ2_0, blocks_from_bytes, repack_q2_0};
         use crate::weight::Store;
         let Some(root) = golden("quant_q2_0") else { return };
         std::thread::spawn(move || {
@@ -1255,23 +1266,26 @@ mod tests {
                 let d = ds[0];
                 let bytes = std::fs::read(dir.join("w_q2_0.bin")).unwrap();
                 let w = Weight::Q2_0(Store::Owned(blocks_from_bytes::<BlockQ2_0>(&bytes)));
-                for r in 0..d {
-                    let mut row = vec![f32::NAN; n];
-                    w.row_f32(r, &mut row);
-                    assert!(row == deq[r * n..(r + 1) * n], "{} row {r}: dequantization differs", dir.display());
-                }
-                let (want, want1) = (onebit_want(&dir, n, t), onebit_want(&dir, n, 1));
-                let bound = 1e-6 * (n as f32).sqrt();
-                for p in [None, Some(&pool)] {
-                    let mut all = vec![f32::NAN; t * d];
-                    linear_batch_on(p, &mut all, &x, &w, t);
-                    let (_, rel) = max_errors(&all, &want);
-                    assert!(rel < bound, "{} batch: rel {rel:.2e}", dir.display());
-                    for tt in 0..t {
-                        let mut one = vec![f32::NAN; d];
-                        linear_on(p, &mut one, &x[tt * n..(tt + 1) * n], &w);
-                        let (_, rel) = max_errors(&one, &want1[tt * d..(tt + 1) * d]);
-                        assert!(rel < bound, "{} token {tt}: rel {rel:.2e}", dir.display());
+                let wt = Weight::Q2_0t(repack_q2_0(&blocks_from_bytes::<BlockQ2_0>(&bytes)));
+                for (layout, w) in [("file", &w), ("regrouped", &wt)] {
+                    for r in 0..d {
+                        let mut row = vec![f32::NAN; n];
+                        w.row_f32(r, &mut row);
+                        assert!(row == deq[r * n..(r + 1) * n], "{} {layout} row {r}: dequantization differs", dir.display());
+                    }
+                    let (want, want1) = (onebit_want(&dir, n, t), onebit_want(&dir, n, 1));
+                    let bound = 1e-6 * (n as f32).sqrt();
+                    for p in [None, Some(&pool)] {
+                        let mut all = vec![f32::NAN; t * d];
+                        linear_batch_on(p, &mut all, &x, w, t);
+                        let (_, rel) = max_errors(&all, &want);
+                        assert!(rel < bound, "{} {layout} batch: rel {rel:.2e}", dir.display());
+                        for tt in 0..t {
+                            let mut one = vec![f32::NAN; d];
+                            linear_on(p, &mut one, &x[tt * n..(tt + 1) * n], w);
+                            let (_, rel) = max_errors(&one, &want1[tt * d..(tt + 1) * d]);
+                            assert!(rel < bound, "{} {layout} token {tt}: rel {rel:.2e}", dir.display());
+                        }
                     }
                 }
                 cases += 1;

@@ -16,8 +16,8 @@
 //! tokens.
 
 use crate::quant::{
-    BlockQ1_0, BlockQ1_0t, BlockQ2_0, BlockQ4_0, BlockQ4_0x4, BlockQ4_K, BlockQ4_Kx4, BlockQ5_0, BlockQ5_0x4, BlockQ6_K, BlockQ6_Kx4, BlockQ8_0, BlockQ8_0x4,
-    BlockQ8_K, QK, f16_to_f32, q4_k_scales_mins,
+    BlockQ1_0, BlockQ1_0t, BlockQ2_0, BlockQ2_0t, BlockQ4_0, BlockQ4_0x4, BlockQ4_K, BlockQ4_Kx4, BlockQ5_0, BlockQ5_0x4, BlockQ6_K, BlockQ6_Kx4, BlockQ8_0,
+    BlockQ8_0x4, BlockQ8_K, QK, f16_to_f32, q4_k_scales_mins,
 };
 use std::arch::aarch64::*;
 
@@ -606,6 +606,44 @@ fn q2_codes(w: &BlockQ2_0) -> [int8x16_t; 4] {
     }
 }
 
+/// A Q2_0 block in either layout: its 64 codes as four int8 vectors
+/// (weights 0..15, 16..31, 32..47, 48..63; values 0..3) and its scale.
+/// The kernels below are written once over it.
+pub trait Q2Block {
+    fn codes(&self) -> [int8x16_t; 4];
+    fn scale(&self) -> u16;
+}
+
+impl Q2Block for BlockQ2_0 {
+    #[inline(always)]
+    fn codes(&self) -> [int8x16_t; 4] {
+        q2_codes(self)
+    }
+    #[inline(always)]
+    fn scale(&self) -> u16 {
+        self.d
+    }
+}
+
+impl Q2Block for BlockQ2_0t {
+    /// Byte `i` holds weights `i`, `16 + i`, `32 + i`, `48 + i` in its bit
+    /// pairs: one load, then `and` / `ushr` per vector (six instructions for
+    /// the four, against four `tbl` + four `ushl` + four `and`).
+    #[inline(always)]
+    fn codes(&self) -> [int8x16_t; 4] {
+        // SAFETY: 16 bytes of codes per block; the rest are register-only.
+        unsafe {
+            let raw = vld1q_u8(self.qs.as_ptr());
+            let m = vdupq_n_u8(3);
+            [vandq_u8(raw, m), vandq_u8(vshrq_n_u8::<2>(raw), m), vandq_u8(vshrq_n_u8::<4>(raw), m), vshrq_n_u8::<6>(raw)].map(|v| vreinterpretq_s8_u8(v))
+        }
+    }
+    #[inline(always)]
+    fn scale(&self) -> u16 {
+        self.d
+    }
+}
+
 /// (b) Q2_0 row · Q8_0 x with `sdot`: the codes go straight into the dot
 /// product, and the `−1` of `(code − 1) · d` is the activation's sum, so a
 /// quarter is `Σ code·q − Σ q`.
@@ -651,7 +689,7 @@ unsafe fn dot_q2_0_q8_0_sdot(row: &[BlockQ2_0], x: &[BlockQ8_0]) -> f32 {
 /// The CPU must have `dotprod`; every row must have `x.len() / 2` blocks
 /// and `sums` one entry per activation block.
 #[target_feature(enable = "dotprod")]
-pub unsafe fn dot4_q2_0_q8_0(rows: [&[BlockQ2_0]; 4], x: &[BlockQ8_0], xd: &[f32], sums: &[i32]) -> [f32; 4] {
+pub unsafe fn dot4_q2_0_q8_0<B: Q2Block>(rows: [&[B]; 4], x: &[BlockQ8_0], xd: &[f32], sums: &[i32]) -> [f32; 4] {
     assert_eq!(rows[0].len() * 2, x.len());
     let mut acc = [vdupq_n_f32(0.0); 4];
     let mut sacc = vdupq_n_f32(0.0);
@@ -661,8 +699,8 @@ pub unsafe fn dot4_q2_0_q8_0(rows: [&[BlockQ2_0]; 4], x: &[BlockQ8_0], xd: &[f32
         // block.
         unsafe {
             let w = rows.map(|r| r.get_unchecked(b));
-            let c = w.map(q2_codes);
-            let dw = f16x4_to_f32(w.map(|w| w.d));
+            let c = w.map(|w| w.codes());
+            let dw = f16x4_to_f32(w.map(|w| w.scale()));
             for (k, v) in xs.iter().enumerate() {
                 let (xl, xh) = (vld1q_s8(v.qs.as_ptr()), vld1q_s8(v.qs.as_ptr().add(16)));
                 let dx = *xd.get_unchecked(2 * b + k);
@@ -734,7 +772,7 @@ pub unsafe fn dot4_q1_0t_q8_k(rows: [&[BlockQ1_0t]; 4], x: &[BlockQ8_K]) -> [f32
 /// # Safety
 /// The CPU must have `dotprod`; every row must have `4 · x.len()` blocks.
 #[target_feature(enable = "dotprod")]
-pub unsafe fn dot4_q2_0_q8_k(rows: [&[BlockQ2_0]; 4], x: &[BlockQ8_K]) -> [f32; 4] {
+pub unsafe fn dot4_q2_0_q8_k<B: Q2Block>(rows: [&[B]; 4], x: &[BlockQ8_K]) -> [f32; 4] {
     assert_eq!(rows[0].len(), 4 * x.len());
     let mut acc = vdupq_n_f32(0.0);
     for b in 0..rows[0].len() {
@@ -746,8 +784,8 @@ pub unsafe fn dot4_q2_0_q8_k(rows: [&[BlockQ2_0]; 4], x: &[BlockQ8_K]) -> [f32; 
             let xs: [int8x16_t; 4] = std::array::from_fn(|k| vld1q_s8(xp.add(16 * k)));
             let sq = vaddlv_s16(vld1_s16(v.bsums.as_ptr().add(4 * o)));
             let w = rows.map(|r| r.get_unchecked(b));
-            let c = w.map(q2_codes);
-            let dw = f16x4_to_f32(w.map(|w| w.d));
+            let c = w.map(|w| w.codes());
+            let dw = f16x4_to_f32(w.map(|w| w.scale()));
             let z = vdupq_n_s32(0);
             let d: [int32x4_t; 4] = std::array::from_fn(|r| {
                 let a0 = vdotq_s32(vdotq_s32(z, c[r][0], xs[0]), c[r][2], xs[2]);
@@ -860,7 +898,7 @@ unsafe fn mmla4_q1_0_impl<const TABLE: bool, const P: usize>(rows: [&[BlockQ1_0]
 /// # Safety
 /// As for [`mmla4`], every row with `x[0].len() / 2` blocks.
 #[target_feature(enable = "i8mm")]
-pub unsafe fn mmla4_q2_0<const P: usize>(rows: [&[BlockQ2_0]; 4], x: [&[PairQ8]; P]) -> Tiles<P> {
+pub unsafe fn mmla4_q2_0<B: Q2Block, const P: usize>(rows: [&[B]; 4], x: [&[PairQ8]; P]) -> Tiles<P> {
     // SAFETY: `b / 2` indexes the rows' blocks (one Q2_0 per two Q8_0
     // blocks) and the caller guarantees every pair slice has `x[0]`'s
     // number of blocks.
@@ -871,10 +909,10 @@ pub unsafe fn mmla4_q2_0<const P: usize>(rows: [&[BlockQ2_0]; 4], x: [&[PairQ8];
             let one = vdupq_n_s8(1);
             interleave4(
                 r.map(|r| {
-                    let v = q2_codes(r);
+                    let v = r.codes();
                     [vsubq_s8(v[2 * k], one), vsubq_s8(v[2 * k + 1], one)]
                 }),
-                r.map(|r| r.d),
+                r.map(|r| r.scale()),
             )
         })
     }

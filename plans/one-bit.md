@@ -52,6 +52,7 @@ is the gap Aether's int8 GPU prompt path closes for Gemma.
 | B6 | The 27B models (Qwen3.6 architecture: check against the Qwen3.5 support first) | PC, phone | |
 | B7 | Inkling 2 Mini (AtomicChat AD-IQ1_S, `inkling2_loop`): go/no-go, and the IQ1_S format | PC, phone | done: **no-go** for this phone (6.87 GB of weights against 6.1 GB free, and no MoE or looped layers in the engine); IQ1_S load, dequant and scalar dot with gguf-py goldens, host and phone |
 | B8 | Decode overhead: untie `cmtst`'s output (fix 1), Q8_K activations for Q1_0/Q2_0 decode (fix 2) | PC, phone | done: fix 1 no change; fix 2 decode 1.7B +38/+44 %, 8B +46/+51 %, ternary-2 4B +4 %; PC KLD 1.7B 0.000954 (was 0.000269), all under 0.001 |
+| B9 | Q2_0 regrouped at load (`BlockQ2_0t`: and/ushr unpack instead of tbl/ushl/and) | phone | done: ternary decode 4B 16.53 → 19.70, 1.7B 46.28 → 57.27 tok/s (+19/+24 %); phone KLD unchanged (0.000186 / 0.000240) |
 
 ## B1 results (2026-11-22, PC: i7-13620H, CPU)
 
@@ -822,6 +823,18 @@ not B3's 37 C, so these are A/B numbers only), decode tok/s, same-step pairs:
 14.56 → 21.27 (2.40); ternary-2 4B 16.00 → 16.64, 16.09 → 16.75. The 8B now
 streams ~22 GB/s of weights, still under Q4_0's ~40: still compute-bound.
 
-Next: a load-time repack of Q2_0 so that one byte holds the codes of
-weights i, i+16, i+32, i+48 (unpack by `and`/`ushr`, 7 ops per 64 weights
-instead of 12).
+## B9: Q2_0 regrouped at load (2026-11-24)
+
+`BlockQ2_0t` (`Weight::Q2_0t`, made by `Weight::repack` where the `smmla`
+kernels run, a chunk at a time as Q1_0t): byte `i`, bits `2k..2k + 1` hold
+weight `16k + i`, so the four code vectors are `and` / `ushr` of one load.
+The Q2_0 kernels are written once over a `Q2Block` trait (`codes()`,
+`scale()`), so decode (Q8_0 and Q8_K) and the `smmla` prompt kernel take
+either layout. Q2_0t × Q8_K loop 123 → 99 instructions per 4 rows × 64
+columns (unpack 48 → 26 vector ops). Kernel tests check both layouts.
+
+Phone (`../Aether/results/one-bit/b9-phone-2026-11-24.md`, every run at
+2.40/2.44 GHz, board < 39.5 C), decode tok/s, B8 → B9 medians:
+Ternary-Bonsai-2 4B 16.53 → 19.70 (+19 %), Ternary Bonsai 1.7B 46.28 → 57.27
+(+24 %). Phone KLD unchanged: 0.000186 (4B) and 0.000240 (1.7B), as B5b/B5.
+Prompt speed not measured.

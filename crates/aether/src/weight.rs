@@ -7,8 +7,8 @@
 use crate::aligned::AlignedBuf;
 use crate::format::mmap::Mmap;
 use crate::quant::{
-    self, BlockIq1S, BlockQ1_0, BlockQ1_0t, BlockQ2_0, BlockQ4_0, BlockQ4_0x4, BlockQ4_K, BlockQ4_Kx4, BlockQ5_0, BlockQ5_0x4, BlockQ5_K, BlockQ6_K,
-    BlockQ6_Kx4, BlockQ8_0, BlockQ8_0x4, QK, QK_K, QK1, QK1S, QK2,
+    self, BlockIq1S, BlockQ1_0, BlockQ1_0t, BlockQ2_0, BlockQ2_0t, BlockQ4_0, BlockQ4_0x4, BlockQ4_K, BlockQ4_Kx4, BlockQ5_0, BlockQ5_0x4, BlockQ5_K,
+    BlockQ6_K, BlockQ6_Kx4, BlockQ8_0, BlockQ8_0x4, QK, QK_K, QK1, QK1S, QK2,
 };
 use std::marker::PhantomData;
 use std::ops::Deref;
@@ -130,9 +130,12 @@ pub enum Weight {
     /// bytes and row layout.
     Q1_0t(Vec<BlockQ1_0t>),
     /// 2 bits a weight (read from GGUF): row `i` is blocks `i·cols/64 ..
-    /// (i+1)·cols/64`. Kept in the file's layout: the NEON kernel's `tbl`
-    /// expansion reads it directly, so there is no repacked variant.
+    /// (i+1)·cols/64`.
     Q2_0(Store<BlockQ2_0>),
+    /// [`Weight::Q2_0`] with its codes regrouped ([`BlockQ2_0t`]) at load,
+    /// for kernels that unpack with `and` / `ushr` instead of `tbl`. Same
+    /// bytes and row layout.
+    Q2_0t(Vec<BlockQ2_0t>),
     /// 1.5625 bits a weight (read from GGUF): row `i` is blocks
     /// `i·cols/256 .. (i+1)·cols/256`. No repacked variant: the scalar
     /// reference kernel reads the file layout (a NEON kernel would come
@@ -285,6 +288,7 @@ impl Weight {
             | Weight::Q1_0(_)
             | Weight::Q1_0t(_)
             | Weight::Q2_0(_)
+            | Weight::Q2_0t(_)
             | Weight::IQ1_S(_) => return None,
         })
     }
@@ -308,7 +312,7 @@ impl Weight {
             Weight::Q4_K(_) | Weight::Q4_Kx4(_) => "q4_k",
             Weight::Q6_K(_) | Weight::Q6_Kx4(_) => "q6_k",
             Weight::Q1_0(_) | Weight::Q1_0t(_) => "q1_0",
-            Weight::Q2_0(_) => "q2_0",
+            Weight::Q2_0(_) | Weight::Q2_0t(_) => "q2_0",
             Weight::IQ1_S(_) => "iq1_s",
         }
     }
@@ -325,6 +329,7 @@ impl Weight {
             Weight::Q1_0(b) => std::mem::size_of_val::<[BlockQ1_0]>(b),
             Weight::Q1_0t(b) => std::mem::size_of_val::<[BlockQ1_0t]>(b),
             Weight::Q2_0(b) => std::mem::size_of_val::<[BlockQ2_0]>(b),
+            Weight::Q2_0t(b) => std::mem::size_of_val::<[BlockQ2_0t]>(b),
             Weight::IQ1_S(b) => std::mem::size_of_val::<[BlockIq1S]>(b),
             Weight::Q8_0x4(b) => std::mem::size_of_val::<[BlockQ8_0x4]>(b),
             Weight::Q4_0x4(b) => std::mem::size_of_val::<[BlockQ4_0x4]>(b),
@@ -435,6 +440,23 @@ impl Weight {
                 }
                 Weight::Q1_0t(out)
             }
+            Weight::Q2_0(b) => {
+                // As Q1_0: a chunk at a time, the source pages dropped
+                // behind it.
+                const CHUNK: usize = 1 << 16;
+                let size = std::mem::size_of::<BlockQ2_0>();
+                let mut out = Vec::with_capacity(b.len());
+                let mut done = 0;
+                while done < b.len() {
+                    let end = (done + CHUNK).min(b.len());
+                    quant::repack_q2_0_into(&b[done..end], &mut out);
+                    if let Store::Mapped(m) = &b {
+                        m.release_range(done * size, (end - done) * size);
+                    }
+                    done = end;
+                }
+                Weight::Q2_0t(out)
+            }
             Weight::Q8_0(b) if rows(b.len()).is_multiple_of(4) => {
                 let w = Weight::Q8_0x4(quant::repack_q8_0(&b, rows(b.len())));
                 b.release();
@@ -467,6 +489,7 @@ impl Weight {
             Weight::Q1_0(b) => quant::dequantize_q1_0(&b[i * cols / QK1..(i + 1) * cols / QK1], out),
             Weight::Q1_0t(b) => quant::dequantize_q1_0t(&b[i * cols / QK1..(i + 1) * cols / QK1], out),
             Weight::Q2_0(b) => quant::dequantize_q2_0(&b[i * cols / QK2..(i + 1) * cols / QK2], out),
+            Weight::Q2_0t(b) => quant::dequantize_q2_0t(&b[i * cols / QK2..(i + 1) * cols / QK2], out),
             Weight::IQ1_S(b) => quant::dequantize_iq1_s(&b[i * cols / QK1S..(i + 1) * cols / QK1S], out),
             Weight::Q8_0x4(b) => quant::dequantize_q8_0x4(&b[i / 4 * cols / QK..(i / 4 + 1) * cols / QK], i % 4, out),
             Weight::Q4_0x4(b) => quant::dequantize_q4_0x4(&b[i / 4 * cols / QK..(i / 4 + 1) * cols / QK], i % 4, out),

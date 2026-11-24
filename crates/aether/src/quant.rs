@@ -113,6 +113,20 @@ pub struct BlockQ2_0 {
 }
 
 const _: () = assert!(std::mem::size_of::<BlockQ2_0>() == 18);
+
+/// [`BlockQ2_0`] with its codes regrouped at load (plans/one-bit.md, B9):
+/// byte `i`, bits `2k..2k + 1` hold weight `16k + i`, so the four 16-code
+/// vectors come out of one 16-byte load with `and` and `ushr` alone,
+/// without the file layout's `tbl` replication and per-lane shifts. Same
+/// codes and scale.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockQ2_0t {
+    pub d: u16,
+    pub qs: [u8; QK2 / 4],
+}
+
+const _: () = assert!(std::mem::size_of::<BlockQ2_0t>() == 18);
 const _: () = assert!(std::mem::size_of::<BlockQ8_0>() == 34);
 const _: () = assert!(std::mem::size_of::<BlockQ4_0>() == 18);
 const _: () = assert!(std::mem::size_of::<BlockQ5_0>() == 22);
@@ -360,6 +374,36 @@ pub fn dequantize_q2_0(blocks: &[BlockQ2_0], out: &mut [f32]) {
         let d = f16_to_f32(blk.d);
         for (j, v) in o.iter_mut().enumerate() {
             *v = ((blk.qs[j / 4] >> (2 * (j % 4))) & 3) as i32 as f32 * d - d;
+        }
+    }
+}
+
+/// [`BlockQ2_0`]s → [`BlockQ2_0t`]'s layout, appended to `out` (a loader
+/// copies a chunk at a time and releases the source pages behind it).
+pub fn repack_q2_0_into(b: &[BlockQ2_0], out: &mut Vec<BlockQ2_0t>) {
+    for blk in b {
+        let mut qs = [0u8; QK2 / 4];
+        for j in 0..QK2 {
+            let code = (blk.qs[j / 4] >> (2 * (j % 4))) & 3;
+            qs[j % 16] |= code << (2 * (j / 16));
+        }
+        out.push(BlockQ2_0t { d: blk.d, qs });
+    }
+}
+
+/// [`repack_q2_0_into`] into a new vector.
+pub fn repack_q2_0(b: &[BlockQ2_0]) -> Vec<BlockQ2_0t> {
+    let mut out = Vec::with_capacity(b.len());
+    repack_q2_0_into(b, &mut out);
+    out
+}
+
+pub fn dequantize_q2_0t(blocks: &[BlockQ2_0t], out: &mut [f32]) {
+    assert_eq!(out.len(), blocks.len() * QK2);
+    for (blk, o) in blocks.iter().zip(out.as_chunks_mut::<QK2>().0.iter_mut()) {
+        let d = f16_to_f32(blk.d);
+        for (j, v) in o.iter_mut().enumerate() {
+            *v = ((blk.qs[j % 16] >> (2 * (j / 16))) & 3) as i32 as f32 * d - d;
         }
     }
 }
@@ -1483,6 +1527,44 @@ pub mod scalar {
             let mut isum = 0i32;
             for j in 0..QK2 {
                 let code = (w.qs[j / 4] >> (2 * (j % 4))) & 3;
+                isum += (code as i32 - 1) * v.qs[o + j] as i32;
+            }
+            acc += f16_to_f32(w.d) * v.d * isum as f32;
+        }
+        acc
+    }
+
+    /// (b) [`BlockQ2_0t`] row · Q8_0 `x`: [`dot_q2_0_q8_0`] reading weight
+    /// `16k + i` from byte `i`, bits `2k..2k + 1`.
+    pub fn dot_q2_0t_q8_0(row: &[BlockQ2_0t], x: &[BlockQ8_0]) -> f32 {
+        assert_eq!(row.len() * 2, x.len());
+        let mut acc = 0.0f32;
+        for (w, xs) in row.iter().zip(x.as_chunks::<2>().0) {
+            let mut s = 0.0f32;
+            for (k, v) in xs.iter().enumerate() {
+                let mut isum = 0i32;
+                for j in 0..QK {
+                    let j = 32 * k + j;
+                    let code = (w.qs[j % 16] >> (2 * (j / 16))) & 3;
+                    isum += (code as i32 - 1) * v.qs[j % 32] as i32;
+                }
+                s += isum as f32 * f16_to_f32(v.d);
+            }
+            acc += f16_to_f32(w.d) * s;
+        }
+        acc
+    }
+
+    /// (b) [`BlockQ2_0t`] row · Q8_K `x`: [`dot_q2_0_q8_k`] for the
+    /// regrouped layout.
+    pub fn dot_q2_0t_q8_k(row: &[BlockQ2_0t], x: &[BlockQ8_K]) -> f32 {
+        assert_eq!(row.len(), 4 * x.len());
+        let mut acc = 0.0f32;
+        for (b, w) in row.iter().enumerate() {
+            let (v, o) = (&x[b / 4], QK2 * (b % 4));
+            let mut isum = 0i32;
+            for j in 0..QK2 {
+                let code = (w.qs[j % 16] >> (2 * (j / 16))) & 3;
                 isum += (code as i32 - 1) * v.qs[o + j] as i32;
             }
             acc += f16_to_f32(w.d) * v.d * isum as f32;
