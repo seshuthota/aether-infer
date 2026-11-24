@@ -9,16 +9,21 @@
 //!
 //! - Q4_0 matrices in the tuned path's `MatQ4_0T` (4 rows' words of a
 //!   32-value piece interleaved; one copy of the weights), any other
-//!   format in `qx_gemv`'s [`MatQ`];
+//!   format in `qx_gemm_q8`'s paired [`MatQT`] (one copy too); the f32
+//!   path keeps every matrix in `qx_gemv`'s [`MatQ`];
 //! - decode: `q4_0_gemv_t` for the `MatQ4_0T` matrices (a sibling of
 //!   `q4_0_gemv` whose lanes run along the row dimension, where that
 //!   layout is contiguous; its product matches `qx_gemv`'s on the goldens
-//!   and the decode PPL is unchanged), `qx_gemv` for the rest, x in f32;
-//! - a prompt's products: Q4_0 matrices through `q4_0_gemm_q8` (int8 dot
-//!   products, x quantized by `quant_x` with `PAIRS`), any other format
-//!   `qx_gemm` in f32; `Options::f32_gemm` keeps every product in f32 for
-//!   the A/B. (A row-major sibling of the GEMM was measured at 1.6-6.5x
-//!   slower on the Adreno for these shapes and is not kept.)
+//!   and the decode PPL is unchanged), `qx_gemv_q8t` for the paired
+//!   `MatQT` ones (x quantized by `quant_x` with `PAIRS`), `qx_gemv` for
+//!   the rest, x in f32;
+//! - a prompt's products: Q4_0 matrices through `q4_0_gemm_q8` and every
+//!   other format through `qx_gemm_q8` (int8 dot products, x quantized by
+//!   `quant_x` with `PAIRS`; a mixed q/k/v stack is split and the paired
+//!   shader's output stride carries each part into the wider row); the
+//!   f32 `qx_gemm` stays for `Options::f32_gemm` and a GPU without int8
+//!   dot products. (A row-major sibling of the GEMM was measured at
+//!   1.6-6.5x slower on the Adreno for these shapes and is not kept.)
 //! - attention: a prompt in one pass through `attention_flash_gemma.comp`
 //!   (online softmax, f16 K/V in shared memory, 256 threads over pairs of
 //!   (token, query head): 16 values a thread, and all `n_heads / n_kv`
@@ -28,7 +33,9 @@
 //!   token). The sliding window is a start position on a full-length cache
 //!   (no ring), and layers 15–34 read the cache of their source layer;
 //! - Gemma's own steps through `qkv_norm.comp`, `geglu.comp`,
-//!   `norm_add.comp` and `softcap.comp`.
+//!   `norm_add.comp` and `softcap.comp`. Where `down`'s product is int8,
+//!   `geglu_q8.comp` writes the gated activations as its codes and scale
+//!   directly (the fused `geglu` + `quant_x`), in prompt passes only.
 //!
 //! The CPU does per token what it can do cheaply and the GPU cannot hold:
 //! the embedding row (× √dim), written into the shared buffers with the
@@ -46,8 +53,8 @@
 //! Not here yet: the f16 products (they need the transpose layout too),
 //! the few-token pass (lookup), the hybrid CPU prefill.
 
-use super::{AMAX_GROUPS, Mat, gemv_r, parts, per_stage, push};
-use crate::kernels::vulkan::{AttnGemmBinds, AttnGemmShape, Bound, Buffer, Commands, Gpu, Kernel, MatQT, Recorder, Result, groups_for};
+use super::{AMAX_GROUPS, Mat, gemv_r, parts, per_stage, push, stacked};
+use crate::kernels::vulkan::{AttnGemmBinds, AttnGemmShape, Bound, Buffer, Commands, Gpu, Kernel, MatQT, Recorder, Result, groups_for, q8t_split};
 use crate::model::Config;
 use crate::model::transformer::Weights;
 use crate::weight::Weight;
@@ -125,6 +132,10 @@ struct Layer {
     gate_up_m: Vec<Bound>,
     gate_up_i8: Vec<Option<Bound>>,
     glu: Bound,
+    /// The FFN's gated activations already quantized to 8 bits
+    /// (`geglu_q8.comp`), for `down`'s int8 product; `None` when that
+    /// product is not int8 (or for decode, which reads `glu`'s f32 row).
+    glu_q8: Option<Bound>,
     down_v: Bound,
     down_m: Bound,
     down_i8: Option<Bound>,
@@ -233,10 +244,17 @@ pub struct GemmaGpu {
 }
 
 /// Every matrix: Q4_0 in `MatQ4_0T` when `t` (one copy for the prompt's
-/// int8 GEMM and the decode GEMV written for it), else `qx_gemv`'s layout
-/// (the f32 path); any other format always in `qx_gemv`'s.
+/// int8 GEMM and the decode GEMV written for it), any other format in the
+/// paired `MatQT` (one copy for `qx_gemm_q8` and the paired decode GEMV);
+/// the f32 path keeps `qx_gemv`'s layout.
 fn mat(gpu: &Gpu, ws: &[(&Weight, usize)], what: &str, t: bool) -> Result<Mat> {
-    if t { Mat::new_t(gpu, ws, what) } else { Mat::new_qx(gpu, ws, what) }
+    if !t {
+        return Mat::new_qx(gpu, ws, what);
+    }
+    if let Weight::Q4_0(_) = ws[0].0 {
+        return Mat::new_t(gpu, ws, what);
+    }
+    stacked(ws, what, |w, rows| Ok(Mat::Qt(MatQT::new_paired(gpu, w, rows)?)))
 }
 
 impl GemmaGpu {
@@ -344,15 +362,31 @@ impl GemmaGpu {
         let qx_x = quant_k.bind(gpu, &[&x, &xq])?;
         let qx_pg2 = quant_k.bind(gpu, &[&pg2, &xq])?;
         let gemm_i8 = if i8 { Some(gpu.q4_0_gemm_q8_kernel(false)?) } else { None };
-        let i8b = |m: &Mat, out: (&Buffer, usize), stride: usize| -> Result<Option<Bound>> {
-            match (m, &gemm_i8) {
-                // `q4_0_gemm_q8` has no output stride; `mat_parts` keeps a
-                // mixed stack on qx_gemv's layout, so a MatQ4_0T part is
-                // always the whole row.
-                (Mat::Q4_0T(_), Some(k)) => {
+        // The transposed layout's GEMM, one kernel per format (`qx_gemm_q8`).
+        let mut gemm_q8_ks: Vec<(u32, Kernel)> = Vec::new();
+        let mut i8b = |m: &Mat, out: (&Buffer, usize), stride: usize| -> Result<Option<Bound>> {
+            if !i8 {
+                return Ok(None);
+            }
+            match m {
+                // `q4_0_gemm_q8` has no output stride; a Q4_0 part of a
+                // mixed row is stored as `MatQT` instead (`mat_parts`).
+                Mat::Q4_0T(_) => {
                     debug_assert_eq!(m.rows(), stride, "a MatQ4_0T part is never one column of a wider row");
                     let [q, d] = m.bufs();
-                    Ok(Some(k.bind_at(gpu, &[(q, 0), (d, 0), (&xq, 0), out])?))
+                    Ok(Some(gemm_i8.as_ref().unwrap().bind_at(gpu, &[(q, 0), (d, 0), (&xq, 0), out])?))
+                }
+                Mat::Qt(_) => {
+                    let ty = m.ty();
+                    let i = match gemm_q8_ks.iter().position(|(t, _)| *t == ty) {
+                        Some(i) => i,
+                        None => {
+                            gemm_q8_ks.push((ty, gpu.qx_gemm_q8_kernel(ty, false)?));
+                            gemm_q8_ks.len() - 1
+                        }
+                    };
+                    let [q, d] = m.bufs();
+                    Ok(Some(gemm_q8_ks[i].1.bind_at(gpu, &[(q, 0), (d, 0), (&xq, 0), out])?))
                 }
                 _ => Ok(None),
             }
@@ -427,28 +461,41 @@ impl GemmaGpu {
         let geglu = Kernel::new(gpu, crate::spirv!("geglu"), 3, 16)?;
         let silu = u32::from(c.activation == crate::model::config::Activation::SwiGlu);
         let glu = Kernel::with_spec(gpu, crate::spirv!("geglu"), 3, 16, &[silu])?;
+        // The same activations written as `down`'s int8 codes (P4's last
+        // fusion): one dispatch instead of GeGLU then `quant_x`.
+        let glu_q8 = i8.then(|| Kernel::with_spec(gpu, crate::spirv!("geglu_q8"), 3, 16, &[silu])).transpose()?;
         let conv = Kernel::new(gpu, crate::spirv!("short_conv"), 5, 16)?;
         let gate = Kernel::new(gpu, crate::spirv!("gate_heads"), 2, 16)?;
         let norm_add = Kernel::new(gpu, crate::spirv!("norm_add"), 3, 12)?;
         let softcap = Kernel::new(gpu, crate::spirv!("softcap"), 1, 8)?;
         let argmax = Kernel::new(gpu, crate::spirv!("argmax"), 3, 8)?;
 
-        let mut gemv_ks: Vec<((u32, u32, bool), Kernel)> = Vec::new();
+        let mut gemv_ks: Vec<((u32, u32, u8), Kernel)> = Vec::new();
         let mut gemv = |m: &Mat, x_in: &Buffer, out: (&Buffer, usize)| -> Result<Bound> {
-            let key = (m.ty(), gemv_r(m.rows()), matches!(m, Mat::Q4_0T(_)));
+            // 0: qx_gemv (f32 x), 1: q4_0_gemv_t, 2: qx_gemv_q8t (x in 8 bits).
+            let kind = match m {
+                Mat::Q4_0T(_) => 1,
+                Mat::Qt(_) => 2,
+                _ => 0,
+            };
+            let key = (m.ty(), if kind == 2 { q8t_split(m.rows()) } else { gemv_r(m.rows()) }, kind);
             let i = match gemv_ks.iter().position(|(k, _)| *k == key) {
                 Some(i) => i,
                 None => {
-                    let k = if key.2 { gpu.q4_0_gemv_t_kernel()? } else { gpu.qx_gemv_kernel(key.0, key.1, false, false, false)? };
+                    let k = match kind {
+                        1 => gpu.q4_0_gemv_t_kernel()?,
+                        2 => gpu.qx_gemv_q8t_kernel(key.0, false, key.1)?,
+                        _ => gpu.qx_gemv_kernel(key.0, key.1, false, false, false)?,
+                    };
                     gemv_ks.push((key, k));
                     gemv_ks.len() - 1
                 }
             };
             let [q, d] = m.bufs();
-            if key.2 {
-                gemv_ks[i].1.bind_at(gpu, &[(q, 0), (d, 0), (x_in, 0), out])
-            } else {
-                gemv_ks[i].1.bind_at(gpu, &[(q, 0), (d, 0), (x_in, 0), out, (x_in, 0)])
+            match kind {
+                1 => gemv_ks[i].1.bind_at(gpu, &[(q, 0), (d, 0), (x_in, 0), out]),
+                2 => gemv_ks[i].1.bind_at(gpu, &[(q, 0), (d, 0), (&xq, 0), out]),
+                _ => gemv_ks[i].1.bind_at(gpu, &[(q, 0), (d, 0), (x_in, 0), out, (x_in, 0)]),
             }
         };
         let mut gemm_ks: Vec<(u32, Kernel)> = Vec::new();
@@ -464,12 +511,17 @@ impl GemmaGpu {
             gemm_ks[i].1.bind_at(gpu, &[(q, 0), (d, 0), (x_in, 0), out])
         };
 
-        // A stack whose members differ in format is split by `parts`; its
-        // Q4_0 part must then not take `MatQ4_0T` (q4_0_gemm_q8 has no
-        // output stride, and qx_gemm cannot read that layout), so a mixed
-        // stack stays on qx_gemv's layout and the f32 GEMM.
+        // A stack whose members differ in format is split by `parts`. With
+        // int8 products the split parts all take the paired `MatQT` (Q4_0
+        // included), so `qx_gemm_q8`'s output stride carries them into the
+        // wider row: `q4_0_gemm_q8` has no stride, so a Q4_0 part of a
+        // mixed row cannot use `MatQ4_0T`. Without int8 the whole stack
+        // stays on `qx_gemv`'s layout and the f32 GEMM.
         let mat_parts = |ws: &[(&Weight, usize)], what: &str| -> Result<Vec<(Mat, usize)>> {
             let uniform = ws.iter().all(|(w, _)| w.format_name() == ws[0].0.format_name());
+            if i8 && !uniform {
+                return parts(gpu, ws, what, |ws| stacked(ws, what, |w, rows| Ok(Mat::Qt(MatQT::new_paired(gpu, w, rows)?))));
+            }
             parts(gpu, ws, what, |ws| mat(gpu, ws, what, i8 && uniform))
         };
 
@@ -504,6 +556,10 @@ impl GemmaGpu {
             let down_v = gemv(&down, &hg, (&tmp, 0))?;
             let down_m = gemm(&down, &hg, (&tmp, 0))?;
             let down_i8 = i8b(&down, (&tmp, 0), dim)?;
+            let glu_q8_b = match (&glu_q8, &down_i8) {
+                (Some(k), Some(_)) => Some(k.bind_at(gpu, &[(&hb12, 0), (&hb12, 4 * hid), (&xq, 0)])?),
+                _ => None,
+            };
 
             let mixer = match c.kind(l) {
                 crate::model::config::LayerKind::Attention { .. } => {
@@ -614,6 +670,7 @@ impl GemmaGpu {
                 gate_up_m,
                 gate_up_i8,
                 glu: glu_b,
+                glu_q8: glu_q8_b,
                 down_v,
                 down_m,
                 down_i8,
@@ -694,9 +751,11 @@ impl GemmaGpu {
         keep.extend(keep_norms);
         keep.extend(gain);
         let mut kernels = vec![rms, post, attn, merge, flash, geglu, glu, conv, gate, norm_add, softcap, argmax, quant_k];
+        kernels.extend(glu_q8);
         kernels.extend(gemv_ks.into_iter().map(|(_, k)| k));
         kernels.extend(gemm_ks.into_iter().map(|(_, k)| k));
         kernels.extend(gemm_i8);
+        kernels.extend(gemm_q8_ks.into_iter().map(|(_, k)| k));
         kernels.extend(ple_kernels);
         kernels.extend(kernels_extra);
         let mut m = GemmaGpu {
@@ -776,29 +835,42 @@ impl GemmaGpu {
         // With int8, the input is quantized once (`q`, bound to that input)
         // and the Q4_0 parts (`MatQ4_0T`) go through `q4_0_gemm_q8`; the
         // rest keep the f32 GEMM.
-        let product = |r: &mut Recorder, q: &Bound, v: &[Bound], g: &[Bound], i8: &[Option<Bound>], ms: &[&Mat], stride: usize| {
+        let product = |r: &mut Recorder, q: &Bound, v: &[Bound], g: &[Bound], i8: &[Option<Bound>], ms: &[&Mat], stride: usize, quantized: bool| {
             if n == 1 {
+                // The paired layout's decode GEMV reads the token's codes
+                // from `xq`: quantize this product's input once.
+                if self.i8 && !quantized && ms.iter().any(|m| matches!(m, Mat::Qt(_))) {
+                    Gpu::record_quant_x(r, q, 32 * ms[0].nb(), 1);
+                    r.barrier();
+                }
                 for (k, m) in v.iter().zip(ms) {
                     // A MatQ4_0T GEMV is 64 threads (64 rows) a workgroup;
-                    // qx_gemv's is 4 · rows_per_32.
-                    let groups = match m {
-                        Mat::Q4_0T(_) => [m.rows().div_ceil(64) as u32, 1, 1],
-                        _ => groups_for(m.rows(), 4 * gemv_r(m.rows()) as usize),
+                    // the paired MatQT's 64 / q8t_split rows; qx_gemv's
+                    // 4 · rows_per_32.
+                    let (groups, p) = match m {
+                        Mat::Q4_0T(_) => ([m.rows().div_ceil(64) as u32, 1, 1], push(&[m.rows() as u32, m.nb() as u32, eps.to_bits()])),
+                        Mat::Qt(_) => (groups_for(m.rows(), 64 / q8t_split(m.rows()) as usize), push(&[m.rows() as u32, m.nb() as u32])),
+                        _ => (groups_for(m.rows(), 4 * gemv_r(m.rows()) as usize), push(&[m.rows() as u32, m.nb() as u32, eps.to_bits()])),
                     };
-                    r.dispatch(k, &push(&[m.rows() as u32, m.nb() as u32, eps.to_bits()]), groups);
+                    r.dispatch(k, &p, groups);
                 }
                 return;
             }
             let any_i8 = self.i8 && i8.iter().any(Option::is_some);
-            if any_i8 {
+            if any_i8 && !quantized {
                 Gpu::record_quant_x(r, q, 32 * ms[0].nb(), n);
                 r.barrier();
             }
             for (i, (k, m)) in g.iter().zip(ms).enumerate() {
                 match i8.get(i).copied().flatten().filter(|_| any_i8) {
                     Some(ki) => {
-                        // The shader's fourth word (`npad`) is unused.
-                        r.dispatch(&ki, &push(&[m.rows() as u32, m.nb() as u32, nt, 0]), [m.rows().div_ceil(256) as u32, n.div_ceil(8) as u32, 1])
+                        // `q4_0_gemm_q8` writes only the matrix's rows; the
+                        // paired `qx_gemm_q8` takes the wider row's stride.
+                        let p = match m {
+                            Mat::Qt(_) => push(&[m.rows() as u32, m.nb() as u32, nt, 0, stride as u32]),
+                            _ => push(&[m.rows() as u32, m.nb() as u32, nt, 0]),
+                        };
+                        r.dispatch(&ki, &p, [m.rows().div_ceil(256) as u32, n.div_ceil(8) as u32, 1])
                     }
                     None => {
                         r.dispatch(k, &push(&[m.rows() as u32, m.nb() as u32, nt, stride as u32]), [m.rows().div_ceil(64) as u32, n.div_ceil(64) as u32, 1])
@@ -824,7 +896,7 @@ impl GemmaGpu {
             end(r, "rmsnorm");
             match &ly.mixer {
                 Mixer::Attn(a) => {
-                    product(r, &self.qx_xb, &a.qkv_v, &a.qkv_m, &a.qkv_i8, &mats(&a.qkv), a.qkv_dim);
+                    product(r, &self.qx_xb, &a.qkv_v, &a.qkv_m, &a.qkv_i8, &mats(&a.qkv), a.qkv_dim, false);
                     end(r, "q/k/v");
                     let qscale = c.attn_scale.map_or(1.0, |s| s * (a.hs as f32).sqrt());
                     let heads = c.n_heads + if a.own { 2 * c.n_kv_heads } else { 0 };
@@ -889,7 +961,16 @@ impl GemmaGpu {
                         r.dispatch(gb, &push(&[a.hs as u32, a.qkv_dim as u32, *goff as u32, max_q as u32]), [c.n_heads as u32, nt, 1]);
                         end(r, "output gate");
                     }
-                    product(r, &self.qx_att, std::slice::from_ref(&a.wo_v), std::slice::from_ref(&a.wo_m), std::slice::from_ref(&a.wo_i8), &[&a.wo], dim);
+                    product(
+                        r,
+                        &self.qx_att,
+                        std::slice::from_ref(&a.wo_v),
+                        std::slice::from_ref(&a.wo_m),
+                        std::slice::from_ref(&a.wo_i8),
+                        &[&a.wo],
+                        dim,
+                        false,
+                    );
                     end(r, "wo");
                 }
                 Mixer::Conv(cv) => {
@@ -901,6 +982,7 @@ impl GemmaGpu {
                         std::slice::from_ref(&cv.in_i8),
                         &[&cv.inp],
                         3 * dim,
+                        false,
                     );
                     end(r, "in_proj");
                     r.dispatch(&cv.conv, &push(&[dim as u32, cv.width as u32, nt, cv.state_off as u32]), [dim.div_ceil(256) as u32, 1, 1]);
@@ -913,6 +995,7 @@ impl GemmaGpu {
                         std::slice::from_ref(&cv.out_i8),
                         &[&cv.out],
                         dim,
+                        false,
                     );
                     end(r, "out_proj");
                 }
@@ -921,12 +1004,28 @@ impl GemmaGpu {
             end(r, "post-attention norm + add");
             norm(r, &ly.norm2);
             end(r, "rmsnorm");
-            product(r, &self.qx_xb, &ly.gate_up_v, &ly.gate_up_m, &ly.gate_up_i8, &mats(&ly.gate_up), 2 * ly.hidden);
+            product(r, &self.qx_xb, &ly.gate_up_v, &ly.gate_up_m, &ly.gate_up_i8, &mats(&ly.gate_up), 2 * ly.hidden, false);
             end(r, "gate/up");
             let h = ly.hidden as u32;
-            r.dispatch(&ly.glu, &push(&[h, 2 * h, 2 * h, h]), [h.div_ceil(256), nt, 1]);
+            // With `down`'s int8 product the GeGLU writes its codes and
+            // scale straight into `xq`; `product` then skips `quant_x`.
+            // Decode keeps the f32 row (`glu`) for its own products.
+            let fused = n > 1 && ly.glu_q8.is_some();
+            match &ly.glu_q8 {
+                Some(b) if fused => r.dispatch(b, &push(&[h, 2 * h, 2 * h, h / 32]), [h.div_ceil(256), nt, 1]),
+                _ => r.dispatch(&ly.glu, &push(&[h, 2 * h, 2 * h, h]), [h.div_ceil(256), nt, 1]),
+            }
             end(r, if c.activation == crate::model::config::Activation::SwiGlu { "silu" } else { "gelu" });
-            product(r, &self.qx_hg, std::slice::from_ref(&ly.down_v), std::slice::from_ref(&ly.down_m), std::slice::from_ref(&ly.down_i8), &[&ly.down], dim);
+            product(
+                r,
+                &self.qx_hg,
+                std::slice::from_ref(&ly.down_v),
+                std::slice::from_ref(&ly.down_m),
+                std::slice::from_ref(&ly.down_i8),
+                &[&ly.down],
+                dim,
+                fused,
+            );
             end(r, "down");
             add(r, &ly.add_ffn, 1.0);
             end(r, "post-FFN norm + add");
@@ -939,6 +1038,7 @@ impl GemmaGpu {
                     std::slice::from_ref(&ly.pg_i8),
                     &[ly.inp_gate.as_ref().unwrap()],
                     pd,
+                    false,
                 );
                 end(r, "per-layer gate");
                 let p = pd as u32;
@@ -952,6 +1052,7 @@ impl GemmaGpu {
                     std::slice::from_ref(&ly.proj_i8),
                     &[ly.proj.as_ref().unwrap()],
                     dim,
+                    false,
                 );
                 end(r, "per-layer proj");
                 add(r, ly.add_ple.as_ref().unwrap(), ly.out_scale);
@@ -1350,21 +1451,30 @@ mod tests {
     }
 
     /// LFM3's prompt pass and decode step agree: the same 29 tokens through
-    /// `forward_batch` (qx_gemm, the batch conv) and one at a time
-    /// (qx_gemv, the same conv step), position by position.
+    /// `forward_batch` and one at a time, position by position: the f32
+    /// products (`f32_gemm`) within 2e-3, the int8 ones by
+    /// `assert_same_pick`.
     #[test]
     fn lfm3_prompt_matches_decode() {
         let Ok(gpu) = Gpu::new() else { return };
         let Some(path) = crate::testutil::golden("gguf/LFM3-1.7B-Q4_K_M.gguf") else { return };
-        let (c, w, _) = crate::model::gguf::load(&path, 64).unwrap();
-        let mut m = GemmaGpu::with(&gpu, c.clone(), w, crate::model::gpu::Options { all_logits: true, ..Default::default() }).unwrap();
         let ids: Vec<usize> = (0..29).map(|i| 100 + (i * 37) % 5000).collect();
-        let batch = m.forward_batch(&gpu, &ids, 0).unwrap().to_vec();
-        let v = c.vocab_size;
-        for (p, &t) in ids.iter().enumerate() {
-            let one = m.forward(&gpu, t, p).unwrap().to_vec();
-            let (_, rel) = crate::testutil::max_errors(&one, &batch[p * v..(p + 1) * v]);
-            assert!(rel < 2e-3, "pos {p}: rel {rel:.2e}");
+        for (f32_gemm, bound) in [(true, Some(2e-3f32)), (false, None)] {
+            let (c, w, _) = crate::model::gguf::load(&path, 64).unwrap();
+            let opt = crate::model::gpu::Options { all_logits: true, f32_gemm, ..Default::default() };
+            let mut m = GemmaGpu::with(&gpu, c.clone(), w, opt).unwrap();
+            let batch = m.forward_batch(&gpu, &ids, 0).unwrap().to_vec();
+            let v = c.vocab_size;
+            for (p, &t) in ids.iter().enumerate() {
+                let one = m.forward(&gpu, t, p).unwrap().to_vec();
+                match bound {
+                    Some(bound) => {
+                        let (_, rel) = crate::testutil::max_errors(&one, &batch[p * v..(p + 1) * v]);
+                        assert!(rel < bound, "f32_gemm {f32_gemm}, pos {p}: rel {rel:.2e}");
+                    }
+                    None => assert_same_pick(&format!("lfm3 int8 pos {p}"), &one, &batch[p * v..(p + 1) * v]),
+                }
+            }
         }
     }
 
@@ -1375,31 +1485,36 @@ mod tests {
     #[test]
     fn gemma4_ple_matches_the_cpu() {
         let Ok(gpu) = Gpu::new() else { return };
-        let Some(path) = crate::testutil::golden("gguf/gemma-4-E2B-it-Q4_0.gguf") else { return };
-        let (c, w, _) = crate::model::gguf::load(&path, 32).unwrap();
-        let mut m = GemmaGpu::with(&gpu, c.clone(), w, crate::model::gpu::Options::default()).unwrap();
-        let ids: Vec<usize> = (0..7).map(|i| 100 + (i * 37) % 5000).collect();
-        m.forward_batch(&gpu, &ids, 0).unwrap();
-        let (nl, pd) = (c.n_layers, c.ple_dim);
-        let got = m.ple_in.as_slice::<f32>()[..ids.len() * nl * pd].to_vec();
-        let table = m.weights.ple.as_ref().unwrap();
-        for (row, &tok) in ids.iter().enumerate() {
-            let mut e = vec![0.0f32; c.dim];
-            m.weights.token_embedding.row_f32(tok, &mut e);
-            crate::kernels::scale_inplace(&mut e, c.embed_scale);
-            let mut want = vec![0.0f32; nl * pd];
-            crate::model::transformer::ple_inputs(None, &c, table, tok, &e, &mut want);
-            let (_, rel) = crate::testutil::max_errors(&got[row * nl * pd..(row + 1) * nl * pd], &want);
-            assert!(rel < 1e-4, "token {tok}: rel {rel:.2e}");
+        for file in ["gguf/gemma-4-E2B-it-Q4_0.gguf", "gguf/gemma-4-E2B-it-Q4_K_M.gguf"] {
+            let Some(path) = crate::testutil::golden(file) else { continue };
+            let (c, w, _) = crate::model::gguf::load(&path, 32).unwrap();
+            let mut m = GemmaGpu::with(&gpu, c.clone(), w, crate::model::gpu::Options::default()).unwrap();
+            let ids: Vec<usize> = (0..7).map(|i| 100 + (i * 37) % 5000).collect();
+            m.forward_batch(&gpu, &ids, 0).unwrap();
+            let (nl, pd) = (c.n_layers, c.ple_dim);
+            let got = m.ple_in.as_slice::<f32>()[..ids.len() * nl * pd].to_vec();
+            let table = m.weights.ple.as_ref().unwrap();
+            for (row, &tok) in ids.iter().enumerate() {
+                let mut e = vec![0.0f32; c.dim];
+                m.weights.token_embedding.row_f32(tok, &mut e);
+                crate::kernels::scale_inplace(&mut e, c.embed_scale);
+                let mut want = vec![0.0f32; nl * pd];
+                crate::model::transformer::ple_inputs(None, &c, table, tok, &e, &mut want);
+                let (_, rel) = crate::testutil::max_errors(&got[row * nl * pd..(row + 1) * nl * pd], &want);
+                // The GPU's projection also quantizes x to 8 bits; the CPU
+                // reference's Q8_0 GEMV keeps it f32 (1.4e-4 measured on
+                // the Q4_K_M file).
+                assert!(rel < 5e-4, "{file} token {tok}: rel {rel:.2e}");
+            }
         }
     }
 
     /// Gemma 4's prompt pass and decode step agree on the same tokens: the
     /// batch path (one-pass attention, GPU per-layer inputs, shared K/V and
     /// the window) against one token at a time (per-token attention, CPU
-    /// per-layer inputs). The int8 products' 8-bit activations are the
-    /// bound; with `f32_gemm` only the per-layer inputs' product order
-    /// differs (3.4e-4 measured).
+    /// per-layer inputs). The int8 products by `assert_same_pick`; with
+    /// `f32_gemm` only the per-layer inputs' product order differs (3.4e-4
+    /// measured, bound 1e-3).
     #[test]
     fn gemma4_prompt_matches_decode() {
         let Ok(gpu) = Gpu::new() else { return };
@@ -1409,7 +1524,7 @@ mod tests {
         // besides the f16 K/V of the one-pass shader; measured 5-7e-4
         // against the one-pass shader's 2-4e-4 with f32 products) and
         // through the one-pass shader, against the same f32 decode.
-        for (f32_gemm, attn_flash, bound) in [(false, false, 5e-2f32), (true, false, 1e-3f32), (true, true, 1e-3f32)] {
+        for (f32_gemm, attn_flash, bound) in [(false, false, None), (true, false, Some(1e-3f32)), (true, true, Some(1e-3f32))] {
             let (c, w, _) = crate::model::gguf::load(&path, 64).unwrap();
             let opt = crate::model::gpu::Options { all_logits: true, f32_gemm, attn_flash, ..Default::default() };
             let mut m = GemmaGpu::with(&gpu, c.clone(), w, opt).unwrap();
@@ -1417,11 +1532,51 @@ mod tests {
             let v = c.vocab_size;
             for (p, &t) in ids.iter().enumerate() {
                 let one = m.forward(&gpu, t, p).unwrap().to_vec();
-                let (_, rel) = crate::testutil::max_errors(&one, &batch[p * v..(p + 1) * v]);
-                assert!(rel < bound, "f32_gemm {f32_gemm}, attn_flash {attn_flash}, pos {p}: rel {rel:.2e}");
+                match bound {
+                    Some(bound) => {
+                        let (_, rel) = crate::testutil::max_errors(&one, &batch[p * v..(p + 1) * v]);
+                        assert!(rel < bound, "f32_gemm {f32_gemm}, attn_flash {attn_flash}, pos {p}: rel {rel:.2e}");
+                    }
+                    None => assert_same_pick(&format!("gemma4 q4_0 int8 pos {p}"), &one, &batch[p * v..(p + 1) * v]),
+                }
             }
         }
     }
+    /// The same for the Q4_K_M file (int8, `assert_same_pick`): its
+    /// Q4_K/Q6_K matrices are the ones the int8 path takes now, and Q4_0's
+    /// test cannot see them.
+    #[test]
+    fn gemma4_q4_k_m_prompt_matches_decode() {
+        let Ok(gpu) = Gpu::new() else { return };
+        let Some(path) = crate::testutil::golden("gguf/gemma-4-E2B-it-Q4_K_M.gguf") else { return };
+        let ids: Vec<usize> = (0..6).map(|i| 100 + (i * 37) % 5000).collect();
+        let (c, w, _) = crate::model::gguf::load(&path, 64).unwrap();
+        let opt = crate::model::gpu::Options { all_logits: true, ..Default::default() };
+        let mut m = GemmaGpu::with(&gpu, c.clone(), w, opt).unwrap();
+        let batch = m.forward_batch(&gpu, &ids, 0).unwrap().to_vec();
+        let v = c.vocab_size;
+        for (p, &t) in ids.iter().enumerate() {
+            let one = m.forward(&gpu, t, p).unwrap().to_vec();
+            assert_same_pick(&format!("gemma4 q4_k_m pos {p}"), &one, &batch[p * v..(p + 1) * v]);
+        }
+    }
+
+    /// The int8 prompt pass against the int8 decode step, one position: the
+    /// two pick the same token, or each pick is a near tie in both vectors
+    /// (`assert_near_tie`). Not a max-relative bound: both paths quantize x
+    /// to 8 bits before every product, and a 1e-7 change in a product can
+    /// flip a code, which 35 layers carry to 1–6 % of the logits (two
+    /// decode GEMV splits whose products agree to 1e-7 differ by 2.3 %).
+    /// The measured max-rel is printed.
+    fn assert_same_pick(name: &str, one: &[f32], batch: &[f32]) {
+        let pick = |l: &[f32]| l.iter().enumerate().fold(0, |b, (i, &x)| if x > l[b] { i } else { b });
+        let (a, b) = (pick(one), pick(batch));
+        let (_, rel) = crate::testutil::max_errors(one, batch);
+        println!("{name}: tokens {a} / {b}, max rel {rel:.2e}");
+        assert_near_tie(name, 0, a, b, one);
+        assert_near_tie(name, 0, a, b, batch);
+    }
+
     /// The near-tie fork rule (`session.rs`): when the two runs pick
     /// different tokens, the other one's logit must be within 2e-2 of the
     /// maximum, in the same vector.

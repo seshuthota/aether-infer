@@ -931,6 +931,18 @@ impl MatQ {
     }
 }
 
+/// Threads a row of `qx_gemv_q8t.comp`: `SPLIT` threads a row over the
+/// pieces, `64 / SPLIT` rows a workgroup. One thread a row only fills the
+/// GPU for the wide matrices; the few-row ones need more. Measured on the
+/// Adreno (Gemma 4 Q4_K_M decode, 32 steps, per stage): 4 below 4096 rows
+/// and 1 above is the sweep's best (2 tied it; 8 lost everywhere).
+pub fn q8t_split(rows: usize) -> u32 {
+    match rows {
+        0..4096 => 4,
+        _ => 1,
+    }
+}
+
 /// Workgroups for `n` items in groups of `per` (rows per workgroup), split
 /// over x and y because one dimension allows at most 65535.
 pub fn groups_for(n: usize, per: usize) -> [u32; 3] {
@@ -1261,6 +1273,31 @@ impl Gpu {
         assert_eq!(kernel.spec[1], w.ty, "a kernel for another format");
         let push: Vec<u8> = [w.rows as u32, w.nb as u32, tokens as u32, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
         self.run(kernel, &[&w.qs, &w.sc, xq, out], &push, groups_for(w.rows, 16), reps)
+    }
+
+    /// `qx_gemv_q8t.comp`: one token's product of a [`MatQT::new_paired`]
+    /// with x quantized to 8 bits ([`Gpu::quant_x`], PAIRS), in int8 dot
+    /// products: the decode GEMV for the transposed layout that
+    /// [`Gpu::qx_gemm_q8_kernel`] reads; `split` threads a row (1, 2, 4,
+    /// 8; [`q8t_split`]), 64 threads a workgroup. Needs [`Info::int_dot`].
+    /// Pushes rows and nb.
+    pub fn qx_gemv_q8t_kernel(&self, ty: u32, accum: bool, split: u32) -> Result<Kernel> {
+        assert!([1, 2, 4, 8].contains(&split), "split {split}");
+        assert!([2, 6, 8, 12, 14].contains(&ty), "ggml type {ty} has no GPU kernel");
+        if !self.info.int_dot {
+            return Err("qx_gemv_q8t needs int8 dot products (VK_KHR_shader_integer_dot_product)".into());
+        }
+        MatQT::words(ty);
+        Kernel::with_spec(self, crate::spirv!("qx_gemv_q8t"), 4, 8, &[accum.into(), ty, split])
+    }
+
+    /// `out[r] = W[r] · x` for one token's quantized activations `xq` and a
+    /// [`MatQT`], `reps` times. Returns the GPU time.
+    pub fn qx_gemv_q8t(&self, kernel: &Kernel, w: &MatQT, xq: &Buffer, out: &Buffer, reps: u32) -> Result<f64> {
+        assert!(xq.size >= w.nb * 48 && out.size >= w.rows * 4);
+        assert_eq!(kernel.spec[1], w.ty, "a kernel for another format");
+        let push: Vec<u8> = [w.rows as u32, w.nb as u32].iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.run(kernel, &[&w.q, &w.s, xq, out], &push, groups_for(w.rows, 64 / kernel.spec[2] as usize), reps)
     }
 }
 
@@ -1904,6 +1941,33 @@ mod tests {
                     gpu.qx_gemv_q8(&k, &m, &part, n, &out, 1).unwrap();
                     let (_, rel) = crate::testutil::max_errors(&out.as_slice::<f32>()[..n * rows], &want[t0 * rows..(t0 + n) * rows]);
                     assert!(rel < tol, "{} {name} gemv, {nt} a dispatch, tokens {t0}..{}: rel {rel:.2e}", dir.display(), t0 + n);
+                }
+            }
+            // qx_gemv_q8t.comp on the paired layout, one token a dispatch.
+            {
+                let mp = MatQT::new_paired(&gpu, &w, rows).unwrap();
+                let xp = pieces(dir, tokens, nb, true);
+                let mut first: Vec<Vec<f32>> = Vec::new();
+                for split in [1, 2, 4, 8] {
+                    let k = gpu.qx_gemv_q8t_kernel(mp.ty, false, split).unwrap();
+                    // As qx_gemm_q8's: a K-quant's scales are f16 per piece.
+                    let bound = if mp.ty >= 12 { 1e-2 } else { tol };
+                    for t in 0..tokens {
+                        let mut part = gpu.buffer(nb * 48).unwrap();
+                        part.as_mut_slice::<u8>().copy_from_slice(&xp.as_slice::<u8>()[t * nb * 48..(t + 1) * nb * 48]);
+                        let out = gpu.buffer(rows * 4).unwrap();
+                        gpu.qx_gemv_q8t(&k, &mp, &part, &out, 1).unwrap();
+                        let (_, rel) = crate::testutil::max_errors(&out.as_slice::<f32>()[..rows], &want[t * rows..(t + 1) * rows]);
+                        assert!(rel < bound, "{} {name} paired gemv split {split} token {t}: rel {rel:.2e}", dir.display());
+                        let got = out.as_slice::<f32>()[..rows].to_vec();
+                        // The splits differ only in the order of the sum.
+                        if split == 1 {
+                            first.push(got);
+                        } else {
+                            let (_, r2) = crate::testutil::max_errors(&got, &first[t]);
+                            assert!(r2 < 1e-5, "{} {name} paired gemv split {split} token {t}: rel {r2:.2e} against split 1", dir.display());
+                        }
+                    }
                 }
             }
             // qx_gemm_q8.comp on every format, set and accumulating, with
@@ -2590,6 +2654,35 @@ mod tests {
             run(&geglu.bind(&gpu, &[&gb, &ub, &ob]).unwrap(), &push_u32(&[len, len, len, len]), [len.div_ceil(256), 1, 1]);
             let (_, rel) = crate::testutil::max_errors(ob.as_slice::<f32>(), &want);
             assert!(rel < 1e-6, "{}: rel {rel:.2e}", d.display());
+            // The fused GeGLU + quantize (`geglu_q8.comp`) writes exactly
+            // the codes, scale and sums of `geglu` then `quant_x` (PAIRS).
+            // It takes whole 32-value pieces, as the model's FFN widths are.
+            if len >= 32 && len.is_multiple_of(32) {
+                let nb = len / 32;
+                let q8 = Kernel::with_spec(&gpu, crate::spirv!("geglu_q8"), 3, 16, &[0]).unwrap();
+                let (fused, pair) = (gpu.buffer(nb as usize * 48).unwrap(), gpu.buffer(nb as usize * 48).unwrap());
+                run(&q8.bind(&gpu, &[&gb, &ub, &fused]).unwrap(), &push_u32(&[len, len, len, nb]), [len.div_ceil(256), 1, 1]);
+                let qx = gpu.quant_xp_kernel(false).unwrap();
+                gpu.quant_x(&qx, &ob, nb as usize, 1, &pair, 1).unwrap();
+                assert_eq!(fused.as_slice::<u8>(), &pair.as_slice::<u8>()[..nb as usize * 48], "{}: fused codes differ", d.display());
+            }
+            n += 1;
+        }
+        // A row that fills its 256-value workgroup only part-way (224 = 7
+        // pieces): the fused shader must stop at `nb`, not at the tile.
+        {
+            let len = 224usize;
+            let g: Vec<f32> = (0..len).map(|i| ((i * 37) % 101) as f32 / 17.0 - 3.0).collect();
+            let u: Vec<f32> = (0..len).map(|i| ((i * 53) % 89) as f32 / 13.0 - 3.0).collect();
+            let (gb, ub, ob) = (buf(&g), buf(&u), buf(&vec![f32::NAN; len]));
+            run(&geglu.bind(&gpu, &[&gb, &ub, &ob]).unwrap(), &push_u32(&[len as u32, len as u32, len as u32, len as u32]), [1, 1, 1]);
+            let nb = len as u32 / 32;
+            let q8 = Kernel::with_spec(&gpu, crate::spirv!("geglu_q8"), 3, 16, &[0]).unwrap();
+            let (fused, pair) = (gpu.buffer(nb as usize * 48).unwrap(), gpu.buffer(nb as usize * 48).unwrap());
+            run(&q8.bind(&gpu, &[&gb, &ub, &fused]).unwrap(), &push_u32(&[len as u32, len as u32, len as u32, nb]), [1, 1, 1]);
+            let qx = gpu.quant_xp_kernel(false).unwrap();
+            gpu.quant_x(&qx, &ob, nb as usize, 1, &pair, 1).unwrap();
+            assert_eq!(fused.as_slice::<u8>(), pair.as_slice::<u8>(), "a partial tile: fused codes differ");
             n += 1;
         }
         let softcap = Kernel::new(&gpu, crate::spirv!("softcap"), 1, 8).unwrap();
