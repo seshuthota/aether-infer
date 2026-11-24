@@ -51,12 +51,87 @@ pub enum LayerKind {
     DeltaNet { width: usize },
 }
 
+/// PrismML's folded weight basis (`prism.hadamard.*`): every folded matrix
+/// is stored as `W · D · H`, where `D` is a per-column ±1 vector and `H` is
+/// the normalized Walsh-Hadamard transform of `block_size` contiguous
+/// inputs. A matmul therefore reads `H(D x)`; a latent lookup table
+/// (`token_embd`) gets the inverse after its row is read. The transform is
+/// its own inverse.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hadamard {
+    pub block_size: usize,
+    /// One ±1 vector per input width, in the order `prism.hadamard.sign_widths`.
+    pub signs: Vec<(usize, Vec<f32>)>,
+    /// `token_embd` is stored latent: its lookup row is inverse-transformed.
+    pub embed_inverse: bool,
+    /// `ssm_out` was folded with its v heads in grouped order; the mixer
+    /// output is tiled and must be permuted before the transform.
+    pub gdn_v_grouped: bool,
+}
+
+impl Hadamard {
+    pub fn signs(&self, width: usize) -> Option<&[f32]> {
+        self.signs.iter().find(|(w, _)| *w == width).map(|(_, s)| s.as_slice())
+    }
+
+    fn wht(x: &mut [f32]) {
+        let n = x.len();
+        let mut h = 1;
+        while h < n {
+            for i in (0..n).step_by(2 * h) {
+                for j in i..i + h {
+                    let (a, b) = (x[j], x[j + h]);
+                    x[j] = a + b;
+                    x[j + h] = a - b;
+                }
+            }
+            h *= 2;
+        }
+        let scale = 1.0 / (n as f32).sqrt();
+        for v in x {
+            *v *= scale;
+        }
+    }
+
+    /// `x ← H(D x)` for a folded weight's input.
+    pub fn transform_into(&self, src: &[f32], dst: &mut [f32]) {
+        dst.copy_from_slice(src);
+        self.transform(dst);
+    }
+
+    fn apply_signs(&self, x: &mut [f32]) {
+        if let Some(signs) = self.signs(x.len()) {
+            for (v, &s) in x.iter_mut().zip(signs) {
+                *v *= s;
+            }
+        }
+    }
+
+    /// In place [`Hadamard::transform_into`].
+    pub fn transform(&self, x: &mut [f32]) {
+        self.apply_signs(x);
+        for block in x.chunks_mut(self.block_size) {
+            Self::wht(block);
+        }
+    }
+
+    /// The inverse after a latent row lookup: `x ← D(H x)`.
+    pub fn inverse(&self, x: &mut [f32]) {
+        for block in x.chunks_mut(self.block_size) {
+            Self::wht(block);
+        }
+        self.apply_signs(x);
+    }
+}
+
 /// Shapes of the Gated DeltaNet layers (all of them alike).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DeltaShape {
-    /// Heads of q/k and of v (equal: models with more v heads than k heads
-    /// are refused at load).
+    /// q/k heads (llama.cpp's `ssm.group_count`).
     pub heads: usize,
+    /// v heads (`ssm.time_step_rank`); a multiple of `heads`, each q/k head
+    /// repeated over them.
+    pub v_heads: usize,
     /// Width of one q/k head (the state's rows).
     pub k_dim: usize,
     /// Width of one v head (the state's columns).
@@ -66,17 +141,22 @@ pub struct DeltaShape {
 impl DeltaShape {
     /// Channels of the q/k/v projection and of its convolution.
     pub fn conv_dim(&self) -> usize {
-        self.heads * (2 * self.k_dim + self.v_dim)
+        2 * self.heads * self.k_dim + self.v_heads * self.v_dim
     }
 
     /// Width of the output before `out_proj` (and of the z gate).
     pub fn value_dim(&self) -> usize {
-        self.heads * self.v_dim
+        self.v_heads * self.v_dim
     }
 
     /// Floats of one layer's recurrent state.
     pub fn state_len(&self) -> usize {
-        self.heads * self.k_dim * self.v_dim
+        self.v_heads * self.k_dim * self.v_dim
+    }
+
+    /// The q/k head a v head reads (`ggml_repeat` order).
+    pub fn k_head(&self, v_head: usize) -> usize {
+        v_head % self.heads
     }
 }
 
@@ -416,6 +496,9 @@ pub struct Config {
     pub embed_scale: f32,
     /// Logits become `cap · tanh(logits / cap)` (Gemma).
     pub logit_softcap: Option<f32>,
+    /// PrismML's folded weight basis (Qwen3.5 Bonsai-2); `None` for the
+    /// ordinary basis.
+    pub hadamard: Option<Hadamard>,
     /// RMSNorm without a gain on v per head (Gemma 4).
     pub v_norm: bool,
     pub activation: Activation,
@@ -557,5 +640,37 @@ impl Config {
         self.rope_layout = layout;
         let rope = Rope { theta, pairs: self.head_dim / 2, layout, freqs };
         self.layers = (0..self.n_layers).map(|_| LayerKind::Attention { window: None, rope: rope.clone() }).collect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The block Hadamard is the normalized Sylvester matrix, its inverse
+    /// undoes it, and the signs are applied in D·H order (the fold
+    /// `W_f = W·D·H`).
+    #[test]
+    fn hadamard_matches_sylvester_and_inverts() {
+        let n = 8;
+        let signs: Vec<f32> = (0..n).map(|i| if i % 3 == 0 { -1.0 } else { 1.0 }).collect();
+        let h = Hadamard { block_size: n, signs: vec![(n, signs.clone())], embed_inverse: true, gdn_v_grouped: false };
+        let x: Vec<f32> = (0..n).map(|i| (i as f32 - 3.0) * 0.7).collect();
+        let mut got = x.clone();
+        h.transform(&mut got);
+        let mut want = vec![0.0; n];
+        for (row, w) in want.iter_mut().enumerate() {
+            for (col, &v) in x.iter().enumerate() {
+                let parity = (row & col).count_ones() & 1;
+                *w += if parity == 1 { -v } else { v } * signs[col] / (n as f32).sqrt();
+            }
+        }
+        for (a, b) in got.iter().zip(&want) {
+            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        }
+        h.inverse(&mut got);
+        for (a, b) in got.iter().zip(&x) {
+            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        }
     }
 }

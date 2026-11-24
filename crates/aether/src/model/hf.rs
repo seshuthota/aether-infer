@@ -128,6 +128,7 @@ pub fn config_from_json(j: &Json, arch: &str, max_seq: usize) -> io::Result<Conf
         attn_scale: a.attn_scale,
         embed_scale: a.embed_scale.of(dim),
         logit_softcap: None,
+        hadamard: None,
         v_norm: a.norms.v,
         activation: a.activation,
         ple_dim: 0,

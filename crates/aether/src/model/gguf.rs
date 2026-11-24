@@ -75,10 +75,9 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
     };
     let theta_full = key("rope.freq_base").and_then(Value::as_f64).unwrap_or(10000.0) as f32;
     let theta_swa = key("rope.freq_base_swa").and_then(Value::as_f64).map(|v| v as f32).or(a.local_rope_theta).unwrap_or(theta_full);
-    if let Some(kind) = key("rope.scaling.type").and_then(Value::as_str)
-        && !matches!(kind, "none" | "llama3")
-    {
-        return Err(bad(format!("rope scaling {kind:?} is not supported (llama3)")));
+    let scaling = key("rope.scaling.type").and_then(Value::as_str).unwrap_or("none");
+    if !matches!(scaling, "none" | "llama3" | "yarn") {
+        return Err(bad(format!("rope scaling {scaling:?} is not supported (llama3, yarn)")));
     }
     // llama.cpp's converter bakes scaling into `rope_freqs.weight`: per-pair
     // divisors of the rotary frequency (1 is no scaling), which Llama 3's
@@ -97,25 +96,46 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
     // `pairs` stops before it, but a stray read must not divide by 1e30.
     // These are the divisors of every attention layer; a family whose layers
     // scale differently (Gemma 3) builds its own per layer.
-    let rope_freqs: Vec<f32> = raw_freqs.map(|f| f.iter().map(|&v| if v.is_finite() && v < 1e29 { v } else { 1.0 }).collect()).unwrap_or_default();
+    let mut rope_freqs: Vec<f32> = raw_freqs.map(|f| f.iter().map(|&v| if v.is_finite() && v < 1e29 { v } else { 1.0 }).collect()).unwrap_or_default();
+    // YaRN (Bonsai's Qwen3 files): per-pair divisors on top of any baked
+    // ones, and a score scale (see `yarn`).
+    let mut yarn_scale = 1.0f32;
+    if scaling == "yarn" {
+        let factor = key("rope.scaling.factor").and_then(Value::as_f64).ok_or_else(|| bad(format!("yarn: missing {arch}.rope.scaling.factor")))? as f32;
+        let orig = num("rope.scaling.original_context_length")?;
+        let beta = |k: &str, d: f32| key(k).and_then(Value::as_f64).map_or(d, |v| v as f32);
+        let (div, m) = yarn(head_dim, theta_full, factor, orig, beta("rope.scaling.yarn_beta_fast", 32.0), beta("rope.scaling.yarn_beta_slow", 1.0));
+        rope_freqs.resize(head_dim / 2, 1.0);
+        rope_freqs.iter_mut().zip(&div).for_each(|(f, d)| *f *= d);
+        yarn_scale = m * m;
+    }
     // Qwen3.5: which layers are Gated DeltaNet, and their shapes. llama.cpp
     // calls the q/k heads `ssm.group_count`, the v heads
     // `ssm.time_step_rank`, the q/k head width `ssm.state_size` and the v
     // width of all heads `ssm.inner_size`.
     let recurrent = a.layers == LayerPlan::Recurrent;
     let recurrent_layers: Vec<bool> = if recurrent {
-        let list = arr("attention.recurrent_layers").ok_or_else(|| bad(format!("missing {arch}.attention.recurrent_layers")))?;
-        list.iter().take(n_layers).map(|v| matches!(v, Value::Bool(true))).collect()
+        match arr("attention.recurrent_layers") {
+            Some(list) => list.iter().take(n_layers).map(|v| matches!(v, Value::Bool(true))).collect(),
+            // Newer Qwen3.5 GGUFs give the pattern as "every Nth layer is
+            // full attention" instead of a boolean per layer.
+            None => {
+                let interval = key("full_attention_interval").and_then(Value::as_u64).unwrap_or(0) as usize;
+                if interval == 0 {
+                    return Err(bad(format!("missing {arch}.attention.recurrent_layers or {arch}.full_attention_interval")));
+                }
+                (0..n_layers).map(|l| (l + 1) % interval != 0).collect()
+            }
+        }
     } else {
         Vec::new()
     };
     let delta = if recurrent {
         let (k_heads, v_heads) = (num("ssm.group_count")?, num("ssm.time_step_rank")?);
-        if k_heads != v_heads {
-            // llama.cpp reorders the v heads of such files; not done here yet.
-            return Err(bad(format!("Gated DeltaNet with {v_heads} v heads over {k_heads} q/k heads is not supported yet")));
+        if k_heads == 0 || !v_heads.is_multiple_of(k_heads) {
+            return Err(bad(format!("Gated DeltaNet with {v_heads} v heads over {k_heads} q/k heads")));
         }
-        DeltaShape { heads: k_heads, k_dim: num("ssm.state_size")?, v_dim: num("ssm.inner_size")? / v_heads }
+        DeltaShape { heads: k_heads, v_heads, k_dim: num("ssm.state_size")?, v_dim: num("ssm.inner_size")? / v_heads }
     } else {
         DeltaShape::default()
     };
@@ -164,6 +184,87 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
             }
         })
         .collect::<Vec<_>>();
+    // PrismML's folded weight basis: validate the metadata here, and the
+    // transformer applies the activation transform at every folded matmul.
+    let hadamard = if let Some(v) = g.get("prism.hadamard.version") {
+        let version = v.as_u64().ok_or_else(|| bad("prism.hadamard.version is not an integer".into()))?;
+        if !matches!(version, 1 | 2) {
+            return Err(bad(format!("unsupported prism.hadamard.version {version}")));
+        }
+        let block_size = g.get("prism.hadamard.block_size").and_then(Value::as_u64).ok_or_else(|| bad("missing prism.hadamard.block_size".into()))? as usize;
+        if block_size == 0 || !block_size.is_power_of_two() {
+            return Err(bad(format!("prism.hadamard.block_size {block_size} is not a power of two")));
+        }
+        if g.get("prism.hadamard.transform").and_then(Value::as_str) != Some("normalized-sylvester-walsh-hadamard") {
+            return Err(bad("prism.hadamard.transform is not normalized-sylvester-walsh-hadamard".into()));
+        }
+        if g.get("prism.hadamard.axis").and_then(Value::as_str) != Some("input-last-dimension") {
+            return Err(bad("prism.hadamard.axis is not input-last-dimension".into()));
+        }
+        let sign_mode = g.get("prism.hadamard.sign_mode").and_then(Value::as_str).unwrap_or("identity");
+        if !matches!(sign_mode, "identity" | "explicit") {
+            return Err(bad(format!("unsupported prism.hadamard.sign_mode {sign_mode:?}")));
+        }
+        let mut signs = Vec::new();
+        if sign_mode == "explicit" {
+            let widths = g.get("prism.hadamard.sign_widths").and_then(Value::as_array).ok_or_else(|| bad("missing prism.hadamard.sign_widths".into()))?;
+            let values = g.get("prism.hadamard.sign_values").and_then(Value::as_array).ok_or_else(|| bad("missing prism.hadamard.sign_values".into()))?;
+            let widths = widths.iter().map(|v| v.as_u64().unwrap_or(0) as usize).collect::<Vec<_>>();
+            let values = values.iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect::<Vec<_>>();
+            let mut at = 0;
+            for width in widths {
+                if width == 0 || !width.is_multiple_of(block_size) || at + width > values.len() {
+                    return Err(bad(format!("invalid prism.hadamard sign width {width}")));
+                }
+                let s = &values[at..at + width];
+                if s.iter().any(|&v| v != 1.0 && v != -1.0) {
+                    return Err(bad("prism.hadamard.sign_values must be ±1".into()));
+                }
+                signs.push((width, s.to_vec()));
+                at += width;
+            }
+            if at != values.len() {
+                return Err(bad("prism.hadamard.sign_values length does not match sign_widths".into()));
+            }
+        }
+        let names = g.get("prism.hadamard.weight_names").and_then(Value::as_array).ok_or_else(|| bad("missing prism.hadamard.weight_names".into()))?;
+        if names.is_empty() {
+            return Err(bad("prism.hadamard.weight_names is empty".into()));
+        }
+        for name in names {
+            let name = name.as_str().ok_or_else(|| bad("prism.hadamard.weight_names holds a non-string".into()))?;
+            let t = g.tensor(name).ok_or_else(|| bad(format!("prism.hadamard weight {name} is not in the file")))?;
+            let width = t.dims[0];
+            if !width.is_multiple_of(block_size) {
+                return Err(bad(format!("{name}: input width {width} is not a multiple of the Hadamard block {block_size}")));
+            }
+            if sign_mode == "explicit" && !signs.iter().any(|(w, _)| *w == width) {
+                return Err(bad(format!("{name}: no prism.hadamard sign vector for width {width}")));
+            }
+        }
+        let inverse = g
+            .get("prism.hadamard.inverse_weight_names")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).any(|n| n == "token_embd.weight"));
+        let embed_inverse = inverse.unwrap_or(false);
+        if embed_inverse {
+            let t = g.tensor("token_embd.weight").ok_or_else(|| bad("no token_embd.weight for the inverse lookup".into()))?;
+            if !t.dims[0].is_multiple_of(block_size) {
+                return Err(bad("token_embd input width is not a multiple of the Hadamard block".into()));
+            }
+            if sign_mode == "explicit" && !signs.iter().any(|(w, _)| *w == t.dims[0]) {
+                return Err(bad(format!("token_embd.width: no prism.hadamard sign vector for width {}", t.dims[0])));
+            }
+        }
+        let tied = g.get("prism.hadamard.tied_output").and_then(Value::as_bool).unwrap_or(false);
+        if tied && (version != 2 || !embed_inverse) {
+            return Err(bad("prism.hadamard.tied_output needs version 2 and the latent token_embd".into()));
+        }
+        let gdn_v_grouped = g.get("prism.hadamard.gdn_v_grouped").and_then(Value::as_bool).unwrap_or(false);
+        Some(crate::model::config::Hadamard { block_size, signs, embed_inverse, gdn_v_grouped })
+    } else {
+        None
+    };
     let config = Config {
         dim,
         hidden_dim: ffn.iter().copied().max().unwrap_or(0),
@@ -203,9 +304,11 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
         } else {
             Vec::new()
         },
-        attn_scale: a.attn_scale,
+        // YaRN's magnitude scale multiplies both q and k, so the scores.
+        attn_scale: if yarn_scale != 1.0 { Some(a.attn_scale.unwrap_or(1.0 / (head_dim as f32).sqrt()) * yarn_scale) } else { a.attn_scale },
         embed_scale: a.embed_scale.of(dim),
         logit_softcap: if a.logit_softcap { key("final_logit_softcapping").and_then(Value::as_f64).map(|v| v as f32).filter(|&v| v > 0.0) } else { None },
+        hadamard,
         v_norm: a.norms.v,
         activation: a.activation,
         ple_dim: if a.per_layer_embedding { key("embedding_length_per_layer_input").and_then(Value::as_u64).unwrap_or(0) as usize } else { 0 },
@@ -250,15 +353,15 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
                     Mixer::DeltaNet(DeltaNetWeights {
                         qkv: matrix(&format!("{p}.attn_qkv.weight"), d.conv_dim(), dim)?,
                         z: matrix(&format!("{p}.attn_gate.weight"), d.value_dim(), dim)?,
-                        a: matrix(&format!("{p}.ssm_alpha.weight"), d.heads, dim)?,
-                        b: matrix(&format!("{p}.ssm_beta.weight"), d.heads, dim)?,
+                        a: matrix(&format!("{p}.ssm_alpha.weight"), d.v_heads, dim)?,
+                        b: matrix(&format!("{p}.ssm_beta.weight"), d.v_heads, dim)?,
                         conv: match matrix(&format!("{p}.ssm_conv1d.weight"), d.conv_dim(), *width)? {
                             w @ Weight::F32(_) => w,
                             _ => return Err(bad(format!("{p}.ssm_conv1d.weight: the conv kernel must be F32, F16 or BF16"))),
                         },
-                        dt_bias: required(&format!("{p}.ssm_dt.bias"), d.heads)?,
+                        dt_bias: required(&format!("{p}.ssm_dt.bias"), d.v_heads)?,
                         // The converter stores −exp(A_log).
-                        neg_a: required(&format!("{p}.ssm_a"), d.heads)?,
+                        neg_a: required(&format!("{p}.ssm_a"), d.v_heads)?,
                         norm: required(&format!("{p}.ssm_norm.weight"), d.v_dim)?,
                         out: matrix(&format!("{p}.ssm_out.weight"), dim, d.value_dim())?,
                     })
@@ -354,10 +457,38 @@ pub(crate) fn matrix(g: &Gguf, name: &str, rows: usize, cols: usize) -> io::Resu
         GgmlType::Q5_0 => Weight::Q5_0(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 32)?)),
         GgmlType::Q4_K => Weight::Q4_K(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 256)?)),
         GgmlType::Q6_K => Weight::Q6_K(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 256)?)),
+        GgmlType::Q1_0 => Weight::Q1_0(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 128)?)),
+        GgmlType::Q2_0 => Weight::Q2_0(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 64)?)),
+        GgmlType::IQ1_S => Weight::IQ1_S(Store::Mapped(Mapped::new(g.map.clone(), t.offset, n / 256)?)),
         GgmlType::F16 | GgmlType::BF16 => Weight::from(widen(g.data(t)?, t.ty, n)),
         GgmlType::Q5_K => return Err(bad(format!("{name}: Q5_K is only supported for lookup tables"))),
         GgmlType::Other(id) => return Err(bad(format!("{name}: ggml type {id} is not supported"))),
     })
+}
+
+/// YaRN's rotary scaling for a head of `head_dim` (Peng et al. 2023, as
+/// llama.cpp's `rope_yarn` and transformers' `_compute_yarn_parameters`
+/// apply it, with ext_factor 1 and attn_factor 1): pair `i`'s frequency
+/// blends from the original (pairs below `low`, which turn many times
+/// within the original context) to the original divided by `factor`
+/// (pairs above `high`), linearly in between, where `low`/`high` are the
+/// pairs that make `beta_fast`/`beta_slow` turns over `orig` tokens. Also
+/// returns the magnitude scale `1 + 0.1 ln(factor)` that cos and sin are
+/// multiplied by (so q and k each by it). Returns (per-pair divisors,
+/// scale).
+pub(crate) fn yarn(head_dim: usize, theta: f32, factor: f32, orig: usize, beta_fast: f32, beta_slow: f32) -> (Vec<f32>, f32) {
+    let n = head_dim as f32;
+    let corr = |turns: f32| n * (orig as f32 / (turns * 2.0 * std::f32::consts::PI)).ln() / (2.0 * theta.ln());
+    let low = corr(beta_fast).floor().max(0.0);
+    let high = corr(beta_slow).ceil().min(n - 1.0);
+    let div = (0..head_dim / 2)
+        .map(|i| {
+            // 1: keep the original frequency; 0: divide it by `factor`.
+            let keep = 1.0 - ((i as f32 - low) / (high - low).max(0.001)).clamp(0.0, 1.0);
+            1.0 / (keep + (1.0 - keep) / factor)
+        })
+        .collect();
+    (div, if factor > 1.0 { 1.0 + 0.1 * factor.ln() } else { 1.0 })
 }
 
 /// A small f32 vector, copied (norm gains, biases); `None` if absent.
@@ -403,6 +534,21 @@ fn widen(bytes: &[u8], ty: GgmlType, n: usize) -> AlignedBuf {
 mod tests {
     use super::*;
     use crate::format::safetensors::SafeTensors;
+
+    /// `yarn`'s frequencies and scale against transformers' "yarn" rope
+    /// initializer (`tools/gen_yarn.py`): inv_freq is θ^(−2i/d) / divisor.
+    #[test]
+    fn yarn_matches_transformers() {
+        let Some(root) = crate::testutil::golden("rope") else { return };
+        for (head_dim, theta, factor, orig) in [(128usize, 1_000_000.0f32, 4.0f32, 8192usize), (64, 10_000.0, 8.0, 2048)] {
+            let (_, want) = crate::testutil::read_npy(&root.join(format!("yarn_{head_dim}_{}_{}_{orig}.npy", theta as u64, factor as u64)));
+            let (div, scale) = yarn(head_dim, theta, factor, orig, 32.0, 1.0);
+            let got: Vec<f32> = div.iter().enumerate().map(|(i, d)| 1.0 / theta.powf((2 * i) as f32 / head_dim as f32) / d).collect();
+            let (_, rel) = crate::testutil::max_errors(&got, &want[..head_dim / 2]);
+            assert!(rel < 1e-5, "head {head_dim}: inv_freq rel {rel:.2e}");
+            assert!((scale - want[head_dim / 2]).abs() < 1e-6, "head {head_dim}: scale {scale} against {}", want[head_dim / 2]);
+        }
+    }
     use crate::model::Observer;
     use crate::model::Transformer;
     use crate::model::config::RopeLayout;
@@ -752,7 +898,7 @@ mod tests {
         let Some(p) = crate::testutil::golden("gguf/Intern-Decision-0.8B-q8_0.gguf") else { return };
         let (c, w, _) = load(p, 1024).unwrap();
         assert_eq!((c.n_layers, c.dim, c.n_heads, c.n_kv_heads, c.head_dim, c.vocab_size), (24, 1024, 8, 2, 256, 248320));
-        assert_eq!(c.delta, DeltaShape { heads: 16, k_dim: 128, v_dim: 128 });
+        assert_eq!(c.delta, DeltaShape { heads: 16, v_heads: 16, k_dim: 128, v_dim: 128 });
         for l in 0..24 {
             let full = l % 4 == 3;
             assert_eq!(c.is_attention(l), full, "layer {l}");
@@ -855,7 +1001,7 @@ mod tests {
         let (Some(p), Some(refp)) = (host_golden("gguf/Qwen3.5-2B-f32.gguf"), host_golden("qwen35-2b/ref.safetensors")) else { return };
         let (c, w, _) = load(p, 512).unwrap();
         assert_eq!((c.n_layers, c.dim, c.n_heads, c.n_kv_heads, c.head_dim, c.vocab_size), (24, 2048, 8, 2, 256, 248320));
-        assert_eq!(c.delta, DeltaShape { heads: 16, k_dim: 128, v_dim: 128 });
+        assert_eq!(c.delta, DeltaShape { heads: 16, v_heads: 16, k_dim: 128, v_dim: 128 });
         for l in 0..24 {
             assert_eq!(c.is_attention(l), l % 4 == 3, "layer {l}");
         }
@@ -1029,6 +1175,176 @@ mod tests {
             assert_eq!((a.q_norm.as_ref().unwrap().len(), a.k_norm.as_ref().unwrap().len()), (128, 128));
             assert!(a.bq.is_none() && a.bk.is_none() && a.bv.is_none() && w.classifier.is_none());
         }
+    }
+
+    fn ids_from(s: &str) -> Vec<usize> {
+        s.split_whitespace().map(|v| v.parse().unwrap()).collect()
+    }
+
+    /// A Bonsai file's prompt ids and greedy continuation against
+    /// llama.cpp's (`tools/gen_bonsai_golden.sh`, `llama-tokenize` /
+    /// `llama-completion` at `d02b4c0d6`). This is the end-to-end check the
+    /// hand-run KLD passes never had: it goes through the real load, repack
+    /// and CPU dispatch.
+    fn bonsai_greedy(model: &str, golden: &str, what: &str) -> bool {
+        let (Some(p), Some(g)) = (host_golden(model), crate::testutil::golden(golden)) else { return false };
+        let text = std::fs::read_to_string(g).unwrap();
+        let field = |name: &str| text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix('=')).unwrap_or_else(|| panic!("golden has no {name}"));
+        let prompt_text = field("prompt");
+        let prompt_ids = ids_from(field("prompt_ids"));
+        let want = ids_from(field("completion_ids"));
+
+        let (c, w, gg) = load(p, 512).unwrap();
+        let text = crate::session::Text::from_gguf(&gg).unwrap();
+        assert_eq!(text.encode(prompt_text), prompt_ids, "the tokenizer's prompt ids differ from llama.cpp's");
+        let mut t = Transformer::new(c, w);
+        let mut logits = t.forward_batch(&prompt_ids, 0).to_vec();
+        for (k, &want) in want.iter().enumerate() {
+            let next = crate::kernels::argmax(&logits);
+            // A different pick is allowed only at a near tie: llama.cpp's
+            // token within 2e-2 of the largest |logit| of ours. The two
+            // continuations differ after it, so the comparison ends there.
+            let scale = logits.iter().fold(0f32, |m, v| m.max(v.abs()));
+            if next != want && logits[next] - logits[want] <= 2e-2 * scale {
+                println!("{what}: near tie at greedy token {k}: ours {next}, llama.cpp's {want}, gap {:.4}", logits[next] - logits[want]);
+                return true;
+            }
+            assert_eq!(next, want, "{what}: greedy token {k} ({} before it) against llama.cpp", prompt_ids.len() + k);
+            logits.copy_from_slice(t.forward(next, prompt_ids.len() + k));
+        }
+        println!("{what}: {} prompt ids and {} greedy tokens match llama.cpp", prompt_ids.len(), want.len());
+        true
+    }
+
+    /// A Bonsai file's KL against llama.cpp's log-probabilities on two
+    /// wikitext-2 chunks (`llama-perplexity --kl-divergence-base`). The
+    /// bound leaves room for a kernel's float order, not for a wrong decode
+    /// or dispatch.
+    fn bonsai_kl(model: &str, base_file: &str, measured: f64, what: &str) -> bool {
+        let (Some(p), Some(basep)) = (host_golden(model), host_golden(base_file)) else { return false };
+        let mut base = crate::eval::BaseFile::open(&basep).unwrap();
+        let (c, w, gg) = load(&p, base.n_ctx).unwrap();
+        assert_eq!(base.n_vocab, c.vocab_size, "the base file's vocabulary");
+        let text = crate::session::Text::from_gguf(&gg).unwrap();
+        let mut t = Transformer::new(c, w);
+        let s = crate::eval::perplexity_vs_base(&mut base, text.chunk_bos(), 2, |chunk, first| t.forward_batch_logits(chunk, 0, first).to_vec(), |_, _| {})
+            .unwrap();
+        assert!(s.mean_kld() < 0.001, "{what}: KLD {:.6} against llama.cpp (measured {measured:.6})", s.mean_kld());
+        assert!(s.same_top_pct() > 99.0, "{what}: same top token {:.3} %", s.same_top_pct());
+        println!("{what}: PPL {:.4} (base {:.4}), KLD {:.6}, same top {:.3} %", s.ppl(), s.ppl_base(), s.mean_kld(), s.same_top_pct());
+        true
+    }
+
+    /// Bonsai 1.7B Q1_0 (16 tokens: this file's two engines diverge at a
+    /// near-tie after token 30).
+    #[test]
+    fn bonsai_q1_0_greedy_matches_llama() {
+        bonsai_greedy("bonsai/Bonsai-1.7B-Q1_0.gguf", "bonsai/q1_0_1.7b_greedy.txt", "Bonsai 1.7B Q1_0");
+    }
+
+    #[test]
+    fn bonsai_q1_0_kl_matches_llama() {
+        bonsai_kl("bonsai/Bonsai-1.7B-Q1_0.gguf", "bonsai/kl-base-llama-q1_0-wiki2.bin", 0.000954, "Bonsai 1.7B Q1_0");
+    }
+
+    /// Ternary Bonsai 1.7B: `qwen3`, the same shapes and YaRN as the Q1_0
+    /// file, tied embeddings, all matrices Q2_0 (197) and the norms F32.
+    #[test]
+    fn bonsai_q2_0_greedy_matches_llama() {
+        let Some(p) = host_golden("bonsai/Ternary-Bonsai-1.7B-Q2_0_g64.gguf") else { return };
+        let (c, w, g) = load(&p, 512).unwrap();
+        assert_eq!((c.n_layers, c.dim, c.head_dim, c.n_heads, c.n_kv_heads, c.vocab_size), (28, 2048, 128, 16, 8, 151669));
+        assert_eq!((c.rope_theta, c.rope(0).freqs.len(), c.attn_scale.is_some()), (1e6, 64, true));
+        assert!(w.classifier.is_none() && w.token_embedding.format_name() == "q2_0");
+        assert_eq!(g.get("general.file_type").and_then(crate::format::gguf::Value::as_u64), Some(41), "mostly Q2_0");
+        drop((c, w));
+        bonsai_greedy("bonsai/Ternary-Bonsai-1.7B-Q2_0_g64.gguf", "bonsai/q2_0_1.7b_greedy.txt", "Ternary Bonsai 1.7B Q2_0");
+    }
+
+    #[test]
+    fn bonsai_q2_0_kl_matches_llama() {
+        bonsai_kl("bonsai/Ternary-Bonsai-1.7B-Q2_0_g64.gguf", "bonsai/kl-base-llama-q2_0-wiki2.bin", 0.000937, "Ternary Bonsai 1.7B Q2_0");
+    }
+
+    /// Ternary Bonsai-2 2B: `qwen35` hybrid attention, tied, and PrismML's
+    /// folded Hadamard basis (block 512, the new `full_attention_interval`
+    /// key). The header facts plus the greedy continuation and KL against
+    /// llama.cpp at `d02b4c0d6`.
+    #[test]
+    fn bonsai_2b_q2_0_greedy_matches_llama() {
+        let Some(p) = host_golden("bonsai/Ternary-Bonsai-2-2B-Q2_0.gguf") else { return };
+        let (c, w, _) = load(&p, 512).unwrap();
+        assert_eq!((c.n_layers, c.dim, c.hidden_dim, c.head_dim, c.n_heads, c.n_kv_heads), (24, 2048, 6144, 256, 8, 2));
+        assert_eq!((c.rope_theta, c.mrope, c.delta), (1e7, [11, 11, 10], DeltaShape { heads: 16, v_heads: 16, k_dim: 128, v_dim: 128 }));
+        assert_eq!(c.layers.iter().filter(|l| matches!(l, LayerKind::DeltaNet { .. })).count(), 18);
+        assert!(c.q_gate && c.qk_norm && c.has_delta());
+        assert_eq!(c.hadamard.as_ref().map(|h| h.block_size), Some(512));
+        assert!(w.classifier.is_none() && w.token_embedding.format_name() == "q2_0");
+        drop((c, w));
+        bonsai_greedy("bonsai/Ternary-Bonsai-2-2B-Q2_0.gguf", "bonsai/q2_0_t2_2b_greedy.txt", "Ternary Bonsai-2 2B Q2_0");
+    }
+
+    #[test]
+    fn bonsai_2b_q2_0_kl_matches_llama() {
+        bonsai_kl("bonsai/Ternary-Bonsai-2-2B-Q2_0.gguf", "bonsai/kl-base-llama-q2_0-t2-2b-wiki2.bin", 0.000310, "Ternary Bonsai-2 2B Q2_0");
+    }
+
+    /// Ternary Bonsai-2 4B: the first model with more v heads than q/k
+    /// heads (32 over 16) and `prism.hadamard.gdn_v_grouped`, so it covers
+    /// the v-head repeat and the ssm_out tiled→grouped permutation.
+    #[test]
+    fn bonsai_2b_q2_0_4b_greedy_matches_llama() {
+        let Some(p) = host_golden("bonsai/Ternary-Bonsai-2-4B-Q2_0.gguf") else { return };
+        let (c, w, _) = load(&p, 512).unwrap();
+        assert_eq!((c.n_layers, c.dim, c.hidden_dim, c.head_dim, c.n_heads, c.n_kv_heads), (32, 2560, 9216, 256, 16, 4));
+        assert_eq!(c.delta, DeltaShape { heads: 16, v_heads: 32, k_dim: 128, v_dim: 128 });
+        assert!(c.hadamard.as_ref().is_some_and(|h| h.block_size == 512 && h.gdn_v_grouped));
+        assert_eq!(c.layers.iter().filter(|l| matches!(l, LayerKind::DeltaNet { .. })).count(), 24);
+        assert!(w.classifier.is_none() && w.token_embedding.format_name() == "q2_0");
+        drop((c, w));
+        bonsai_greedy("bonsai/Ternary-Bonsai-2-4B-Q2_0.gguf", "bonsai/q2_0_t2_4b_greedy.txt", "Ternary Bonsai-2 4B Q2_0");
+    }
+
+    #[test]
+    fn bonsai_2b_q2_0_4b_kl_matches_llama() {
+        bonsai_kl("bonsai/Ternary-Bonsai-2-4B-Q2_0.gguf", "bonsai/kl-base-llama-q2_0-t2-4b-wiki2.bin", 0.000264, "Ternary Bonsai-2 4B Q2_0");
+    }
+
+    /// Ternary Bonsai-2 9B: 32 layers, dim 4096, block 4096, an untied
+    /// Q2_0 `output.weight`, and the same 32-v-head DeltaNet as the 4B.
+    #[test]
+    fn bonsai_2b_q2_0_9b_greedy_matches_llama() {
+        let Some(p) = host_golden("bonsai/Ternary-Bonsai-2-9B-Q2_0.gguf") else { return };
+        let (c, w, _) = load(&p, 512).unwrap();
+        assert_eq!((c.n_layers, c.dim, c.hidden_dim, c.head_dim, c.n_heads, c.n_kv_heads), (32, 4096, 12288, 256, 16, 4));
+        assert_eq!(c.delta, DeltaShape { heads: 16, v_heads: 32, k_dim: 128, v_dim: 128 });
+        assert!(c.hadamard.as_ref().is_some_and(|h| h.block_size == 4096 && h.gdn_v_grouped));
+        assert!(w.classifier.as_ref().is_some_and(|w| w.format_name() == "q2_0"));
+        drop((c, w));
+        bonsai_greedy("bonsai/Ternary-Bonsai-2-9B-Q2_0.gguf", "bonsai/q2_0_t2_9b_greedy.txt", "Ternary Bonsai-2 9B Q2_0");
+    }
+
+    /// An untied classifier's embedding table stays in the mapped file when
+    /// the matrices are repacked: it is only looked up, never multiplied
+    /// (`Weights::repack`). Bonsai 8B is the local model with a separate
+    /// `output.weight`; no Q4_0 or Q8_0 file here has one, so this covers the
+    /// branch with Q1_0 (the classifier becomes `Q1_0t`, the table does not).
+    #[test]
+    fn untied_embedding_stays_mapped() {
+        use crate::weight::Weight;
+        let Some(p) = host_golden("bonsai/Bonsai-8B-Q1_0.gguf") else { return };
+        let (c, w, _) = load(&p, 512).unwrap();
+        assert!(w.classifier.is_some(), "the 8B has a separate output.weight");
+        assert!(matches!(w.token_embedding, Weight::Q1_0(_)));
+        let mut before = vec![0f32; c.dim];
+        w.token_embedding.row_f32(1234, &mut before);
+        let w = w.repack(&c);
+        assert!(matches!(w.token_embedding, Weight::Q1_0(_)), "an untied table must not be repacked");
+        assert!(matches!(w.classifier, Some(Weight::Q1_0t(_))), "the classifier is multiplied and is repacked");
+        let mut after = vec![0f32; c.dim];
+        w.token_embedding.row_f32(1234, &mut after);
+        assert_eq!(before, after, "the lookup changed when the other matrices were repacked");
+        println!("Bonsai 8B Q1_0: untied embedding stays mapped, classifier repacked");
     }
 
     /// Qwen3's Q8_0 GGUF against the HF dump of the same checkpoint's f32

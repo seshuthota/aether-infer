@@ -1,5 +1,6 @@
 //! Block quantization, byte-compatible with llama.cpp / GGUF: Q8_0, Q4_0,
-//! Q5_0, and the K-quants Q4_K and Q6_K (read from GGUF files only).
+//! Q5_0, and the K-quants Q4_K and Q6_K and the read-only 1-bit Q1_0,
+//! 2-bit Q2_0 and 1.5625-bit IQ1_S.
 //!
 //! Decode reads every weight once per token, so its speed is set by bytes
 //! per weight. f32 is 4 bytes; Q8_0 is 34 bytes per 32 weights (8.5 bits
@@ -66,10 +67,109 @@ pub struct BlockQ5_0 {
     pub qs: [u8; QK / 2],
 }
 
-// The layouts must match GGUF's exactly (no padding).
+/// Weights per [`BlockQ1_0`].
+pub const QK1: usize = 128;
+
+/// 128 weights as one sign bit each plus one f16 scale: 18 bytes (1.125
+/// bits a weight), ggml's Q1_0 (PrismML's 1-bit Bonsai models). Bit `j % 8`
+/// of byte `j / 8` set: weight `j` is `+d`, clear: `−d`. Read from GGUF
+/// files only (the models are trained for it; there is no quantizer here).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockQ1_0 {
+    pub d: u16,
+    pub qs: [u8; QK1 / 8],
+}
+
+/// [`BlockQ1_0`] with its 8×16 bit matrix transposed, made once at load
+/// (plans/one-bit.md, B2b H1). Byte `i`, bit `k` is weight `16·k + i`, so
+/// one 16-byte load and eight `cmtst` against a splat of `1 << k` give the
+/// eight sign masks directly, without the `tbl` replication and the `orr 1`
+/// of the file layout. The scale is unchanged.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockQ1_0t {
+    pub d: u16,
+    pub qs: [u8; QK1 / 8],
+}
+
+const _: () = assert!(std::mem::size_of::<BlockQ1_0>() == 18);
+const _: () = assert!(std::mem::size_of::<BlockQ1_0t>() == 18);
+
+/// Weights per [`BlockQ2_0`].
+pub const QK2: usize = 64;
+
+/// 64 weights as 2-bit codes plus one f16 scale: 18 bytes (2.25 bits a
+/// weight), ggml's Q2_0 (PrismML's ternary Bonsai models). Byte `j` holds
+/// weights `4j..4j + 3` in its bits 0..1, 2..3, 4..5 and 6..7; a code `c`
+/// is the value `(c − 1)·d`, so 0 is `−d`, 1 is 0 and 2 is `+d`. Code 3
+/// (`+2d`) is not used by the ternary models but is part of the format and
+/// the kernels decode it. Read from GGUF files only.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockQ2_0 {
+    pub d: u16,
+    pub qs: [u8; QK2 / 4],
+}
+
+const _: () = assert!(std::mem::size_of::<BlockQ2_0>() == 18);
+
+/// [`BlockQ2_0`] with its codes regrouped at load (plans/one-bit.md, B9):
+/// byte `i`, bits `2k..2k + 1` hold weight `16k + i`, so the four 16-code
+/// vectors come out of one 16-byte load with `and` and `ushr` alone,
+/// without the file layout's `tbl` replication and per-lane shifts. Same
+/// codes and scale.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockQ2_0t {
+    pub d: u16,
+    pub qs: [u8; QK2 / 4],
+}
+
+const _: () = assert!(std::mem::size_of::<BlockQ2_0t>() == 18);
 const _: () = assert!(std::mem::size_of::<BlockQ8_0>() == 34);
 const _: () = assert!(std::mem::size_of::<BlockQ4_0>() == 18);
 const _: () = assert!(std::mem::size_of::<BlockQ5_0>() == 22);
+
+mod iq1_s_grid;
+
+/// Weights per [`BlockIq1S`].
+pub const QK1S: usize = 256;
+
+/// The offset IQ1_S's grid carries, ±1/8: a grid value 0 becomes −1/8 or
+/// +1/8, so a weight is one of −9/8, −1/8, 1/8 or 9/8 (times `dl`).
+pub const IQ1S_DELTA: f32 = 0.125;
+
+/// 256 weights as 1.5625 bits each, ggml's IQ1_S (Inkling 2 Mini's expert
+/// gate/up matrices): 50 bytes. Every 32 weights share one 3-bit scale and
+/// a delta sign; each 8 weights are one of 2048 learned grids of −1/0/+1.
+///
+/// ```text
+/// f16 d | qs[32] | u16 qh[8]
+/// ```
+///
+/// Group `ib` (of 8): `dl = d·(2·((qh[ib] >> 12) & 7) + 1)`, the delta is
+/// ±[`IQ1S_DELTA`] by bit 15 of `qh[ib]`, and the four 8-weight grids are
+/// `qs[4·ib + l] | (((qh[ib] >> 3·l) & 7) << 8)`, read from
+/// [`iq1_s_grid::GRID`]. Read from GGUF files only.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockIq1S {
+    pub d: u16,
+    /// The low 8 index bits of the 32 weights' four grids.
+    pub qs: [u8; QK1S / 8],
+    /// Per 32 weights: the grids' high 3 index bits in 0..12, the scale in
+    /// 12..15, the delta sign in bit 15.
+    pub qh: [u16; QK1S / 32],
+}
+
+const _: () = assert!(std::mem::size_of::<BlockIq1S>() == 50);
+
+/// Value `j` (0..8) of IQ1_S grid `idx`: −1, 0 or 1.
+#[inline]
+fn iq1_s_grid_value(idx: usize, j: usize) -> i32 {
+    ((iq1_s_grid::GRID[idx] >> (2 * j)) & 3) as i32 - 1
+}
 
 pub use crate::format::safetensors::f16_to_f32;
 
@@ -203,6 +303,124 @@ pub fn dequantize_q5_0(blocks: &[BlockQ5_0], out: &mut [f32]) {
         let d = f16_to_f32(blk.d);
         for (j, v) in o.iter_mut().enumerate() {
             *v = q5_0_value(blk, j) as f32 * d;
+        }
+    }
+}
+
+pub fn dequantize_q1_0(blocks: &[BlockQ1_0], out: &mut [f32]) {
+    assert_eq!(out.len(), blocks.len() * QK1);
+    for (blk, o) in blocks.iter().zip(out.as_chunks_mut::<QK1>().0.iter_mut()) {
+        let d = f16_to_f32(blk.d);
+        for (j, v) in o.iter_mut().enumerate() {
+            *v = if blk.qs[j / 8] >> (j % 8) & 1 != 0 { d } else { -d };
+        }
+    }
+}
+
+/// 8×8 bit-matrix transpose of the bytes of `x` (Hacker's Delight 7-3):
+/// output byte `i` bit `k` = input byte `k` bit `i`.
+fn transpose8x8(mut x: u64) -> u64 {
+    let t = (x ^ (x >> 7)) & 0x00AA_00AA_00AA_00AA;
+    x ^= t ^ (t << 7);
+    let t = (x ^ (x >> 14)) & 0x0000_CCCC_0000_CCCC;
+    x ^= t ^ (t << 14);
+    let t = (x ^ (x >> 28)) & 0x0000_0000_F0F0_F0F0;
+    x ^= t ^ (t << 28);
+    x
+}
+
+/// Row-major [`BlockQ1_0`]s → the transposed layout of [`BlockQ1_0t`]. The
+/// even source bytes (weights `16k..16k+8`) and the odd ones form two 8×8
+/// bit matrices, each one 3-step transpose. Same size, one copy: the caller
+/// releases the mapped pages afterwards.
+pub fn repack_q1_0(b: &[BlockQ1_0]) -> Vec<BlockQ1_0t> {
+    let mut out = Vec::with_capacity(b.len());
+    repack_q1_0_into(b, &mut out);
+    out
+}
+
+/// [`repack_q1_0`] appending to an existing vector, so a loader can copy a
+/// chunk at a time and release the source pages behind it.
+pub fn repack_q1_0_into(b: &[BlockQ1_0], out: &mut Vec<BlockQ1_0t>) {
+    for blk in b {
+        let (mut even, mut odd) = (0u64, 0u64);
+        for k in 0..8 {
+            even |= u64::from(blk.qs[2 * k]) << (8 * k);
+            odd |= u64::from(blk.qs[2 * k + 1]) << (8 * k);
+        }
+        let (even, odd) = (transpose8x8(even), transpose8x8(odd));
+        let mut qs = [0u8; QK1 / 8];
+        for i in 0..8 {
+            qs[i] = (even >> (8 * i)) as u8;
+            qs[8 + i] = (odd >> (8 * i)) as u8;
+        }
+        out.push(BlockQ1_0t { d: blk.d, qs });
+    }
+}
+
+pub fn dequantize_q1_0t(blocks: &[BlockQ1_0t], out: &mut [f32]) {
+    assert_eq!(out.len(), blocks.len() * QK1);
+    for (blk, o) in blocks.iter().zip(out.as_chunks_mut::<QK1>().0.iter_mut()) {
+        let d = f16_to_f32(blk.d);
+        for (j, v) in o.iter_mut().enumerate() {
+            *v = if blk.qs[j % 16] >> (j / 16) & 1 != 0 { d } else { -d };
+        }
+    }
+}
+
+pub fn dequantize_q2_0(blocks: &[BlockQ2_0], out: &mut [f32]) {
+    assert_eq!(out.len(), blocks.len() * QK2);
+    for (blk, o) in blocks.iter().zip(out.as_chunks_mut::<QK2>().0.iter_mut()) {
+        let d = f16_to_f32(blk.d);
+        for (j, v) in o.iter_mut().enumerate() {
+            *v = ((blk.qs[j / 4] >> (2 * (j % 4))) & 3) as i32 as f32 * d - d;
+        }
+    }
+}
+
+/// [`BlockQ2_0`]s → [`BlockQ2_0t`]'s layout, appended to `out` (a loader
+/// copies a chunk at a time and releases the source pages behind it).
+pub fn repack_q2_0_into(b: &[BlockQ2_0], out: &mut Vec<BlockQ2_0t>) {
+    for blk in b {
+        let mut qs = [0u8; QK2 / 4];
+        for j in 0..QK2 {
+            let code = (blk.qs[j / 4] >> (2 * (j % 4))) & 3;
+            qs[j % 16] |= code << (2 * (j / 16));
+        }
+        out.push(BlockQ2_0t { d: blk.d, qs });
+    }
+}
+
+/// [`repack_q2_0_into`] into a new vector.
+pub fn repack_q2_0(b: &[BlockQ2_0]) -> Vec<BlockQ2_0t> {
+    let mut out = Vec::with_capacity(b.len());
+    repack_q2_0_into(b, &mut out);
+    out
+}
+
+pub fn dequantize_q2_0t(blocks: &[BlockQ2_0t], out: &mut [f32]) {
+    assert_eq!(out.len(), blocks.len() * QK2);
+    for (blk, o) in blocks.iter().zip(out.as_chunks_mut::<QK2>().0.iter_mut()) {
+        let d = f16_to_f32(blk.d);
+        for (j, v) in o.iter_mut().enumerate() {
+            *v = ((blk.qs[j % 16] >> (2 * (j / 16))) & 3) as i32 as f32 * d - d;
+        }
+    }
+}
+
+pub fn dequantize_iq1_s(blocks: &[BlockIq1S], out: &mut [f32]) {
+    assert_eq!(out.len(), blocks.len() * QK1S);
+    for (blk, o) in blocks.iter().zip(out.as_chunks_mut::<QK1S>().0.iter_mut()) {
+        let d = f16_to_f32(blk.d);
+        for (ib, &qh) in blk.qh.iter().enumerate() {
+            let dl = d * (2 * ((qh >> 12) & 7) + 1) as f32;
+            let delta = if qh & 0x8000 != 0 { -IQ1S_DELTA } else { IQ1S_DELTA };
+            for l in 0..4 {
+                let idx = blk.qs[4 * ib + l] as usize | (((qh >> (3 * l)) & 7) as usize) << 8;
+                for (j, v) in o[32 * ib + 8 * l..32 * ib + 8 * l + 8].iter_mut().enumerate() {
+                    *v = dl * (iq1_s_grid_value(idx, j) as f32 + delta);
+                }
+            }
         }
     }
 }
@@ -1194,6 +1412,211 @@ pub mod scalar {
         }
         acc
     }
+
+    /// (b) Q1_0 row · Q8_0 `x`: each 128-weight block spans four
+    /// activation blocks; a weight only adds or subtracts its x, so block
+    /// k's integer sum is 2 · (the codes whose bit is set) − (all codes),
+    /// scaled by d_x, and the four sums by the weight block's d.
+    pub fn dot_q1_0_q8_0(row: &[BlockQ1_0], x: &[BlockQ8_0]) -> f32 {
+        assert_eq!(row.len() * 4, x.len());
+        let mut acc = 0.0f32;
+        for (w, xs) in row.iter().zip(x.as_chunks::<4>().0) {
+            let mut s = 0.0f32;
+            for (k, v) in xs.iter().enumerate() {
+                // The block's 32 signs as ±1 bytes, then a plain int8 dot
+                // (Σ sign·q = 2 · Σ_set q − Σ q), which vectorizes.
+                let mut sg = [0i8; QK];
+                for (c, o) in sg.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                    *o = SIGNS[w.qs[4 * k + c] as usize];
+                }
+                let isum: i32 = sg.iter().zip(&v.qs).map(|(&a, &b)| a as i32 * b as i32).sum();
+                s += isum as f32 * f16_to_f32(v.d);
+            }
+            acc += f16_to_f32(w.d) * s;
+        }
+        acc
+    }
+
+    /// (b) [`BlockQ1_0t`] row · Q8_0 `x`: the same identity as
+    /// [`dot_q1_0_q8_0`], reading weight `16k + i` from byte `i` bit `k`.
+    pub fn dot_q1_0t_q8_0(row: &[BlockQ1_0t], x: &[BlockQ8_0]) -> f32 {
+        assert_eq!(row.len() * 4, x.len());
+        let mut acc = 0.0f32;
+        for (w, xs) in row.iter().zip(x.as_chunks::<4>().0) {
+            let mut s = 0.0f32;
+            for (k, v) in xs.iter().enumerate() {
+                let mut isum = 0i32;
+                for j in 0..QK {
+                    let wj = 32 * k + j;
+                    let bit = w.qs[wj % 16] >> (wj / 16) & 1;
+                    isum += if bit != 0 { v.qs[j] as i32 } else { -(v.qs[j] as i32) };
+                }
+                s += isum as f32 * f16_to_f32(v.d);
+            }
+            acc += f16_to_f32(w.d) * s;
+        }
+        acc
+    }
+
+    /// (b) Q2_0 row · Q8_0 `x`: each 64-weight block spans two activation
+    /// blocks. A code `c` in 0..=3 is `(c − 1)·d`; the integer sum is
+    /// `Σ c·q − Σ q`, so code 3 needs no special case.
+    pub fn dot_q2_0_q8_0(row: &[BlockQ2_0], x: &[BlockQ8_0]) -> f32 {
+        assert_eq!(row.len() * 2, x.len());
+        let mut acc = 0.0f32;
+        for (w, xs) in row.iter().zip(x.as_chunks::<2>().0) {
+            let mut s = 0.0f32;
+            for (k, v) in xs.iter().enumerate() {
+                let mut isum = 0i32;
+                for j in 0..QK {
+                    let j = 32 * k + j;
+                    let code = (w.qs[j / 4] >> (2 * (j % 4))) & 3;
+                    isum += (code as i32 - 1) * v.qs[j % 32] as i32;
+                }
+                s += isum as f32 * f16_to_f32(v.d);
+            }
+            acc += f16_to_f32(w.d) * s;
+        }
+        acc
+    }
+
+    /// (b) Q1_0 row · Q8_K `x`: one activation scale per 256 values, so a
+    /// 128-weight block's integer sum runs over the whole block and is
+    /// scaled once (2 · Σ_set q − Σ q, Σ q from `bsums`). Two weight blocks
+    /// per activation block.
+    pub fn dot_q1_0_q8_k(row: &[BlockQ1_0], x: &[BlockQ8_K]) -> f32 {
+        assert_eq!(row.len(), 2 * x.len());
+        let mut acc = 0.0f32;
+        for (b, w) in row.iter().enumerate() {
+            let (v, h) = (&x[b / 2], b % 2);
+            let q = &v.qs[QK1 * h..QK1 * (h + 1)];
+            let mut sg = [0i8; QK1];
+            for (c, o) in sg.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                *o = SIGNS[w.qs[c] as usize];
+            }
+            let isum: i32 = sg.iter().zip(q).map(|(&a, &b)| a as i32 * b as i32).sum();
+            acc += f16_to_f32(w.d) * v.d * isum as f32;
+        }
+        acc
+    }
+
+    /// (b) [`BlockQ1_0t`] row · Q8_K `x`: [`dot_q1_0_q8_k`] reading weight
+    /// `16k + i` from byte `i` bit `k`.
+    pub fn dot_q1_0t_q8_k(row: &[BlockQ1_0t], x: &[BlockQ8_K]) -> f32 {
+        assert_eq!(row.len(), 2 * x.len());
+        let mut acc = 0.0f32;
+        for (b, w) in row.iter().enumerate() {
+            let (v, h) = (&x[b / 2], b % 2);
+            let mut isum = 0i32;
+            for j in 0..QK1 {
+                let q = v.qs[QK1 * h + j] as i32;
+                isum += if w.qs[j % 16] >> (j / 16) & 1 != 0 { q } else { -q };
+            }
+            acc += f16_to_f32(w.d) * v.d * isum as f32;
+        }
+        acc
+    }
+
+    /// (b) Q2_0 row · Q8_K `x`: four weight blocks per activation block;
+    /// each block's `Σ c·q − Σ q` stays in int32 and is scaled once.
+    pub fn dot_q2_0_q8_k(row: &[BlockQ2_0], x: &[BlockQ8_K]) -> f32 {
+        assert_eq!(row.len(), 4 * x.len());
+        let mut acc = 0.0f32;
+        for (b, w) in row.iter().enumerate() {
+            let (v, o) = (&x[b / 4], QK2 * (b % 4));
+            let mut isum = 0i32;
+            for j in 0..QK2 {
+                let code = (w.qs[j / 4] >> (2 * (j % 4))) & 3;
+                isum += (code as i32 - 1) * v.qs[o + j] as i32;
+            }
+            acc += f16_to_f32(w.d) * v.d * isum as f32;
+        }
+        acc
+    }
+
+    /// (b) [`BlockQ2_0t`] row · Q8_0 `x`: [`dot_q2_0_q8_0`] reading weight
+    /// `16k + i` from byte `i`, bits `2k..2k + 1`.
+    pub fn dot_q2_0t_q8_0(row: &[BlockQ2_0t], x: &[BlockQ8_0]) -> f32 {
+        assert_eq!(row.len() * 2, x.len());
+        let mut acc = 0.0f32;
+        for (w, xs) in row.iter().zip(x.as_chunks::<2>().0) {
+            let mut s = 0.0f32;
+            for (k, v) in xs.iter().enumerate() {
+                let mut isum = 0i32;
+                for j in 0..QK {
+                    let j = 32 * k + j;
+                    let code = (w.qs[j % 16] >> (2 * (j / 16))) & 3;
+                    isum += (code as i32 - 1) * v.qs[j % 32] as i32;
+                }
+                s += isum as f32 * f16_to_f32(v.d);
+            }
+            acc += f16_to_f32(w.d) * s;
+        }
+        acc
+    }
+
+    /// (b) [`BlockQ2_0t`] row · Q8_K `x`: [`dot_q2_0_q8_k`] for the
+    /// regrouped layout.
+    pub fn dot_q2_0t_q8_k(row: &[BlockQ2_0t], x: &[BlockQ8_K]) -> f32 {
+        assert_eq!(row.len(), 4 * x.len());
+        let mut acc = 0.0f32;
+        for (b, w) in row.iter().enumerate() {
+            let (v, o) = (&x[b / 4], QK2 * (b % 4));
+            let mut isum = 0i32;
+            for j in 0..QK2 {
+                let code = (w.qs[j % 16] >> (2 * (j / 16))) & 3;
+                isum += (code as i32 - 1) * v.qs[o + j] as i32;
+            }
+            acc += f16_to_f32(w.d) * v.d * isum as f32;
+        }
+        acc
+    }
+
+    /// (b) IQ1_S row · Q8_0 `x`: each 256-weight block spans eight
+    /// activation blocks, and its eight groups of 32 are one each. A grid
+    /// value is −1, 0 or 1, so the group's sum is an integer dot plus the
+    /// delta times the activation's sum; both exact in f32.
+    pub fn dot_iq1_s_q8_0(row: &[BlockIq1S], x: &[BlockQ8_0]) -> f32 {
+        assert_eq!(row.len() * 8, x.len());
+        let mut acc = 0.0f32;
+        for (w, xs) in row.iter().zip(x.as_chunks::<8>().0) {
+            let d = f16_to_f32(w.d);
+            let mut s = 0.0f32;
+            for (ib, v) in xs.iter().enumerate() {
+                let qh = w.qh[ib];
+                let dl = d * (2 * ((qh >> 12) & 7) + 1) as f32;
+                let delta = if qh & 0x8000 != 0 { -IQ1S_DELTA } else { IQ1S_DELTA };
+                let (mut gsum, mut qsum) = (0i32, 0i32);
+                for l in 0..4 {
+                    let idx = w.qs[4 * ib + l] as usize | (((qh >> (3 * l)) & 7) as usize) << 8;
+                    for j in 0..8 {
+                        let q = v.qs[8 * l + j] as i32;
+                        gsum += iq1_s_grid_value(idx, j) * q;
+                        qsum += q;
+                    }
+                }
+                s += dl * f16_to_f32(v.d) * (gsum as f32 + delta * qsum as f32);
+            }
+            acc += s;
+        }
+        acc
+    }
+
+    /// Byte `b` of Q1_0 sign bits as eight ±1 values (bit j: value j).
+    /// The NEON kernel's table variant reads it too (`q1_signs`).
+    pub(crate) static SIGNS: [[i8; 8]; 256] = {
+        let mut t = [[0i8; 8]; 256];
+        let mut b = 0;
+        while b < 256 {
+            let mut j = 0;
+            while j < 8 {
+                t[b][j] = if b >> j & 1 != 0 { 1 } else { -1 };
+                j += 1;
+            }
+            b += 1;
+        }
+        t
+    };
 
     /// (a) Q5_0 row · f32 `x`.
     pub fn dot_q5_0_f32(row: &[BlockQ5_0], x: &[f32]) -> f32 {
