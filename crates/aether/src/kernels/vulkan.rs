@@ -58,6 +58,8 @@ pub struct Info {
     pub name: String,
     pub api_version: (u32, u32, u32),
     pub driver_version: u32,
+    /// PCI vendor id (0x8086 Intel, 0x5143 Qualcomm).
+    pub vendor_id: u32,
     /// Invocations that run in lockstep (a "wave"); 64 or 128 on Adreno.
     pub subgroup_size: u32,
     /// The subgroup size every pipeline asks for, on devices that may
@@ -177,6 +179,7 @@ impl Gpu {
                 name: CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned(),
                 api_version: (vk::api_version_major(v), vk::api_version_minor(v), vk::api_version_patch(v)),
                 driver_version: props.driver_version,
+                vendor_id: props.vendor_id,
                 subgroup_size: required_subgroup_size.unwrap_or(sub.subgroup_size),
                 required_subgroup_size,
                 subgroup_ops: sub.supported_operations,
@@ -713,6 +716,21 @@ impl Gpu {
             rec.stamp();
             f(&mut rec);
             cmds.queries = rec.queries;
+            // Writes are made visible to later submissions too: a barrier's
+            // scopes reach commands earlier and later in submission order on
+            // the queue, across command buffers.
+            let next = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+            d.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &next,
+                &[],
+                &[],
+            );
             let host_out = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ)];
             d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &host_out, &[], &[]);
             d.end_command_buffer(cb).map_err(vkr("end"))?;
@@ -736,6 +754,30 @@ impl Gpu {
             }
             d.wait_for_fences(&[c.fence], true, u64::MAX).map_err(vkr("wait"))?;
             d.reset_fences(&[c.fence]).map_err(vkr("reset fence"))
+        }
+    }
+
+    /// Queues recorded commands without waiting, so the CPU records the next
+    /// submission while this one runs; [`Gpu::wait`] must be called before
+    /// any of its writes are read or its buffers are rewritten. Each buffer's
+    /// closing barrier orders it before the next submission, but the PC's
+    /// i915 driver times out a submission left waiting behind long ones and
+    /// runs it early ("Fence expiration time out"), so the prompt pass keeps
+    /// one submission in flight there and four elsewhere
+    /// (`GemmaGpu::forward_batch`).
+    pub fn submit_async(&self, c: &Commands) -> Result<()> {
+        let cbs = [c.cb];
+        // SAFETY: the command buffer is fully recorded and not running (its
+        // fence is reset by `wait` after each submit).
+        unsafe { self.device.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], c.fence).map_err(vkr("submit")) }
+    }
+
+    /// Waits for a [`Gpu::submit_async`] and resets its fence.
+    pub fn wait(&self, c: &Commands) -> Result<()> {
+        // SAFETY: `c` was submitted and its fence is live.
+        unsafe {
+            self.device.wait_for_fences(&[c.fence], true, u64::MAX).map_err(vkr("wait"))?;
+            self.device.reset_fences(&[c.fence]).map_err(vkr("reset fence"))
         }
     }
 }
@@ -965,11 +1007,162 @@ impl Gpu {
     /// score reduction spans `hs / 16` lanes, so the caller must keep that at
     /// most the device's subgroup size ([`GemmaGpu`] refuses the layer
     /// otherwise); the kernel itself needs subgroup shuffles.
-    pub fn attention_flash_gemma_kernel(&self) -> Result<Kernel> {
+    /// `sub`: positions a shared-memory tile (4 or 8; 0 is 4).
+    pub fn attention_flash_gemma_kernel(&self, sub: u32) -> Result<Kernel> {
         if !self.info.subgroup_ops.contains(vk::SubgroupFeatureFlags::SHUFFLE) {
             return Err(format!("Gemma's flash attention needs subgroup shuffles ({:?})", self.info.subgroup_ops));
         }
-        Kernel::new(self, crate::spirv!("attention_flash_gemma"), 5, 32)
+        let sub = if sub == 0 { 4 } else { sub };
+        if sub != 4 && sub != 8 {
+            return Err(format!("flash attention tiles of {sub} positions: 4 or 8"));
+        }
+        Kernel::with_spec(self, crate::spirv!("attention_flash_gemma"), 5, 32, &[sub])
+    }
+
+    /// The prompt's attention as plain products (a prototype beside
+    /// [`Gpu::attention_flash_gemma_kernel`]): the f16 operands' gather
+    /// (`shaders/attn_stage.comp`, two bindings, nine words pushed:
+    /// R, K, ldo, ibase, rg, irs1, irs0, iks, mul); `tiled`: 32 × 32 tiles
+    /// through shared memory (the transposes), else 256 threads along r.
+    pub fn attn_stage_kernel(&self, tiled: bool) -> Result<Kernel> {
+        if !self.info.fp16 {
+            return Err("the attention products need fp16 arithmetic and 16-bit storage buffers".into());
+        }
+        Kernel::with_spec(self, crate::spirv!("attn_stage"), 2, 36, &[tiled.into()])
+    }
+
+    /// `shaders/attn_mm.comp`: the scores (`mode` 0) or the output (1) as
+    /// one f16 product, three bindings and ten words pushed (rows, kdim,
+    /// cols, npad, ldo, rq, pos, jlo, window, g); workgroup (i, j) is rows
+    /// 256i.. and columns 8j... `acc32`: every product added in f32, else
+    /// f16 sums of 16.
+    pub fn attn_mm_kernel(&self, mode: u32, acc32: bool) -> Result<Kernel> {
+        if !self.info.fp16 {
+            return Err("the attention products need fp16 arithmetic and 16-bit storage buffers".into());
+        }
+        Kernel::with_spec(self, crate::spirv!("attn_mm"), 3, 40, &[mode, acc32.into()])
+    }
+
+    /// `shaders/attn_softmax.comp`: the masked softmax between the two
+    /// products, two bindings and seven words pushed (cols, lds, npad, pos,
+    /// jlo, window, g); a workgroup per 8 columns.
+    pub fn attn_softmax_kernel(&self) -> Result<Kernel> {
+        if !self.info.fp16 {
+            return Err("the attention products need fp16 arithmetic and 16-bit storage buffers".into());
+        }
+        Kernel::new(self, crate::spirv!("attn_softmax"), 2, 28)
+    }
+
+    /// Records one layer's prompt attention as plain products for one K/V
+    /// head serving all `g` query heads (`n_kv` = 1): the f16 operands
+    /// (q · scale, the keys transposed, the values), the scores `S = K · Q`
+    /// for the positions the batch sees, the masked softmax into P, and
+    /// `O = P · V` into `att` (`[token][head][hs]`). `end` closes each of the
+    /// four steps (a barrier, and a timestamp when profiling).
+    pub fn record_attn_gemm(r: &mut Recorder, b: &AttnGemmBinds, s: &AttnGemmShape, end: &mut dyn FnMut(&mut Recorder, &'static str)) {
+        let (cols, hs) = (s.ntok * s.g, s.hs);
+        let npad = cols.next_multiple_of(8);
+        let jlo = if s.window > 0 { (s.pos + 1).saturating_sub(s.window) } else { 0 };
+        let n = s.pos + s.ntok - jlo;
+        let ldk = n.next_multiple_of(4);
+        let stage = |r: &mut Recorder, k: &Bound, u: [usize; 8], mul: f32, groups: [u32; 3]| {
+            let mut p = push_u32(&u.map(|v| v as u32));
+            p.extend(mul.to_le_bytes());
+            r.dispatch(k, &p, groups);
+        };
+        let base = s.cache_off + jlo * s.kv_dim;
+        // q and the keys are transposes (32 × 32 tiles); the values keep
+        // their order.
+        let tiles = |r: usize, k: usize| [r.div_ceil(32) as u32, k.div_ceil(32) as u32, 1];
+        stage(r, &b.stage_q, [cols, hs, npad, 0, s.g, s.qstride, hs, 1], s.scale, tiles(npad, hs));
+        stage(r, &b.stage_k, [n, hs, ldk, base, 1, s.kv_dim, 0, 1], 1.0, tiles(ldk, hs));
+        stage(r, &b.stage_v, [hs, n, hs, base, 1, 1, 0, s.kv_dim], 1.0, [hs.div_ceil(256) as u32, n as u32, 1]);
+        end(r, "attention stage");
+        let (pos, win, g) = (s.pos as u32, s.window as u32, s.g as u32);
+        let cgroups = cols.div_ceil(8) as u32;
+        r.dispatch(
+            &b.scores,
+            &push_u32(&[n as u32, hs as u32, cols as u32, npad as u32, ldk as u32, (ldk / 4) as u32, pos, jlo as u32, win, g]),
+            [n.div_ceil(256) as u32, cgroups, 1],
+        );
+        end(r, "attention scores");
+        r.dispatch(&b.softmax, &push_u32(&[cols as u32, ldk as u32, npad as u32, pos, jlo as u32, win, g]), [cgroups, 1, 1]);
+        end(r, "attention softmax");
+        r.dispatch(
+            &b.out,
+            &push_u32(&[hs as u32, n as u32, cols as u32, npad as u32, hs as u32, (hs / 4) as u32, pos, jlo as u32, win, g]),
+            [hs.div_ceil(256) as u32, cgroups, 1],
+        );
+        end(r, "attention values");
+    }
+
+    /// Bytes of the five buffers [`Gpu::record_attn_gemm`] needs for a
+    /// batch of `ntok` tokens, `g` query heads, head size up to `hs` and
+    /// positions up to `seq_len`: (q, keys, values, scores, P).
+    pub fn attn_gemm_sizes(ntok: usize, g: usize, hs: usize, seq_len: usize) -> [usize; 5] {
+        let npad = (ntok * g).next_multiple_of(8);
+        let ldk = seq_len.next_multiple_of(4);
+        [hs * npad * 2, hs * ldk * 2, ldk * hs * 2, npad * ldk * 4, ldk * npad * 2]
+    }
+}
+
+/// The bindings of [`Gpu::record_attn_gemm`]: the three gathers (q/k/v row
+/// buffer → q, key cache → keys, value cache → values), the scores
+/// (keys, q → scores), the softmax (scores → P) and the output (values, P →
+/// att).
+pub struct AttnGemmBinds {
+    pub stage_q: Bound,
+    pub stage_k: Bound,
+    pub stage_v: Bound,
+    pub scores: Bound,
+    pub softmax: Bound,
+    pub out: Bound,
+}
+
+/// One layer's shape for [`Gpu::record_attn_gemm`] (floats for offsets
+/// and strides): `qstride` the q/k/v row, `cache_off` the layer's first
+/// cache float, `kv_dim` a cache row, `scale` multiplied into q.
+pub struct AttnGemmShape {
+    pub hs: usize,
+    pub g: usize,
+    pub qstride: usize,
+    pub kv_dim: usize,
+    pub cache_off: usize,
+    pub pos: usize,
+    pub ntok: usize,
+    pub window: usize,
+    pub scale: f32,
+}
+
+impl Gpu {
+    /// Binds [`Gpu::record_attn_gemm`]'s kernels (`[tiled stage, stage,
+    /// scores, softmax, out]`) to the q/k/v rows, the caches, the five
+    /// buffers of [`Gpu::attn_gemm_sizes`] and the output.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_attn_gemm(&self, k: &[Kernel; 5], qkv: &Buffer, kc: &Buffer, vc: &Buffer, bufs: &[Buffer; 5], att: &Buffer) -> Result<AttnGemmBinds> {
+        let [qt, kt, vs, s, pt] = bufs;
+        Ok(AttnGemmBinds {
+            stage_q: k[0].bind(self, &[qkv, qt])?,
+            stage_k: k[0].bind(self, &[kc, kt])?,
+            stage_v: k[1].bind(self, &[vc, vs])?,
+            scores: k[2].bind(self, &[kt, qt, s])?,
+            softmax: k[3].bind(self, &[s, pt])?,
+            out: k[4].bind(self, &[vs, pt, att])?,
+        })
+    }
+
+    /// The five kernels of [`Gpu::bind_attn_gemm`]: the scores summed in
+    /// f32 (f16 sums of 16 were no faster on the Adreno 830 at 2048 tokens,
+    /// 1112 against 1100 ms, and less accurate), the output in f16 sums of
+    /// 16 (P ≤ 1).
+    pub fn attn_gemm_kernels(&self) -> Result<[Kernel; 5]> {
+        Ok([
+            self.attn_stage_kernel(true)?,
+            self.attn_stage_kernel(false)?,
+            self.attn_mm_kernel(0, true)?,
+            self.attn_softmax_kernel()?,
+            self.attn_mm_kernel(1, false)?,
+        ])
     }
 
     /// The decode product for a Q4_0 matrix in [`MatQ4_0T`]'s layout
@@ -2593,7 +2786,7 @@ mod tests {
     fn attention_flash_gemma_matches_reference() {
         let Ok(gpu) = Gpu::new() else { return };
         let Some(root) = crate::testutil::golden("kernels") else { return };
-        let Ok(k) = gpu.attention_flash_gemma_kernel() else { return };
+        let (Ok(k4), Ok(k8)) = (gpu.attention_flash_gemma_kernel(4), gpu.attention_flash_gemma_kernel(8)) else { return };
         let mut dirs: Vec<_> = std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path()).collect();
         dirs.sort();
         let (mut worst, mut tested) = (0.0f32, 0);
@@ -2642,21 +2835,164 @@ mod tests {
             out.as_mut_slice::<f32>().fill(f32::NAN);
             let mut params = gpu.buffer(4).unwrap();
             params.as_mut_slice::<u32>()[0] = pos0 as u32;
-            let b = k.bind(&gpu, &[&qb, &kb, &vb, &out, &params]).unwrap();
             let scale = 1.0 / (hs as f32).sqrt();
             let mut p = push_u32(&[nh as u32, nkv as u32, hs as u32, 0, qstride as u32, nt as u32, window as u32]);
             p.extend(scale.to_le_bytes());
             let tq = Gpu::flash_tq(hs, nh / nkv);
-            let cmds = gpu.record(|r| r.dispatch(&b, &p, [nkv as u32, nt.div_ceil(tq) as u32, 1])).unwrap();
+            // Both tile sizes: 4 positions (the default) and 8.
+            for (sub, k) in [(4, &k4), (8, &k8)] {
+                out.as_mut_slice::<f32>().fill(f32::NAN);
+                let b = k.bind(&gpu, &[&qb, &kb, &vb, &out, &params]).unwrap();
+                let cmds = gpu.record(|r| r.dispatch(&b, &p, [nkv as u32, nt.div_ceil(tq) as u32, 1])).unwrap();
+                gpu.submit(&cmds, false).unwrap();
+                let (abs, _) = crate::testutil::max_errors(out.as_slice::<f32>(), &want);
+                let vmax = vb.as_slice::<f32>().iter().fold(0.0f32, |m, x| m.max(x.abs()));
+                let bound = 4.0 * 2f32.powi(-11) * vmax;
+                assert!(abs <= bound, "{name} SUB {sub}: abs {abs:.2e}, {:.2e} of max |v| (bound {bound:.2e})", abs / vmax);
+                worst = worst.max(abs / vmax);
+            }
+            tested += 1;
+        }
+        println!("Gemma attention flash (SUB 4 and 8): {tested} cases vs numpy, worst {worst:.2e} of max |v|");
+        assert!(tested >= 8, "only {tested} golden cases");
+    }
+
+    /// The attention products' f16 product (`attn_mm.comp`, mode 0, no
+    /// position masks) on the `gemm_<t>x<d>x<n>` goldens: A = Wᵀ and B = Xᵀ
+    /// rounded to f16, out = X · Wᵀ. Each input rounds by 2⁻¹¹ and the
+    /// 16-input f16 sums by a few more, so the bound is relative to
+    /// max Σ|w||x|.
+    #[test]
+    fn attn_mm_matches_numpy_gemm() {
+        let Ok(gpu) = Gpu::new() else { return };
+        let Some(root) = crate::testutil::golden("kernels") else { return };
+        let (Ok(k16), Ok(k32)) = (gpu.attn_mm_kernel(0, false), gpu.attn_mm_kernel(0, true)) else { return };
+        let (mut worst, mut tested) = ([0.0f32; 2], 0);
+        for e in std::fs::read_dir(root).unwrap() {
+            let dir = e.unwrap().path();
+            let name = dir.file_name().unwrap().to_str().unwrap().to_string();
+            let Some(shape) = name.strip_prefix("gemm_") else { continue };
+            let d: Vec<usize> = shape.split('x').map(|v| v.parse().unwrap()).collect();
+            let (t, rows, kd) = (d[0], d[1], d[2]);
+            let (_, w) = crate::testutil::read_npy(&dir.join("w.npy"));
+            let (_, x) = crate::testutil::read_npy(&dir.join("x.npy"));
+            let (_, want) = crate::testutil::read_npy(&dir.join("out.npy"));
+            let (ld, npad) = (rows.next_multiple_of(4), t.next_multiple_of(8));
+            let h = crate::quant::f32_to_f16;
+            let mut a = gpu.buffer(kd * ld * 2).unwrap();
+            let av = a.as_mut_slice::<u16>();
+            av.fill(0);
+            for r in 0..rows {
+                for i in 0..kd {
+                    av[i * ld + r] = h(w[r * kd + i]);
+                }
+            }
+            let mut b = gpu.buffer(kd * npad * 2).unwrap();
+            let bv = b.as_mut_slice::<u16>();
+            bv.fill(0);
+            for c in 0..t {
+                for i in 0..kd {
+                    bv[i * npad + c] = h(x[c * kd + i]);
+                }
+            }
+            let mut o = gpu.buffer(t * rows * 4).unwrap();
+            o.as_mut_slice::<f32>().fill(f32::NAN);
+            let mut mag = 0.0f32;
+            for c in 0..t {
+                for r in 0..rows {
+                    mag = mag.max((0..kd).map(|i| (w[r * kd + i] * x[c * kd + i]).abs()).sum());
+                }
+            }
+            // f16 sums of 16: a few roundings of the partial sums; f32 sums:
+            // the inputs' two roundings (2⁻¹² each) and f32's own.
+            for (i, (k, bound)) in [(&k16, 4.0 * 2f32.powi(-11)), (&k32, 2.0 * 2f32.powi(-11))].into_iter().enumerate() {
+                o.as_mut_slice::<f32>().fill(f32::NAN);
+                let bd = k.bind(&gpu, &[&a, &b, &o]).unwrap();
+                let p = push_u32(&[rows as u32, kd as u32, t as u32, npad as u32, rows as u32, (ld / 4) as u32, rows as u32, 0, 0, 1]);
+                let cmds = gpu.record(|r| r.dispatch(&bd, &p, [rows.div_ceil(256) as u32, t.div_ceil(8) as u32, 1])).unwrap();
+                gpu.submit(&cmds, false).unwrap();
+                let (abs, _) = crate::testutil::max_errors(o.as_slice::<f32>(), &want);
+                assert!(abs <= bound * mag, "{name} acc32 {}: abs {abs:.2e} against max sum |w||x| {mag:.2e}", i == 1);
+                worst[i] = worst[i].max(abs / mag);
+            }
+            tested += 1;
+        }
+        println!("attn_mm: {tested} gemm cases vs numpy, worst {:.2e} (f16 sums) / {:.2e} (f32 sums) of max sum |w||x|", worst[0], worst[1]);
+        assert!(tested >= 8, "only {tested} golden cases");
+    }
+
+    /// Gemma's prompt attention as plain products ([`Gpu::record_attn_gemm`]:
+    /// the f16 gathers, the scores, the masked softmax and the output) on
+    /// the one-pass shader's goldens with one K/V head: causal at head sizes
+    /// 256 and 512 (a 256-token batch at depth 2000 among them) and the
+    /// sliding-window cases, before, across and past the window (the real
+    /// last batch of a 2048-token prompt among them). q · 1/√hs, the keys,
+    /// values and P are rounded to f16; the bound is the one-pass shader's.
+    #[test]
+    fn attn_gemm_matches_reference() {
+        let Ok(gpu) = Gpu::new() else { return };
+        let Some(root) = crate::testutil::golden("kernels") else { return };
+        let Ok(ks) = gpu.attn_gemm_kernels() else { return };
+        let mut dirs: Vec<_> = std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path()).collect();
+        dirs.sort();
+        let (mut worst, mut tested) = (0.0f32, 0);
+        for dir in &dirs {
+            let name = dir.file_name().unwrap().to_str().unwrap().to_string();
+            let parse = |rest: &str, windowed: bool| {
+                let (shape, tail) = rest.split_once("_p").unwrap();
+                let (pos_nt, w) = if windowed { tail.split_once("_w").unwrap() } else { (tail, "0") };
+                let (pos0, nt) = pos_nt.split_once("_t").unwrap();
+                let d: Vec<usize> = shape.split('x').map(|s| s.parse().unwrap()).collect();
+                (d[0], d[1], d[2], pos0.parse::<usize>().unwrap(), nt.parse::<usize>().unwrap(), w.parse::<usize>().unwrap())
+            };
+            let (nh, nkv, hs, pos0, nt, window) = if let Some(rest) = name.strip_prefix("gemma_window_") {
+                parse(rest, true)
+            } else if let Some(rest) = name.strip_prefix("attention_causal_") {
+                parse(rest, false)
+            } else {
+                continue;
+            };
+            if nkv != 1 || !hs.is_multiple_of(4) {
+                continue;
+            }
+            let (_, q) = crate::testutil::read_npy(&dir.join("q.npy"));
+            let (_, kb) = crate::testutil::read_npy(&dir.join("k.npy"));
+            let (_, vb) = crate::testutil::read_npy(&dir.join("v.npy"));
+            let (_, want) = crate::testutil::read_npy(&dir.join("out.npy"));
+            let qstride = nh * hs + 2 * hs;
+            let mut qb = gpu.buffer(nt * qstride * 4).unwrap();
+            qb.as_mut_slice::<f32>().fill(0.0);
+            for tok in 0..nt {
+                let (d, s) = (tok * qstride, tok * nh * hs);
+                qb.as_mut_slice::<f32>()[d..d + nh * hs].copy_from_slice(&q[s..s + nh * hs]);
+            }
+            let buf = |v: &[f32]| {
+                let mut b = gpu.buffer(v.len() * 4).unwrap();
+                b.as_mut_slice::<f32>().copy_from_slice(v);
+                b
+            };
+            let (kc, vc) = (buf(&kb), buf(&vb));
+            let mut att = gpu.buffer(nt * nh * hs * 4).unwrap();
+            att.as_mut_slice::<f32>().fill(f32::NAN);
+            let sizes = Gpu::attn_gemm_sizes(nt, nh, hs, pos0 + nt);
+            let bufs: [Buffer; 5] = sizes.map(|n| {
+                let mut b = gpu.buffer(n).unwrap();
+                // NaN f32s / f16s: a read of something no step wrote shows.
+                b.as_mut_slice::<u32>().fill(0x7fc0_7e00);
+                b
+            });
+            let b = gpu.bind_attn_gemm(&ks, &qb, &kc, &vc, &bufs, &att).unwrap();
+            let shape = AttnGemmShape { hs, g: nh, qstride, kv_dim: hs, cache_off: 0, pos: pos0, ntok: nt, window, scale: 1.0 / (hs as f32).sqrt() };
+            let cmds = gpu.record(|r| Gpu::record_attn_gemm(r, &b, &shape, &mut |r, _| r.barrier())).unwrap();
             gpu.submit(&cmds, false).unwrap();
-            let (abs, _) = crate::testutil::max_errors(out.as_slice::<f32>(), &want);
-            let vmax = vb.as_slice::<f32>().iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            let (abs, _) = crate::testutil::max_errors(att.as_slice::<f32>(), &want);
+            let vmax = vb.iter().fold(0.0f32, |m, x| m.max(x.abs()));
             let bound = 4.0 * 2f32.powi(-11) * vmax;
             assert!(abs <= bound, "{name}: abs {abs:.2e}, {:.2e} of max |v| (bound {bound:.2e})", abs / vmax);
             worst = worst.max(abs / vmax);
             tested += 1;
         }
-        println!("Gemma attention flash: {tested} cases vs numpy, worst {worst:.2e} of max |v|");
+        println!("Gemma attention as products: {tested} cases vs numpy, worst {worst:.2e} of max |v|");
         assert!(tested >= 8, "only {tested} golden cases");
     }
 }

@@ -297,6 +297,36 @@ The projection itself is still the f32 `qx_gemm` (1.9 % of the 2048 wall,
 - Check: as P1. Measure: total GPU stages against wall time (target: wall
   within 5% of the GPU stages).
 
+**Done: the submissions are queued, not waited for.** `GemmaGpu::forward_batch`
+still records one command buffer per layer (a whole pass in one buffer is
+what the PC's Intel GPU watchdog stopped part-way), but submits each
+without waiting and waits only when four are in flight (`Gpu::submit_async`
+/ `Gpu::wait`, and a compute→compute barrier at the end of every buffer so
+the next submission's reads see this one's writes). Queueing all 37 at
+once lost the PC's Intel RPL-P device ("timestamps: the logical device has
+been lost"), so the window is bounded. The CPU's recording now overlaps
+the GPU's work.
+
+The fusions P4 listed were already in place: q/k/v norm + RoPE + cache
+store (`qkv_norm.comp`), post-attention and post-FFN norm + residual
+(`norm_add.comp`), the gated GELU/SiLU (`geglu.comp`). GeGLU still writes
+f32 and `down`'s `quant_x` is a second dispatch; that is ~1.5 % of the
+pass and was left.
+
+Phone, Gemma 4 Q4_0, one session alternated (old is `1c56478`), one warm
+pass: at 2.40/2.44 GHz caps, 512 **278.8 → 325.0 tok/s** (+16.6 %; the
+CPU/submit share 214 → 35 ms, 11.7 → 2.2 % of the wall) and 2048
+**268.8 → 305.9** (+13.8 %; 812 → 145 ms, 10.7 → 2.2 %), the wall 2 % over
+the GPU stages (target 5 %). At 2.00/2.25 GHz the same absolute rest
+disappears and the gains are 9.3 % (512) and 8.3 % (2048). Bench (2.00
+caps, medians): 512 265.9 → 290.1, 1024 267.6 → **288.7**, 2048 257.7 →
+284.1; at 2.40 the 512/2048 pair is 284.4 → 326.0 and 281.1 → 306.8, so the
+≥ 300 checkpoint at 1024 holds on the plan's reference caps by
+interpolation (~310–330), not measured at 1024 there today (battery 58 %
+held the vendor cap at 2.00). Decode is unchanged (one submission, no
+queue). `vk_gemma` is **bit-identical** (43.6921 / 0.342415, top 79.608 %)
+and the 9 GPU tests pass.
+
 ### P5. Tune the products for Gemma's shapes
 
 Gemma's products are wide and short: 1536 → 12288 (gate/up, double-wide
@@ -308,6 +338,32 @@ better.
 
 - Check: numpy goldens for every shape touched; `vk_gemma batch`.
 - Measure: TFLOP/s per product against section 1's estimate.
+
+**Done (P5a, P5b): the attention, not the tiles.** The baseline
+(`../Aether/results/prompt-speed/p5-baseline-2026-11-15.md`) showed the
+products already at 71–99 % of the shader's own isolated rate
+(1.29–1.47 TFLOP/s), while the attention was overhead-bound at
+~0.07 TFLOP/s and 40 % of the GPU time. Re-tiling would not have found
+2×; the two changes that did:
+
+- **P5a.** The per-layer batch projection as one int8 product
+  (`qx_gemm_q8` on a `MatQT::new_paired` copy): 222 → **45.6 ms** at 2048.
+- **P5b.** The attention as plain products (`attn_stage.comp` gathers q ·
+  scale, the transposed keys and the values in f16; `attn_mm.comp` is
+  `S = K·Q` and `O = P·V`; `attn_softmax.comp` the masked softmax). The
+  products are the default where a layer has one K/V head and the device
+  has fp16 (every Gemma 4 layer); LFM3 (more than one K/V head) and
+  devices without fp16 keep `attention_flash_gemma.comp`. At 2048:
+  attention 4697 → **798 ms** (5.9×; the tiled gathers are 62 ms against
+  362), the pass 174 → **285 tok/s**. At 512: 476 → **102 ms** (4.7×),
+  233 → **300 tok/s**. SUB = 8 changes nothing (4744 against 4697 at
+  2048, 477 against 476 at 512) and f16 score sums are no faster than
+  f32. Accuracy (4 chunks): PPL 43.6921 / KLD **0.342415** against
+  43.6280 / 0.344709. Buffers: 30 MiB at seq_len 2048, 58 MiB at 4096.
+- The products are the wall again: gate/up and down are 4.27 s of the
+  7.18 s pass at 2048 (59 %), still at 90–99 % of the isolated shader.
+  Section 2's 400 tok/s needs a different product shader (or the adder
+  work of P4), not different tiles.
 
 ### P6. GPU prompt, CPU decode, behind the existing API (stop and ask first)
 
@@ -326,6 +382,36 @@ opposite and refuses Gemma 4. What is needed:
   after a CPU prompt on the Gemma 4 goldens, up to near-ties (phone kernels
   are not bit-identical: compare the logits' top two, not the token alone).
 
+**Done (P6a).** The user took the design's recommendations
+(`plans/gpu-prompt-cpu-decode.md` §6): the new variant, P6a only (GPU
+prompt at position 0, later turns on the CPU), `release_uploaded` part of
+P6, the uniform models refused, the GPU's first-token logits, lookup/draft
+refused, and the proposed names.
+`Backend::GpuWithCpuDecode { cores }`, the C ABI
+`aether_open_gpu_cpu_decode`, `Aether.openGpuCpuDecode`, `--cpu-decode`;
+the cache and conv-state handover, the two model proofs and the docs are
+`8d01b29` … `5a6f0bb` (`plans/gpu-prompt-cpu-decode.md`). The 2026-11-16
+run's 3× prompt slowdown was a bench-accounting bug, not the mode:
+`Engine::batch` still returned the GPU's 256-token batch, so `aether
+bench` (and any caller chunking by `Session::batch`) fed the first 256
+tokens to the GPU and every later chunk to the CPU. `Session::batch` now
+has no fixed limit for this backend; `GpuSession::prefill` splits the GPU
+pass itself. Old against new at the same start caps (2.00/2.25 GHz): pp512
+153.5 → 251.0, pp2048 84.1 → **243.6**, pp2048+tg128 63.1 → 161.4.
+
+Phone, 2026-11-21, 3 alternated rounds, start 2.00/2.25 GHz caps and
+40–43 °C, 62–68 % on battery (round 0 of Gemma 4's plain run started at
+2.75/2.65 after a long idle; the medians are the 2.00 rounds). Gemma 4
+Q4_0: GPU 264.99 / 261.79 / 18.79 / 119.15 (pp512 / pp2048 / tg128 /
+pp2048+tg128) against GPU+CPU-decode 237–253 / 247–253 / **35.18** /
+163–164. LFM3 QAD-Q4_0: 327.5 / 291.4 / 32.9 / 181.5 against 314.3 /
+279.0 / **53.1** / 213.3. The prompt is 3.5–4.2 % under the plain GPU in
+both models; the GPU pass is the same bytes and the handover is 2–3 ms, so
+that is the second model's 1.1 GB (the phone had 13 of 15 GB in use, with
+zram) rather than the pass. Time to first token at 2048 is 8.1 s (at these
+caps) against the CPU's 23.3 s; section 2's 5.5 s still needs the
+products, not P6.
+
 ### P7. Long prompts on the CPU
 
 The CPU's prompt attention (`attention_batch` in
@@ -343,6 +429,28 @@ the CPU (Qwen 695 → 464 from 512 to 2048 today).
   equal to today within rounding on Qwen Q4_0 and Gemma 4 Q4_0.
 - Measure: `aether bench -p 128,512,1024,2048` on Gemma 4 Q4_0 and Qwen
   Q4_0; target in section 2.
+
+**Measured, not shipped: the tile is slower.** A tiled flash kernel
+(`attention_tile`, 8 query tokens a tile, 64-position blocks, NEON, the
+online softmax between them; scalar fallback) passes all 99 numpy cases
+(head sizes 64/128/256/512, groups 1/7/8, tile and window edges; 3.5e-6 on
+the phone's NEON) and every model's transformers goldens — but it is
+slower. At matched 2.00/2.25 GHz caps, `aether bench -dev cpu`:
+Gemma 4 Q4_0 pp2048 **80.92 → 77.69** tok/s (pp512 126.88 → 122.28),
+Qwen2.5-0.5B Q4_0 pp2048 **448.07 → 291.03** (pp1024 617.9 → 442.6,
+pp512 687.3 → 587.0); decode unchanged, as it does not use the path.
+The attention is **f32-compute-bound, not K/V-bandwidth-bound** at these
+shapes: the old `group_fixed` already reads a K row once for all `g` query
+heads of a token, and the depth scaling is ~31 GFLOP/s (Gemma) / 46
+(Qwen) of f32 work. The tile moves the repeated reads from DRAM to L1/L2
+and adds the block rescale without saving arithmetic, so it loses 3–4 %
+where the old path was generic and 35 % where `group_fixed` was strong.
+Reverted. What would pay is the GPU's shape on the CPU: `S = K·Qᵀ` and
+`O = P·V` as GEMMs with register blocking over several query rows (one K
+load serves 4–8 queries), or i8mm/f16 scores under the accuracy gate —
+a different kernel, not a tiling of this one. Results:
+`../Aether/results/prompt-speed/p7-cpu-phone-2026-11-21.{txt,md}`. The
+per-token path stays and section 2's CPU ratio target is open.
 
 ### P8. The DSP (later; plan it when P1–P7 are done)
 
@@ -396,4 +504,8 @@ products split, and write the next plan from what it shows.
 | P1 | Done: int8 products in the tuned `MatQ4_0T` layout (the Q4_0 matrices' only copy; decode through the new `q4_0_gemv_t`). Phone 2.7–4.2× over f32 and 1.7–2.0× over the row-major version, 132.8 / 95.5 tok/s at 512 / 2048; PPL 24.5408 / KL 0.33310 and decode 43.6074 / 0.34282 (the f32 values); Q4_K_M unchanged. Review fixes: conv layers on the int8 path (LFM3-QAD-Q4_0 GPU prompt PPL 27.1311 / KLD 0.18031 against llama.cpp's 27.1383 / 0.18319 and the CPU's 27.1557), decode groups `rows/64` (20.16 vs 17.61 tok/s at the same 2.00/2.25 GHz caps). A device without int8 dot products stays on the f32 `qx_gemm`; the f16 `q4_0_gemm_h` fallback is not built (the module's "not here yet"). Q4_K_M files are all Q4_K/Q6_K, so they get no prompt acceleration yet (every product stays f32); the classifier is f32 by design (a second int8 copy would add ~445 MB); `MatQ4_0T` is the same bytes a Q4_0 block as `MatQ` (no extra weight copy), the new buffers are ~50 MB, and `all_logits` at batch 256 is 268 MB. Attention (30 % at 2048) and the CPU share (35 %) are the next walls |
 | P2 | Done (`db5f372` + `88e0d5e`): `attention_flash_gemma.comp`, one workgroup per K/V head group (all 8 query heads share the staged K/V; 256 threads, 16 values a thread), head sizes 128/256/512, window and shared-KV offsets; 30 numpy goldens; prompt batch 256 at any depth, decode keeps `parts`. Phone, matched 2.40/2.44 GHz caps, P1 → P2: 128 105.3 → 165–168, 512 104.0 → 115.6–118.8, 1024 101.4 → 113.8–117.4, 2048 88.0 → 111.1–112.7 tok/s; decode 18.7 → 18.6–19.9. Attention 512 609 → 478 ms, 2048 6470 → 4696 (4224 at 2.75 GHz). Gemma 4 PPL 24.6278 / KLD 0.33638, LFM3 27.1242 / 0.18111. The 1024 ≥ 150 checkpoint is not met (117 at 2.4 GHz); the CPU rest (48 % at 512) and the products at 2048 are the next walls (P3/P4) |
 | P3 | Done: the prompt's per-layer inputs on the GPU — the table's projection as one Q8_0 product over the batch (`ple_table_to_q8_0`, separate from `ple_to_q8_0`) plus `ple_finish.comp` (shared gain's norm, table row add, 1/√2), the 1.3 GB table's rows dequantized on the CPU; decode keeps the CPU path. Phone, Gemma 4 Q4_0, matched 2.40/2.44 caps: 512 152.8 → 232.6 tok/s (+52 %), 2048 124.6 → 173.1 (+39 %); the CPU/submit "rest" 40 → 6 % of the wall at 512 and 33 → 5 % at 2048, for 57 / 230 ms of new GPU stages. Bench at 2.40: 128/512/1024/2048 275.8/229.6/197.6/173.5, decode 19.2–19.7; 1024 ≥ 150 met. Gemma 4 PPL 24.4821 / KL 0.33579 (llama.cpp Q4_0 0.33855); LFM3 unchanged |
-| P4–P8 | not started |
+| P4 | Done: one submission per layer still (a whole pass in one buffer trips the PC's Intel watchdog), but queued four deep without waits (`Gpu::submit_async`/`wait`, a compute→compute barrier per buffer), so the CPU records the next layer while the GPU runs this one. Gemma 4 Q4_0, one session alternated: one warm pass at 512 278.8 → 325.0 tok/s (rest 214 → 35 ms, 11.7 → 2.2 % of wall), 2048 268.8 → 305.9 (812 → 145 ms, 10.7 → 2.2 %), wall 2 % over the GPU stages; at 2.00/2.25 GHz 512 267.5 → 292.5, 2048 261.7 → 283.4. Bench (2.00): 512 265.9 → 290.1, 1024 267.6 → 288.7, 2048 257.7 → 284.1; the ≥ 300 checkpoint at 1024 holds on the 2.40 reference caps by interpolation, not measured there today (battery 58 % pinned the cap at 2.00). Decode unchanged. `vk_gemma` bit-identical 43.6921 / 0.342415; 9 GPU tests pass. P4's fusions were already in place; GeGLU + `quant_x` (~1.5 %) left |
+| P5 | Done (P5a `8992a93`, P5b `f04ad47`): the per-layer projection as int8 (222 → 45.6 ms at 2048), and the attention as plain products where one K/V head and fp16 (now the default; LFM3 and no-fp16 keep the one-pass shader): 2048 attention 4697 → 798 ms (5.9×) and 174 → 285 tok/s, 512 476 → 102 ms and 233 → 300 tok/s. SUB 8 no gain (4744 against 4697); f16 score sums no faster. Accuracy 4 chunks PPL 43.6921 / KLD 0.342415 against 43.6280 / 0.344709; 30 MiB of buffers at 2048, 58 at 4096. Tiles were not the problem (the products already ran at 90–99 % of the isolated shader): gate/up + down are 59 % of the 7.18 s pass at 2048 |
+| P6 | P6a done (`8d01b29`, `b02646d`, `a589af4`, reviews `5a6f0bb`/`5777432`): `Backend::GpuWithCpuDecode { cores }`, `aether_open_gpu_cpu_decode`, `Aether.openGpuCpuDecode`, `--cpu-decode`; every handed-over KV row and LFM3 conv state exact, 16 decode steps follow a CPU prompt up to near-ties; uniform models and lookup/draft refused. The 2026-11-16 3× prompt slowdown was `Session::batch` still returning the GPU's 256: the later chunks went to the CPU. Fixed (`1c56478`): 84.1 → 243.6 tok/s at 2048. Phone 2026-11-21, 3 rounds, 2.00/2.25 GHz, 40–43 °C: Gemma 4 pp2048 261.8 → 252.6 (plain → CPU decode), tg128 18.8 → **35.2**, pp2048+tg128 119.2 → 164.3; LFM3 291.4 → 279.0, 32.9 → **53.1**, 181.5 → 213.3. The prompt is 3.5–4.2 % under plain GPU (the second model's 1.1 GB, not the pass); later turns prompt on the CPU |
+| P7 | Measured, not shipped: a tiled flash-attention kernel (8 tokens a tile, 64-position blocks, online softmax, NEON) is correct (99 numpy cases, 3.5e-6) but slower at matched 2.00/2.25 GHz caps: Gemma 4 pp2048 80.9 → 77.7 tok/s, Qwen2.5-0.5B pp2048 448.1 → 291.0 (pp1024 617.9 → 442.6). The CPU attention is f32-compute-bound, not K/V-bandwidth-bound; `group_fixed` already reads a K row once per token for all query heads. Reverted. The next shape is `S = K·Qᵀ` / `O = P·V` as GEMMs with register blocking over query rows, or i8mm/f16 scores; section 2's ratio is open. On hold (2026-11-21, the user's call): long prompts run on the GPU now, and the CPU prompt matters only on a device without Vulkan; if resumed, the f32 GEMM shape first, i8mm/f16 scores after it under the accuracy gate |
+| P8 | not started |

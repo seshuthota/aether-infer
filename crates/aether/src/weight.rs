@@ -274,6 +274,20 @@ impl Format {
 }
 
 impl Weight {
+    /// Drops a mapped matrix's file pages from memory once its values live
+    /// elsewhere (a GPU buffer); touching it again reads them from the file.
+    /// Owned and repacked matrices are left as they are.
+    pub fn release(&self) {
+        match self {
+            Weight::Q8_0(s) => s.release(),
+            Weight::Q4_0(s) => s.release(),
+            Weight::Q5_0(s) => s.release(),
+            Weight::Q4_K(s) => s.release(),
+            Weight::Q6_K(s) => s.release(),
+            _ => {}
+        }
+    }
+
     /// The format, `None` for those only read from files (K-quants).
     pub fn format(&self) -> Option<Format> {
         Some(match self {

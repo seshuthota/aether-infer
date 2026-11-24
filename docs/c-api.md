@@ -32,6 +32,7 @@ cc -O2 -Icrates/aether-capi/include app.c -Ltarget/release -laether
 | `aether_version()` | the library version, e.g. `"0.1.0"` |
 | `aether_open(path, cores, max_seq, &s)` | load on the CPU (`cores` e.g. `"2-7"`, or NULL) |
 | `aether_open_gpu(path, cores, max_seq, &s)` | load for the GPU; with `cores`, prompts on the CPU |
+| `aether_open_gpu_cpu_decode(path, cores, max_seq, &s)` | load for the GPU prompt and the CPU decode (Gemma 4, LFM3; twice the memory) |
 | `aether_open_dsp(path, dir, max_seq, &s)` | load for the Hexagon DSP (`dir`: writable) |
 | `aether_generate(s, prompt, chat, temperature, top_p, max_tokens, seed, cb, user, &stats)` | generate and stream the reply |
 | `aether_chat(s, msgs, n, temperature, top_p, max_tokens, seed, cb, user, &stats_v2)` | the assistant's next message of a conversation, in the chat template |
@@ -40,6 +41,7 @@ cc -O2 -Icrates/aether-capi/include app.c -Ltarget/release -laether
 | `aether_n_ctx(s)` | the context the session was opened with (`max_seq`) |
 | `aether_set_lookup(s, k, ngram)` | prompt lookup decoding for later `aether_generate` calls |
 | `aether_prompt_on_cpu(s)` | 1 if prompts run on the CPU |
+| `aether_decode_on_cpu(s)` | 1 if decode runs on the CPU behind a GPU prompt |
 | `aether_vocab_size(s)` | the length of the logits |
 | `aether_tokenize(s, text, tokens, cap, &n)` | text to token ids |
 | `aether_detokenize(s, tokens, n, buf, cap, &n_bytes)` | token ids to bytes |

@@ -340,6 +340,17 @@ pub struct Options {
     /// two older prompt shaders keep their `PARTS_BUDGET` batch whatever
     /// this says, since 256 tokens' partial results do not fit.
     pub batch: usize,
+    /// [`GemmaGpu`]: a prompt's attention through the one-pass
+    /// `attention_flash_gemma.comp` even where the plain products
+    /// (`attn_mm.comp`, `attn_softmax.comp`: one K/V head and fp16) could
+    /// run. The products are the default there: 4.3-5.9x faster at 2048
+    /// tokens on the Adreno 830 (results/prompt-speed/p5-attn-phone.md),
+    /// for a score matrix of `batch · n_heads × seq_len` floats (30 MiB at
+    /// 2048 positions). A/B only.
+    pub attn_flash: bool,
+    /// [`GemmaGpu`]'s one-pass prompt attention: positions a shared-memory
+    /// tile (`attention_flash_gemma.comp`'s SUB; 0 keeps 4, or 8; A/B).
+    pub flash_sub: u32,
 }
 
 /// The few-token pass with x quantized to 8 bits per 32 values and int8
@@ -1296,6 +1307,26 @@ impl GpuNet {
                 Ok(())
             }
             GpuNet::Gemma(_) => Err("the per-layer GPU path runs its prompt on the GPU (no CPU prefill yet)".into()),
+        }
+    }
+
+    /// Copies a GPU prompt's KV cache (positions `0..n`) and LFM3's conv
+    /// states into a CPU [`crate::model::transformer::Transformer`] of the
+    /// same file, so it decodes from `n`. Built for the per-layer path;
+    /// [`GpuNet::Uniform`] returns an error (its GPU decode is the reason to
+    /// use it at all).
+    pub fn download_cache(&mut self, cpu: &mut crate::model::transformer::Transformer, n: usize) -> Result<()> {
+        match self {
+            GpuNet::Uniform(_) => Err("the CPU-decode handover is for the per-layer GPU path (Gemma 4, LFM3)".into()),
+            GpuNet::Gemma(m) => m.download_cache(cpu, n),
+        }
+    }
+
+    /// See [`GemmaGpu::release_uploaded`]. A no-op on the uniform path,
+    /// which is not used with a CPU decode copy.
+    pub fn release_uploaded(&self) {
+        if let GpuNet::Gemma(m) = self {
+            m.release_uploaded();
         }
     }
 }

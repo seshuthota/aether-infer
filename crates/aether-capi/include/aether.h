@@ -98,6 +98,18 @@ int aether_open_vision(const char *path, const char *mmproj, const char *cores, 
  * format the GPU does not read (other than Q4_0, Q5_0, Q8_0, Q4_K, Q6_K). */
 int aether_open_gpu(const char *path, const char *cores, uint32_t max_seq, AetherSession **out);
 
+/* Loads for the GPU prompt and the CPU decode: the prompt batched on the
+ * GPU, its KV cache (and LFM3's conv states) copied into a CPU copy of the
+ * model on cores, which then decodes. Later turns prompt on the CPU.
+ * aether_prompt_on_cpu stays 0; aether_decode_on_cpu is 1. Twice the
+ * weights in memory (the GPU's mapped pages are released after the upload).
+ * Gemma 4 and LFM3 only; a uniform model (Qwen, SmolLM2, Llama) returns
+ * AETHER_ERR_LOAD. A build without vulkan falls back to a CPU session on
+ * cores; a Vulkan build with no usable GPU fails with AETHER_ERR_LOAD, as
+ * aether_open_gpu does. Fails with AETHER_ERR_LOAD on a unreadable format,
+ * as aether_open_gpu. */
+int aether_open_gpu_cpu_decode(const char *path, const char *cores, uint32_t max_seq, AetherSession **out);
+
 /* Loads a --pure Q4_0 .gguf (or a Q4_K_M one) for the Hexagon DSP: prompts
  * in batches on its matrix unit (HMX; for Q4_K_M, 8 tokens a call on the
  * vector units), then one DSP call per token. dir: a writable directory
@@ -169,6 +181,10 @@ int aether_set_lookup(AetherSession *session, uint32_t k, uint32_t ngram);
  * with cores for a model that takes a CPU prompt), 0 if on the GPU or the
  * DSP, AETHER_ERR_ARGUMENT for NULL. */
 int aether_prompt_on_cpu(const AetherSession *session);
+
+/* 1 if the session decodes on the CPU behind a GPU prompt
+ * (aether_open_gpu_cpu_decode), 0 otherwise, AETHER_ERR_ARGUMENT for NULL. */
+int aether_decode_on_cpu(const AetherSession *session);
 
 /* Tokens in the vocabulary: the floats aether_eval writes (0 for NULL). */
 uint32_t aether_vocab_size(const AetherSession *session);

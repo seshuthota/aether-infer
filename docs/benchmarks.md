@@ -19,6 +19,29 @@ Where llama.cpp is faster, it is said: its Adreno prefill is ahead. The
 f16 prompt pass measured later reaches 812 tok/s at 128 tokens, so the gap
 is about 1.7× (`results/phase-l3.md`, step 11, in the journal repository).
 
+## Gemma 4 E2B: the prompt on the GPU
+
+Gemma 4 E2B Q4_0 and LFM3-1.7B QAD Q4_0 on the same phone,
+`aether bench -dev gpu --cores 2-7 -p 512,2048 -n 128 -pg 2048,128 -r 3`,
+3 alternated rounds cooled below 45 °C, the CPU clock caps at
+2.00 / 2.25 GHz (battery 62–68 %), medians in tok/s (2026-11-21):
+
+| | pp512 | pp2048 | tg128 | pp2048 + tg128 |
+| --- | --- | --- | --- | --- |
+| Gemma 4, Adreno GPU | 265.0 | 261.8 | 18.8 | 119.2 |
+| Gemma 4, GPU prompt + CPU decode (`--cpu-decode`) | 252.7 | 252.6 | **35.2** | **164.3** |
+| LFM3, Adreno GPU | 327.5 | 291.4 | 32.9 | 181.5 |
+| LFM3, GPU prompt + CPU decode | 314.3 | 279.0 | **53.1** | **213.3** |
+
+The queued submissions measured after this table (P4) raise Gemma 4's GPU
+prompt at the same caps to 290.1 / 288.7 / 284.1 tok/s at 512 / 1024 /
+2048, and at the 2.40 / 2.44 GHz caps a full battery allows to 326 / 307 at
+512 / 2048; decode is unchanged. The `--cpu-decode` prompt runs the same
+GPU pass, so it should gain as much, but that is not measured yet, nor is
+the same-phone comparison with llama.cpp and LiteRT-LM
+(`scripts/prompt-speed.sh`) for these steps. Raw numbers and conditions:
+`results/prompt-speed/` in the journal repository.
+
 ## Rerunning the comparison
 
 The method below is the one every published comparison follows, so a

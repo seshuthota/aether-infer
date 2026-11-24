@@ -22,15 +22,17 @@ use std::time::Instant;
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let path = PathBuf::from(args.next().expect("usage: vk_gemma MODEL.gguf KLBASE [CHUNKS] [decode|batch]"));
+    let path = PathBuf::from(args.next().expect("usage: vk_gemma MODEL.gguf KLBASE [CHUNKS] [decode|batch|batch-f32|batch-flash]"));
     let base_path = PathBuf::from(args.next().expect("KLBASE"));
     let chunks: usize = args.next().map_or(4, |v| v.parse().unwrap());
     let mode = args.next().unwrap_or_default();
-    let (batched, f32_gemm) = match mode.as_str() {
-        "" | "decode" => (false, false),
-        "batch" => (true, false),
-        "batch-f32" => (true, true),
-        other => panic!("mode {other:?}: use decode, batch or batch-f32"),
+    let (batched, f32_gemm, attn_flash) = match mode.as_str() {
+        "" | "decode" => (false, false, false),
+        "batch" => (true, false, false),
+        "batch-f32" => (true, true, false),
+        // The prompt's attention through the one-pass shader.
+        "batch-flash" => (true, false, true),
+        other => panic!("mode {other:?}: use decode, batch, batch-f32 or batch-flash"),
     };
     let mut base = BaseFile::open(&base_path).unwrap();
     let ctx = base.n_ctx;
@@ -38,7 +40,8 @@ fn main() {
     let (config, weights, _) = aether::model::gguf::load(&path, ctx).unwrap();
     let gpu = Gpu::new().unwrap();
     let t0 = Instant::now();
-    let mut m = GemmaGpu::with(&gpu, config, weights, Options { all_logits: batched, f32_gemm, ..Options::default() }).unwrap_or_else(|e| panic!("{e}"));
+    let mut m =
+        GemmaGpu::with(&gpu, config, weights, Options { all_logits: batched, f32_gemm, attn_flash, ..Options::default() }).unwrap_or_else(|e| panic!("{e}"));
     let vocab = m.config.vocab_size;
     println!("# {} on {} | upload + record {:.0} ms, prompt batch {}", path.display(), gpu.info.name, t0.elapsed().as_secs_f64() * 1e3, m.batch);
 

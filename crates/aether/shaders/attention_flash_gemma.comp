@@ -26,8 +26,9 @@
 // multiplies q·k by `scale` = 1/√hs, as attention.comp does.
 //
 // Shared memory: SUB × 128 uvec2 (4 f16 values each) per array, a constant
-// 4 KiB each / 8 KiB in all at every head size; the host refuses hs > 512,
-// which would index past them.
+// SUB KiB each / 2 · SUB KiB in all at every head size; the host refuses
+// hs > 512, which would index past them. SUB (positions a tile, a
+// specialization constant) is 4 by default; 8 halves the barriers.
 layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer Q { float q[]; };
 layout(std430, binding = 1) readonly buffer Kc { float kc[]; };
@@ -39,7 +40,7 @@ layout(push_constant) uniform P {
 };
 
 const uint THREADS = 256;
-const uint SUB = 4;
+layout(constant_id = 0) const uint SUB = 4;
 // The largest head (512) needs 512/4 uvec2 a position; smaller heads use
 // only the start of each position's row (h4).
 shared uvec2 ks[SUB * 128];

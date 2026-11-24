@@ -206,6 +206,11 @@ pub enum Backend {
     /// copied to the GPU, and decode on the GPU. Costs a second copy of the
     /// weights in memory.
     GpuWithCpuPrompt { cores: Vec<usize> },
+    /// The prompt on the GPU (batched), whose KV cache (and LFM3's conv
+    /// states) is then copied to a CPU copy of the model, and decode on the
+    /// CPU. Gemma 4 and LFM3 (the per-layer GPU path); costs a second copy
+    /// of the weights in memory. Later turns prompt on the CPU.
+    GpuWithCpuDecode { cores: Vec<usize> },
     /// The Hexagon DSP: the prompt batched on HMX, one DSP call per decode
     /// step. `dir` is a writable directory the DSP library is put in and
     /// loaded from (default: next to the executable); `threads` is the
@@ -1489,7 +1494,9 @@ impl Session {
     }
 
     /// The most tokens one [`Session::eval`] call takes: the GPU's and the
-    /// DSP's prompt batch; on the CPU there is no fixed limit.
+    /// DSP's prompt batch; on the CPU, and with
+    /// [`Backend::GpuWithCpuDecode`] (whose GPU prompt is the one pass from
+    /// position 0, so the whole prompt belongs in it), no fixed limit.
     pub fn batch(&self) -> usize {
         self.engine.batch()
     }
@@ -1520,7 +1527,9 @@ impl Session {
     }
 
     /// Whether prompts run on the CPU: always on [`Backend::Cpu`], and on
-    /// [`Backend::GpuWithCpuPrompt`]; not on the GPU or the DSP alone.
+    /// [`Backend::GpuWithCpuPrompt`]; not on the GPU or the DSP alone, and
+    /// not with [`Backend::GpuWithCpuDecode`] (its prompt is the GPU's;
+    /// [`Session::decode_on_cpu`] says where decode runs).
     pub fn prompt_on_cpu(&self) -> bool {
         match &*self.engine {
             Engine::Cpu(_) => true,
@@ -1529,6 +1538,12 @@ impl Session {
             #[cfg(feature = "hexagon")]
             Engine::Dsp(_) => false,
         }
+    }
+
+    /// Whether decode runs on the CPU behind a GPU prompt
+    /// ([`Backend::GpuWithCpuDecode`]): false everywhere else.
+    pub fn decode_on_cpu(&self) -> bool {
+        self.engine.decode_on_cpu()
     }
 
     /// The positions `prompt` takes once [`Session::generate`] has put it
@@ -1632,9 +1647,24 @@ impl Session {
             (Engine::Cpu(s), &[t]) => s.model.forward(t, pos).to_vec(),
             (Engine::Cpu(s), _) => s.model.forward_batch(&ids, pos).to_vec(),
             #[cfg(feature = "vulkan")]
-            (Engine::Gpu(s), &[t]) => s.model.forward(&s.gpu, t, pos).map_err(Error::backend)?.to_vec(),
-            #[cfg(feature = "vulkan")]
-            (Engine::Gpu(s), _) => s.model.forward_batch(&s.gpu, &ids, pos).map_err(Error::backend)?.to_vec(),
+            (Engine::Gpu(s), _) => {
+                if s.decode.is_some() {
+                    // `prefill`'s two branches: a pass from 0 is the GPU
+                    // prompt (then the handover); later positions prompt
+                    // (and decode) on the CPU copy, whose cache is the
+                    // live one.
+                    if pos == 0 {
+                        s.prefill(&ids, 0).map_err(Error::backend)?
+                    } else {
+                        let cpu = s.decode.as_mut().unwrap();
+                        if let &[t] = &ids[..] { cpu.forward(t, pos).to_vec() } else { cpu.forward_batch(&ids, pos).to_vec() }
+                    }
+                } else if let &[t] = &ids[..] {
+                    s.model.forward(&s.gpu, t, pos).map_err(Error::backend)?.to_vec()
+                } else {
+                    s.model.forward_batch(&s.gpu, &ids, pos).map_err(Error::backend)?.to_vec()
+                }
+            }
             #[cfg(feature = "hexagon")]
             (Engine::Dsp(s), &[t]) => s.model.forward(&s.dsp, t, pos).map_err(Error::backend)?.to_vec(),
             #[cfg(feature = "hexagon")]
@@ -2322,6 +2352,11 @@ impl Session {
         opts: &GenerateOptions,
         write: &mut impl FnMut(&[u8]) -> bool,
     ) -> Result<Stats, Error> {
+        if self.engine.decode_on_cpu() {
+            return Err(Error::unsupported(
+                "lookup/draft decoding needs the GPU's decode loop; this backend decodes on the CPU (LFM3's conv rollback and the GPU's speculative pass are not part of it)",
+            ));
+        }
         Ok(match &mut *self.engine {
             Engine::Cpu(s) => {
                 s.lookup_fixed = opts.lookup_fixed;
@@ -2536,6 +2571,12 @@ impl Engine {
     fn batch(&self) -> usize {
         match self {
             Engine::Cpu(_) => usize::MAX,
+            // GPU prompt / CPU decode: only a pass from position 0 runs on
+            // the GPU (then the handover), so a caller that split the prompt
+            // at the GPU's batch would prompt all but its first chunk on the
+            // CPU. `prefill` splits it on the GPU itself; no limit here.
+            #[cfg(feature = "vulkan")]
+            Engine::Gpu(s) if s.decode.is_some() => usize::MAX,
             #[cfg(feature = "vulkan")]
             Engine::Gpu(s) => s.model.batch(),
             #[cfg(feature = "hexagon")]
@@ -2567,11 +2608,15 @@ impl Engine {
             Engine::Cpu(s) => logits.copy_from_slice(s.model.forward(token, pos)),
             #[cfg(feature = "vulkan")]
             Engine::Gpu(s) => {
-                let l = s.model.forward(&s.gpu, token, pos).map_err(Error::backend)?;
-                if device_argmax {
-                    return Ok(Some(s.model.greedy()));
+                if let Some(cpu) = &mut s.decode {
+                    logits.copy_from_slice(cpu.forward(token, pos));
+                } else {
+                    let l = s.model.forward(&s.gpu, token, pos).map_err(Error::backend)?;
+                    if device_argmax {
+                        return Ok(Some(s.model.greedy()));
+                    }
+                    logits.copy_from_slice(l);
                 }
-                logits.copy_from_slice(l);
             }
             #[cfg(feature = "hexagon")]
             Engine::Dsp(s) => {
@@ -2587,7 +2632,23 @@ impl Engine {
 
     /// Whether greedy decoding can take the device's own argmax.
     fn has_device_argmax(&self) -> bool {
-        !matches!(self, Engine::Cpu(_))
+        match self {
+            Engine::Cpu(_) => false,
+            #[cfg(feature = "vulkan")]
+            Engine::Gpu(s) => s.decode.is_none(),
+            #[cfg(feature = "hexagon")]
+            Engine::Dsp(_) => true,
+        }
+    }
+
+    /// Whether decode runs on a CPU copy behind a GPU prompt
+    /// ([`Backend::GpuWithCpuDecode`]).
+    fn decode_on_cpu(&self) -> bool {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Engine::Gpu(s) => s.decode.is_some(),
+            _ => false,
+        }
     }
 
     /// Whether prompts from 0 run on a CPU copy of a GPU model.
@@ -2624,10 +2685,14 @@ fn load_engine(path: &Path, opts: &LoadOptions) -> Result<Engine, Error> {
                 .map_err(|e| Error::load(path, e))?;
             Ok(Engine::Cpu(s))
         }
-        Backend::Gpu => gpu(path, opts, None),
+        Backend::Gpu => gpu(path, opts, None, None),
         Backend::GpuWithCpuPrompt { cores } => {
             validate_cores(cores)?;
-            gpu(path, opts, Some(cores))
+            gpu(path, opts, Some(cores), None)
+        }
+        Backend::GpuWithCpuDecode { cores } => {
+            validate_cores(cores)?;
+            gpu(path, opts, None, Some(cores))
         }
         Backend::Dsp { dir, threads } => {
             if *threads == 0 {
@@ -2639,17 +2704,18 @@ fn load_engine(path: &Path, opts: &LoadOptions) -> Result<Engine, Error> {
 }
 
 #[cfg(feature = "vulkan")]
-fn gpu(path: &Path, opts: &LoadOptions, cores: Option<&[usize]>) -> Result<Engine, Error> {
-    let s = match cores {
-        Some(c) => GpuSession::open_hybrid(path, opts.context, c),
-        None => GpuSession::open(path, opts.context),
+fn gpu(path: &Path, opts: &LoadOptions, cpu_prompt: Option<&[usize]>, cpu_decode: Option<&[usize]>) -> Result<Engine, Error> {
+    let s = match (cpu_prompt, cpu_decode) {
+        (Some(c), None) => GpuSession::open_hybrid(path, opts.context, c),
+        (None, Some(c)) => GpuSession::open_prompt_gpu(path, opts.context, c),
+        _ => GpuSession::open(path, opts.context),
     }
     .map_err(|e| Error::load(path, e))?;
     Ok(Engine::Gpu(Box::new(s)))
 }
 
 #[cfg(not(feature = "vulkan"))]
-fn gpu(_: &Path, _: &LoadOptions, _: Option<&[usize]>) -> Result<Engine, Error> {
+fn gpu(_: &Path, _: &LoadOptions, _: Option<&[usize]>, _: Option<&[usize]>) -> Result<Engine, Error> {
     Err(Error::unsupported("the gpu backend needs a build with the `vulkan` feature"))
 }
 
@@ -2781,6 +2847,12 @@ fn summary(engine: &Engine, draft: Option<&Drafter>) -> String {
     }];
     if let Some(d) = draft {
         lines.push(format!("draft: {}, {:.1} MB", d.model.weights.format_name(), mb(d.model.weights.bytes())));
+    }
+    #[cfg(feature = "vulkan")]
+    if let Engine::Gpu(s) = engine
+        && s.decode.is_some()
+    {
+        lines.push(format!("CPU decode: {} cores {:?}", s.decode_cores.len(), s.decode_cores));
     }
     lines.join("\n")
 }
@@ -3975,5 +4047,86 @@ mod tests {
         let auto = t.transcribe(&clip, &TranscribeOptions::default()).unwrap();
         eprintln!("no language named: {:?}", auto.text);
         assert!(auto.text.contains("Paris"), "{:?}", auto.text);
+    }
+
+    /// The uniform GPU path is refused by the Rust surface too, before any
+    /// GPU work: its CPU prompt is slower and its GPU decode is the reason
+    /// to use the GPU (the C ABI's test checks the same refusal there).
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn uniform_model_is_refused_for_cpu_decode() {
+        let Some(path) = optional_golden("gguf/qwen2.5-0.5b-q4_0.gguf") else { return };
+        let load = LoadOptions { backend: Backend::GpuWithCpuDecode { cores: vec![0] }, context: 64, ..Default::default() };
+        let Err(err) = Model::load(&path, &load) else { panic!("a uniform model loaded on the CPU-decode backend") };
+        assert_eq!(err.kind(), ErrorKind::Unsupported, "{err}");
+    }
+
+    /// P6 through the API: [`Backend::GpuWithCpuDecode`] runs the prompt on
+    /// the GPU, hands the cache (and LFM3's conv states) to its CPU copy,
+    /// and decodes there. Its logits follow a CPU session's, it prompts a
+    /// later turn on the CPU's live cache, `summary` says where decode runs,
+    /// and lookup decoding is refused rather than run on the wrong engine.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn gpu_prompt_cpu_decode_matches_the_cpu() {
+        let Some(path) = optional_golden("gguf/gemma-4-E2B-it-Q4_0.gguf") else { return };
+        let cores: Vec<usize> = crate::sys::affinity::online_cpus().unwrap().into_iter().take(4).collect();
+        let load = |backend| LoadOptions { backend, context: 128, ..Default::default() };
+        let Ok(gm) = Model::load(&path, &load(Backend::GpuWithCpuDecode { cores: cores.clone() })) else { return };
+        let Ok(cm) = Model::load(&path, &load(Backend::Cpu { cores: Some(cores) })) else { return };
+        assert!(gm.summary().contains("CPU decode"), "{}", gm.summary());
+        let mut gs = gm.session().unwrap();
+        let mut cs = cm.session().unwrap();
+        assert!(!gs.prompt_on_cpu() && gs.decode_on_cpu());
+        assert!(cs.prompt_on_cpu() && !cs.decode_on_cpu());
+        // The whole prompt is one eval: only a pass from 0 runs on the GPU.
+        assert_eq!(gs.batch(), usize::MAX);
+        let ids = gs.tokenize("The capital of France is");
+        let (mut lg, mut lc) = (gs.eval(&ids, 0).unwrap(), cs.eval(&ids, 0).unwrap());
+        let (_, mut worst) = max_errors(&lg, &lc);
+        for k in 0..4 {
+            let (a, b) = (crate::kernels::argmax(&lg), crate::kernels::argmax(&lc));
+            if a != b {
+                let scale = lc.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+                assert!((lc[a] - lc[b]).abs() / scale < 2e-2, "step {k}: {a} vs {b}, gap {:.2e}", (lc[a] - lc[b]).abs() / scale);
+            }
+            // The same token through both, so a fork cannot hide a bad row.
+            lg = gs.eval(&[b as u32], ids.len() + k).unwrap();
+            lc = cs.eval(&[b as u32], ids.len() + k).unwrap();
+            worst = worst.max(max_errors(&lg, &lc).1);
+        }
+        // The two prompts are not bit-equal by design (the GPU's 8-bit
+        // activations against the CPU's Q4_0); the model-level proof measured
+        // 1.10e-1 over 16 steps, and a misplaced cache row is >= 0.5.
+        println!("GPU prompt -> CPU decode through eval: {worst:.2e} of max over 4 steps");
+        assert!(worst < 1.5e-1, "the handed-over cache's logits drift: {worst:.2e}");
+        drop(gs);
+        // Greedy chat through the API, and a second turn that prompts on
+        // the CPU's live cache (the CPU is the only cache after the
+        // handover, so turn 2 must not go back to the GPU).
+        let opts = GenerateOptions { temperature: Some(0.0), max_tokens: 4, ..Default::default() };
+        let mut s = gm.session().unwrap();
+        let reply = |s: &mut Session, chat: &[Message]| {
+            let mut out = Vec::new();
+            let stats = s
+                .chat(chat, &opts, |b| {
+                    out.extend_from_slice(b);
+                    true
+                })
+                .unwrap();
+            (String::from_utf8(out).unwrap(), stats)
+        };
+        let mut chat = vec![Message::user("Name a colour.")];
+        let (first, stats) = reply(&mut s, &chat);
+        assert!(!first.is_empty() && stats.prefill_tokens >= 1 && stats.decode_tokens > 0, "{stats:?}");
+        chat.push(Message::assistant(first));
+        chat.push(Message::user("Another one."));
+        let (second, stats) = reply(&mut s, &chat);
+        assert!(!second.is_empty(), "{stats:?}");
+        assert!(stats.reused_tokens > 0, "a later turn did not reuse the cache: {stats:?}");
+        // Lookup runs the GPU's decode loop: refused here.
+        let lookup = GenerateOptions { lookup: 1, ..opts };
+        let err = s.generate("Name a colour.", &lookup, |_| true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported, "{err}");
     }
 }

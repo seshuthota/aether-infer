@@ -62,6 +62,9 @@
 //!             on the GPU (batched as well). --lookup K works here too (up
 //!             to 7 drafts, checked in one few-token pass; results/phase-l3.md
 //!             step 14)
+//!   --cpu-decode  with --gpu and -c: the prompt on the GPU, its KV cache
+//!             copied to a CPU copy of the model, decode on the CPU (Gemma 4,
+//!             LFM3; twice the memory)
 //!   --times   with --gpu: print the time of every decode token
 //!   --dsp     run on the Hexagon DSP (builds with --features hexagon; a
 //!             --pure Q4_0 GGUF, or Q4_K_M): the prompt in batches on HMX
@@ -174,7 +177,7 @@ fn legacy(args: impl Iterator<Item = String>) {
     let mut ple_q8 = false;
     let (mut lookup, mut ngram, mut fixed) = (0usize, 2usize, false);
     let (mut draft_path, mut draft_k) = (None::<PathBuf>, 4usize);
-    let (mut gpu, mut times, mut dsp) = (false, false, false);
+    let (mut gpu, mut times, mut dsp, mut cpu_decode) = (false, false, false, false);
     let (mut temp, mut top_p, mut top_k, mut seed, mut steps, mut prompt) = (1.0f32, 0.9f32, 0usize, 0u64, 256usize, String::new());
     while let Some(flag) = args.next() {
         if flag == "--kl"
@@ -182,6 +185,7 @@ fn legacy(args: impl Iterator<Item = String>) {
             || flag == "--gpu"
             || flag == "--times"
             || flag == "--dsp"
+            || flag == "--cpu-decode"
             || flag == "--lookup-fixed"
             || flag == "--no-think"
             || flag == "--think"
@@ -194,6 +198,7 @@ fn legacy(args: impl Iterator<Item = String>) {
                 "--chat" => chat = true,
                 "--times" => times = true,
                 "--dsp" => dsp = true,
+                "--cpu-decode" => cpu_decode = true,
                 "--no-think" => thinking = Some(false),
                 "--think" => thinking = Some(true),
                 "--hide-think" => hide_think = true,
@@ -257,11 +262,16 @@ fn legacy(args: impl Iterator<Item = String>) {
 
     // Generation runs on the public API (`aether::Model`), as a user's
     // program would; only the scoring modes above reach into the engine.
-    let backend = match (dsp, gpu, cores) {
-        (true, _, _) => Backend::Dsp { dir: None, threads: 6 },
-        (false, true, Some(cores)) => Backend::GpuWithCpuPrompt { cores },
-        (false, true, None) => Backend::Gpu,
-        (false, false, cores) => Backend::Cpu { cores },
+    let backend = match (dsp, gpu, cores, cpu_decode) {
+        (true, _, _, _) => Backend::Dsp { dir: None, threads: 6 },
+        (false, true, Some(cores), false) => Backend::GpuWithCpuPrompt { cores },
+        (false, true, Some(cores), true) => Backend::GpuWithCpuDecode { cores },
+        (false, true, None, true) => {
+            eprintln!("--cpu-decode needs -c cores");
+            std::process::exit(2)
+        }
+        (false, true, None, false) => Backend::Gpu,
+        (false, false, cores, _) => Backend::Cpu { cores },
     };
     let load = LoadOptions { backend, context: steps, format, l2c_tokenizer: Some(tok_path), imatrix: imatrix_path, draft: draft_path, ..Default::default() };
     let model = Model::load(&model_path, &load).unwrap_or_else(|e| die(e));
@@ -324,13 +334,15 @@ pub(crate) fn print_stats(stats: &aether::Stats, session: &aether::Session, kind
     let (np, n_dec) = (stats.prefill_tokens, stats.decode_tokens);
     let how = match kind {
         Kind::Dsp => " (DSP)",
+        Kind::Gpu if session.decode_on_cpu() => " (prompt on the GPU, decode on the CPU)",
         Kind::Gpu if session.prompt_on_cpu() => " (on the CPU)",
         Kind::Gpu => " (on the GPU)",
         Kind::Cpu => "",
     };
     eprint!("prefill{how}: {np} tokens in {:.1} ms ({:.1} tok/s)", stats.prefill.as_secs_f64() * 1e3, rate(np, stats.prefill));
+    let dec = if session.decode_on_cpu() { " on the CPU" } else { "" };
     if n_dec > 0 {
-        eprint!(" | decode: {n_dec} tokens in {:.1} ms ({:.1} tok/s)", stats.decode.as_secs_f64() * 1e3, rate(n_dec, stats.decode));
+        eprint!(" | decode{dec}: {n_dec} tokens in {:.1} ms ({:.1} tok/s)", stats.decode.as_secs_f64() * 1e3, rate(n_dec, stats.decode));
     }
     eprintln!(" | peak RSS {}", peak_rss());
 }
