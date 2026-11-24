@@ -275,9 +275,9 @@ const Q1_BIT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 1
 /// three instructions where the architecture has one.
 #[inline(always)]
 fn cmtst(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-    let mut r = a;
+    let r: uint8x16_t;
     // SAFETY: a register-to-register instruction; touches no memory.
-    unsafe { std::arch::asm!("cmtst {0:v}.16b, {1:v}.16b, {2:v}.16b", inout(vreg) r, in(vreg) a, in(vreg) b, options(pure, nomem, nostack)) };
+    unsafe { std::arch::asm!("cmtst {0:v}.16b, {1:v}.16b, {2:v}.16b", out(vreg) r, in(vreg) a, in(vreg) b, options(pure, nomem, nostack)) };
     r
 }
 
@@ -678,6 +678,91 @@ pub unsafe fn dot4_q2_0_q8_0(rows: [&[BlockQ2_0]; 4], x: &[BlockQ8_0], xd: &[f32
     // SAFETY: `s` holds four floats.
     unsafe { vst1q_f32(s.as_mut_ptr(), sacc) };
     std::array::from_fn(|r| vaddvq_f32(acc[r]) - s[r])
+}
+
+/// Four [`BlockQ1_0t`] rows · one Q8_K activation (one scale per 256
+/// values): a 128-weight block's eight `cmtst`/`sdot` pairs stay in int32
+/// for the whole block, so each block costs one convert and one
+/// multiply-add for the four rows, not one per row per 32 values as with
+/// Q8_0 (plans/one-bit.md, B8). `Σ q` comes from `bsums`.
+///
+/// # Safety
+/// The CPU must have `dotprod`; every row must have `2 · x.len()` blocks.
+#[target_feature(enable = "dotprod")]
+pub unsafe fn dot4_q1_0t_q8_k(rows: [&[BlockQ1_0t]; 4], x: &[BlockQ8_K]) -> [f32; 4] {
+    assert_eq!(rows[0].len(), 2 * x.len());
+    let mut acc = vdupq_n_f32(0.0);
+    for b in 0..rows[0].len() {
+        // SAFETY: every row has 2·x.len() blocks; a Q8_K block holds 256
+        // int8s and 16 bsums, of which this weight block reads half.
+        unsafe {
+            let (v, h) = (x.get_unchecked(b / 2), b % 2);
+            let xp = v.qs.as_ptr().add(128 * h);
+            let xs: [int8x16_t; 8] = std::array::from_fn(|k| vld1q_s8(xp.add(16 * k)));
+            let sq = vaddlvq_s16(vld1q_s16(v.bsums.as_ptr().add(8 * h)));
+            let w = rows.map(|r| r.get_unchecked(b));
+            let qs = w.map(|w| vld1q_u8(w.qs.as_ptr()));
+            let dw = f16x4_to_f32(w.map(|w| w.d));
+            let z = vdupq_n_s32(0);
+            let d: [int32x4_t; 4] = std::array::from_fn(|r| {
+                let m = |k: usize| vreinterpretq_s8_u8(cmtst(qs[r], vdupq_n_u8(1 << k)));
+                // Two chains so consecutive sdots do not wait on each other.
+                let (mut a0, mut a1) = (vdotq_s32(z, m(0), xs[0]), vdotq_s32(z, m(1), xs[1]));
+                for k in (2..8).step_by(2) {
+                    a0 = vdotq_s32(a0, m(k), xs[k]);
+                    a1 = vdotq_s32(a1, m(k + 1), xs[k + 1]);
+                }
+                vaddq_s32(a0, a1)
+            });
+            // One lane per row: −Σ_set q (cmtst gives −1 where set).
+            let s = vpaddq_s32(vpaddq_s32(d[0], d[1]), vpaddq_s32(d[2], d[3]));
+            // Σ sign·q = 2·Σ_set q − Σ q.
+            let t = vsubq_s32(vmulq_n_s32(s, -2), vdupq_n_s32(sq));
+            acc = vfmaq_f32(acc, vcvtq_f32_s32(t), vmulq_n_f32(dw, v.d));
+        }
+    }
+    let mut out = [0.0; 4];
+    // SAFETY: `out` holds four floats.
+    unsafe { vst1q_f32(out.as_mut_ptr(), acc) };
+    out
+}
+
+/// Four Q2_0 rows · one Q8_K activation: [`dot4_q1_0t_q8_k`] for the
+/// ternary format, four weight blocks per activation block; a block's
+/// `Σ c·q − Σ q` stays in int32 and is scaled once.
+///
+/// # Safety
+/// The CPU must have `dotprod`; every row must have `4 · x.len()` blocks.
+#[target_feature(enable = "dotprod")]
+pub unsafe fn dot4_q2_0_q8_k(rows: [&[BlockQ2_0]; 4], x: &[BlockQ8_K]) -> [f32; 4] {
+    assert_eq!(rows[0].len(), 4 * x.len());
+    let mut acc = vdupq_n_f32(0.0);
+    for b in 0..rows[0].len() {
+        // SAFETY: every row has 4·x.len() blocks; a Q8_K block holds 256
+        // int8s and 16 bsums, of which this weight block reads a quarter.
+        unsafe {
+            let (v, o) = (x.get_unchecked(b / 4), b % 4);
+            let xp = v.qs.as_ptr().add(64 * o);
+            let xs: [int8x16_t; 4] = std::array::from_fn(|k| vld1q_s8(xp.add(16 * k)));
+            let sq = vaddlv_s16(vld1_s16(v.bsums.as_ptr().add(4 * o)));
+            let w = rows.map(|r| r.get_unchecked(b));
+            let c = w.map(q2_codes);
+            let dw = f16x4_to_f32(w.map(|w| w.d));
+            let z = vdupq_n_s32(0);
+            let d: [int32x4_t; 4] = std::array::from_fn(|r| {
+                let a0 = vdotq_s32(vdotq_s32(z, c[r][0], xs[0]), c[r][2], xs[2]);
+                let a1 = vdotq_s32(vdotq_s32(z, c[r][1], xs[1]), c[r][3], xs[3]);
+                vaddq_s32(a0, a1)
+            });
+            let s = vpaddq_s32(vpaddq_s32(d[0], d[1]), vpaddq_s32(d[2], d[3]));
+            let t = vsubq_s32(s, vdupq_n_s32(sq));
+            acc = vfmaq_f32(acc, vcvtq_f32_s32(t), vmulq_n_f32(dw, v.d));
+        }
+    }
+    let mut out = [0.0; 4];
+    // SAFETY: `out` holds four floats.
+    unsafe { vst1q_f32(out.as_mut_ptr(), acc) };
+    out
 }
 
 /// [`q1t_signs`]'s bit planes as ±1: 0xFF (set) → −1, clear → +1.

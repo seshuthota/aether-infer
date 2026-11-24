@@ -381,6 +381,22 @@ fn needs_q8_k(w: &Weight) -> bool {
     matches!(w, Weight::Q4_K(_) | Weight::Q6_K(_) | Weight::Q4_Kx4(_) | Weight::Q6_Kx4(_))
 }
 
+/// Whether the 1-bit and ternary decode takes Q8_K activations (the
+/// default) or Q8_0 (`AETHER_ONEBIT_ACT=q8_0`, kept for A/B runs and KL
+/// comparisons; plans/one-bit.md, B8). With Q8_K a weight block's integer
+/// sum is scaled once instead of once per 32 values. Read once.
+fn onebit_q8_k_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("AETHER_ONEBIT_ACT").map_or(true, |v| v != "q8_0"))
+}
+
+/// True for the matrices whose non-`smmla` products take Q8_K activations:
+/// the K-quants, and Q1_0 / Q2_0 rows of whole 256-value blocks while
+/// [`onebit_q8_k_enabled`].
+fn wants_q8_k(w: &Weight, n: usize) -> bool {
+    needs_q8_k(w) || (matches!(w, Weight::Q1_0(_) | Weight::Q1_0t(_) | Weight::Q2_0(_)) && n.is_multiple_of(QK_K) && onebit_q8_k_enabled())
+}
+
 /// Quantizes `t` activation vectors to Q8_K (256 values per block), one
 /// token per piece across `pool`. K-quant matrices use these: one f32 scale
 /// per super-block lets their sub-block scales stay in int32.
@@ -399,6 +415,10 @@ fn quantize_q8_k_activations(pool: Option<&ThreadPool>, x: &[f32], t: usize) -> 
 fn dot1(w: &Weight, i: usize, nb: usize, x: &[BlockQ8_0], xk: Option<&[BlockQ8_K]>) -> f32 {
     let k = || xk.expect("a K-quant row needs Q8_K activations");
     match w {
+        // A 1-bit or ternary row given Q8_K (see `wants_q8_k`).
+        Weight::Q1_0(b) if xk.is_some() && onebit_q8_k_enabled() => crate::quant::scalar::dot_q1_0_q8_k(&b[i * nb / 4..(i + 1) * nb / 4], k()),
+        Weight::Q1_0t(b) if xk.is_some() && onebit_q8_k_enabled() => crate::quant::scalar::dot_q1_0t_q8_k(&b[i * nb / 4..(i + 1) * nb / 4], k()),
+        Weight::Q2_0(b) if xk.is_some() && onebit_q8_k_enabled() => crate::quant::scalar::dot_q2_0_q8_k(&b[i * nb / 2..(i + 1) * nb / 2], k()),
         #[cfg(target_arch = "aarch64")]
         Weight::Q8_0(b) => neon_quant::dot_q8_0_q8_0(&b[i * nb..(i + 1) * nb], x),
         #[cfg(target_arch = "aarch64")]
@@ -460,9 +480,17 @@ fn dot4(w: &Weight, i: usize, nb: usize, x: &[BlockQ8_0], xd: &[f32], xk: Option
                 Weight::Q8_0(b) => neon_quant::dot4_q8_0_q8_0([0, 1, 2, 3].map(|k| &b[rows(k)]), x, xd),
                 Weight::Q4_0(b) => neon_quant::dot4_q4_0_q8_0([0, 1, 2, 3].map(|k| &b[rows(k)]), x, xd),
                 Weight::Q5_0(b) => neon_quant::dot4_q5_0_q8_0([0, 1, 2, 3].map(|k| &b[rows(k)]), x, xd),
+                // The file layout is repacked wherever `smmla` runs; without
+                // it, a Q8_K activation takes the one-row reference.
+                Weight::Q1_0(b) if xk.is_some() && onebit_q8_k_enabled() => {
+                    [0, 1, 2, 3].map(|r| crate::quant::scalar::dot_q1_0_q8_k(&b[(i + r) * nb / 4..(i + r + 1) * nb / 4], k()))
+                }
                 Weight::Q1_0(b) => neon_quant::dot4_q1_0_q8_0([0, 1, 2, 3].map(|k| &b[(i + k) * nb / 4..(i + k + 1) * nb / 4]), x, xd),
                 Weight::Q1_0t(b) => {
                     let rows = [0, 1, 2, 3].map(|k| &b[(i + k) * nb / 4..(i + k + 1) * nb / 4]);
+                    if let Some(xk) = xk.filter(|_| onebit_q8_k_enabled()) {
+                        return neon_quant::dot4_q1_0t_q8_k(rows, xk);
+                    }
                     match xsum {
                         Some(s) => neon_quant::dot4_q1_0t_q8_0_sums(rows, x, xd, s),
                         None => neon_quant::dot4_q1_0t_q8_0(rows, x, xd),
@@ -470,6 +498,9 @@ fn dot4(w: &Weight, i: usize, nb: usize, x: &[BlockQ8_0], xd: &[f32], xk: Option
                 }
                 Weight::Q2_0(b) => {
                     let rows = [0, 1, 2, 3].map(|k| &b[(i + k) * nb / 2..(i + k + 1) * nb / 2]);
+                    if let Some(xk) = xk.filter(|_| onebit_q8_k_enabled()) {
+                        return neon_quant::dot4_q2_0_q8_k(rows, xk);
+                    }
                     neon_quant::dot4_q2_0_q8_0(rows, x, xd, xsum.expect("Q2_0 decode needs the activation sums"))
                 }
                 // No four-row IQ1_S kernel yet; `quant_rows` keeps it on the
@@ -767,7 +798,7 @@ pub fn linear_batch_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w:
         let mmla = false;
         // A K-quant-only product needs Q8_K, not Q8_0; the `smmla` prefill
         // path is the exception (it still uses Q8_0 activation pairs).
-        let need_q8_0 = mmla || !needs_q8_k(w);
+        let need_q8_0 = mmla || !wants_q8_k(w, n);
         let (xq, xd) = if need_q8_0 {
             let xq = quantize_activations(pool, x, t);
             // The activation's scales as f32, converted once rather than per row.
@@ -776,7 +807,7 @@ pub fn linear_batch_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w:
         } else {
             (Vec::new(), Vec::new())
         };
-        let xsum = (!mmla && matches!(w, Weight::Q1_0t(_) | Weight::Q2_0(_))).then(|| q8_0_sums(&xq));
+        let xsum = (need_q8_0 && !mmla && matches!(w, Weight::Q1_0t(_) | Weight::Q2_0(_))).then(|| q8_0_sums(&xq));
         let o = SharedOut(out.as_mut_ptr());
         #[cfg(target_arch = "aarch64")]
         if mmla {
@@ -789,7 +820,7 @@ pub fn linear_batch_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w:
             }
             return;
         }
-        let xk = needs_q8_k(w).then(|| quantize_q8_k_activations(pool, x, t));
+        let xk = wants_q8_k(w, n).then(|| quantize_q8_k_activations(pool, x, t));
         match pool.filter(|p| p.threads() > 1) {
             // SAFETY: each thread writes only its own rows of `out`.
             Some(p) => p.for_blocks(d, crate::pool::block_size(d, p.threads(), ROW_BLOCK), &|r| unsafe {
@@ -826,7 +857,7 @@ pub fn linear_many_batch_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], 
     let mmla = false;
     // Q8_0 is needed only for a non-K-quant matrix or the `smmla` prefill
     // path; an all-K decode group quantizes Q8_K alone.
-    let need_q8_0 = mmla || ws.iter().any(|w| !needs_q8_k(w));
+    let need_q8_0 = mmla || ws.iter().any(|w| !wants_q8_k(w, n));
     let (xq, xd) = if need_q8_0 {
         let xq = quantize_activations(pool, x, t);
         let xd: Vec<f32> = xq.iter().map(|b| crate::quant::f16_to_f32(b.d)).collect();
@@ -834,13 +865,13 @@ pub fn linear_many_batch_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], 
     } else {
         (Vec::new(), Vec::new())
     };
-    let xsum = (!mmla && ws.iter().any(|w| matches!(w, Weight::Q1_0t(_) | Weight::Q2_0(_)))).then(|| q8_0_sums(&xq));
+    let xsum = (!mmla && ws.iter().any(|w| matches!(w, Weight::Q1_0t(_) | Weight::Q2_0(_)) && !wants_q8_k(w, n))).then(|| q8_0_sums(&xq));
     #[cfg(target_arch = "aarch64")]
     let xp = mmla.then(|| neon_quant::interleave_pairs(pool, &xq, &xd, t));
     #[cfg(target_arch = "aarch64")]
-    let xk = (!mmla && ws.iter().any(|w| needs_q8_k(w))).then(|| quantize_q8_k_activations(pool, x, t));
+    let xk = (!mmla && ws.iter().any(|w| wants_q8_k(w, n))).then(|| quantize_q8_k_activations(pool, x, t));
     #[cfg(not(target_arch = "aarch64"))]
-    let xk = ws.iter().any(|w| needs_q8_k(w)).then(|| quantize_q8_k_activations(pool, x, t));
+    let xk = ws.iter().any(|w| wants_q8_k(w, n)).then(|| quantize_q8_k_activations(pool, x, t));
     let total: usize = outs.iter().map(|o| o.len() / t).sum();
     let block = crate::pool::block_size(total, p.threads(), ROW_BLOCK);
     // (matrix, rows) pieces, each at most `block` rows, aligned within its
@@ -893,6 +924,21 @@ mod tests {
             std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path()).filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with(prefix)).collect();
         v.sort();
         v
+    }
+
+    /// The reference a Q1_0 / Q2_0 product of `t` tokens is checked against:
+    /// Q8_K activations (`out_k`, `tools/gen_onebit_q8k.py`) where
+    /// [`wants_q8_k`] picks them and the `smmla` prefill does not run, else
+    /// Q8_0 (`out`).
+    fn onebit_want(dir: &Path, n: usize, t: usize) -> Vec<f32> {
+        #[cfg(target_arch = "aarch64")]
+        let mmla = t > 1 && has_mmla();
+        #[cfg(not(target_arch = "aarch64"))]
+        let mmla = {
+            let _ = t;
+            false
+        };
+        arr(dir, if n.is_multiple_of(QK_K) && onebit_q8_k_enabled() && !mmla { "out_k" } else { "out" })
     }
 
     fn arr(dir: &Path, name: &str) -> Vec<f32> {
@@ -1164,7 +1210,7 @@ mod tests {
                         w.row_f32(r, &mut row);
                         assert!(row == deq[r * n..(r + 1) * n], "{} {layout} row {r}: dequantization differs", dir.display());
                     }
-                    let want = arr(&dir, "out");
+                    let (want, want1) = (onebit_want(&dir, n, t), onebit_want(&dir, n, 1));
                     let bound = 1e-6 * (n as f32).sqrt();
                     for p in [None, Some(&pool)] {
                         let mut all = vec![f32::NAN; t * d];
@@ -1174,7 +1220,7 @@ mod tests {
                         for tt in 0..t {
                             let mut one = vec![f32::NAN; d];
                             linear_on(p, &mut one, &x[tt * n..(tt + 1) * n], w);
-                            let (_, rel) = max_errors(&one, &want[tt * d..(tt + 1) * d]);
+                            let (_, rel) = max_errors(&one, &want1[tt * d..(tt + 1) * d]);
                             assert!(rel < bound, "{} {layout} token {tt}: rel {rel:.2e}", dir.display());
                         }
                     }
@@ -1214,7 +1260,7 @@ mod tests {
                     w.row_f32(r, &mut row);
                     assert!(row == deq[r * n..(r + 1) * n], "{} row {r}: dequantization differs", dir.display());
                 }
-                let want = arr(&dir, "out");
+                let (want, want1) = (onebit_want(&dir, n, t), onebit_want(&dir, n, 1));
                 let bound = 1e-6 * (n as f32).sqrt();
                 for p in [None, Some(&pool)] {
                     let mut all = vec![f32::NAN; t * d];
@@ -1224,7 +1270,7 @@ mod tests {
                     for tt in 0..t {
                         let mut one = vec![f32::NAN; d];
                         linear_on(p, &mut one, &x[tt * n..(tt + 1) * n], &w);
-                        let (_, rel) = max_errors(&one, &want[tt * d..(tt + 1) * d]);
+                        let (_, rel) = max_errors(&one, &want1[tt * d..(tt + 1) * d]);
                         assert!(rel < bound, "{} token {tt}: rel {rel:.2e}", dir.display());
                     }
                 }

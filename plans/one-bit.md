@@ -51,6 +51,7 @@ is the gap Aether's int8 GPU prompt path closes for Gemma.
 | B5b | Ternary-Bonsai-2 2B/4B/9B (`qwen35`, folded Hadamard + Q2_0) | PC, phone | done: PC KLD 0.000187/0.000191/0.000222, phone KLD 0.000200/0.000186/0.000214; second-step phone 104.62/43.10/24.97 pp128 |
 | B6 | The 27B models (Qwen3.6 architecture: check against the Qwen3.5 support first) | PC, phone | |
 | B7 | Inkling 2 Mini (AtomicChat AD-IQ1_S, `inkling2_loop`): go/no-go, and the IQ1_S format | PC, phone | done: **no-go** for this phone (6.87 GB of weights against 6.1 GB free, and no MoE or looped layers in the engine); IQ1_S load, dequant and scalar dot with gguf-py goldens, host and phone |
+| B8 | Decode overhead: untie `cmtst`'s output (fix 1), Q8_K activations for Q1_0/Q2_0 decode (fix 2) | PC, phone | done: fix 1 no change; fix 2 decode 1.7B +38/+44 %, 8B +46/+51 %, ternary-2 4B +4 %; PC KLD 1.7B 0.000954 (was 0.000269), all under 0.001 |
 
 ## B1 results (2026-11-22, PC: i7-13620H, CPU)
 
@@ -767,3 +768,60 @@ free (a 24 GB phone would do), or if a smaller quant appears (IQ1_S is
 already the smallest published, 6.88 GB), and budget three or four steps
 for the architecture. The IQ1_S reader stays useful either way: other
 UD-IQ1_S files use the same type.
+
+## B8: 1-bit decode overhead (2026-11-24)
+
+**Where the time went.** The Q1_0t decode loop (`dot4_q1_0t_q8_0_sums`, NDK
+`llvm-objdump`, largest backward-branch loop, 4 rows × 128 columns) ran 198
+instructions: 32 `cmtst` + 32 `sdot` of work, 32 register copies, 21
+zeroing `movi`, and 52 for folding each 32-value quarter into float (20
+`scvtf`, 20 `fmla`, 12 `fmul`).
+
+**Fix 1: `cmtst` with an `inout` operand.** The `asm!` helper tied its
+output to its first input, so LLVM copied the register before every
+`cmtst`. `out(vreg)` removes the 32 copies (198 → 175; the `smmla` prompt
+loop 149 → 143). Phone A/B (3 alternated rounds, 2.40 step): 1.7B 57.67 →
+59.18, 8B 14.99 → 14.63 tok/s median, noise. Register copies and zero
+idioms cost Oryon no execution slot; counting them was the wrong measure.
+The arithmetic that matters is the vector work (64 + 52).
+
+**Fix 2: Q8_K activations for decode.** With Q8_0 (one scale per 32
+values) every quarter of a weight block needs its own convert and
+multiply-add per row. Q8_K (one f32 scale per 256, llama.cpp's K-quant
+activation, already in the engine) lets a 128-weight block's eight
+`cmtst`/`sdot` pairs stay in int32 and fold once
+(`dot4_q1_0t_q8_k`, `dot4_q2_0_q8_k`; `Σq` from `bsums`). Loop: Q1_0t 175 →
+123 (fold 52 → ~12 vector ops); Q2_0 123 → 123 per 64 columns (fold ~24 →
+~12, the `tbl`/`ushl`/`and` unpack is unchanged). Applies to decode and to
+every non-`smmla` product of rows that are whole 256-value blocks; the
+phone's prompt path stays on Q8_0 `smmla`. `AETHER_ONEBIT_ACT=q8_0` keeps
+the old path for A/B runs. Goldens: `tools/gen_onebit_q8k.py` (llama.cpp's
+`quantize_row_q8_K_ref` through ctypes); the kernel tests check both paths.
+
+Accuracy (PC, Q8_K for prompt and decode, 2 chunks, against llama.cpp
+`d02b4c0d6`'s own run of each file); gate fixed before measuring: KLD ≤ 0.001.
+
+| model | KLD Q8_0 | KLD Q8_K | PPL Q8_0 → Q8_K |
+|---|---|---|---|
+| Bonsai 1.7B | 0.000269 | 0.000954 | 20.18 → 20.21 |
+| Bonsai 4B | 0.000188 | 0.000610 | 14.53 → 14.53 |
+| Bonsai 8B | 0.000192 | 0.000700 | 13.17 → 13.15 |
+| Ternary Bonsai 1.7B | 0.000227 | 0.000937 | 15.72 → 15.74 |
+| Ternary-Bonsai-2 2B | 0.000187 | 0.000310 | 23.94 → 23.92 |
+| Ternary-Bonsai-2 4B | 0.000191 | 0.000264 | 16.68 → 16.67 |
+
+All pass; the 1.7B models pass narrowly. Greedy: 6 of 7 files match
+llama.cpp for all tokens; the 9B ternary forks at token 8 at a near tie
+(" not" 26.3 % vs " Paris" 25.9 %, gap 0.0145), and `bonsai_greedy` now
+applies the near-tie rule (stop at a fork within 2e-2 of the largest
+|logit|) instead of exact equality.
+
+Phone (`../Aether/results/one-bit/b8-phone-2026-11-24.md`; board < 39.5 C,
+not B3's 37 C, so these are A/B numbers only), decode tok/s, same-step pairs:
+1.7B 59.03 → 81.33 and 56.33 → 81.38 (2.40); 8B 15.47 → 23.39 (2.75) and
+14.56 → 21.27 (2.40); ternary-2 4B 16.00 → 16.64, 16.09 → 16.75. The 8B now
+streams ~22 GB/s of weights, still under Q4_0's ~40: still compute-bound.
+
+Next: a load-time repack of Q2_0 so that one byte holds the codes of
+weights i, i+16, i+32, i+48 (unpack by `and`/`ushr`, 7 ops per 64 weights
+instead of 12).

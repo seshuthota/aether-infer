@@ -1436,6 +1436,60 @@ pub mod scalar {
         acc
     }
 
+    /// (b) Q1_0 row · Q8_K `x`: one activation scale per 256 values, so a
+    /// 128-weight block's integer sum runs over the whole block and is
+    /// scaled once (2 · Σ_set q − Σ q, Σ q from `bsums`). Two weight blocks
+    /// per activation block.
+    pub fn dot_q1_0_q8_k(row: &[BlockQ1_0], x: &[BlockQ8_K]) -> f32 {
+        assert_eq!(row.len(), 2 * x.len());
+        let mut acc = 0.0f32;
+        for (b, w) in row.iter().enumerate() {
+            let (v, h) = (&x[b / 2], b % 2);
+            let q = &v.qs[QK1 * h..QK1 * (h + 1)];
+            let mut sg = [0i8; QK1];
+            for (c, o) in sg.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                *o = SIGNS[w.qs[c] as usize];
+            }
+            let isum: i32 = sg.iter().zip(q).map(|(&a, &b)| a as i32 * b as i32).sum();
+            acc += f16_to_f32(w.d) * v.d * isum as f32;
+        }
+        acc
+    }
+
+    /// (b) [`BlockQ1_0t`] row · Q8_K `x`: [`dot_q1_0_q8_k`] reading weight
+    /// `16k + i` from byte `i` bit `k`.
+    pub fn dot_q1_0t_q8_k(row: &[BlockQ1_0t], x: &[BlockQ8_K]) -> f32 {
+        assert_eq!(row.len(), 2 * x.len());
+        let mut acc = 0.0f32;
+        for (b, w) in row.iter().enumerate() {
+            let (v, h) = (&x[b / 2], b % 2);
+            let mut isum = 0i32;
+            for j in 0..QK1 {
+                let q = v.qs[QK1 * h + j] as i32;
+                isum += if w.qs[j % 16] >> (j / 16) & 1 != 0 { q } else { -q };
+            }
+            acc += f16_to_f32(w.d) * v.d * isum as f32;
+        }
+        acc
+    }
+
+    /// (b) Q2_0 row · Q8_K `x`: four weight blocks per activation block;
+    /// each block's `Σ c·q − Σ q` stays in int32 and is scaled once.
+    pub fn dot_q2_0_q8_k(row: &[BlockQ2_0], x: &[BlockQ8_K]) -> f32 {
+        assert_eq!(row.len(), 4 * x.len());
+        let mut acc = 0.0f32;
+        for (b, w) in row.iter().enumerate() {
+            let (v, o) = (&x[b / 4], QK2 * (b % 4));
+            let mut isum = 0i32;
+            for j in 0..QK2 {
+                let code = (w.qs[j / 4] >> (2 * (j % 4))) & 3;
+                isum += (code as i32 - 1) * v.qs[o + j] as i32;
+            }
+            acc += f16_to_f32(w.d) * v.d * isum as f32;
+        }
+        acc
+    }
+
     /// (b) IQ1_S row · Q8_0 `x`: each 256-weight block spans eight
     /// activation blocks, and its eight groups of 32 are one each. A grid
     /// value is −1, 0 or 1, so the group's sum is an integer dot plus the
