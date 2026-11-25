@@ -13,7 +13,9 @@
 //! - decode: `q4_0_gemv_t` for the `MatQ4_0T` matrices (a sibling of
 //!   `q4_0_gemv` whose lanes run along the row dimension, where that
 //!   layout is contiguous; its product matches `qx_gemv`'s on the goldens
-//!   and the decode PPL is unchanged), `qx_gemv` for the rest, x in f32;
+//!   and the decode PPL is unchanged; matrices with few rows split each
+//!   row's blocks over 2–8 threads, `Gpu::q4_0_gemv_t_split`), `qx_gemv`
+//!   for the rest, x in f32;
 //! - a prompt's products: Q4_0 matrices through `q4_0_gemm_q8` (int8 dot
 //!   products, x quantized by `quant_x` with `PAIRS`), any other format
 //!   `qx_gemm` in f32; `Options::f32_gemm` keeps every product in f32 for
@@ -23,9 +25,11 @@
 //!   (online softmax, f16 K/V in shared memory, 256 threads over pairs of
 //!   (token, query head): 16 values a thread, and all `n_heads / n_kv`
 //!   query heads of a K/V head share the staged positions), so its batch
-//!   is 256 at any depth; decode through `attention.comp` +
-//!   `attention_merge.comp` (one workgroup per head, 64-position chunk and
-//!   token). The sliding window is a start position on a full-length cache
+//!   is 256 at any depth; decode through `attention_gqa.comp` +
+//!   `attention_merge.comp` (one workgroup per K/V head and 64-position
+//!   chunk for its whole query group; `attention.comp`, one per query
+//!   head, where the shape does not fit or with `Options::attn_per_head`).
+//!   The sliding window is a start position on a full-length cache
 //!   (no ring), and layers 15–34 read the cache of their source layer;
 //! - Gemma's own steps through `qkv_norm.comp`, `geglu.comp`,
 //!   `norm_add.comp` and `softcap.comp`.
@@ -82,7 +86,10 @@ struct Attn {
     /// Q4_0 (or int8 is off).
     qkv_i8: Vec<Option<Bound>>,
     post: Bound,
+    /// Decode attention: `attention_gqa.comp` when `attn_kv` (dispatched
+    /// per K/V head), else `attention.comp` (per query head).
     attn: Bound,
+    attn_kv: bool,
     merge: Bound,
     /// The prompt's attention in one pass (`attention_flash_gemma.comp`).
     flash: Bound,
@@ -422,6 +429,13 @@ impl GemmaGpu {
         let rms = Kernel::new(gpu, crate::spirv!("rmsnorm"), 3, 12)?;
         let post = Kernel::new(gpu, crate::spirv!("qkv_norm"), 6, 48)?;
         let attn = Kernel::new(gpu, crate::spirv!("attention"), 5, 28)?;
+        // The grouped-query decode attention, for the layers whose head
+        // size it takes (Gemma 4: 256 and 512; LFM3: 64).
+        let gqa_fits = |hs: usize| !opt.attn_per_head && Gpu::attention_gqa_fits(c.n_heads, c.n_kv_heads, hs);
+        let attn_gqa = match (0..c.n_layers).any(|l| c.is_attention(l) && gqa_fits(c.head_dim_of(l))) {
+            true => Some(gpu.attention_gqa_kernel((c.n_heads / c.n_kv_heads) as u32)?),
+            false => None,
+        };
         let merge = Kernel::new(gpu, crate::spirv!("attention_merge"), 3, 12)?;
         let flash = gpu.attention_flash_gemma_kernel(opt.flash_sub)?;
         let geglu = Kernel::new(gpu, crate::spirv!("geglu"), 3, 16)?;
@@ -435,11 +449,14 @@ impl GemmaGpu {
 
         let mut gemv_ks: Vec<((u32, u32, bool), Kernel)> = Vec::new();
         let mut gemv = |m: &Mat, x_in: &Buffer, out: (&Buffer, usize)| -> Result<Bound> {
-            let key = (m.ty(), gemv_r(m.rows()), matches!(m, Mat::Q4_0T(_)));
+            // For a MatQ4_0T, the second word is the split along the blocks.
+            let t = matches!(m, Mat::Q4_0T(_));
+            let split = if opt.gemv_unsplit { 1 } else { Gpu::q4_0_gemv_t_split(m.rows()) };
+            let key = (m.ty(), if t { split } else { gemv_r(m.rows()) }, t);
             let i = match gemv_ks.iter().position(|(k, _)| *k == key) {
                 Some(i) => i,
                 None => {
-                    let k = if key.2 { gpu.q4_0_gemv_t_kernel()? } else { gpu.qx_gemv_kernel(key.0, key.1, false, false, false)? };
+                    let k = if key.2 { gpu.q4_0_gemv_t_kernel(key.1)? } else { gpu.qx_gemv_kernel(key.0, key.1, false, false, false)? };
                     gemv_ks.push((key, k));
                     gemv_ks.len() - 1
                 }
@@ -562,7 +579,11 @@ impl GemmaGpu {
                         qkv_m: qkv_parts.iter().map(|(m, at)| gemm(m, &xb, (&qkv, *at))).collect::<Result<_>>()?,
                         qkv_i8: qkv_parts.iter().map(|(m, at)| i8b(m, (&qkv, *at), qkv_dim)).collect::<Result<_>>()?,
                         post: post.bind(gpu, &[&qkv, &q_norm, &k_norm, &kc, &vc, &params])?,
-                        attn: attn.bind(gpu, &[&qkv, &kc, &vc, &parts_buf, &params])?,
+                        attn: match attn_gqa.as_ref().filter(|_| gqa_fits(hs)) {
+                            Some(k) => k.bind(gpu, &[&qkv, &kc, &vc, &parts_buf, &params])?,
+                            None => attn.bind(gpu, &[&qkv, &kc, &vc, &parts_buf, &params])?,
+                        },
+                        attn_kv: attn_gqa.is_some() && gqa_fits(hs),
                         merge: merge.bind(gpu, &[&parts_buf, &att, &params])?,
                         flash: flash.bind(gpu, &[&qkv, &kc, &vc, &att, &params])?,
                         wo_v: gemv(&wo, &att, (&tmp, 0))?,
@@ -699,6 +720,7 @@ impl GemmaGpu {
         kernels.extend(gemm_i8);
         kernels.extend(ple_kernels);
         kernels.extend(kernels_extra);
+        kernels.extend(attn_gqa);
         let mut m = GemmaGpu {
             config,
             batch,
@@ -852,7 +874,7 @@ impl GemmaGpu {
                         r.dispatch(
                             &a.attn,
                             &push(&[c.n_heads as u32, c.n_kv_heads as u32, a.hs as u32, chunks, a.cache_off as u32, a.qkv_dim as u32, a.window as u32]),
-                            [c.n_heads as u32, chunks, nt],
+                            [if a.attn_kv { c.n_kv_heads } else { c.n_heads } as u32, chunks, nt],
                         );
                         end(r, "attention");
                         r.dispatch(&a.merge, &push(&[a.hs as u32, chunks, a.window as u32]), [c.n_heads as u32, nt, 1]);

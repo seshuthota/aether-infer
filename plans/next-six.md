@@ -696,16 +696,43 @@ From `../Aether/results/phase-gemma4.md` and `phase-lfm3-devices.md`:
   `model/gpu/gemma.rs`, and `shaders/*.comp`, which include
   `attention_flash`, `attention_merge` and `attention_tile`.
 
-### Steps
+### P0 findings (2026-11-25)
+
+Full numbers: `../Aether/results/next-six/t5/p0.md`.
+
+- **The "32 ms of submit/fence overhead" was a profiler bug.**
+  `profile_lfm3` read the timestamps once, after the last of 16 steps, and
+  divided one step's time by 16 (2.10 × 16 = 33.6 ms). A decode step is
+  GPU time: Gemma 4 spends 41.8 ms of its 46.4 ms wall time on the GPU and
+  LFM3 27.9 of 28.6 ms. Decode is already recorded once and submitted once
+  a token, so the old P1 has nothing to gain.
+- **Products:** wide matrices read at about 50 GB/s (the GPU's ceiling is
+  about 66). Matrices with few rows (Gemma 4's down and wo, 1536 rows) read
+  at 27–28 GB/s, because `q4_0_gemv_t` launches one thread a row, which
+  for down is 24 workgroups.
+- **Attention at depth:** Gemma 4 takes 26.0 ms at depth 2048 for about
+  90 MB of K/V (about 2 ms of DRAM time); LFM3 takes 8.5 ms. `attention.comp`
+  reads each K/V head once per query head (8× for Gemma 4) with scattered
+  key reads.
+
+### Steps (revised after P0)
 
 | Step | Work | Check |
 | --- | --- | --- |
-| P0 | Measure where a decode token goes, on the phone, for Gemma 4, LFM3 and Qwen2.5-0.5B: Vulkan timestamp queries around each dispatch, and the CPU time from record to fence. Split into shader time, submit and fence, and CPU recording | a table per model at depth 0 and 512; it names the biggest cost |
-| P1 | Cut the per-token CPU and submit cost: record the decode command buffer once and reuse it (position and lengths via a small uniform or push constants updated per token); one submit and at most one wait per token (the argmax or logits read); no per-dispatch fences | PPL and KL identical to the baselines to the digit (same shaders, same order); GPU decode logits against GPU batch logits as the existing GPU tests; per-token time recorded alternated with the old build |
-| P2 | Gemma 4's depth slowdown (19.2 → 8.5 at 512): check which attention shader its decode uses for head sizes 256 and 512, and its sliding and full layers; use the split / flash path (`attention_flash` + `attention_merge`) if it does not already | same accuracy checks; decode at depth 0, 512 and 2048 |
-| P3 | Re-measure all three models on the phone (cooled, same session, alternated with the CPU); write up why the GPU is still behind where it is | numbers with conditions in `phase-gemma4.md`'s follow-up and `plans/gemma4-close.md` |
+| P0 | Done: `vk_gemma_decode` (wall, GPU, CPU part, stages, at depths) and the `profile_lfm3` fix; Qwen with `vk_decode` | table per model at 0 / 512 / 2048 (results above) |
+| P1 | `q4_0_gemv_t` split along the blocks for matrices with few rows (`Gpu::q4_0_gemv_t_split`; `Options::gemv_unsplit` for the A/B) | the GEMV goldens at every split; PPL/KL identical to the unsplit path; phone time A/B |
+| P2 | `attention_gqa.comp`: decode attention, a workgroup per (K/V head, chunk) for the whole query group, K and V through shared memory (`Options::attn_per_head` for the A/B) | the attention goldens (87 cases fit, windows included); PPL/KL identical to the per-head path; decode at depth 0, 512 and 2048 |
+| P3 | Int8 decode for `GemmaGpu` (x quantized to 8 bits and `qx_gemv_q8`, as `GpuModel` does; a `q4_0_gemv_t` int8 sibling for `MatQ4_0T`) | GPU tests; PPL/KL within the int8 prompt path's bounds; phone A/B |
+| P4 | The narrow K-quant products (`qx_gemv`, LFM3's down and out_proj) | goldens; PPL/KL; phone A/B |
+| P5 | Re-measure all three models on the phone (cooled, same session, alternated with the CPU); write up why the GPU is still behind where it is | numbers with conditions in `../Aether/results/next-six/t5/` |
 
-**Done when** P0–P3 are done and the results say, for each model, the GPU
+PC accuracy so far (Intel GPU, 2026-11-25): with P1 + P2, Gemma 4 Q4_0
+decode gives 1 chunk PPL 24.4528 / KL 0.338459, the same to the digit as
+the old path on the same build. The baseline recorded above (24.4536 /
+0.338552) predates `main` `c1a5d12`. LFM3 Q4_K_M with 2 chunks of
+`kl-base-bf16-8.bin` gives 14.0375 / 0.065498 on both paths.
+
+**Done when** P0–P5 are done and the results say, for each model, the GPU
 decode per-token time and what it is made of. Being faster than the CPU
 is **not** required; an explained number is a finished result.
 
@@ -815,5 +842,5 @@ Update this table as tasks finish.
 | T2 | H0–H9 done (PR #10); H10 (streaming input) and llama.cpp's mtmd as a second reference not done |
 | T3 | parked (2026-11-14): C0–C4 done on `kv-f16`, draft PR #9 not merged; the f16 cache saves 32–70 MB but is slower on the phone (`plans/kv-cache.md` on that branch). Prompt speed is the next focus instead |
 | T4 | not started |
-| T5 | not started |
+| T5 | in progress on `gpu-decode`: P0 done (the submit overhead was a profiler bug); P1 and P2 written and checked on the PC, phone timing owed |
 | T6 | done (Open WebUI STT needs MP3, open) |

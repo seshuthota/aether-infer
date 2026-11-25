@@ -351,6 +351,14 @@ pub struct Options {
     /// [`GemmaGpu`]'s one-pass prompt attention: positions a shared-memory
     /// tile (`attention_flash_gemma.comp`'s SUB; 0 keeps 4, or 8; A/B).
     pub flash_sub: u32,
+    /// [`GemmaGpu`]'s decode attention with `attention.comp`, one workgroup
+    /// per query head, even where `attention_gqa.comp` (one per K/V head
+    /// for its whole query group) takes the shape. A/B only.
+    pub attn_per_head: bool,
+    /// [`GemmaGpu`]'s decode products of `MatQ4_0T` matrices with one
+    /// thread a row, without [`Gpu::q4_0_gemv_t_split`]'s split along the
+    /// blocks. A/B only.
+    pub gemv_unsplit: bool,
 }
 
 /// The few-token pass with x quantized to 8 bits per 32 values and int8
