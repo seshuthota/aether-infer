@@ -17,7 +17,7 @@ use super::{EncoderLayer, Whisper};
 use crate::Format;
 use crate::aligned::AlignedBuf;
 use crate::kernels::vulkan::{Bound, Buffer, Gpu, Kernel, Recorder, groups_for};
-use crate::model::vision_lfm3::gpu::{Product, push};
+use crate::model::vision_lfm3::gpu::{Product, QxKernels, push};
 use crate::pool::ThreadPool;
 use crate::weight::Weight;
 
@@ -62,6 +62,7 @@ pub(crate) struct WhisperGpu {
     final_norm: Bound,
     _bufs: Vec<Buffer>,
     _kernels: Vec<Kernel>,
+    _qx: QxKernels,
 }
 
 impl WhisperGpu {
@@ -98,6 +99,7 @@ impl WhisperGpu {
         let bias_k = Kernel::with_spec(gpu, crate::spirv!("bias_act"), 2, 8, &[0])?;
         let gelu_k = Kernel::with_spec(gpu, crate::spirv!("bias_act"), 2, 8, &[1])?;
         let mut kernels = Vec::new();
+        let mut qx = QxKernels::default();
         let mut small = Vec::new();
         let blocks = w
             .encoder
@@ -125,15 +127,15 @@ impl WhisperGpu {
                 ];
                 let block = BlockGpu {
                     norm1: ln_k.bind(gpu, &[&x, &bufs[0], &bufs[1], &h])?,
-                    qkv: Product::new(gpu, &[(q, dim), (k, dim), (v, dim)], &xq, &big, false, &mut kernels, &what("self_attn.qkv"))?,
+                    qkv: Product::new(gpu, &[(q, dim), (k, dim), (v, dim)], &xq, &big, false, &mut qx, &what("self_attn.qkv"))?,
                     qkv_bias: bias_k.bind(gpu, &[&big, &bufs[4]])?,
                     att: att_k.bind(gpu, &[&big, &att])?,
-                    out: Product::new(gpu, &[(o, dim)], &xq, &x, true, &mut kernels, &what("self_attn.out_proj"))?,
+                    out: Product::new(gpu, &[(o, dim)], &xq, &x, true, &mut qx, &what("self_attn.out_proj"))?,
                     out_bias: bias_k.bind(gpu, &[&x, &bufs[5]])?,
                     norm2: ln_k.bind(gpu, &[&x, &bufs[2], &bufs[3], &h])?,
-                    up: Product::new(gpu, &[(fc1, ffn)], &xq, &big, false, &mut kernels, &what("fc1"))?,
+                    up: Product::new(gpu, &[(fc1, ffn)], &xq, &big, false, &mut qx, &what("fc1"))?,
                     up_bias: gelu_k.bind(gpu, &[&big, &bufs[6]])?,
-                    down: Product::new(gpu, &[(fc2, dim)], &xq, &x, true, &mut kernels, &what("fc2"))?,
+                    down: Product::new(gpu, &[(fc2, dim)], &xq, &x, true, &mut qx, &what("fc2"))?,
                     down_bias: bias_k.bind(gpu, &[&x, &bufs[7]])?,
                 };
                 small.extend(bufs);
@@ -147,7 +149,7 @@ impl WhisperGpu {
         let q_up = quant.bind(gpu, &[&big, &xq])?;
         kernels.extend([ln_k, quant, att_k, bias_k, gelu_k]);
         small.extend([att, big, xq, lw, lb]);
-        Ok(WhisperGpu { dim, heads: w.heads, ffn, n, eps: w.eps, x, h, blocks, q_h, q_att, q_up, final_norm, _bufs: small, _kernels: kernels })
+        Ok(WhisperGpu { dim, heads: w.heads, ffn, n, eps: w.eps, x, h, blocks, q_h, q_att, q_up, final_norm, _bufs: small, _kernels: kernels, _qx: qx })
     }
 
     /// [`Whisper::encode`] of one window's features (`[audio_ctx][dim]`):

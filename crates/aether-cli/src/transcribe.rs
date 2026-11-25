@@ -69,8 +69,10 @@ pub fn main(items: Vec<String>) {
             _ => args.unknown(&flag),
         }
     }
-    if dev.kind != Kind::Cpu {
-        args.fail("the CPU runs speech recognition for now");
+    // The GPU: Whisper's encoder, or LFM3-Audio's LM and encoder (with
+    // --mmproj); the DSP: LFM3-Audio's LM. The library refuses the rest.
+    if dev.kind == Kind::Dsp && mmproj.is_none() {
+        args.fail("on the DSP, speech recognition runs LFM3-Audio (-m with --mmproj) only");
     }
     let model = model.unwrap_or_else(|| args.fail("-m MODEL is required"));
     if files.is_empty() {

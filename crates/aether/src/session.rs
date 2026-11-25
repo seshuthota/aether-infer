@@ -828,7 +828,11 @@ impl GpuSession {
         pool: Option<&ThreadPool>,
     ) -> Option<Result<Vec<f32>, String>> {
         if self.vision.is_none() {
+            let t = std::time::Instant::now();
             self.vision = Some(crate::model::vision_lfm3::gpu::VisionGpu::new(&self.gpu, v));
+            if std::env::var_os("AETHER_GPU_PROFILE").is_some() {
+                eprintln!("vision encoder made on the GPU in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+            }
         }
         match self.vision.as_mut() {
             Some(Ok(vg)) => Some(vg.encode(&self.gpu, v, p, pool)),

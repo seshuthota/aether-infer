@@ -39,8 +39,27 @@ pub(crate) struct Product {
     b: Bound,
 }
 
+/// The `qx_gemm_q8` pipelines, one per (matrix type, accumulate), bound to
+/// every product that needs them: one pipeline per product took 47 ms each
+/// to make on the Adreno (2.7 s of LFM3-VL's encoder's 3.4 s setup).
+#[derive(Default)]
+pub(crate) struct QxKernels(Vec<((u32, bool), Kernel)>);
+
+impl QxKernels {
+    fn get(&mut self, gpu: &Gpu, ty: u32, accum: bool) -> Result<&Kernel> {
+        let i = match self.0.iter().position(|(k, _)| *k == (ty, accum)) {
+            Some(i) => i,
+            None => {
+                self.0.push(((ty, accum), gpu.qx_gemm_q8_kernel(ty, accum)?));
+                self.0.len() - 1
+            }
+        };
+        Ok(&self.0[i].1)
+    }
+}
+
 impl Product {
-    pub(crate) fn new(gpu: &Gpu, ws: &[(&Weight, usize)], xq: &Buffer, out: &Buffer, accum: bool, kernels: &mut Vec<Kernel>, what: &str) -> Result<Product> {
+    pub(crate) fn new(gpu: &Gpu, ws: &[(&Weight, usize)], xq: &Buffer, out: &Buffer, accum: bool, kernels: &mut QxKernels, what: &str) -> Result<Product> {
         let joined;
         let w = match ws {
             [(w, _)] => *w,
@@ -51,9 +70,7 @@ impl Product {
         };
         let rows = ws.iter().map(|w| w.1).sum();
         let m = MatQT::new_paired(gpu, w, rows).map_err(|e| format!("{what}: {e}"))?;
-        let kern = gpu.qx_gemm_q8_kernel(m.ty, accum)?;
-        let b = kern.bind(gpu, &[&m.q, &m.s, xq, out])?;
-        kernels.push(kern);
+        let b = kernels.get(gpu, m.ty, accum)?.bind(gpu, &[&m.q, &m.s, xq, out])?;
         Ok(Product { m, b })
     }
 
@@ -104,6 +121,7 @@ pub(crate) struct VisionGpu {
     fc2_bias: Bound,
     _bufs: Vec<Buffer>,
     _kernels: Vec<Kernel>,
+    _qx: QxKernels,
 }
 
 impl VisionGpu {
@@ -126,6 +144,7 @@ impl VisionGpu {
         let kvd = kv_heads * hs;
         let wide = (dim + 2 * kvd).max(3 * dim).max(2 * ffn).max(4 * dim * merge * merge / 4);
         let mut kernels = Vec::new();
+        let mut qx = QxKernels::default();
         let f32buf = |data: &[f32]| -> Result<Buffer> {
             let mut b = gpu.buffer(data.len().max(1) * 4)?;
             b.as_mut_slice::<f32>()[..data.len()].copy_from_slice(data);
@@ -169,23 +188,23 @@ impl VisionGpu {
                 let norm2 = rms.bind(gpu, &[&x, &ln[1], &h])?;
                 let op = match &b.op {
                     Operator::Attention { q, k: kw, v: vw, out: o, q_norm, k_norm } => {
-                        let qkv = Product::new(gpu, &[(q, dim), (kw, kvd), (vw, kvd)], &xq, &big, false, &mut kernels, &what("attn_qkv"))?;
+                        let qkv = Product::new(gpu, &[(q, dim), (kw, kvd), (vw, kvd)], &xq, &big, false, &mut qx, &what("attn_qkv"))?;
                         let norms = [f32buf(q_norm)?, f32buf(k_norm)?];
                         let qk = qk_k.bind(gpu, &[&big, &norms[0], &norms[1], &rot])?;
                         let attb = att_k.bind(gpu, &[&big, &att])?;
-                        let out = Product::new(gpu, &[(o, dim)], &xq, &x, true, &mut kernels, &what("attn_out"))?;
+                        let out = Product::new(gpu, &[(o, dim)], &xq, &x, true, &mut qx, &what("attn_out"))?;
                         OpGpu::Attention { qkv, qk, att: attb, out, _norms: norms }
                     }
                     Operator::Conv { in_proj, spatial, out: o } => {
-                        let in_proj = Product::new(gpu, &[(in_proj, 3 * dim)], &xq, &big, false, &mut kernels, &what("conv_in"))?;
+                        let in_proj = Product::new(gpu, &[(in_proj, 3 * dim)], &xq, &big, false, &mut qx, &what("conv_in"))?;
                         let w = f32buf(spatial)?;
                         let conv = conv_k.bind(gpu, &[&big, &att, &w, &at, &pos])?;
-                        let out = Product::new(gpu, &[(o, dim)], &xq, &x, true, &mut kernels, &what("conv_out"))?;
+                        let out = Product::new(gpu, &[(o, dim)], &xq, &x, true, &mut qx, &what("conv_out"))?;
                         OpGpu::Conv { in_proj, conv, out, _w: w }
                     }
                 };
-                let gate_up = Product::new(gpu, &[(&b.gate, ffn), (&b.up, ffn)], &xq, &big, false, &mut kernels, &what("ffn_gate_up"))?;
-                let down = Product::new(gpu, &[(&b.down, dim)], &xq, &x, true, &mut kernels, &what("ffn_down"))?;
+                let gate_up = Product::new(gpu, &[(&b.gate, ffn), (&b.up, ffn)], &xq, &big, false, &mut qx, &what("ffn_gate_up"))?;
+                let down = Product::new(gpu, &[(&b.down, dim)], &xq, &x, true, &mut qx, &what("ffn_down"))?;
                 Ok(BlockGpu { norm1, norm2, op, gate_up, down, _ln: ln })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -193,10 +212,10 @@ impl VisionGpu {
         let (lw, lb) = (f32buf(&v.merge_ln.0)?, f32buf(&v.merge_ln.1)?);
         let merge_norm = ln_k.bind(gpu, &[&x, &lw, &lb, &h])?;
         let wide_m = dim * merge * merge;
-        let fc1 = Product::new(gpu, &[(&v.fc1, wide_m)], &xq, &mid, false, &mut kernels, "mm.0")?;
+        let fc1 = Product::new(gpu, &[(&v.fc1, wide_m)], &xq, &mid, false, &mut qx, "mm.0")?;
         let (b1, b2) = (f32buf(&v.fc1_b)?, f32buf(&v.fc2_b)?);
         let fc1_bias = gelu_k.bind(gpu, &[&mid, &b1])?;
-        let fc2 = Product::new(gpu, &[(&v.fc2, v.out_dim)], &xq, &out, false, &mut kernels, "mm.2")?;
+        let fc2 = Product::new(gpu, &[(&v.fc2, v.out_dim)], &xq, &out, false, &mut qx, "mm.2")?;
         let fc2_bias = bias_k.bind(gpu, &[&out, &b2])?;
         let q_h = quant.bind(gpu, &[&h, &xq])?;
         let q_att = quant.bind(gpu, &[&att, &xq])?;
@@ -229,6 +248,7 @@ impl VisionGpu {
             fc2_bias,
             _bufs: vec![h, att, big, mid, xq, lw, lb, b1, b2],
             _kernels: kernels,
+            _qx: qx,
         })
     }
 
@@ -255,12 +275,16 @@ impl VisionGpu {
             return Err(format!("{n} patches: this encoder takes up to {} in whole merge blocks", self.n_max));
         }
         let hs = dim / self.heads;
+        let t_embed = std::time::Instant::now();
         {
             let x = &mut self.x.as_mut_slice::<f32>()[..n * dim];
             k::linear_batch_on(pool, x, &p.data, &v.patch, n);
             par_chunks_mut(pool, x, dim, &|_, row| k::rmsnorm_inplace(row, &t.embed_norm, self.eps));
         }
         tap("embed", &self.x.as_slice::<f32>()[..n * dim]);
+        if std::env::var_os("AETHER_GPU_PROFILE").is_some() {
+            eprintln!("vision patch embedding on the CPU: {:.0} ms", t_embed.elapsed().as_secs_f64() * 1e3);
+        }
         let rot = axial_rotation(&p.pos, hs, THETA);
         let r = self.rot.as_mut_slice::<f32>();
         for (i, (s, c)) in rot.iter().enumerate() {
@@ -282,52 +306,89 @@ impl VisionGpu {
         let (nt, nb, fb) = (n as u32, (dim / 32) as u32, (self.ffn / 32) as u32);
         let eps = self.eps.to_bits();
         let kvd = self.kv_heads * hs;
+        let me: &VisionGpu = self;
         let quant = |r: &mut Recorder, b: &Bound, nb: u32, tokens: usize| {
             r.dispatch(b, &push(&[nb, tokens as u32]), groups_for(tokens * nb as usize, 64));
-            r.barrier();
         };
-        for (l, b) in self.blocks.iter().enumerate() {
-            let c = gpu.record(|r| {
-                r.dispatch(&b.norm1, &push(&[dim as u32, eps, 0]), [nt, 1, 1]);
-                r.barrier();
-                quant(r, &self.q_h, nb, n);
-                match &b.op {
-                    OpGpu::Attention { qkv, qk, att, out, .. } => {
-                        qkv.record(r, n);
-                        r.barrier();
-                        let stride = (dim + 2 * kvd) as u32;
-                        r.dispatch(qk, &push(&[hs as u32, self.heads as u32, stride, eps]), [nt, (self.heads + self.kv_heads) as u32, 1]);
-                        r.barrier();
-                        r.dispatch(
-                            att,
-                            &push(&[nt, self.heads as u32, self.kv_heads as u32, stride, dim as u32, (dim + kvd) as u32, dim as u32, 0]),
-                            [n.div_ceil(16) as u32, self.heads as u32, 1],
-                        );
-                        r.barrier();
-                        quant(r, &self.q_att, nb, n);
-                        out.record(r, n);
-                    }
-                    OpGpu::Conv { in_proj, conv, out, .. } => {
-                        in_proj.record(r, n);
-                        r.barrier();
-                        r.dispatch(conv, &push(&[nt, dim as u32, gh as u32, gw as u32]), groups_for(n * dim, 256));
-                        r.barrier();
-                        quant(r, &self.q_att, nb, n);
-                        out.record(r, n);
+        // With AETHER_GPU_PROFILE set, each stage is a submission of its
+        // own and its time (submit to finish) is summed per kind.
+        let profile = std::env::var_os("AETHER_GPU_PROFILE").is_some();
+        let mut times: Vec<(&'static str, f64)> = Vec::new();
+        type Stage<'s> = (&'static str, Box<dyn Fn(&mut Recorder) + 's>);
+        let mut run = |stages: Vec<Stage>| -> Result<()> {
+            if profile {
+                for (name, f) in &stages {
+                    let c = gpu.record(|r| f(r))?;
+                    let t = std::time::Instant::now();
+                    gpu.submit(&c, false)?;
+                    let ms = t.elapsed().as_secs_f64() * 1e3;
+                    match times.iter_mut().find(|(k, _)| k == name) {
+                        Some((_, v)) => *v += ms,
+                        None => times.push((name, ms)),
                     }
                 }
-                r.barrier();
-                r.dispatch(&b.norm2, &push(&[dim as u32, eps, 0]), [nt, 1, 1]);
-                r.barrier();
-                quant(r, &self.q_h, nb, n);
-                b.gate_up.record(r, n);
-                r.barrier();
-                quant(r, &self.q_glu, fb, n);
-                b.down.record(r, n);
-                r.barrier();
+                return Ok(());
+            }
+            let c = gpu.record(|r| {
+                for (_, f) in &stages {
+                    f(r);
+                    r.barrier();
+                }
             })?;
-            gpu.submit(&c, false)?;
-            tap(&format!("blk{l}"), &self.x.as_slice::<f32>()[..n * dim]);
+            gpu.submit(&c, false)
+        };
+        for (l, b) in me.blocks.iter().enumerate() {
+            let mut st: Vec<Stage> = vec![
+                ("norm", Box::new(move |r: &mut Recorder| r.dispatch(&b.norm1, &push(&[dim as u32, eps, 0]), [nt, 1, 1]))),
+                ("quant", Box::new(|r: &mut Recorder| quant(r, &me.q_h, nb, n))),
+            ];
+            match &b.op {
+                OpGpu::Attention { qkv, qk, att, out, .. } => {
+                    let stride = (dim + 2 * kvd) as u32;
+                    st.push(("qkv", Box::new(move |r: &mut Recorder| qkv.record(r, n))));
+                    st.push((
+                        "qk norm+rope",
+                        Box::new(move |r: &mut Recorder| {
+                            r.dispatch(qk, &push(&[hs as u32, me.heads as u32, stride, eps]), [nt, (me.heads + me.kv_heads) as u32, 1])
+                        }),
+                    ));
+                    st.push((
+                        "attention",
+                        Box::new(move |r: &mut Recorder| {
+                            r.dispatch(
+                                att,
+                                &push(&[nt, me.heads as u32, me.kv_heads as u32, stride, dim as u32, (dim + kvd) as u32, dim as u32, 0]),
+                                [n.div_ceil(16) as u32, me.heads as u32, 1],
+                            )
+                        }),
+                    ));
+                    st.push(("quant", Box::new(|r: &mut Recorder| quant(r, &me.q_att, nb, n))));
+                    st.push(("attn out", Box::new(move |r: &mut Recorder| out.record(r, n))));
+                }
+                OpGpu::Conv { in_proj, conv, out, .. } => {
+                    st.push(("conv in", Box::new(move |r: &mut Recorder| in_proj.record(r, n))));
+                    st.push((
+                        "conv 3x3",
+                        Box::new(move |r: &mut Recorder| r.dispatch(conv, &push(&[nt, dim as u32, gh as u32, gw as u32]), groups_for(n * dim, 256))),
+                    ));
+                    st.push(("quant", Box::new(|r: &mut Recorder| quant(r, &me.q_att, nb, n))));
+                    st.push(("conv out", Box::new(move |r: &mut Recorder| out.record(r, n))));
+                }
+            }
+            st.push(("norm", Box::new(move |r: &mut Recorder| r.dispatch(&b.norm2, &push(&[dim as u32, eps, 0]), [nt, 1, 1]))));
+            st.push(("quant", Box::new(|r: &mut Recorder| quant(r, &me.q_h, nb, n))));
+            st.push(("gate_up", Box::new(move |r: &mut Recorder| b.gate_up.record(r, n))));
+            st.push(("quant", Box::new(|r: &mut Recorder| quant(r, &me.q_glu, fb, n))));
+            st.push(("down", Box::new(move |r: &mut Recorder| b.down.record(r, n))));
+            run(st)?;
+            tap(&format!("blk{l}"), &me.x.as_slice::<f32>()[..n * dim]);
+        }
+        if profile {
+            let total: f64 = times.iter().map(|t| t.1).sum();
+            eprintln!(
+                "vision encoder on the GPU, {n} patches, blocks {total:.0} ms: {}",
+                times.iter().map(|(k, v)| format!("{k} {v:.0}")).collect::<Vec<_>>().join(", ")
+            );
         }
         // The merger: each run of merge² patches is one row of the LN'd x.
         let m = n / (self.merge * self.merge);
@@ -336,11 +397,13 @@ impl VisionGpu {
             r.dispatch(&self.merge_norm, &push(&[dim as u32, v.merge_eps.to_bits()]), [nt, 1, 1]);
             r.barrier();
             quant(r, &self.q_h, (wide / 32) as u32, m);
+            r.barrier();
             self.fc1.record(r, m);
             r.barrier();
             r.dispatch(&self.fc1_bias, &push(&[(m * wide) as u32, wide as u32]), groups_for(m * wide, 256));
             r.barrier();
             quant(r, &self.q_mid, (wide / 32) as u32, m);
+            r.barrier();
             self.fc2.record(r, m);
             r.barrier();
             r.dispatch(&self.fc2_bias, &push(&[(m * self.out_dim) as u32, self.out_dim as u32]), groups_for(m * self.out_dim, 256));

@@ -212,6 +212,29 @@ he say?", through the GPU's audio encoder: the quote, heard). Next: the
 depth decoder on the GPU (about the LM's work a frame: 3 MaskGIT passes
 of 3 blocks over 12 slots), then the codec; Qwen3-TTS after.
 
+## On the phone (2026-11-26; ../Aether/results/multimodal-devices/phone-2026-11-26.md)
+
+| request | CPU | GPU | DSP |
+| --- | --- | --- | --- |
+| LFM3-VL, one image, 275-token prompt | 2.2–2.4 s | 4.6 s | 3.8 s |
+| LFM3-Audio ASR, jfk (11 s) | 1.6–6.3 s (scatter on battery) | 4.5 s | 1.6–2.0 s |
+| Whisper tiny / base, jfk | 0.51 / 3.46 s | 0.33 / 1.97 s | — |
+
+- M1 on the DSP works: the same replies, image and clip rows in the
+  prompt (HMX batches).
+- LFM3-VL's GPU encoder: blocks about 0.6 s against about 1.2 s for the
+  CPU's whole encoder; but LFM3's LM is slower on the Adreno (a 253-token
+  prompt 2.68 s against 1.11 s; decode 30–33 against 43–48 tok/s), so the
+  GPU route loses overall.
+- Making the GPU encoder took 3.4 s at the first image: one `qx_gemm_q8`
+  pipeline per product, 47 ms each on the Adreno. `QxKernels` makes one
+  per (type, accum): 0.69 s.
+- `AETHER_GPU_PROFILE=1` prints the vision encoder's per-stage times (each
+  stage its own submission) and its setup time.
+- Next on this evidence: the encoders on the GPU with the LM on the CPU
+  or the DSP (a route the API does not have yet), and LFM3's prompt on the
+  Adreno.
+
 ## Progress
 
 | Step | State |

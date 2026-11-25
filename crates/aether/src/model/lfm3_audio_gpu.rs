@@ -20,7 +20,7 @@
 use super::{AudioEncoder, PROJ_EPS};
 use crate::kernels::vulkan::{Bound, Buffer, Gpu, Kernel, Recorder, groups_for};
 use crate::model::lfm_stack::{Mask, Operator};
-use crate::model::vision_lfm3::gpu::{Product, push};
+use crate::model::vision_lfm3::gpu::{Product, QxKernels, push};
 use crate::pool::ThreadPool;
 
 type Result<T> = std::result::Result<T, String>;
@@ -60,7 +60,7 @@ struct Rows {
     proj2: Product,
     proj2_bias: Bound,
     _bufs: Vec<Buffer>,
-    _kernels: Vec<Kernel>,
+    _qx: QxKernels,
 }
 
 /// The kernels and the small weights, made once.
@@ -190,7 +190,7 @@ impl AudioGpu {
         let xq = zeros(Gpu::f16t_pad(cap) * dim.max(ffn).max(lm).div_ceil(32) * 12)?;
         let rot = zeros(cap * self.hs)?;
         let sh = &self.shared;
-        let mut kernels = Vec::new();
+        let mut qx = QxKernels::default();
         let blocks = enc
             .stack
             .blocks
@@ -203,19 +203,19 @@ impl AudioGpu {
                 let norm2 = sh.rms.bind(gpu, &[&x, &small[1], &h])?;
                 let op = match &b.op {
                     Operator::Attention { q, k, v, out: o, .. } => OpGpu::Attention {
-                        qkv: Product::new(gpu, &[(q, dim), (k, kvd), (v, kvd)], &xq, &big, false, &mut kernels, &what("attn_qkv"))?,
+                        qkv: Product::new(gpu, &[(q, dim), (k, kvd), (v, kvd)], &xq, &big, false, &mut qx, &what("attn_qkv"))?,
                         qk: sh.qk.bind(gpu, &[&big, &small[2], &small[3], &rot])?,
                         att: sh.att.bind(gpu, &[&big, &att])?,
-                        out: Product::new(gpu, &[(o, dim)], &xq, &x, true, &mut kernels, &what("attn_out"))?,
+                        out: Product::new(gpu, &[(o, dim)], &xq, &x, true, &mut qx, &what("attn_out"))?,
                     },
                     Operator::Conv { in_proj, out: o, .. } => OpGpu::Conv {
-                        in_proj: Product::new(gpu, &[(in_proj, 3 * dim)], &xq, &big, false, &mut kernels, &what("conv_in"))?,
+                        in_proj: Product::new(gpu, &[(in_proj, 3 * dim)], &xq, &big, false, &mut qx, &what("conv_in"))?,
                         conv: sh.conv.bind(gpu, &[&big, &att, &small[2]])?,
-                        out: Product::new(gpu, &[(o, dim)], &xq, &x, true, &mut kernels, &what("conv_out"))?,
+                        out: Product::new(gpu, &[(o, dim)], &xq, &x, true, &mut qx, &what("conv_out"))?,
                     },
                 };
-                let gate_up = Product::new(gpu, &[(&b.w1, ffn), (&b.w3, ffn)], &xq, &big, false, &mut kernels, &what("ffn_gate_up"))?;
-                let down = Product::new(gpu, &[(&b.w2, dim)], &xq, &x, true, &mut kernels, &what("ffn_down"))?;
+                let gate_up = Product::new(gpu, &[(&b.w1, ffn), (&b.w3, ffn)], &xq, &big, false, &mut qx, &what("ffn_gate_up"))?;
+                let down = Product::new(gpu, &[(&b.w2, dim)], &xq, &x, true, &mut qx, &what("ffn_down"))?;
                 Ok(BlockGpu { norm1, norm2, op, gate_up, down })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -223,9 +223,9 @@ impl AudioGpu {
             cap,
             final_norm: sh.rms.bind(gpu, &[&x, &sh.post_ln, &h])?,
             proj_norm: sh.ln.bind(gpu, &[&h, &sh.proj_ln[0], &sh.proj_ln[1], &att])?,
-            proj1: Product::new(gpu, &[(&enc.proj1.w, lm)], &xq, &mid, false, &mut kernels, "mm.a.mlp.1")?,
+            proj1: Product::new(gpu, &[(&enc.proj1.w, lm)], &xq, &mid, false, &mut qx, "mm.a.mlp.1")?,
             proj1_bias: sh.gelu.bind(gpu, &[&mid, &sh.proj_b[0]])?,
-            proj2: Product::new(gpu, &[(&enc.proj2.w, lm)], &xq, &out, false, &mut kernels, "mm.a.mlp.3")?,
+            proj2: Product::new(gpu, &[(&enc.proj2.w, lm)], &xq, &out, false, &mut qx, "mm.a.mlp.3")?,
             proj2_bias: sh.bias.bind(gpu, &[&out, &sh.proj_b[1]])?,
             q_h: sh.quant.bind(gpu, &[&h, &xq])?,
             q_att: sh.quant.bind(gpu, &[&att, &xq])?,
@@ -237,7 +237,7 @@ impl AudioGpu {
             out,
             blocks,
             _bufs: vec![att, big, mid, xq],
-            _kernels: kernels,
+            _qx: qx,
         })
     }
 
