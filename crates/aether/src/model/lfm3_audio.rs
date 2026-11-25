@@ -24,6 +24,10 @@ use crate::kernels as k;
 use crate::pool::{ThreadPool, par_chunks_mut};
 use crate::weight::Weight;
 
+#[cfg(feature = "vulkan")]
+#[path = "lfm3_audio_gpu.rs"]
+pub(crate) mod gpu;
+
 /// The downsampler's channels.
 const CONV: usize = 256;
 /// RoPE base of the encoder's attention (`encoder.lfm.rope_parameters`); the
@@ -41,10 +45,10 @@ struct Conv3 {
 }
 
 /// A linear map with a bias.
-struct Linear {
-    w: Weight,
-    b: AlignedBuf,
-    out: usize,
+pub(crate) struct Linear {
+    pub w: Weight,
+    pub b: AlignedBuf,
+    pub out: usize,
 }
 
 impl Linear {
@@ -78,9 +82,9 @@ pub(crate) struct AudioEncoder {
     lin_end: Linear,
     lin_out: Linear,
     pub stack: LfmStack,
-    proj_norm: (AlignedBuf, AlignedBuf),
-    proj1: Linear,
-    proj2: Linear,
+    pub(crate) proj_norm: (AlignedBuf, AlignedBuf),
+    pub(crate) proj1: Linear,
+    pub(crate) proj2: Linear,
     /// The LM's width.
     pub lm_dim: usize,
 }
@@ -237,6 +241,15 @@ impl AudioEncoder {
     /// downsampler's rows (`down`), each block (`blk{l}`), the final norm
     /// (`out`) and the projector's rows (`proj`).
     pub(crate) fn encode(&self, features: &[f32], pool: Option<&ThreadPool>, tap: &mut dyn FnMut(&str, &[f32])) -> Vec<f32> {
+        let mut rows = self.downsample(features, pool);
+        tap("down", &rows);
+        self.stack.run(&mut rows, None, pool, tap);
+        self.project(&rows, pool, tap)
+    }
+
+    /// The downsampler over one clip's features: the stack's input rows
+    /// (`[tokens][dim]`).
+    pub(crate) fn downsample(&self, features: &[f32], pool: Option<&ThreadPool>) -> Vec<f32> {
         let mels = self.mels;
         let frames = features.len() / mels;
         // The (mel, time) plane with one channel: [mel][frame].
@@ -261,9 +274,7 @@ impl AudioEncoder {
         let dim = self.stack.shape.dim;
         let mut rows = vec![0f32; w * dim];
         self.lin_out.run(pool, &mut rows, &flat, w);
-        tap("down", &rows);
-        self.stack.run(&mut rows, None, pool, tap);
-        self.project(&rows, pool, tap)
+        rows
     }
 
     /// The projector over the encoder's rows.

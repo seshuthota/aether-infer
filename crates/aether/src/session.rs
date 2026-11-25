@@ -650,6 +650,9 @@ pub struct GpuSession {
     /// ([`GpuSession::encode_image`]); `Err` once it could not be (the
     /// images then go through the CPU's encoder).
     pub vision: Option<Result<crate::model::vision_lfm3::gpu::VisionGpu, String>>,
+    /// LFM3-Audio's audio encoder on this GPU, likewise
+    /// ([`GpuSession::encode_audio`]).
+    pub audio: Option<Result<crate::model::lfm3_audio::gpu::AudioGpu, String>>,
     pub gpu: crate::kernels::vulkan::Gpu,
     pub text: Arc<Text>,
     /// With [`GpuSession::open_hybrid`]: the CPU model that runs the
@@ -685,7 +688,7 @@ impl GpuSession {
         let text = Text::from_gguf(&g)?;
         let gpu = crate::kernels::vulkan::Gpu::new().map_err(io::Error::other)?;
         let model = crate::model::gpu::GpuNet::with(&gpu, config, weights, opt).map_err(io::Error::other)?;
-        Ok(GpuSession { model, gpu, text: Arc::new(text), cpu: None, decode: None, decode_cores: Vec::new(), lookup_fixed: false, vision: None })
+        Ok(GpuSession { model, gpu, text: Arc::new(text), cpu: None, decode: None, decode_cores: Vec::new(), lookup_fixed: false, vision: None, audio: None })
     }
 
     /// [`GpuSession::open`] plus a CPU copy of the model on `cores` for the
@@ -755,7 +758,17 @@ impl GpuSession {
         let (config, weights, _) = gguf::load(path, max_seq)?;
         let mut cpu = Transformer::new(config, weights);
         cpu.set_pool(ThreadPool::new(cores)?);
-        Ok(GpuSession { model, gpu, text: Arc::new(text), cpu: None, decode: Some(cpu), decode_cores: cores.to_vec(), lookup_fixed: false, vision: None })
+        Ok(GpuSession {
+            model,
+            gpu,
+            text: Arc::new(text),
+            cpu: None,
+            decode: Some(cpu),
+            decode_cores: cores.to_vec(),
+            lookup_fixed: false,
+            vision: None,
+            audio: None,
+        })
     }
 
     /// Runs `tokens` from position `start` (the KV cache holds 0..start)
@@ -814,6 +827,24 @@ impl GpuSession {
         }
         match self.vision.as_mut() {
             Some(Ok(vg)) => Some(vg.encode(&self.gpu, v, p, pool)),
+            _ => None,
+        }
+    }
+
+    /// The LM rows of one clip's features from `enc` on this GPU (the
+    /// downsampler on `pool`), or `None` where the GPU cannot run it, for
+    /// the CPU's encoder.
+    pub fn encode_audio(
+        &mut self,
+        enc: &crate::model::lfm3_audio::AudioEncoder,
+        features: &[f32],
+        pool: Option<&ThreadPool>,
+    ) -> Option<Result<Vec<f32>, String>> {
+        if self.audio.is_none() {
+            self.audio = Some(crate::model::lfm3_audio::gpu::AudioGpu::new(&self.gpu, enc));
+        }
+        match self.audio.as_mut() {
+            Some(Ok(ag)) => Some(ag.encode(&self.gpu, enc, features, pool)),
             _ => None,
         }
     }

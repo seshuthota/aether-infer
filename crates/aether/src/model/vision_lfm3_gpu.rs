@@ -28,19 +28,19 @@ use crate::weight::Weight;
 
 type Result<T> = std::result::Result<T, String>;
 
-fn push(v: &[u32]) -> Vec<u8> {
+pub(crate) fn push(v: &[u32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
 /// One int8 product: its matrix (`qx_gemm_q8`'s layout) and the kernel
 /// bound to it, the quantized input and its output.
-struct Product {
+pub(crate) struct Product {
     m: MatQT,
     b: Bound,
 }
 
 impl Product {
-    fn new(gpu: &Gpu, ws: &[(&Weight, usize)], xq: &Buffer, out: &Buffer, accum: bool, kernels: &mut Vec<Kernel>, what: &str) -> Result<Product> {
+    pub(crate) fn new(gpu: &Gpu, ws: &[(&Weight, usize)], xq: &Buffer, out: &Buffer, accum: bool, kernels: &mut Vec<Kernel>, what: &str) -> Result<Product> {
         let joined;
         let w = match ws {
             [(w, _)] => *w,
@@ -57,7 +57,7 @@ impl Product {
         Ok(Product { m, b })
     }
 
-    fn record(&self, r: &mut Recorder, n: usize) {
+    pub(crate) fn record(&self, r: &mut Recorder, n: usize) {
         r.dispatch(&self.b, &push(&[self.m.rows as u32, self.m.nb as u32, n as u32, 0, 0]), [self.m.rows.div_ceil(256) as u32, n.div_ceil(8) as u32, 1]);
     }
 }
@@ -152,7 +152,7 @@ impl VisionGpu {
         let quant = gpu.quant_xp_kernel(false)?;
         let quant_glu = gpu.quant_xp_kernel(true)?;
         let qk_k = Kernel::new(gpu, crate::spirv!("vis_qk"), 4, 16)?;
-        let att_k = Kernel::with_spec(gpu, crate::spirv!("vis_attention"), 2, 28, &[hs as u32])?;
+        let att_k = Kernel::with_spec(gpu, crate::spirv!("vis_attention"), 2, 32, &[hs as u32])?;
         let conv_k = Kernel::new(gpu, crate::spirv!("vis_conv"), 5, 16)?;
         let ln_k = Kernel::new(gpu, crate::spirv!("layernorm"), 4, 8)?;
         let bias_k = Kernel::with_spec(gpu, crate::spirv!("bias_act"), 2, 8, &[0])?;
@@ -300,7 +300,7 @@ impl VisionGpu {
                         r.barrier();
                         r.dispatch(
                             att,
-                            &push(&[nt, self.heads as u32, self.kv_heads as u32, stride, dim as u32, (dim + kvd) as u32, dim as u32]),
+                            &push(&[nt, self.heads as u32, self.kv_heads as u32, stride, dim as u32, (dim + kvd) as u32, dim as u32, 0]),
                             [n.div_ceil(64) as u32, self.heads as u32, 1],
                         );
                         r.barrier();

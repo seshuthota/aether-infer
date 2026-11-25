@@ -109,10 +109,46 @@ for the encoder are worth a look later. Speed (untraced): 2.4 s on the
 PC's Intel GPU against 24.5 s on its x86 CPU for a 1024-patch image;
 the phone number is owed.
 
+## M2: LFM3-Audio's audio encoder on the GPU
+
+The encoder after its downsampler: 17 LFM2 blocks of width 768 (12 gated
+short convolutions of 3 taps, 5 attention blocks: 8 query heads over 4,
+head size 96, causal over a window of 32 rows), the final RMSNorm, and the
+projector (LayerNorm, 768 → 2048, GELU erf, 2048 → 2048). One row per
+80 ms.
+
+`model/lfm3_audio_gpu.rs` (`AudioGpu`), the same scheme as the vision
+encoder (int8 products, the residual adds as ACCUM, one submission per
+block):
+- `vis_attention` takes a `window` (0: bidirectional, as before; else
+  causal over the last `window` rows, reading only the tiles that hold
+  them);
+- `causal_conv.comp` (new): `C · conv(B · x)` causal over the clip, one
+  thread per (row, channel);
+- `vis_qk` with a 1D RoPE table (head size 96);
+- the downsampler (3 × 3 convolutions, `pre_encode.out`) stays on the
+  CPU: about 12 % of the GPU path's time on the PC;
+- the buffers are made for 60 s at the first clip, again for a longer one
+  (the matrices stay).
+
+`GpuSession::encode_audio`, and `encode_media` uses it for a GPU model.
+
+`lfm3_audio_encoder_gpu_matches_transformers` (PC Intel GPU, Q8_0 mmproj),
+the four ASR clips, against transformers, beside the CPU on the same file:
+
+| clip | rows | GPU projector | CPU projector | CPU | GPU (of which downsampler) |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 138 | 1.2e-2 | 1.8e-2 | 1280 ms | 558 ms (64), with the first upload |
+| 1 | 131 | 1.7e-2 | 1.6e-2 | 1238 ms | 349 ms (61) |
+| 2 | 82 | 1.1e-2 | 1.1e-2 | 779 ms | 223 ms (34) |
+| 3 | 53 | 9.7e-3 | 1.2e-2 | 493 ms | 192 ms (21) |
+
+Every block within 2.5e-2 of the largest value on both.
+
 ## Progress
 
 | Step | State |
 | --- | --- |
 | M0 | waits for the phone |
 | M1 | done on the PC (GPU); the DSP and the phone timing owed |
-| M2 | LFM3-VL's encoder on the GPU written and checked on the PC; API wiring done; phone timing owed; LFM3-Audio's and Whisper's encoders next |
+| M2 | LFM3-VL's and LFM3-Audio's encoders on the GPU, checked on the PC and used by the API; phone timing owed; Whisper's encoder next |

@@ -9,10 +9,14 @@
 // A patch's row of `qkv` is `stride` floats; q of head h at h · HS, k of
 // K/V head g at koff + g · HS, v at voff + g · HS. The output row of a patch
 // is `ostride` floats, head h at h · HS.
+//
+// With `window` > 0 the attention is causal over a window (LFM3-Audio's
+// encoder): query i sees keys i − window + 1 .. i; only the tiles that hold
+// such keys are read.
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer Qkv { float qkv[]; };
 layout(std430, binding = 1) writeonly buffer O { float o[]; };
-layout(push_constant) uniform P { uint n; uint heads; uint kv_heads; uint stride; uint koff; uint voff; uint ostride; };
+layout(push_constant) uniform P { uint n; uint heads; uint kv_heads; uint stride; uint koff; uint voff; uint ostride; uint window; };
 layout(constant_id = 0) const uint HS = 64;
 
 const uint TK = 32;
@@ -32,7 +36,12 @@ void main() {
         acc[d] = 0.0;
     }
     float m = -3.0e38, l = 0.0;
-    for (uint j0 = 0; j0 < n; j0 += TK) {
+    uint lo = 0, hi = n;
+    if (window > 0) {
+        lo = (64 * b + 1 > window ? 64 * b + 1 - window : 0) / TK * TK;
+        hi = min(n, 64 * b + 64);
+    }
+    for (uint j0 = lo; j0 < hi; j0 += TK) {
         barrier();
         for (uint i = id; i < TK * HS; i += 64) {
             uint j = j0 + i / HS, d = i % HS;
@@ -46,14 +55,16 @@ void main() {
         for (uint j = 0; j < TK; j++) {
             float dot = 0.0;
             for (uint d = 0; d < HS; d++) dot += q[d] * ks[j * HS + d];
-            s[j] = j < cnt ? dot : -3.0e38;
+            uint kj = j0 + j;
+            bool ok = j < cnt && (window == 0 || (kj <= qi && kj + window > qi));
+            s[j] = ok ? dot : -3.0e38;
             tm = max(tm, s[j]);
         }
         float corr = exp(m - tm);
         l *= corr;
         for (uint d = 0; d < HS; d++) acc[d] *= corr;
         for (uint j = 0; j < cnt; j++) {
-            float p = exp(s[j] - tm);
+            float p = s[j] > -1.0e38 ? exp(s[j] - tm) : 0.0;
             l += p;
             for (uint d = 0; d < HS; d++) acc[d] += p * vs[j * HS + d];
         }

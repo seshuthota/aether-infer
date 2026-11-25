@@ -1466,9 +1466,9 @@ enum Media {
 }
 
 /// The LM rows of one image or clip of a prompt. With a GPU model, LFM3-VL
-/// images go through the GPU's encoder (`GpuSession::encode_image`); the
-/// rest run on the CPU: on a CPU session's own threads, else on the model's
-/// media pool.
+/// images and LFM3-Audio clips go through the GPU's encoders
+/// (`GpuSession::encode_image`, `encode_audio`); the rest run on the CPU:
+/// on a CPU session's own threads, else on the model's media pool.
 fn encode_media(engine: &mut Engine, shared: &Shared, media: &Media) -> Result<Vec<f32>, Error> {
     let vision = || shared.vision.as_ref().expect("images need the vision encoder");
     let audio = || shared.audio.as_ref().expect("audio needs the audio encoder");
@@ -1485,6 +1485,14 @@ fn encode_media(engine: &mut Engine, shared: &Shared, media: &Media) -> Result<V
         && let Some(rows) = s.encode_image(vision(), p, pool.as_ref())
     {
         return rows.map_err(Error::backend);
+    }
+    #[cfg(feature = "vulkan")]
+    if let (Engine::Gpu(s), Media::Audio(x)) = (&mut *engine, media) {
+        let a = audio();
+        let feats = a.mel.features_clip(x, pool.as_ref());
+        if let Some(rows) = s.encode_audio(&a.encoder, &feats, pool.as_ref()) {
+            return rows.map_err(Error::backend);
+        }
     }
     Ok(match media {
         Media::Image(p) => vision().encode(p, pool.as_ref()),
