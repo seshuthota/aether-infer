@@ -253,6 +253,15 @@ pub struct LoadOptions {
     /// larger image is scaled down to fit. The checkpoint's own processor
     /// allows 16 M pixels (16 384 tokens), far too many for a phone.
     pub image_max_tokens: usize,
+    /// Runs the mmproj's encoders (LFM3-VL's vision encoder, LFM3-Audio's
+    /// audio encoder) on the GPU whatever the backend runs the LM on: on
+    /// the phone (Adreno 830) they are about twice as fast there as on the
+    /// CPU, while the LM is faster on the CPU or the DSP. Made at load (the
+    /// GPU's pipelines and matrices, about 0.7 s for LFM3-VL's). Needs the
+    /// `vulkan` feature and a GPU with int8 dot products
+    /// ([`ErrorKind::Unsupported`] otherwise). With [`Backend::Gpu`] and
+    /// [`Backend::GpuWithCpuDecode`] the encoders run on the GPU anyway.
+    pub encoders_on_gpu: bool,
 }
 
 impl Default for LoadOptions {
@@ -266,6 +275,7 @@ impl Default for LoadOptions {
             draft: None,
             mmproj: None,
             image_max_tokens: 256,
+            encoders_on_gpu: false,
         }
     }
 }
@@ -302,6 +312,10 @@ struct Shared {
     /// run on (made at the first image or clip), on `media_cores`.
     media_pool: Mutex<Option<ThreadPool>>,
     media_cores: Vec<usize>,
+    /// With [`LoadOptions::encoders_on_gpu`] on a CPU or DSP model: the
+    /// encoders on the GPU.
+    #[cfg(feature = "vulkan")]
+    media_gpu: Option<Mutex<MediaGpu>>,
     /// The engine loaded with the model, or one a dropped session left,
     /// ready for the next session. The GPU and the DSP have only the one;
     /// on the CPU it saves allocating a KV cache again.
@@ -412,6 +426,17 @@ impl Model {
             }
             _ => None,
         };
+        let on_gpu_anyway = matches!(opts.backend, Backend::Gpu | Backend::GpuWithCpuDecode { .. });
+        if opts.encoders_on_gpu && !cfg!(feature = "vulkan") {
+            return Err(Error::unsupported("encoders_on_gpu needs the vulkan feature"));
+        }
+        #[cfg(feature = "vulkan")]
+        let media_gpu = if opts.encoders_on_gpu && !on_gpu_anyway && (vision.is_some() || audio.is_some()) {
+            Some(Mutex::new(MediaGpu::new(vision.as_deref(), audio.as_deref())?))
+        } else {
+            None
+        };
+        let _ = on_gpu_anyway;
         let shared = Shared {
             text: Arc::clone(engine.text_arc()),
             summary: summary(&engine, draft.as_ref()),
@@ -427,6 +452,8 @@ impl Model {
                 Backend::GpuWithCpuDecode { cores } | Backend::GpuWithCpuPrompt { cores } => cores.clone(),
                 _ => (0..std::thread::available_parallelism().map_or(1, |n| n.get())).collect(),
             },
+            #[cfg(feature = "vulkan")]
+            media_gpu,
             idle: Mutex::new(Some(Idle { engine, draft })),
         };
         Ok(Model { shared: Arc::new(shared) })
@@ -1165,6 +1192,38 @@ struct TranscriberInner {
     gpu: Option<Mutex<WhisperOnGpu>>,
 }
 
+/// The encoders on the GPU for a CPU or DSP model
+/// ([`LoadOptions::encoders_on_gpu`]); the encoders' buffers before the
+/// device, which is dropped last.
+#[cfg(feature = "vulkan")]
+struct MediaGpu {
+    vision: Option<crate::model::vision_lfm3::gpu::VisionGpu>,
+    audio: Option<crate::model::lfm3_audio::gpu::AudioGpu>,
+    gpu: crate::kernels::vulkan::Gpu,
+}
+
+// SAFETY: as `WhisperOnGpu`'s: it owns every Vulkan object it uses, and the
+// Mutex around it keeps two threads from using it at once.
+#[cfg(feature = "vulkan")]
+unsafe impl Send for MediaGpu {}
+
+#[cfg(feature = "vulkan")]
+impl MediaGpu {
+    fn new(vision: Option<&Vision>, audio: Option<&Lfm3Audio>) -> Result<MediaGpu, Error> {
+        let gpu = crate::kernels::vulkan::Gpu::new().map_err(|e| Error::unsupported(format!("encoders_on_gpu: {e}")))?;
+        let unsupported = |e: String| Error::unsupported(format!("encoders_on_gpu: {e}"));
+        let vision = match vision {
+            Some(v) => Some(crate::model::vision_lfm3::gpu::VisionGpu::new(&gpu, v).map_err(unsupported)?),
+            None => None,
+        };
+        let audio = match audio {
+            Some(a) => Some(crate::model::lfm3_audio::gpu::AudioGpu::new(&gpu, &a.encoder).map_err(unsupported)?),
+            None => None,
+        };
+        Ok(MediaGpu { vision, audio, gpu })
+    }
+}
+
 /// A GPU session's LM for LFM3-Audio's speech replies: decode steps on the
 /// GPU, the depth decoder and the codec on `pool` (the model's media pool).
 #[cfg(feature = "vulkan")]
@@ -1564,6 +1623,24 @@ enum Media {
 fn encode_media(engine: &mut Engine, shared: &Shared, media: &Media) -> Result<Vec<f32>, Error> {
     let vision = || shared.vision.as_ref().expect("images need the vision encoder");
     let audio = || shared.audio.as_ref().expect("audio needs the audio encoder");
+    #[cfg(feature = "vulkan")]
+    if let Some(m) = &shared.media_gpu {
+        let mut m = m.lock().unwrap_or_else(|p| p.into_inner());
+        let MediaGpu { vision: vg, audio: ag, gpu } = &mut *m;
+        let pool = shared.media_pool()?;
+        let rows = match (media, vg, ag) {
+            (Media::Image(p), Some(vg), _) => Some(vg.encode(gpu, vision(), p, pool.as_ref())),
+            (Media::Audio(x), _, Some(ag)) => {
+                let a = audio();
+                let feats = a.mel.features_clip(x, pool.as_ref());
+                Some(ag.encode(gpu, &a.encoder, &feats, pool.as_ref()))
+            }
+            _ => None,
+        };
+        if let Some(rows) = rows {
+            return rows.map_err(Error::backend);
+        }
+    }
     #[allow(irrefutable_let_patterns)]
     if let Engine::Cpu(s) = engine {
         return Ok(match media {
@@ -2051,6 +2128,7 @@ impl Session {
         let rows: Vec<Vec<f32>> =
             clips.iter().map(|c| encode_media(&mut self.engine, &self.shared, &Media::Audio(c.samples.clone()))).collect::<Result<_, _>>()?;
         let embeds: Vec<(usize, &[f32])> = firsts.iter().zip(&rows).map(|(&f, r)| (f, r.as_slice())).collect();
+        #[cfg(feature = "vulkan")]
         let n = prompt.len();
         // The LM: the CPU's, or the GPU's (its decode on the GPU, or on its
         // CPU copy). A device runs the prompt but its last token, then a
@@ -4507,6 +4585,74 @@ mod tests {
                 println!("{name}: {reply:?}");
                 assert!(!reply.trim().is_empty(), "{name}: no reply");
             }
+        }
+    }
+
+    /// [`LoadOptions::encoders_on_gpu`]: a CPU model's image and audio rows
+    /// come from the GPU encoders (their rows close to the CPU encoders',
+    /// Q8_0 mmproj and 8-bit activations), a greedy chat answers, and a GPU
+    /// model makes no second set of encoders.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn encoders_on_gpu_beside_a_cpu_lm() {
+        let (Some(vl), Some(vmm), Some(au), Some(amm), Some(vref), Some(aref)) = (
+            host_golden("lfm3-vl/gguf/LFM3-VL-2B-Q4_K_M.gguf"),
+            host_golden("lfm3-vl/gguf/mmproj-LFM3-VL-2B-Q8_0.gguf"),
+            host_golden("lfm3-audio/gguf/LFM3-Audio-2B-Q4_K_M.gguf"),
+            host_golden("lfm3-audio/gguf/mmproj-LFM3-Audio-2B-Q8_0.gguf"),
+            golden("lfm3-vl/ref.safetensors"),
+            golden("lfm3-audio/asr.safetensors"),
+        ) else {
+            return;
+        };
+        let get = |st: &crate::format::safetensors::SafeTensors, name: &str| {
+            let v = st.get(name).unwrap();
+            let mut out = vec![0f32; v.numel()];
+            v.to_f32(&mut out);
+            (v.shape.to_vec(), out)
+        };
+        let vst = crate::format::safetensors::SafeTensors::open(vref).unwrap();
+        let ast = crate::format::safetensors::SafeTensors::open(aref).unwrap();
+        let (shape, rgb) = get(&vst, "img0.rgb");
+        let image = Image::new(shape[1], shape[0], rgb.iter().map(|&x| x as u8).collect()).unwrap();
+        let clip = Audio::new(16000, get(&ast, "clip0.samples").1).unwrap();
+        let cores: Vec<usize> = crate::sys::affinity::online_cpus().unwrap().into_iter().take(4).collect();
+        let cases: [(&PathBuf, &PathBuf, Vec<Message>); 2] = [
+            (&vl, &vmm, vec![Message::user_with_images("Describe the image in one sentence.", vec![image.clone()])]),
+            (&au, &amm, vec![Message::system("Perform ASR."), Message::user_with_audio("", vec![clip.clone()])]),
+        ];
+        for (lm, mm, messages) in cases {
+            let name = lm.file_name().unwrap().to_string_lossy().to_string();
+            let load = |backend, encoders_on_gpu| LoadOptions { backend, context: 1024, mmproj: Some(mm.clone()), encoders_on_gpu, ..Default::default() };
+            let m = Model::load(lm, &load(Backend::Cpu { cores: Some(cores.clone()) }, true)).unwrap();
+            assert!(m.shared.media_gpu.is_some(), "{name}: no GPU encoders");
+            let mut s = m.session().unwrap();
+            let media = match (&m.shared.vision, &m.shared.audio) {
+                (Some(v), _) => Media::Image(crate::image::patches(&image, &v.geometry).unwrap()),
+                _ => Media::Audio(clip.samples.clone()),
+            };
+            let want = match &media {
+                Media::Image(p) => m.shared.vision.as_ref().unwrap().encode(p, None),
+                Media::Audio(x) => m.shared.audio.as_ref().unwrap().encode(x, None),
+            };
+            let got = encode_media(&mut s.engine, &s.shared, &media).unwrap();
+            let rel = crate::model::vision_lfm3::gpu::tests::rms_rel(&got, &want);
+            println!("{name}: GPU encoder rows {rel:.2e} RMS of the CPU's");
+            assert!(rel < 0.1, "{name}: GPU encoder rows off the CPU's by {rel:.2e} RMS");
+            let mut reply = Vec::new();
+            let opts = GenerateOptions { thinking: Some(false), temperature: Some(0.0), max_tokens: 16, ..Default::default() };
+            s.chat(&messages, &opts, |t| {
+                reply.extend_from_slice(t);
+                true
+            })
+            .unwrap();
+            let reply = String::from_utf8_lossy(&reply).to_string();
+            println!("{name}: {reply:?}");
+            assert!(!reply.trim().is_empty(), "{name}: no reply");
+            drop(s);
+            drop(m);
+            let g = Model::load(lm, &load(Backend::Gpu, true)).unwrap();
+            assert!(g.shared.media_gpu.is_none(), "{name}: a GPU model made a second set of encoders");
         }
     }
 }

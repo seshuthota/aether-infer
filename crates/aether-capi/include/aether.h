@@ -282,6 +282,15 @@ int aether_open_media_gpu(const char *path, const char *mmproj, const char *core
 int aether_open_media_dsp(const char *path, const char *mmproj, const char *dir, uint32_t max_seq, uint32_t image_max_tokens,
                           AetherSession **out);
 
+/* aether_open_vision / aether_open_audio with LFM3-VL's vision encoder and
+ * LFM3-Audio's audio encoder on the GPU and the LM on the CPU (dir NULL: on
+ * cores) or the Hexagon DSP (dir given, as aether_open_media_dsp; cores
+ * unused). On the phone the encoders are about twice as fast on the GPU,
+ * the LM faster on the CPU or the DSP. Fails with AETHER_ERR_LOAD without
+ * the vulkan feature or a GPU with int8 dot products. */
+int aether_open_media_encoders_gpu(const char *path, const char *mmproj, const char *cores, const char *dir, uint32_t max_seq,
+                                   uint32_t image_max_tokens, AetherSession **out);
+
 /* One clip of mono PCM: n samples in [-1, 1] at rate Hz. */
 typedef struct {
     const float *samples;

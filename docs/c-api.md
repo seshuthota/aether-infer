@@ -54,6 +54,7 @@ cc -O2 -Icrates/aether-capi/include app.c -Ltarget/release -laether
 | `aether_open_audio(path, mmproj, cores, max_seq, &s)` | `aether_open` with LFM3-Audio's audio mmproj, for audio in and speech out |
 | `aether_open_media_gpu(path, mmproj, cores, max_seq, image_max_tokens, &s)` | LFM3-VL or LFM3-Audio on the GPU, the encoder there too; `cores` given: decode on the CPU |
 | `aether_open_media_dsp(path, mmproj, dir, max_seq, image_max_tokens, &s)` | LFM3-VL or LFM3-Audio with the LM on the DSP, the encoder on the CPU |
+| `aether_open_media_encoders_gpu(path, mmproj, cores, dir, max_seq, image_max_tokens, &s)` | LFM3-VL or LFM3-Audio with the encoder on the GPU, the LM on the CPU (`dir` NULL) or the DSP |
 | `aether_chat_audio(s, msgs, n, temperature, top_p, max_tokens, seed, cb, user, &stats_v2)` | `aether_chat` with clips (LFM3-Audio): `AetherAudioMessage`s ([speech.md](speech.md)) |
 | `aether_chat_audio_prompt_len(s, msgs, n, &len)` | the tokens such a conversation takes, its clips included |
 | `aether_chat_speech(s, msgs, n, temperature, top_p, max_tokens, seed, on_text, on_audio, user, &stats_v2)` | a reply in text and speech, interleaved (LFM3-Audio's voice chat; [text-to-speech.md](text-to-speech.md)) |

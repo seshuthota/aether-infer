@@ -87,6 +87,7 @@ Aether's own:
   --cores LIST              the cores as a list (2-7)
   --cpu-prompt              with the GPU: the prompt on the CPU, decode on the GPU
   --cpu-decode              with the GPU: the prompt on the GPU, decode on the CPU (Gemma 4, LFM3)
+  --mmproj-gpu              the mmproj's encoders (images, audio) on the GPU, the LM on -dev
   --queue N                 requests that may wait for a slot (default 64; more get 503)
 
 Accepted and ignored (with a warning): -cb, --cont-batching, -kvu, --kv-unified, --no-webui,
@@ -223,7 +224,14 @@ pub fn main(items: Vec<String>) {
     let groups: Vec<Option<Vec<usize>>> =
         (0..parallel).map(|i| (dev.kind == Kind::Cpu).then(|| cores.iter().skip(i).step_by(parallel).copied().collect())).collect();
 
-    let load = LoadOptions { backend: dev.backend(), context: if ctx == 0 { usize::MAX } else { ctx }, mmproj, image_max_tokens, ..Default::default() };
+    let load = LoadOptions {
+        backend: dev.backend(),
+        context: if ctx == 0 { usize::MAX } else { ctx },
+        mmproj,
+        image_max_tokens,
+        encoders_on_gpu: dev.mmproj_gpu,
+        ..Default::default()
+    };
     let model = Model::load(&model_path, &load).unwrap_or_else(|e| crate::die(e));
     eprintln!("{}", model.summary());
     let slots = Slots::start(&model, groups, queue).unwrap_or_else(|e| crate::die(e));

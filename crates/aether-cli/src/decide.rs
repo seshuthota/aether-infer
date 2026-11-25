@@ -101,7 +101,8 @@ pub fn main(items: Vec<String>) {
     if !images.is_empty() && mmproj.is_none() {
         args.fail("images need the vision encoder: --mmproj FILE");
     }
-    let load = LoadOptions { backend: dev.backend(), context: ctx, mmproj, image_max_tokens: max_tokens, ..Default::default() };
+    let load =
+        LoadOptions { backend: dev.backend(), context: ctx, mmproj, image_max_tokens: max_tokens, encoders_on_gpu: dev.mmproj_gpu, ..Default::default() };
     let model = Model::load(&model, &load).unwrap_or_else(|e| crate::die(e));
     eprintln!("{}", model.summary());
     let mut session = model.session().unwrap_or_else(|e| crate::die(e));

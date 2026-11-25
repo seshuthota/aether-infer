@@ -36,8 +36,9 @@ second).
   -t, --threads N         CPU threads, one per core
   -C, --cpu-mask M        the cores, as a hex mask
   --cores LIST            the cores as a list (2-7)
-
-The CPU runs this command.";
+  -dev, --device DEV      cpu, gpu or dsp (LFM3-Audio's LM; Whisper's encoder)
+  --mmproj-gpu            LFM3-Audio's audio encoder on the GPU, the LM on -dev
+";
 
 /// `hh:mm:ss.mmm`, whisper.cpp's segment times.
 fn clock(t: f64) -> String {
@@ -81,8 +82,10 @@ pub fn main(items: Vec<String>) {
     let language = language.filter(|l| l != "auto");
     let whisper = match mmproj {
         None => Transcriber::load(&model, &dev.backend()),
-        Some(mm) => Model::load(&model, &LoadOptions { backend: dev.backend(), context, mmproj: Some(mm), ..Default::default() })
-            .and_then(|m| Transcriber::from_model(&m)),
+        Some(mm) => {
+            Model::load(&model, &LoadOptions { backend: dev.backend(), context, mmproj: Some(mm), encoders_on_gpu: dev.mmproj_gpu, ..Default::default() })
+                .and_then(|m| Transcriber::from_model(&m))
+        }
     }
     .unwrap_or_else(|e| crate::die(e));
     if let Some(l) = &language

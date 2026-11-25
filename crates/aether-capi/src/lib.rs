@@ -347,7 +347,7 @@ unsafe fn open_with(
     max_seq: u32,
     backend: Backend,
     fallback: Option<Backend>,
-    vision: Option<(PathBuf, usize)>,
+    vision: Option<(PathBuf, usize, bool)>,
 ) -> c_int {
     if out.is_null() {
         set_error("out is null");
@@ -358,11 +358,13 @@ unsafe fn open_with(
         Ok(p) => p,
         Err(code) => return code,
     };
-    let (mmproj, image_max_tokens) = match vision {
-        Some((p, n)) => (Some(p), n),
-        None => (None, LoadOptions::default().image_max_tokens),
+    let (mmproj, image_max_tokens, encoders_on_gpu) = match vision {
+        Some((p, n, g)) => (Some(p), n, g),
+        None => (None, LoadOptions::default().image_max_tokens, false),
     };
-    let load = |backend| Model::load(path, &LoadOptions { backend, context: max_seq as usize, mmproj: mmproj.clone(), image_max_tokens, ..Default::default() });
+    let load = |backend| {
+        Model::load(path, &LoadOptions { backend, context: max_seq as usize, mmproj: mmproj.clone(), image_max_tokens, encoders_on_gpu, ..Default::default() })
+    };
     let mut model = load(backend);
     if let (Err(e), Some(b)) = (&model, fallback)
         && e.kind() == ErrorKind::Unsupported
@@ -442,7 +444,7 @@ pub unsafe extern "C" fn aether_open_vision(
         };
         let n = if image_max_tokens == 0 { LoadOptions::default().image_max_tokens } else { image_max_tokens as usize };
         // SAFETY: caller's contract.
-        unsafe { open_with(path, out, max_seq, Backend::Cpu { cores }, None, Some((PathBuf::from(mmproj), n))) }
+        unsafe { open_with(path, out, max_seq, Backend::Cpu { cores }, None, Some((PathBuf::from(mmproj), n, false))) }
     })
 }
 
@@ -499,7 +501,7 @@ pub unsafe extern "C" fn aether_open_media_gpu(
         };
         let n = if image_max_tokens == 0 { LoadOptions::default().image_max_tokens } else { image_max_tokens as usize };
         // SAFETY: caller's contract.
-        unsafe { open_with(path, out, max_seq, backend, None, Some((PathBuf::from(mmproj), n))) }
+        unsafe { open_with(path, out, max_seq, backend, None, Some((PathBuf::from(mmproj), n, false))) }
     })
 }
 
@@ -528,7 +530,49 @@ pub unsafe extern "C" fn aether_open_media_dsp(
         };
         let n = if image_max_tokens == 0 { LoadOptions::default().image_max_tokens } else { image_max_tokens as usize };
         // SAFETY: caller's contract.
-        unsafe { open_with(path, out, max_seq, Backend::Dsp { dir: Some(dir), threads: 6 }, None, Some((PathBuf::from(mmproj), n))) }
+        unsafe { open_with(path, out, max_seq, Backend::Dsp { dir: Some(dir), threads: 6 }, None, Some((PathBuf::from(mmproj), n, false))) }
+    })
+}
+
+/// [`aether_open_vision`] / [`aether_open_audio`] with LFM3-VL's vision
+/// encoder and LFM3-Audio's audio encoder on the GPU and the LM on the CPU
+/// (`dir` null: on `cores`) or the Hexagon DSP (`dir` given, as
+/// [`aether_open_media_dsp`]; `cores` unused). On the phone the encoders are
+/// about twice as fast on the GPU, the LM faster on the CPU or the DSP.
+/// Fails with `AETHER_ERR_LOAD` without the `vulkan` feature or a GPU with
+/// int8 dot products.
+///
+/// # Safety
+/// `path` and `mmproj` must be NUL-terminated strings, `cores` and `dir`
+/// NUL-terminated or null; `out` as in `aether_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_open_media_encoders_gpu(
+    path: *const c_char,
+    mmproj: *const c_char,
+    cores: *const c_char,
+    dir: *const c_char,
+    max_seq: u32,
+    image_max_tokens: u32,
+    out: *mut *mut AetherSession,
+) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let (mmproj, cores) = match unsafe { (str_arg(mmproj, "mmproj"), cores_arg(cores)) } {
+            (Ok(m), Ok(c)) => (m, c),
+            (Err(code), _) | (_, Err(code)) => return code,
+        };
+        let backend = if dir.is_null() {
+            Backend::Cpu { cores }
+        } else {
+            // SAFETY: caller's contract.
+            match unsafe { str_arg(dir, "dir") } {
+                Ok(d) => Backend::Dsp { dir: Some(PathBuf::from(d)), threads: 6 },
+                Err(code) => return code,
+            }
+        };
+        let n = if image_max_tokens == 0 { LoadOptions::default().image_max_tokens } else { image_max_tokens as usize };
+        // SAFETY: caller's contract.
+        unsafe { open_with(path, out, max_seq, backend, None, Some((PathBuf::from(mmproj), n, true))) }
     })
 }
 
@@ -2291,15 +2335,22 @@ mod tests {
                 AetherAudioMessage { role: AETHER_ROLE_SYSTEM, content: sys.as_ptr(), audio: std::ptr::null(), n_audio: 0 },
                 AetherAudioMessage { role: AETHER_ROLE_USER, content: empty.as_ptr(), audio: &clip, n_audio: 1 },
             ];
-            let mut s: *mut AetherSession = std::ptr::null_mut();
-            let code = aether_open_media_gpu(path.as_ptr(), mm.as_ptr(), std::ptr::null(), 512, 0, &mut s);
-            assert_eq!(code, AETHER_OK, "{:?}", CStr::from_ptr(aether_last_error()));
-            let mut out = Vec::<u8>::new();
-            let code = aether_chat_audio(s, msgs.as_ptr(), 2, 0.0, 1.0, 16, 1, collect, &mut out as *mut _ as *mut c_void, std::ptr::null_mut());
-            assert_eq!(code, AETHER_OK, "{:?}", CStr::from_ptr(aether_last_error()));
-            let text = String::from_utf8(out).unwrap();
-            assert!(text.trim_start().starts_with("And so, my fellow Americans"), "{text:?}");
-            aether_close(s);
+            // The LM on the GPU; then on the CPU with the encoder on the GPU.
+            for split in [false, true] {
+                let mut s: *mut AetherSession = std::ptr::null_mut();
+                let code = if split {
+                    aether_open_media_encoders_gpu(path.as_ptr(), mm.as_ptr(), c"0-3".as_ptr(), std::ptr::null(), 512, 0, &mut s)
+                } else {
+                    aether_open_media_gpu(path.as_ptr(), mm.as_ptr(), std::ptr::null(), 512, 0, &mut s)
+                };
+                assert_eq!(code, AETHER_OK, "{:?}", CStr::from_ptr(aether_last_error()));
+                let mut out = Vec::<u8>::new();
+                let code = aether_chat_audio(s, msgs.as_ptr(), 2, 0.0, 1.0, 16, 1, collect, &mut out as *mut _ as *mut c_void, std::ptr::null_mut());
+                assert_eq!(code, AETHER_OK, "{:?}", CStr::from_ptr(aether_last_error()));
+                let text = String::from_utf8(out).unwrap();
+                assert!(text.trim_start().starts_with("And so, my fellow Americans"), "split {split}: {text:?}");
+                aether_close(s);
+            }
         }
     }
 

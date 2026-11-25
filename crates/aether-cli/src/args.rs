@@ -99,6 +99,9 @@ pub struct Device {
     /// With the GPU: run the prompt on the GPU and decode on the CPU
     /// (`Backend::GpuWithCpuDecode`).
     pub cpu_decode: bool,
+    /// The mmproj's encoders on the GPU whatever runs the LM
+    /// (`LoadOptions::encoders_on_gpu`).
+    pub mmproj_gpu: bool,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
@@ -178,6 +181,7 @@ impl Device {
             }
             "--cpu-prompt" => self.cpu_prompt = true,
             "--cpu-decode" => self.cpu_decode = true,
+            "--mmproj-gpu" => self.mmproj_gpu = true,
             _ => return false,
         }
         true

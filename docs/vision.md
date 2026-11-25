@@ -120,7 +120,10 @@ counted.
 - LFM3-VL's chat runs on every backend: on the GPU (`Backend::Gpu`,
   `GpuWithCpuDecode`) the vision encoder runs there too (int8 products;
   1.4 s for a 1024-patch image on the PC's Intel GPU, against about 15 s
-  on its CPU), on the DSP it runs on the CPU's cores. Intern-Decision's
+  on its CPU), on the DSP it runs on the CPU's cores.
+  `LoadOptions::encoders_on_gpu` (`--mmproj-gpu`; C:
+  `aether_open_media_encoders_gpu`) runs the encoder on the GPU beside an
+  LM on the CPU or the DSP. Intern-Decision's
   images (`decide_images`) are CPU only.
 - Images in user messages only; not with prompt lookup or a draft model.
 - No video (the model's `<|video|>`), and one vision model family for

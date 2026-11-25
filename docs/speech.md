@@ -7,7 +7,8 @@ License v1.0), a chat model that also hears and speaks ([below](#lfm3-audio-a-ch
 The CPU runs them. On the GPU (`Backend::Gpu`, the `vulkan` feature):
 Whisper's encoder (its matrices as Q8_0; the decoder stays on the CPU), and
 LFM3-Audio's LM with its audio encoder; LFM3-Audio's LM also runs on the
-DSP (its encoder then on the CPU). Moonshine refuses the other backends
+DSP (its encoder then on the CPU, or on the GPU with
+`LoadOptions::encoders_on_gpu`, `--mmproj-gpu`). Moonshine refuses the other backends
 (`Unsupported`) for now.
 
 | Whisper's encoder, one 30 s window, PC (x86 CPU f32 / Intel GPU Q8_0) | CPU | GPU |
