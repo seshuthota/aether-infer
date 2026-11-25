@@ -214,32 +214,39 @@ of 3 blocks over 12 slots), then the codec; Qwen3-TTS after.
 
 ## On the phone (2026-11-26; ../Aether/results/multimodal-devices/phone-2026-11-26.md)
 
-| request | CPU | GPU | DSP |
-| --- | --- | --- | --- |
-| LFM3-VL, one image, 275-token prompt | 2.2–2.4 s | 4.6 s | 3.8 s |
-| LFM3-Audio ASR, jfk (11 s) | 1.6–6.3 s (scatter on battery) | 4.5 s | 1.6–2.0 s |
-| Whisper tiny / base, jfk | 0.51 / 3.46 s | 0.33 / 1.97 s | — |
+Screen kept awake (a WAKEUP keepalive; asleep the CPU caps drop to
+1.79 / 1.02 GHz, which spoiled a first set of CPU and DSP numbers), two
+rounds, battery:
+
+| request | CPU | GPU | DSP | CPU + GPU encoder | DSP + GPU encoder |
+| --- | --- | --- | --- | --- | --- |
+| LFM3-VL, one image, 275-token prompt | 2.28–2.31 s | 4.5–5.1 s | 1.68–1.78 s | 1.82–2.21 s | 1.40–1.57 s |
+| LFM3-Audio ASR, jfk (11 s) | 1.49–1.70 s | 3.3–3.6 s | 1.58–1.69 s | 1.69–1.74 s | 1.87–1.90 s |
+| Whisper tiny / base, jfk | 0.35–0.37 / 0.75–0.80 s | 0.33–0.36 / 0.68–0.69 s | — | | |
+| LFM3-Audio voice chat (text question) | 1.5–1.9x real time | 0.9–1.1x | — | | |
 
 - M1 on the DSP works: the same replies, image and clip rows in the
   prompt (HMX batches).
-- LFM3-VL's GPU encoder: blocks about 0.6 s against about 1.2 s for the
-  CPU's whole encoder; but LFM3's LM is slower on the Adreno (a 253-token
-  prompt 2.68 s against 1.11 s; decode 30–33 against 43–48 tok/s), so the
-  GPU route loses overall.
+- LFM3's LM is about 2x slower on the Adreno than on the CPU (prompt;
+  decode 30–33 against 47–49 tok/s), so the whole-GPU routes lose.
+- The split route (`LoadOptions::encoders_on_gpu`, `--mmproj-gpu`, C
+  `aether_open_media_encoders_gpu`) pays for images (-17 to -20 %, about
+  0.27 GB more), not for audio (LFM3-Audio's encoder is a small part of the
+  request; the hand-off costs more).
 - Making the GPU encoder took 3.4 s at the first image: one `qx_gemm_q8`
   pipeline per product, 47 ms each on the Adreno. `QxKernels` makes one
-  per (type, accum): 0.69 s.
+  per (type, accum): 0.69 s, now paid at load on the split route.
 - `AETHER_GPU_PROFILE=1` prints the vision encoder's per-stage times (each
   stage its own submission) and its setup time.
-- Next on this evidence: the encoders on the GPU with the LM on the CPU
-  or the DSP (a route the API does not have yet), and LFM3's prompt on the
-  Adreno.
+- Next on this evidence: LFM3's prompt and decode on the Adreno (the GPU
+  LM is what keeps M3's speech output on the GPU from paying), and the NPU
+  (M4) for the speech pieces, where the DSP already leads for the LM.
 
 ## Progress
 
 | Step | State |
 | --- | --- |
-| M0 | waits for the phone |
-| M1 | done on the PC (GPU); the DSP and the phone timing owed |
+| M0 | done: phone table above (CPU, GPU, DSP, split) |
+| M1 | done: GPU and DSP, on the PC and the phone |
 | M3 | LFM3-Audio's voice chat runs its LM on the GPU (PC); depth decoder, codec and Qwen3-TTS next |
-| M2 | LFM3-VL's, LFM3-Audio's and Whisper's encoders on the GPU, checked on the PC, in the API and the C ABI; phone timing owed (and whether Whisper's GPU path beats the phone's CPU) |
+| M2 | LFM3-VL's, LFM3-Audio's and Whisper's encoders on the GPU, checked on the PC, in the API and the C ABI; timed on the phone (the split route pays for images; Whisper base's GPU encoder slightly, tiny's not) |
