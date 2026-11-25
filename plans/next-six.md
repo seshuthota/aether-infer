@@ -722,7 +722,7 @@ Full numbers: `../Aether/results/next-six/t5/p0.md`.
 | P0 | Done: `vk_gemma_decode` (wall, GPU, CPU part, stages, at depths) and the `profile_lfm3` fix; Qwen with `vk_decode` | table per model at 0 / 512 / 2048 (results above) |
 | P1 | `q4_0_gemv_t` split along the blocks for matrices with few rows (`Gpu::q4_0_gemv_t_split`; `Options::gemv_unsplit` for the A/B) | the GEMV goldens at every split; PPL/KL identical to the unsplit path; phone time A/B |
 | P2 | `attention_gqa.comp`: decode attention, a workgroup per (K/V head, chunk) for the whole query group, K and V through shared memory (`Options::attn_per_head` for the A/B) | the attention goldens (87 cases fit, windows included); PPL/KL identical to the per-head path; decode at depth 0, 512 and 2048 |
-| P3 | Int8 decode for `GemmaGpu` (x quantized to 8 bits and `qx_gemv_q8`, as `GpuModel` does; a `q4_0_gemv_t` int8 sibling for `MatQ4_0T`) | GPU tests; PPL/KL within the int8 prompt path's bounds; phone A/B |
+| P3 | Int8 decode for `GemmaGpu`'s matrices on `qx_gemv`'s layout (K-quants, Q8_0, the classifier): x quantized once per product (`quant_x`), `qx_gemv_q8`, as `GpuModel`; `Options::decode_f32` keeps f32. Gemma 4 Q4_0's `MatQ4_0T` products stay f32 (Qwen's Q4_0 gained nothing from int8) | GPU tests (`lfm3_int8_decode_matches_f32`; the prompt-vs-decode tests pinned to f32 decode); PPL/KL against f32 decode; phone A/B |
 | P4 | The narrow K-quant products (`qx_gemv`, LFM3's down and out_proj) | goldens; PPL/KL; phone A/B |
 | P5 | Re-measure all three models on the phone (cooled, same session, alternated with the CPU); write up why the GPU is still behind where it is | numbers with conditions in `../Aether/results/next-six/t5/` |
 
@@ -731,6 +731,17 @@ decode gives 1 chunk PPL 24.4528 / KL 0.338459, the same to the digit as
 the old path on the same build. The baseline recorded above (24.4536 /
 0.338552) predates `main` `c1a5d12`. LFM3 Q4_K_M with 2 chunks of
 `kl-base-bf16-8.bin` gives 14.0375 / 0.065498 on both paths.
+
+P3 (PC): LFM3 Q4_K_M decode, 8 chunks: int8 **18.4232 / KL 0.098334**,
+same top 84.853 %, against f32 18.3443 / 0.092680 (85.049 %) and the
+CPU's 18.2242 / 0.085114. That is +0.4 % PPL and +6 % KL. The loss is
+spread over the products: keeping one input in f32 (xb: q/k/v, in_proj,
+gate/up; att: wo, out_proj; hg: down) recovers 0.0044, 0.0018 and
+0.0015 of the 0.0057, so it is the 8-bit activations, not one stage. On
+the PC's Intel GPU int8 decodes LFM3 at 22.7 tok/s against 11.2.
+Gemma 4 Q4_0 (only its Q8_0 classifier changes): 24.4540 / 0.337853
+against 24.4528 / 0.338459. Whether int8 stays the default is the phone
+A/B's call.
 
 **Done when** P0–P5 are done and the results say, for each model, the GPU
 decode per-token time and what it is made of. Being faster than the CPU
@@ -842,5 +853,5 @@ Update this table as tasks finish.
 | T2 | H0–H9 done (PR #10); H10 (streaming input) and llama.cpp's mtmd as a second reference not done |
 | T3 | parked (2026-11-14): C0–C4 done on `kv-f16`, draft PR #9 not merged; the f16 cache saves 32–70 MB but is slower on the phone (`plans/kv-cache.md` on that branch). Prompt speed is the next focus instead |
 | T4 | not started |
-| T5 | in progress on `gpu-decode`: P0 done (the submit overhead was a profiler bug); P1 and P2 written and checked on the PC, phone timing owed |
+| T5 | in progress on `gpu-decode`: P0 done (the submit overhead was a profiler bug); P1, P2 and P3 written and checked on the PC, phone timing owed |
 | T6 | done (Open WebUI STT needs MP3, open) |

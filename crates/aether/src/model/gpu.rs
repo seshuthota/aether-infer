@@ -325,6 +325,8 @@ pub struct Options {
     /// decoded Qwen2.5-0.5B Q4_K_M at 86-102 tok/s against 62-64, Q4_0 at
     /// the same speed, with the same perplexity (results/phase-l3.md, steps
     /// 23-24).
+    /// [`GemmaGpu`] likewise for its matrices on `qx_gemv`'s layout (every
+    /// format but its `MatQ4_0T` Q4_0, the classifier included).
     pub decode_f32: bool,
     /// A prompt's attention with one workgroup per token
     /// (`attention.comp`, as decode) instead of the tiled shader

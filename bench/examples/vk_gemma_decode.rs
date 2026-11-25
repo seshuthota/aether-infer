@@ -16,12 +16,14 @@
 //!
 //! ```text
 //! cargo run --release --target aarch64-linux-android --features vulkan --example vk_gemma_decode -- \
-//!     MODEL.gguf [DEPTHS, default 0,512,2048] [TOKENS, default 32] [spin] [per-head] [unsplit] [plain]
+//!     MODEL.gguf [DEPTHS, default 0,512,2048] [TOKENS, default 32] [spin] [per-head] [unsplit] [dec-f32] [plain]
 //! ```
 //!
 //! `per-head`: decode attention with `attention.comp` per query head
 //! (`Options::attn_per_head`); `unsplit`: the Q4_0 decode products one
 //! thread a row (`Options::gemv_unsplit`), the A/B of T5's P2 and P1;
+//! `dec-f32`: the products on `qx_gemv`'s layout with x in f32 instead of
+//! int8 (`Options::decode_f32`, P3);
 //! `plain`: the wall time only (no profiled build).
 //!
 //! The prefix up to each depth goes through the prompt pass; the tokens
@@ -50,16 +52,17 @@ fn main() {
     let flags: Vec<String> = args.collect();
     let flag = |f: &str| flags.iter().any(|a| a == f);
     let spin = flag("spin");
-    let opt = Options { attn_per_head: flag("per-head"), gemv_unsplit: flag("unsplit"), ..Options::default() };
+    let opt = Options { attn_per_head: flag("per-head"), gemv_unsplit: flag("unsplit"), decode_f32: flag("dec-f32"), ..Options::default() };
     let ctx = depths.iter().max().unwrap() + n + 64;
     let gpu = Gpu::new().unwrap();
     println!(
-        "# {} on {} | {n} tokens per depth | fence {} | attention {} | Q4_0 products {}",
+        "# {} on {} | {n} tokens per depth | fence {} | attention {} | Q4_0 products {} | other products x in {}",
         path.display(),
         gpu.info.name,
         if spin { "polled" } else { "slept on" },
         if opt.attn_per_head { "per query head" } else { "per K/V head where it fits" },
-        if opt.gemv_unsplit { "unsplit" } else { "split by rows" }
+        if opt.gemv_unsplit { "unsplit" } else { "split by rows" },
+        if opt.decode_f32 { "f32" } else { "int8 where the GPU has it" }
     );
     println!("depth,wall_ms,tok_s,gpu_ms,cpu_before_ms,rest_ms");
 

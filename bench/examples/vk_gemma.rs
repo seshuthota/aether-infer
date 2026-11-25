@@ -8,7 +8,8 @@
 //!       testdata/gguf/gemma-4-E2B-it-Q4_0.gguf KLBASE [CHUNKS] [decode|batch|batch-f32]
 //!
 //! A fifth argument `old` runs the decode step as before T5
-//! (`Options::attn_per_head`, `Options::gemv_unsplit`).
+//! (`Options::attn_per_head`, `Options::gemv_unsplit`); `dec-f32` keeps its
+//! products in f32 (`Options::decode_f32`).
 //!
 //! `batch` uses the prompt pass with the int8 products (`q4_0_gemm_q8`)
 //! where the GPU has int8 dot products; `batch-f32` keeps `qx_gemm` (the
@@ -31,7 +32,9 @@ fn main() {
     let mode = args.next().unwrap_or_default();
     // `old` (after the mode): the decode step's attention per query head and
     // its Q4_0 products unsplit, as before T5 (the A/B of P1/P2).
-    let old = args.next().is_some_and(|a| a == "old");
+    // `dec-f32`: the decode step's products with x in f32 (`Options::decode_f32`).
+    let extra = args.next().unwrap_or_default();
+    let (old, decode_f32) = (extra == "old", extra == "dec-f32");
     let (batched, f32_gemm, attn_flash) = match mode.as_str() {
         "" | "decode" => (false, false, false),
         "batch" => (true, false, false),
@@ -50,7 +53,7 @@ fn main() {
         &gpu,
         config,
         weights,
-        Options { all_logits: batched, f32_gemm, attn_flash, attn_per_head: old, gemv_unsplit: old, ..Options::default() },
+        Options { all_logits: batched, f32_gemm, attn_flash, attn_per_head: old, gemv_unsplit: old, decode_f32, ..Options::default() },
     )
     .unwrap_or_else(|e| panic!("{e}"));
     let vocab = m.config.vocab_size;
