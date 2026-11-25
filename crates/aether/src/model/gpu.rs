@@ -61,7 +61,7 @@ enum Mat {
 
 /// The matrices `ws` (all the same format), one under the other, as one
 /// owned weight.
-fn concat(ws: &[(&Weight, usize)]) -> Option<Weight> {
+pub(crate) fn concat(ws: &[(&Weight, usize)]) -> Option<Weight> {
     macro_rules! join {
         ($v:ident) => {
             Weight::$v(Store::Owned(ws.iter().map(|(w, _)| if let Weight::$v(b) = w { Some(b.to_vec()) } else { None }).collect::<Option<Vec<_>>>()?.concat()))

@@ -643,8 +643,13 @@ pub(crate) fn embeds_within<'a>(embeds: &[(usize, &'a [f32])], a: usize, b: usiz
 /// copy of the model; sampling runs on the CPU.
 #[cfg(feature = "vulkan")]
 pub struct GpuSession {
-    // Declared before `gpu`: its buffers must be freed while the device lives.
+    // Declared before `gpu` (as `vision`): its buffers must be freed while
+    // the device lives.
     pub model: crate::model::gpu::GpuNet,
+    /// LFM3-VL's vision encoder on this GPU (before `gpu`, as `model`), made at the first image
+    /// ([`GpuSession::encode_image`]); `Err` once it could not be (the
+    /// images then go through the CPU's encoder).
+    pub vision: Option<Result<crate::model::vision_lfm3::gpu::VisionGpu, String>>,
     pub gpu: crate::kernels::vulkan::Gpu,
     pub text: Arc<Text>,
     /// With [`GpuSession::open_hybrid`]: the CPU model that runs the
@@ -680,7 +685,7 @@ impl GpuSession {
         let text = Text::from_gguf(&g)?;
         let gpu = crate::kernels::vulkan::Gpu::new().map_err(io::Error::other)?;
         let model = crate::model::gpu::GpuNet::with(&gpu, config, weights, opt).map_err(io::Error::other)?;
-        Ok(GpuSession { model, gpu, text: Arc::new(text), cpu: None, decode: None, decode_cores: Vec::new(), lookup_fixed: false })
+        Ok(GpuSession { model, gpu, text: Arc::new(text), cpu: None, decode: None, decode_cores: Vec::new(), lookup_fixed: false, vision: None })
     }
 
     /// [`GpuSession::open`] plus a CPU copy of the model on `cores` for the
@@ -750,7 +755,7 @@ impl GpuSession {
         let (config, weights, _) = gguf::load(path, max_seq)?;
         let mut cpu = Transformer::new(config, weights);
         cpu.set_pool(ThreadPool::new(cores)?);
-        Ok(GpuSession { model, gpu, text: Arc::new(text), cpu: None, decode: Some(cpu), decode_cores: cores.to_vec(), lookup_fixed: false })
+        Ok(GpuSession { model, gpu, text: Arc::new(text), cpu: None, decode: Some(cpu), decode_cores: cores.to_vec(), lookup_fixed: false, vision: None })
     }
 
     /// Runs `tokens` from position `start` (the KV cache holds 0..start)
@@ -798,6 +803,19 @@ impl GpuSession {
             return Ok(logits);
         }
         self.gpu_batches(tokens, start, embeds, dim)
+    }
+
+    /// The LM rows of image `p` from `v`'s encoder on this GPU (LFM3-VL; the
+    /// patch embedding on `pool`), or `None` where the GPU cannot run it
+    /// (another encoder, no int8 dot products), for the CPU's encoder.
+    pub fn encode_image(&mut self, v: &crate::model::vision::Vision, p: &crate::image::Patches, pool: Option<&ThreadPool>) -> Option<Result<Vec<f32>, String>> {
+        if self.vision.is_none() {
+            self.vision = Some(crate::model::vision_lfm3::gpu::VisionGpu::new(&self.gpu, v));
+        }
+        match self.vision.as_mut() {
+            Some(Ok(vg)) => Some(vg.encode(&self.gpu, v, p, pool)),
+            _ => None,
+        }
     }
 
     /// `tokens` at `start ..` through the GPU's batched pass, a batch at a

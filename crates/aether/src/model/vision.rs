@@ -65,7 +65,7 @@ struct Block {
 }
 
 /// The Qwen3-VL ViT's blocks.
-struct QwenTower {
+pub(crate) struct QwenTower {
     heads: usize,
     ffn: usize,
     eps: f32,
@@ -77,7 +77,7 @@ struct QwenTower {
     blocks: Vec<Block>,
 }
 
-enum Tower {
+pub(crate) enum Tower {
     Qwen(QwenTower),
     Lfm3(Lfm3Tower),
 }
@@ -87,16 +87,16 @@ pub struct Vision {
     /// The LM width of one merged token.
     pub out_dim: usize,
     pub kind: Kind,
-    dim: usize,
-    patch: Weight,
-    tower: Tower,
+    pub(crate) dim: usize,
+    pub(crate) patch: Weight,
+    pub(crate) tower: Tower,
     /// The merger's LayerNorm and its epsilon.
-    merge_ln: (AlignedBuf, AlignedBuf),
-    merge_eps: f32,
-    fc1: Weight,
-    fc1_b: AlignedBuf,
-    fc2: Weight,
-    fc2_b: AlignedBuf,
+    pub(crate) merge_ln: (AlignedBuf, AlignedBuf),
+    pub(crate) merge_eps: f32,
+    pub(crate) fc1: Weight,
+    pub(crate) fc1_b: AlignedBuf,
+    pub(crate) fc2: Weight,
+    pub(crate) fc2_b: AlignedBuf,
 }
 
 pub(crate) fn bad(msg: String) -> io::Error {

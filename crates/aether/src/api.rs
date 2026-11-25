@@ -1465,6 +1465,33 @@ enum Media {
     Audio(Vec<f32>),
 }
 
+/// The LM rows of one image or clip of a prompt. With a GPU model, LFM3-VL
+/// images go through the GPU's encoder (`GpuSession::encode_image`); the
+/// rest run on the CPU: on a CPU session's own threads, else on the model's
+/// media pool.
+fn encode_media(engine: &mut Engine, shared: &Shared, media: &Media) -> Result<Vec<f32>, Error> {
+    let vision = || shared.vision.as_ref().expect("images need the vision encoder");
+    let audio = || shared.audio.as_ref().expect("audio needs the audio encoder");
+    #[allow(irrefutable_let_patterns)]
+    if let Engine::Cpu(s) = engine {
+        return Ok(match media {
+            Media::Image(p) => vision().encode(p, s.model.pool()),
+            Media::Audio(x) => audio().encode(x, s.model.pool()),
+        });
+    }
+    let pool = shared.media_pool()?;
+    #[cfg(feature = "vulkan")]
+    if let (Engine::Gpu(s), Media::Image(p)) = (&mut *engine, media)
+        && let Some(rows) = s.encode_image(vision(), p, pool.as_ref())
+    {
+        return rows.map_err(Error::backend);
+    }
+    Ok(match media {
+        Media::Image(p) => vision().encode(p, pool.as_ref()),
+        Media::Audio(x) => audio().encode(x, pool.as_ref()),
+    })
+}
+
 fn audio_key(a: &Audio) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2276,23 +2303,10 @@ impl Session {
         let mut logits = if fresh.is_empty() {
             self.engine.prefill(&prompt[start..], start)?
         } else {
-            let (vision, audio) = (self.shared.vision.clone(), self.shared.audio.clone());
-            let encode = |pool: Option<&ThreadPool>| -> Vec<Vec<f32>> {
-                fresh
-                    .iter()
-                    .map(|i| match &i.media {
-                        Media::Image(p) => vision.as_ref().expect("images need the vision encoder").encode(p, pool),
-                        Media::Audio(x) => audio.as_ref().expect("audio needs the audio encoder").encode(x, pool),
-                    })
-                    .collect()
-            };
-            // The encoders run on the CPU: on the session's own threads,
-            // or with a GPU or DSP model on the model's media pool.
-            let rows = match &*self.engine {
-                Engine::Cpu(s) => encode(s.model.pool()),
-                #[allow(unreachable_patterns)]
-                _ => encode(self.shared.media_pool()?.as_ref()),
-            };
+            let mut rows = Vec::with_capacity(fresh.len());
+            for i in &fresh {
+                rows.push(encode_media(&mut self.engine, &self.shared, &i.media)?);
+            }
             let embeds: Vec<(usize, &[f32])> = fresh.iter().zip(&rows).map(|(i, r)| (i.span.first, r.as_slice())).collect();
             self.engine.prefill_with(&prompt[start..], start, &embeds)?
         };

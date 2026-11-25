@@ -31,6 +31,10 @@ use crate::weight::Weight;
 /// mmproj GGUF does not carry it.
 const THETA: f32 = 1e6;
 
+#[cfg(feature = "vulkan")]
+#[path = "vision_lfm3_gpu.rs"]
+pub(crate) mod gpu;
+
 enum Operator {
     Attention {
         q: Weight,

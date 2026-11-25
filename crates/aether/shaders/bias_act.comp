@@ -1,0 +1,25 @@
+#version 450
+// x[t][i] += b[i] over `count` values of rows `width` long; with GELU, then
+// GELU (erf form, `vision::gelu_erf`: erf from the Chebyshev fit of
+// Numerical Recipes' erfcc, fractional error below 1.2e-7).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer B { float b[]; };
+layout(push_constant) uniform P { uint count; uint width; };
+layout(constant_id = 0) const bool GELU = false;
+
+float erf_(float v) {
+    float z = abs(v);
+    float t = 1.0 / (1.0 + 0.5 * z);
+    float r = t * exp(-z * z - 1.26551223 + t * (1.00002368 + t * (0.37409196 + t * (0.09678418 + t * (-0.18628806
+        + t * (0.27886807 + t * (-1.13520398 + t * (1.48851587 + t * (-0.82215223 + t * 0.17087277)))))))));
+    return v >= 0.0 ? 1.0 - r : r - 1.0;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= count) return;
+    float v = x[i] + b[i % width];
+    if (GELU) v = 0.5 * v * (1.0 + erf_(v * 0.70710678118654752));
+    x[i] = v;
+}

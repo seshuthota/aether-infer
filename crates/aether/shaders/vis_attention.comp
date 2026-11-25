@@ -1,0 +1,66 @@
+#version 450
+// Bidirectional grouped-query attention over a batch of n patches (LFM3-VL's
+// vision encoder: every patch sees every patch). Workgroup (b, h): queries
+// 64b .. 64b + 63 of head h (K/V head h / (heads / kv_heads)), a thread per
+// query. Keys and values go through shared memory 32 positions at a time;
+// each thread keeps its query, its running max and sum, and its output in
+// registers (the online softmax, rescaled once per tile).
+//
+// A patch's row of `qkv` is `stride` floats; q of head h at h · HS, k of
+// K/V head g at koff + g · HS, v at voff + g · HS. The output row of a patch
+// is `ostride` floats, head h at h · HS.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Qkv { float qkv[]; };
+layout(std430, binding = 1) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uint n; uint heads; uint kv_heads; uint stride; uint koff; uint voff; uint ostride; };
+layout(constant_id = 0) const uint HS = 64;
+
+const uint TK = 32;
+shared float ks[TK * HS];
+shared float vs[TK * HS];
+
+void main() {
+    uint b = gl_WorkGroupID.x, h = gl_WorkGroupID.y, id = gl_LocalInvocationID.x;
+    uint g = h / (heads / kv_heads);
+    uint qi = 64 * b + id;
+    bool live = qi < n;
+    float q[HS];
+    float acc[HS];
+    float scale = inversesqrt(float(HS));
+    for (uint d = 0; d < HS; d++) {
+        q[d] = live ? qkv[qi * stride + h * HS + d] * scale : 0.0;
+        acc[d] = 0.0;
+    }
+    float m = -3.0e38, l = 0.0;
+    for (uint j0 = 0; j0 < n; j0 += TK) {
+        barrier();
+        for (uint i = id; i < TK * HS; i += 64) {
+            uint j = j0 + i / HS, d = i % HS;
+            ks[i] = j < n ? qkv[j * stride + koff + g * HS + d] : 0.0;
+            vs[i] = j < n ? qkv[j * stride + voff + g * HS + d] : 0.0;
+        }
+        barrier();
+        uint cnt = min(TK, n - j0);
+        float s[TK];
+        float tm = m;
+        for (uint j = 0; j < TK; j++) {
+            float dot = 0.0;
+            for (uint d = 0; d < HS; d++) dot += q[d] * ks[j * HS + d];
+            s[j] = j < cnt ? dot : -3.0e38;
+            tm = max(tm, s[j]);
+        }
+        float corr = exp(m - tm);
+        l *= corr;
+        for (uint d = 0; d < HS; d++) acc[d] *= corr;
+        for (uint j = 0; j < cnt; j++) {
+            float p = exp(s[j] - tm);
+            l += p;
+            for (uint d = 0; d < HS; d++) acc[d] += p * vs[j * HS + d];
+        }
+        m = tm;
+    }
+    if (live) {
+        float inv = 1.0 / l;
+        for (uint d = 0; d < HS; d++) o[qi * ostride + h * HS + d] = acc[d] * inv;
+    }
+}

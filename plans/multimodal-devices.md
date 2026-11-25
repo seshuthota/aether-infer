@@ -68,9 +68,51 @@ serves image chat, ASR and voice chat.
   `aarch64-linux-android` with `vulkan,hexagon`, not run), and the phone
   GPU timing.
 
+## M2 (in progress): LFM3-VL's vision encoder on the GPU
+
+The tower (14 blocks of width 1024: 6 attention, 8 gated 3 × 3 conv;
+SwiGLU 2560) and the merger, for up to 1024 patches (256 LM tokens):
+about 345 GFLOP an image. On the phone's CPU it was 1.2–1.4 s of a
+3.7 s image prompt (V7).
+
+`model/vision_lfm3_gpu.rs` (`VisionGpu`):
+- every product int8 (`quant_x` pairs + `qx_gemm_q8`, the LM prompt's);
+  the q/k/v and gate/up matrices stacked; `out` and `down` accumulate
+  into x (the residual adds);
+- new shaders: `vis_qk` (per-head RMSNorm + axial RoPE), `vis_attention`
+  (bidirectional GQA, online softmax, K/V through shared memory),
+  `vis_conv` (C · conv3×3(B · x) over the grid), `layernorm`, `bias_act`
+  (bias, GELU erf);
+- the patch embedding (f16) and its RMSNorm stay on the CPU;
+- one submission per block.
+
+`GpuSession::encode_image` makes it at the first image and the API's
+`encode_media` uses it for a GPU model; without int8 dot products (or for
+Qwen3.5's encoder) the CPU's encoder runs.
+
+`lfm3_vl_vision_gpu_matches_transformers` (PC Intel GPU, Q8_0 mmproj),
+against transformers' f32 rows, beside the CPU on the same file. The
+projector's error relative to its largest value:
+
+| image | patches | GPU | CPU |
+| --- | --- | --- | --- |
+| 0 | 1024 | 6.0e-2 | 1.5e-1 |
+| 1 | 1024 | 5.2e-2 | 4.6e-2 |
+| 2 | 512 | 3.8e-1 | 3.1e-1 |
+| 3 | 256 | 3.8e-2 | 3.3e-2 |
+
+Both quantize the activations to 8 bits, and the error grows over the
+blocks on both (GPU block outputs 8.8e-3 at block 0 to 2.8e-1 at block
+13 on image 0). The GPU is as close to transformers as the CPU's
+shipped path. Image 2's 0.31–0.38 is large for both, so f16 activations
+for the encoder are worth a look later. Speed (untraced): 2.4 s on the
+PC's Intel GPU against 24.5 s on its x86 CPU for a 1024-patch image;
+the phone number is owed.
+
 ## Progress
 
 | Step | State |
 | --- | --- |
 | M0 | waits for the phone |
 | M1 | done on the PC (GPU); the DSP and the phone timing owed |
+| M2 | LFM3-VL's encoder on the GPU written and checked on the PC; API wiring done; phone timing owed; LFM3-Audio's and Whisper's encoders next |
