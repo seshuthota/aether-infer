@@ -178,6 +178,9 @@ pub struct GemmaGpu {
     pub batch: usize,
     weights: Weights,
     x: Buffer,
+    /// The normed rows the products read; after a decode step, row 0 is the
+    /// final norm's output ([`GemmaGpu::hidden`]).
+    xb: Buffer,
     ple_in: Buffer,
     /// The prompt's per-layer inputs on the GPU; absent without PLE.
     ple: Option<PleGpu>,
@@ -690,7 +693,7 @@ impl GemmaGpu {
         } else {
             None
         };
-        let mut keep = vec![xb, att, tmp, qkv, hb12, hg, pg, pg2, parts_buf, final_norm, amax_parts];
+        let mut keep = vec![att, tmp, qkv, hb12, hg, pg, pg2, parts_buf, final_norm, amax_parts];
         keep.extend(keep_norms);
         keep.extend(gain);
         let mut kernels = vec![rms, post, attn, merge, flash, geglu, glu, conv, gate, norm_add, softcap, argmax, quant_k];
@@ -704,6 +707,7 @@ impl GemmaGpu {
             batch,
             weights,
             x,
+            xb,
             ple_in,
             ple,
             _xq: xq,
@@ -1035,6 +1039,27 @@ impl GemmaGpu {
         self.params.as_mut_slice::<u32>()[0] = pos as u32;
         gpu.submit(&self.step, self.spin)?;
         Ok(&self.logits.as_slice::<f32>()[..self.config.vocab_size])
+    }
+
+    /// [`GemmaGpu::forward`] of a given input row (`[dim]`, used as it is:
+    /// LFM3-Audio's speech frames). Not with per-layer embeddings.
+    pub fn forward_embed(&mut self, gpu: &Gpu, row: &[f32], pos: usize) -> Result<&[f32]> {
+        let dim = self.config.dim;
+        if self.ple.is_some() || self.config.ple_dim > 0 {
+            return Err("a given input row with per-layer embeddings (Gemma 4) is not supported".into());
+        }
+        assert_eq!(row.len(), dim);
+        self.set_token(0, 0, pos, false);
+        self.x.as_mut_slice::<f32>()[..dim].copy_from_slice(row);
+        self.params.as_mut_slice::<u32>()[0] = pos as u32;
+        gpu.submit(&self.step, self.spin)?;
+        Ok(&self.logits.as_slice::<f32>()[..self.config.vocab_size])
+    }
+
+    /// The last decode step's hidden state after the final norm (what the
+    /// classifier read), as [`crate::model::Transformer::hidden`].
+    pub fn hidden(&self) -> &[f32] {
+        &self.xb.as_slice::<f32>()[..self.config.dim]
     }
 
     /// Debug: writes one token's embedding/RoPE and sets the position.

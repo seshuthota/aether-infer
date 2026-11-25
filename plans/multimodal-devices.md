@@ -198,10 +198,25 @@ against the CPU's 3.3e-2; image 2, 7.5e-2 on both).
 `aether_transcriber_open_gpu` (Whisper). `c_abi_media_on_the_gpu`: the
 audio chat on the GPU gives the jfk transcript, Whisper tiny's words.
 
+## M3 (in progress): LFM3-Audio's voice chat with its LM on the GPU
+
+`lfm3_audio::generate` runs on a `SpeechLm` (the CPU's `Transformer`, or
+`api.rs`'s `GpuLm`: `GemmaGpu::forward` / `forward_embed`, and
+`GemmaGpu::hidden`, the decode step's normed row in `xb`). A device runs
+the prompt but its last token, then a decode step for it, for the hidden
+state. The depth decoder and the codec stay on the CPU (the media pool).
+`voice_chat_runs_its_lm_on_the_gpu` (PC Intel GPU, Q4_K_M LM, Q8_0
+mmproj), on `Gpu` and `GpuWithCpuDecode`: a typed question ("The capital
+of France is Paris…", Whisper hears it) and a spoken one (jfk, "what did
+he say?", through the GPU's audio encoder: the quote, heard). Next: the
+depth decoder on the GPU (about the LM's work a frame: 3 MaskGIT passes
+of 3 blocks over 12 slots), then the codec; Qwen3-TTS after.
+
 ## Progress
 
 | Step | State |
 | --- | --- |
 | M0 | waits for the phone |
 | M1 | done on the PC (GPU); the DSP and the phone timing owed |
+| M3 | LFM3-Audio's voice chat runs its LM on the GPU (PC); depth decoder, codec and Qwen3-TTS next |
 | M2 | LFM3-VL's, LFM3-Audio's and Whisper's encoders on the GPU, checked on the PC, in the API and the C ABI; phone timing owed (and whether Whisper's GPU path beats the phone's CPU) |

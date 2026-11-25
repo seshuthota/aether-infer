@@ -5,7 +5,10 @@ Aether speaks text with **Qwen3-TTS 12 Hz 0.6B CustomVoice** (Qwen, Apache
 24 kHz mono audio, streamed as it is made. It also speaks with
 **LFM3-Audio-2B** (LiquidAI), a chat model that answers in speech, alone or
 interleaved with its text ([below](#lfm3-audio-speech-from-a-chat-model)).
-The CPU runs them; the GPU and the DSP refuse them (`Unsupported`) for now.
+The CPU runs Qwen3-TTS; the GPU and the DSP refuse it (`Unsupported`) for
+now. LFM3-Audio's voice chat also runs with its LM on the GPU
+(`Backend::Gpu`, `GpuWithCpuDecode`; its depth decoder and codec on the
+CPU); the DSP refuses it for now.
 
 ```
 tools/fetch_models.sh qwen3tts     # the small files in testdata/models/, the 1.8 GB checkpoint and

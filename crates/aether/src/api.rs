@@ -1165,6 +1165,35 @@ struct TranscriberInner {
     gpu: Option<Mutex<WhisperOnGpu>>,
 }
 
+/// A GPU session's LM for LFM3-Audio's speech replies: decode steps on the
+/// GPU, the depth decoder and the codec on `pool` (the model's media pool).
+#[cfg(feature = "vulkan")]
+struct GpuLm<'a> {
+    s: &'a mut GpuSession,
+    pool: Option<&'a ThreadPool>,
+}
+
+#[cfg(feature = "vulkan")]
+impl crate::model::lfm3_audio::SpeechLm for GpuLm<'_> {
+    fn step(&mut self, token: usize, pos: usize) -> Result<&[f32], String> {
+        let s = &mut *self.s;
+        s.model.forward(&s.gpu, token, pos)
+    }
+
+    fn step_embed(&mut self, row: &[f32], pos: usize) -> Result<&[f32], String> {
+        let s = &mut *self.s;
+        s.model.forward_embed(&s.gpu, row, pos)
+    }
+
+    fn hidden(&self) -> &[f32] {
+        self.s.model.hidden().expect("checked when the reply began: the per-layer path")
+    }
+
+    fn pool(&self) -> Option<&ThreadPool> {
+        self.pool
+    }
+}
+
 /// Whisper's GPU encoder and its device (the encoder's buffers first: they
 /// are dropped before the device).
 #[cfg(feature = "vulkan")]
@@ -1998,7 +2027,7 @@ impl Session {
         chunk: usize,
         on: &mut dyn FnMut(SpeechEvent) -> bool,
     ) -> Result<Stats, Error> {
-        use crate::model::lfm3_audio::{Mode, Slot, generate, random_order};
+        use crate::model::lfm3_audio::{Mode, Slot, SpeechLm, generate, random_order};
         let a = self
             .chat_audio_model(messages)?
             .ok_or_else(|| Error::unsupported("this model does not speak (an LFM3-Audio model loaded with its audio mmproj)"))?;
@@ -2017,14 +2046,48 @@ impl Session {
         let mode = if prefill == "<|audio_start|>" { Mode::Audio } else { Mode::Interleaved };
         self.history.clear();
         self.images.clear();
-        // Only the CPU without the GPU and DSP features.
-        #[allow(irrefutable_let_patterns)]
-        let Engine::Cpu(cpu) = &mut *self.engine else { return Err(Error::unsupported("speech runs on the cpu backend only, for now")) };
-        let lm = &mut cpu.model;
         let t0 = Instant::now();
-        let rows: Vec<Vec<f32>> = clips.iter().map(|c| a.encode(&c.samples, lm.pool())).collect();
+        // The clips' rows (on a GPU model, through the GPU's encoder).
+        let rows: Vec<Vec<f32>> =
+            clips.iter().map(|c| encode_media(&mut self.engine, &self.shared, &Media::Audio(c.samples.clone()))).collect::<Result<_, _>>()?;
         let embeds: Vec<(usize, &[f32])> = firsts.iter().zip(&rows).map(|(&f, r)| (f, r.as_slice())).collect();
-        let logits = lm.forward_batch_with(&prompt, 0, &embeds).to_vec();
+        let n = prompt.len();
+        // The LM: the CPU's, or the GPU's (its decode on the GPU, or on its
+        // CPU copy). A device runs the prompt but its last token, then a
+        // decode step for that one, which leaves the hidden state the depth
+        // decoder reads.
+        #[cfg(feature = "vulkan")]
+        let media_pool;
+        #[cfg(feature = "vulkan")]
+        let mut on_gpu;
+        let (lm, logits): (&mut dyn SpeechLm, Vec<f32>) = match &mut *self.engine {
+            Engine::Cpu(cpu) => {
+                let l = cpu.model.forward_batch_with(&prompt, 0, &embeds).to_vec();
+                (&mut cpu.model, l)
+            }
+            #[cfg(feature = "vulkan")]
+            Engine::Gpu(s) => {
+                let s = &mut **s;
+                if s.model.hidden().is_none() && s.decode.is_none() {
+                    return Err(Error::unsupported("speech on the gpu runs on the per-layer path (LFM3)"));
+                }
+                s.prefill_with(&prompt[..n - 1], 0, &embeds).map_err(Error::backend)?;
+                match &mut s.decode {
+                    Some(cpu) => {
+                        let l = cpu.forward(prompt[n - 1], n - 1).to_vec();
+                        (cpu, l)
+                    }
+                    None => {
+                        media_pool = self.shared.media_pool()?;
+                        on_gpu = GpuLm { s, pool: media_pool.as_ref() };
+                        let l = on_gpu.step(prompt[n - 1], n - 1).map_err(Error::backend)?.to_vec();
+                        (&mut on_gpu, l)
+                    }
+                }
+            }
+            #[cfg(feature = "hexagon")]
+            Engine::Dsp(_) => return Err(Error::unsupported("speech runs on the cpu and the gpu backends, for now")),
+        };
         let prefill_time = t0.elapsed();
         let nc = depth.codebooks;
         let mut audio: Vec<Sampler> = (0..nc)
@@ -2040,7 +2103,7 @@ impl Session {
         let max_slots = max_slots.min(seq_len - prompt.len());
         let t1 = Instant::now();
         generate(
-            lm,
+            &mut *lm,
             depth,
             &ids,
             logits,
@@ -2086,9 +2149,10 @@ impl Session {
                     frames_only.is_none_or(|m| frames < m)
                 }
             },
-        );
+        )
+        .map_err(Error::backend)?;
         if !stopped {
-            let mut w = codec.decode_next(&mut stream, &pending, cpu.model.pool());
+            let mut w = codec.decode_next(&mut stream, &pending, lm.pool());
             w.extend(codec.finish(&mut stream));
             if !w.is_empty() {
                 on(SpeechEvent::Audio(&w));
@@ -4167,6 +4231,71 @@ mod tests {
         assert!(heard.text.to_lowercase().contains("paris"), "{:?}", heard.text);
         let bad = SpeakOptions { voice: Some("female".into()), ..Default::default() };
         assert_eq!(s.chat_speech(&[Message::user("hi")], &opts, &bad, &mut |_| true).unwrap_err().kind(), ErrorKind::InvalidInput);
+    }
+
+    /// M3: LFM3-Audio's voice chat with its LM on the GPU (`Backend::Gpu`:
+    /// decode steps there too; `GpuWithCpuDecode`), the depth decoder and the
+    /// codec on the CPU: a typed question gets the CPU's greedy text and
+    /// speech Whisper hears saying it; a spoken question (jfk, "what did he
+    /// say?") goes through the GPU's audio encoder.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn voice_chat_runs_its_lm_on_the_gpu() {
+        let (Some(lm), Some(mm), Some(whisper), Some(aref)) = (
+            host_golden("lfm3-audio/gguf/LFM3-Audio-2B-Q4_K_M.gguf"),
+            host_golden("lfm3-audio/gguf/mmproj-LFM3-Audio-2B-Q8_0.gguf"),
+            golden("models/whisper-base"),
+            golden("lfm3-audio/asr.safetensors"),
+        ) else {
+            return;
+        };
+        if crate::kernels::vulkan::Gpu::new().is_err() {
+            return;
+        }
+        let whisper = Transcriber::load(&whisper, &Backend::Cpu { cores: None }).unwrap();
+        let st = crate::format::safetensors::SafeTensors::open(aref).unwrap();
+        let v = st.get("clip0.samples").unwrap();
+        let mut samples = vec![0f32; v.numel()];
+        v.to_f32(&mut samples);
+        let clip = Audio::new(16000, samples).unwrap();
+        let cores: Vec<usize> = crate::sys::affinity::online_cpus().unwrap().into_iter().take(4).collect();
+        let opts = GenerateOptions { temperature: Some(0.0), max_tokens: 400, ..Default::default() };
+        let load = |backend| LoadOptions { backend, context: 1024, mmproj: Some(mm.clone()), ..Default::default() };
+        for backend in [Backend::Gpu, Backend::GpuWithCpuDecode { cores: cores.clone() }] {
+            let name = format!("{backend:?}");
+            let model = Model::load(&lm, &load(backend)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let mut s = model.session().unwrap();
+            let questions = [vec![Message::user("What is the capital of France?")], vec![Message::user_with_audio("What did he say?", vec![clip.clone()])]];
+            for (q, messages) in questions.iter().enumerate() {
+                let (mut text, mut speech) = (Vec::new(), Vec::new());
+                let t0 = std::time::Instant::now();
+                let stats = s
+                    .chat_speech(messages, &opts, &SpeakOptions { seed: 5, ..Default::default() }, &mut |e| {
+                        match e {
+                            SpeechEvent::Text(b) => text.extend_from_slice(b),
+                            SpeechEvent::Audio(a) => speech.extend_from_slice(a),
+                        }
+                        true
+                    })
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                let text = String::from_utf8(text).unwrap();
+                let secs = speech.len() as f64 / 24000.0;
+                let n = speech.len() * 2 / 3;
+                let pcm: Vec<f32> = (0..n).map(|i| speech[(i as f64 * 1.5) as usize]).collect();
+                let heard = whisper.transcribe(&Audio::new(16000, pcm).unwrap(), &TranscribeOptions { language: Some("en".into()), translate: false }).unwrap();
+                println!(
+                    "{name}, question {q}: {text:?}, {secs:.2} s of speech in {:.1} s ({} slots), Whisper heard {:?}",
+                    t0.elapsed().as_secs_f64(),
+                    stats.decode_tokens,
+                    heard.text
+                );
+                assert_eq!(stats.finish, Finish::EndOfGeneration, "{name}");
+                assert!(secs > 1.0, "{name}: {secs:.2} s of speech");
+                let key = if q == 0 { "paris" } else { "country" };
+                assert!(text.to_lowercase().contains(key), "{name}: {text:?}");
+                assert!(heard.text.to_lowercase().contains(key), "{name}: Whisper heard {:?}", heard.text);
+            }
+        }
     }
 
     /// H5: `Transcriber::from_model` on LFM3-Audio gives the H4 transcripts

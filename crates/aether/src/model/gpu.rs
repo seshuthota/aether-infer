@@ -1283,6 +1283,23 @@ impl GpuNet {
         }
     }
 
+    /// [`GemmaGpu::forward_embed`]: a decode step of a given input row
+    /// (LFM3-Audio's speech frames).
+    pub fn forward_embed(&mut self, gpu: &Gpu, row: &[f32], pos: usize) -> Result<&[f32]> {
+        match self {
+            GpuNet::Uniform(_) => Err("given input rows run on the per-layer GPU path (LFM3) only".into()),
+            GpuNet::Gemma(m) => m.forward_embed(gpu, row, pos),
+        }
+    }
+
+    /// [`GemmaGpu::hidden`], on the per-layer path; `None` on the uniform one.
+    pub fn hidden(&self) -> Option<&[f32]> {
+        match self {
+            GpuNet::Uniform(_) => None,
+            GpuNet::Gemma(m) => Some(m.hidden()),
+        }
+    }
+
     pub fn forward_batch(&mut self, gpu: &Gpu, tokens: &[usize], pos: usize) -> Result<&[f32]> {
         match self {
             GpuNet::Uniform(m) => m.forward_batch(gpu, tokens, pos),
