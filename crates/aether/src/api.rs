@@ -1159,16 +1159,43 @@ struct TranscriberInner {
     speech: Speech,
     /// One transcription at a time runs on the pool (it has one job slot).
     pool: Mutex<Option<ThreadPool>>,
+    /// With [`Backend::Gpu`]: Whisper's encoder on the GPU (the decoder
+    /// stays on the pool).
+    #[cfg(feature = "vulkan")]
+    gpu: Option<Mutex<WhisperOnGpu>>,
 }
+
+/// Whisper's GPU encoder and its device (the encoder's buffers first: they
+/// are dropped before the device).
+#[cfg(feature = "vulkan")]
+struct WhisperOnGpu {
+    encoder: crate::model::whisper::gpu::WhisperGpu,
+    gpu: crate::kernels::vulkan::Gpu,
+}
+
+// SAFETY: as `GpuSession`'s: a WhisperOnGpu owns every Vulkan object it
+// uses (the device, its queue and command pool, the encoder's buffers and
+// their CPU mappings) and shares none, so moving it to another thread moves
+// all of them; the Mutex around it keeps two threads from using it at once.
+#[cfg(feature = "vulkan")]
+unsafe impl Send for WhisperOnGpu {}
 
 impl Transcriber {
     /// Loads a speech checkpoint directory (Whisper or Moonshine Streaming;
-    /// `config.json`'s `model_type` selects it). The CPU runs it (the GPU and
-    /// the DSP are [`ErrorKind::Unsupported`] for now); `cores` as for a
-    /// [`Model`], every core when `None`.
+    /// `config.json`'s `model_type` selects it). The CPU runs it, `cores`
+    /// as for a [`Model`] (every core when `None`). Whisper also takes
+    /// [`Backend::Gpu`] (with the `vulkan` feature and int8 dot products):
+    /// its encoder then runs on the GPU, its matrices as Q8_0, and the
+    /// decoder on every core. The other backends are
+    /// [`ErrorKind::Unsupported`] for now.
     pub fn load(path: impl AsRef<Path>, backend: &Backend) -> Result<Transcriber, Error> {
         let path = path.as_ref();
-        let Backend::Cpu { cores } = backend else { return Err(Error::unsupported("speech recognition runs on the cpu backend for now")) };
+        let (cores, on_gpu) = match backend {
+            Backend::Cpu { cores } => (cores, false),
+            #[cfg(feature = "vulkan")]
+            Backend::Gpu => (&None, true),
+            _ => return Err(Error::unsupported("speech recognition runs on the cpu backend (and Whisper's encoder on the gpu) for now")),
+        };
         let config = std::fs::read_to_string(path.join("config.json")).map_err(|e| Error::load(path, e))?;
         let config = crate::format::json::Json::parse(&config)
             .map_err(|e| Error::load(path, io::Error::new(io::ErrorKind::InvalidData, format!("config.json: {e}"))))?;
@@ -1196,7 +1223,26 @@ impl Transcriber {
             None => (0..std::thread::available_parallelism().map_or(1, |n| n.get())).collect(),
         };
         let pool = if cores.len() > 1 { Some(ThreadPool::new(&cores).map_err(|e| Error::load(path, e))?) } else { None };
-        Ok(Transcriber { inner: Arc::new(TranscriberInner { speech, pool: Mutex::new(pool) }) })
+        #[cfg(feature = "vulkan")]
+        let gpu = match (&speech, on_gpu) {
+            (Speech::Whisper(w, _), true) => {
+                let gpu = crate::kernels::vulkan::Gpu::new().map_err(Error::backend)?;
+                let encoder = crate::model::whisper::gpu::WhisperGpu::new(&gpu, w).map_err(Error::backend)?;
+                Some(Mutex::new(WhisperOnGpu { encoder, gpu }))
+            }
+            (_, true) => return Err(Error::unsupported("only Whisper's encoder runs on the gpu for now")),
+            _ => None,
+        };
+        #[cfg(not(feature = "vulkan"))]
+        let _ = on_gpu;
+        Ok(Transcriber {
+            inner: Arc::new(TranscriberInner {
+                speech,
+                pool: Mutex::new(pool),
+                #[cfg(feature = "vulkan")]
+                gpu,
+            }),
+        })
     }
 
     /// A transcriber on a loaded chat model that hears audio: LFM3-Audio
@@ -1211,7 +1257,14 @@ impl Transcriber {
         if !model.has_audio() {
             return Err(Error::unsupported("this model hears no audio (an LFM3-Audio model loaded with its audio mmproj)"));
         }
-        Ok(Transcriber { inner: Arc::new(TranscriberInner { speech: Speech::Chat(model.clone()), pool: Mutex::new(None) }) })
+        Ok(Transcriber {
+            inner: Arc::new(TranscriberInner {
+                speech: Speech::Chat(model.clone()),
+                pool: Mutex::new(None),
+                #[cfg(feature = "vulkan")]
+                gpu: None,
+            }),
+        })
     }
 
     /// The language codes [`TranscribeOptions::language`] takes.
@@ -1290,6 +1343,16 @@ impl Transcriber {
         let task = if opts.translate { Task::Translate } else { Task::Transcribe };
         let start = Instant::now();
         let pool = self.inner.pool.lock().unwrap_or_else(|p| p.into_inner());
+        #[cfg(feature = "vulkan")]
+        let t = match &self.inner.gpu {
+            Some(g) => {
+                let mut g = g.lock().unwrap_or_else(|p| p.into_inner());
+                let WhisperOnGpu { encoder, gpu } = &mut *g;
+                w.transcribe_with(&audio.samples, language, task, pool.as_ref(), &mut |f| encoder.encode(gpu, w, f, pool.as_ref())).map_err(Error::backend)?
+            }
+            None => w.transcribe(&audio.samples, language, task, pool.as_ref()),
+        };
+        #[cfg(not(feature = "vulkan"))]
         let t = w.transcribe(&audio.samples, language, task, pool.as_ref());
         drop(pool);
         let eot = w.tokens.eot;
@@ -2979,7 +3042,8 @@ mod tests {
         let bad = TranscribeOptions { language: Some("xx".into()), ..Default::default() };
         assert_eq!(w.transcribe(&audio, &bad).unwrap_err().kind(), ErrorKind::InvalidInput);
         assert_eq!(w.transcribe(&Audio::new(16000, Vec::new()).unwrap(), &en).unwrap_err().kind(), ErrorKind::InvalidInput);
-        assert_eq!(Transcriber::load(&dir, &Backend::Gpu).err().map(|e| e.kind()), Some(ErrorKind::Unsupported));
+        let dsp = Backend::Dsp { dir: None, threads: 6 };
+        assert_eq!(Transcriber::load(&dir, &dsp).err().map(|e| e.kind()), Some(ErrorKind::Unsupported));
         // The JSON form parses back to the same fields.
         let t = Transcript {
             text: " Say \"hi\"\n".into(),
@@ -2995,6 +3059,52 @@ mod tests {
             (Some(0.0), Some(1.5))
         );
         assert_eq!(j.get("elapsed_ms").and_then(crate::format::json::Json::as_f64), Some(250.0));
+    }
+
+    /// M2: Whisper with its encoder on the GPU (`Backend::Gpu`; Q8_0
+    /// matrices, 8-bit activations) against the reference's timestamped
+    /// transcripts, as `transcriber_matches_the_reference` does on the CPU:
+    /// all but at most one each. (Clip 4 is Spanish forced to English: the
+    /// reference's own text there is nonsense, "kymetic birds", and any
+    /// change of the encoder's numbers moves it; measured, base's differs,
+    /// tiny's does not.)
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn transcriber_runs_whisper_on_the_gpu() {
+        if crate::kernels::vulkan::Gpu::new().is_err() {
+            return;
+        }
+        for model in ["tiny", "base"] {
+            let (Some(dir), Some(refp), Some(tj)) = (
+                golden(&format!("models/whisper-{model}")),
+                golden(&format!("whisper-{model}/ref.safetensors")),
+                golden(&format!("whisper-{model}/transcripts.json")),
+            ) else {
+                continue;
+            };
+            let w = Transcriber::load(&dir, &Backend::Gpu).unwrap();
+            let Speech::Whisper(whisper, tokenizer) = &w.inner.speech else { panic!("not a Whisper model") };
+            let st = crate::format::safetensors::SafeTensors::open(refp).unwrap();
+            let clips = crate::format::json::Json::parse(&std::fs::read_to_string(tj).unwrap()).unwrap();
+            let en = TranscribeOptions { language: Some("en".into()), ..Default::default() };
+            let (mut n, mut differ) = (0, 0);
+            for (i, clip) in clips.as_array().unwrap().iter().enumerate() {
+                let Some(ids) = clip.get("timestamp_ids").and_then(crate::format::json::Json::as_array) else { continue };
+                let ids: Vec<usize> = ids.iter().filter_map(crate::format::json::Json::as_usize).filter(|&id| id < whisper.tokens.eot).collect();
+                let want = tokenizer.decode(&ids);
+                let v = st.get(&format!("clip{i}.samples")).unwrap();
+                let mut samples = vec![0f32; v.numel()];
+                v.to_f32(&mut samples);
+                let t = w.transcribe(&Audio::new(16000, samples).unwrap(), &en).unwrap();
+                if t.text != want {
+                    println!("whisper-{model} on the GPU, clip {i}: {:?}, the reference {want:?}", t.text);
+                    differ += 1;
+                }
+                n += 1;
+            }
+            println!("whisper-{model} on the GPU: {} of {n} transcripts as the reference's", n - differ);
+            assert!(n >= 5 && differ <= 1, "whisper-{model}: {differ} of {n} transcripts differ");
+        }
     }
 
     /// F6: the API on a Moonshine Streaming model, and its streaming handle

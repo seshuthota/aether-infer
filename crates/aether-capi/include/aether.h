@@ -83,7 +83,8 @@ int aether_open(const char *path, const char *cores, uint32_t max_seq, AetherSes
  * mmproj-Intern-Decision-0.8B-f16.gguf) or aether_chat_vision (LFM3-VL,
  * mmproj-LFM3-VL-2B-F16.gguf or -Q8_0). image_max_tokens: the most tokens
  * one image becomes, each 32 x 32 pixels (larger images are scaled down);
- * 0 means the default, 256. CPU only. */
+ * 0 means the default, 256. On the CPU; aether_open_media_gpu and
+ * aether_open_media_dsp open LFM3-VL and LFM3-Audio on the others. */
 int aether_open_vision(const char *path, const char *mmproj, const char *cores, uint32_t max_seq, uint32_t image_max_tokens,
                        AetherSession **out);
 
@@ -259,8 +260,27 @@ int aether_chat_vision_prompt_len(AetherSession *session, const AetherVisionMess
 /* aether_open with LFM3-Audio's audio mmproj (e.g.
  * mmproj-LFM3-Audio-2B-Q8_0.gguf): its chats take audio
  * (aether_chat_audio), and aether_transcriber_from_session transcribes on
- * its weights. CPU only. */
+ * its weights. On the CPU; aether_open_media_gpu and aether_open_media_dsp
+ * for the others. */
 int aether_open_audio(const char *path, const char *mmproj, const char *cores, uint32_t max_seq, AetherSession **out);
+
+/* aether_open_vision / aether_open_audio on the GPU, for LFM3-VL and
+ * LFM3-Audio (mmproj says which): the LM's prompt runs on the GPU with the
+ * images' or clips' rows in it, and so do LFM3-VL's vision encoder and
+ * LFM3-Audio's audio encoder (where the GPU has int8 dot products; else
+ * they run on the CPU). cores NULL or "": decode on the GPU too; given:
+ * decode on a CPU copy of the model on those cores (as
+ * aether_open_gpu_cpu_decode, twice the weights in memory).
+ * image_max_tokens as in aether_open_vision. Fails with AETHER_ERR_LOAD
+ * without the vulkan feature or a usable GPU. */
+int aether_open_media_gpu(const char *path, const char *mmproj, const char *cores, uint32_t max_seq, uint32_t image_max_tokens,
+                          AetherSession **out);
+
+/* The same on the Hexagon DSP: the LM's prompt and decode on the DSP (as
+ * aether_open_dsp, dir the same), the encoders on the CPU's cores. Fails
+ * with AETHER_ERR_LOAD without the hexagon feature or the DSP. */
+int aether_open_media_dsp(const char *path, const char *mmproj, const char *dir, uint32_t max_seq, uint32_t image_max_tokens,
+                          AetherSession **out);
 
 /* One clip of mono PCM: n samples in [-1, 1] at rate Hz. */
 typedef struct {
@@ -303,6 +323,12 @@ typedef struct AetherTranscriber AetherTranscriber;
  * model.safetensors, tokenizer.json) on the CPU. cores as for aether_open
  * (NULL or "" for every core). */
 int aether_transcriber_open(const char *dir, const char *cores, AetherTranscriber **out);
+
+/* aether_transcriber_open with Whisper's encoder on the GPU (its matrices
+ * as Q8_0); the decoder runs on every CPU core. Fails with AETHER_ERR_LOAD
+ * for Moonshine, without the vulkan feature, or without a GPU with int8 dot
+ * products. */
+int aether_transcriber_open_gpu(const char *dir, AetherTranscriber **out);
 
 /* A transcriber on the weights of an LFM3-Audio session (from
  * aether_open_audio), shared: it may outlive the session, and each

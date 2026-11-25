@@ -649,10 +649,10 @@ pub struct GpuSession {
     /// LFM3-VL's vision encoder on this GPU (before `gpu`, as `model`), made at the first image
     /// ([`GpuSession::encode_image`]); `Err` once it could not be (the
     /// images then go through the CPU's encoder).
-    pub vision: Option<Result<crate::model::vision_lfm3::gpu::VisionGpu, String>>,
+    pub(crate) vision: Option<Result<crate::model::vision_lfm3::gpu::VisionGpu, String>>,
     /// LFM3-Audio's audio encoder on this GPU, likewise
     /// ([`GpuSession::encode_audio`]).
-    pub audio: Option<Result<crate::model::lfm3_audio::gpu::AudioGpu, String>>,
+    pub(crate) audio: Option<Result<crate::model::lfm3_audio::gpu::AudioGpu, String>>,
     pub gpu: crate::kernels::vulkan::Gpu,
     pub text: Arc<Text>,
     /// With [`GpuSession::open_hybrid`]: the CPU model that runs the
@@ -821,7 +821,12 @@ impl GpuSession {
     /// The LM rows of image `p` from `v`'s encoder on this GPU (LFM3-VL; the
     /// patch embedding on `pool`), or `None` where the GPU cannot run it
     /// (another encoder, no int8 dot products), for the CPU's encoder.
-    pub fn encode_image(&mut self, v: &crate::model::vision::Vision, p: &crate::image::Patches, pool: Option<&ThreadPool>) -> Option<Result<Vec<f32>, String>> {
+    pub(crate) fn encode_image(
+        &mut self,
+        v: &crate::model::vision::Vision,
+        p: &crate::image::Patches,
+        pool: Option<&ThreadPool>,
+    ) -> Option<Result<Vec<f32>, String>> {
         if self.vision.is_none() {
             self.vision = Some(crate::model::vision_lfm3::gpu::VisionGpu::new(&self.gpu, v));
         }
@@ -834,7 +839,7 @@ impl GpuSession {
     /// The LM rows of one clip's features from `enc` on this GPU (the
     /// downsampler on `pool`), or `None` where the GPU cannot run it, for
     /// the CPU's encoder.
-    pub fn encode_audio(
+    pub(crate) fn encode_audio(
         &mut self,
         enc: &crate::model::lfm3_audio::AudioEncoder,
         features: &[f32],

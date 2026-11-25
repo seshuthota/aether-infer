@@ -41,6 +41,10 @@ use crate::kernels as k;
 use crate::pool::{ThreadPool, par_chunks_mut};
 use crate::weight::Weight;
 
+#[cfg(feature = "vulkan")]
+#[path = "whisper_gpu.rs"]
+pub(crate) mod gpu;
+
 fn bad(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
@@ -305,27 +309,9 @@ impl Whisper {
     /// each block's output (`enc{l}`) and the output after the final norm
     /// (`enc_out`).
     pub fn encode_traced(&self, features: &[f32], pool: Option<&ThreadPool>, tap: &mut dyn FnMut(&str, &[f32])) -> Vec<f32> {
-        let (dim, mels, n) = (self.dim, self.mels, self.audio_ctx);
-        let frames = 2 * n;
-        assert_eq!(features.len(), frames * mels, "features of {frames} frames × {mels} bins");
-        // conv1 (stride 1) over the features, as a product of its windows.
-        let mut cols = vec![0f32; frames * mels * 3];
-        par_chunks_mut(pool, &mut cols, mels * 3, &|t, row| window(row, features, mels, frames, t as isize - 1));
-        let mut h1 = vec![0f32; frames * dim];
-        k::linear_batch_on(pool, &mut h1, &cols, &self.conv1, frames);
-        par_chunks_mut(pool, &mut h1, dim, &|_, row| bias_gelu(row, &self.conv1_b));
-        // conv2 (stride 2): output t reads inputs 2t − 1 ..= 2t + 1.
-        let mut cols = vec![0f32; n * dim * 3];
-        par_chunks_mut(pool, &mut cols, dim * 3, &|t, row| window(row, &h1, dim, frames, 2 * t as isize - 1));
-        drop(h1);
-        let mut x = vec![0f32; n * dim];
-        k::linear_batch_on(pool, &mut x, &cols, &self.conv2, n);
-        drop(cols);
-        par_chunks_mut(pool, &mut x, dim, &|t, row| {
-            bias_gelu(row, &self.conv2_b);
-            row.iter_mut().zip(&self.enc_pos[t * dim..(t + 1) * dim]).for_each(|(v, &p)| *v += p);
-        });
+        let mut x = self.embed(features, pool);
         tap("embed", &x);
+        let (dim, n) = (self.dim, self.audio_ctx);
 
         let hs = self.head_size();
         let mut h = vec![0f32; n * dim];
@@ -350,6 +336,32 @@ impl Whisper {
         par_chunks_mut(pool, &mut h, dim, &|i, o| layer_norm(o, &x[i * dim..(i + 1) * dim], &self.enc_ln, self.eps));
         tap("enc_out", &h);
         h
+    }
+
+    /// The convolution stem over one window's features (`[frames][mels]`):
+    /// the first block's input, `[audio_ctx][dim]`.
+    pub(crate) fn embed(&self, features: &[f32], pool: Option<&ThreadPool>) -> Vec<f32> {
+        let (dim, mels, n) = (self.dim, self.mels, self.audio_ctx);
+        let frames = 2 * n;
+        assert_eq!(features.len(), frames * mels, "features of {frames} frames × {mels} bins");
+        // conv1 (stride 1) over the features, as a product of its windows.
+        let mut cols = vec![0f32; frames * mels * 3];
+        par_chunks_mut(pool, &mut cols, mels * 3, &|t, row| window(row, features, mels, frames, t as isize - 1));
+        let mut h1 = vec![0f32; frames * dim];
+        k::linear_batch_on(pool, &mut h1, &cols, &self.conv1, frames);
+        par_chunks_mut(pool, &mut h1, dim, &|_, row| bias_gelu(row, &self.conv1_b));
+        // conv2 (stride 2): output t reads inputs 2t − 1 ..= 2t + 1.
+        let mut cols = vec![0f32; n * dim * 3];
+        par_chunks_mut(pool, &mut cols, dim * 3, &|t, row| window(row, &h1, dim, frames, 2 * t as isize - 1));
+        drop(h1);
+        let mut x = vec![0f32; n * dim];
+        k::linear_batch_on(pool, &mut x, &cols, &self.conv2, n);
+        drop(cols);
+        par_chunks_mut(pool, &mut x, dim, &|t, row| {
+            bias_gelu(row, &self.conv2_b);
+            row.iter_mut().zip(&self.enc_pos[t * dim..(t + 1) * dim]).for_each(|(v, &p)| *v += p);
+        });
+        x
     }
 
     /// A decoder over one window's encoder output: the cross-attention K/V
@@ -651,6 +663,21 @@ impl Whisper {
     /// previous window's text. A clip of at most 30 s is one window. The
     /// language, when not given, is detected on the first window.
     pub fn transcribe(&self, samples: &[f32], language: Option<usize>, task: Task, pool: Option<&ThreadPool>) -> Transcript {
+        let encode = &mut |f: &[f32]| Ok::<_, std::convert::Infallible>(self.encode(f, pool));
+        let Ok(t) = self.transcribe_with(samples, language, task, pool, encode);
+        t
+    }
+
+    /// [`Whisper::transcribe`] with each window's features encoded by
+    /// `encode` (the GPU's encoder; its error ends the transcription).
+    pub(crate) fn transcribe_with<E>(
+        &self,
+        samples: &[f32],
+        language: Option<usize>,
+        task: Task,
+        pool: Option<&ThreadPool>,
+        encode: &mut Encode<'_, E>,
+    ) -> Result<Transcript, E> {
         let features = self.mel.features_long(samples, pool);
         let total = features.len() / self.mels;
         let mut language = language;
@@ -658,7 +685,7 @@ impl Whisper {
         let mut seek = 0;
         while seek < total {
             let frames = (total - seek).min(self.mel.frames());
-            let encoded = self.encode(&self.mel.window(&features, seek), pool);
+            let encoded = encode(&self.mel.window(&features, seek))?;
             let (lang, mut s, logits, prompt) = self.prepare(&encoded, language, task, true, pool);
             language = Some(lang);
             let (tokens, _) = self.generate_from(&mut s, logits, &prompt, true, pool);
@@ -669,7 +696,7 @@ impl Whisper {
             // guard, not a behaviour it shows.
             seek += consumed.max(1);
         }
-        Transcript { language: language.unwrap_or(self.tokens.languages[0].1), segments }
+        Ok(Transcript { language: language.unwrap_or(self.tokens.languages[0].1), segments })
     }
 }
 
@@ -682,6 +709,9 @@ pub struct Segment {
     pub end: f64,
     pub tokens: Vec<usize>,
 }
+
+/// An encoder of one window's features, for [`Whisper::transcribe_with`].
+pub(crate) type Encode<'a, E> = dyn FnMut(&[f32]) -> Result<Vec<f32>, E> + 'a;
 
 /// What [`Whisper::transcribe`] gives.
 #[derive(Clone, Debug, PartialEq)]
@@ -805,29 +835,29 @@ mod tests {
     /// `hostdata/` (its f32 checkpoint is host-only, so its reduced dump is
     /// too and the phone skips it; the fetch step copies the tokenizer and
     /// config there as well).
-    fn model_dir(model: &str) -> Option<std::path::PathBuf> {
+    pub(crate) fn model_dir(model: &str) -> Option<std::path::PathBuf> {
         if model == "small" { host_golden("whisper-small") } else { golden(&format!("models/whisper-{model}")) }
     }
 
     /// A model's reference dump, beside its checkpoint.
-    fn reference(model: &str, file: &str) -> Option<std::path::PathBuf> {
+    pub(crate) fn reference(model: &str, file: &str) -> Option<std::path::PathBuf> {
         if model == "small" { host_golden(&format!("whisper-small/{file}")) } else { golden(&format!("whisper-{model}/{file}")) }
     }
 
-    fn get(st: &SafeTensors, name: &str) -> Option<(Vec<usize>, Vec<f32>)> {
+    pub(crate) fn get(st: &SafeTensors, name: &str) -> Option<(Vec<usize>, Vec<f32>)> {
         let v = st.get(name)?;
         let mut out = vec![0.0; v.numel()];
         v.to_f32(&mut out);
         Some((v.shape.to_vec(), out))
     }
 
-    fn pool() -> ThreadPool {
+    pub(crate) fn pool() -> ThreadPool {
         ThreadPool::new(&(0..std::thread::available_parallelism().map_or(4, |n| n.get()).min(8)).collect::<Vec<_>>()).unwrap()
     }
 
     /// The reference's features, `[mels][frames]`, as the encoder's input
     /// `[frames][mels]`.
-    fn features(st: &SafeTensors, i: usize) -> Option<Vec<f32>> {
+    pub(crate) fn features(st: &SafeTensors, i: usize) -> Option<Vec<f32>> {
         let (shape, f) = get(st, &format!("clip{i}.features"))?;
         let (mels, frames) = (shape[0], shape[1]);
         let mut out = vec![0f32; f.len()];

@@ -306,7 +306,7 @@ impl AudioGpu {
                         rec.dispatch(
                             att,
                             &push(&[nt, self.heads as u32, self.kv_heads as u32, stride, qd as u32, (qd + kvd) as u32, qd as u32, self.window as u32]),
-                            [n.div_ceil(64) as u32, self.heads as u32, 1],
+                            [n.div_ceil(16) as u32, self.heads as u32, 1],
                         );
                         rec.barrier();
                         quant(rec, &r.q_att, (qd / 32) as u32, n);

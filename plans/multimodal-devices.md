@@ -106,8 +106,8 @@ blocks on both (GPU block outputs 8.8e-3 at block 0 to 2.8e-1 at block
 13 on image 0). The GPU is as close to transformers as the CPU's
 shipped path. Image 2's 0.31–0.38 is large for both, so f16 activations
 for the encoder are worth a look later. Speed (untraced): 2.4 s on the
-PC's Intel GPU against 24.5 s on its x86 CPU for a 1024-patch image;
-the phone number is owed.
+PC's Intel GPU against 24.5 s on its x86 CPU for a 1024-patch image
+(1.4 s with the attention shader below); the phone number is owed.
 
 ## M2: LFM3-Audio's audio encoder on the GPU
 
@@ -139,11 +139,64 @@ the four ASR clips, against transformers, beside the CPU on the same file:
 | clip | rows | GPU projector | CPU projector | CPU | GPU (of which downsampler) |
 | --- | --- | --- | --- | --- | --- |
 | 0 | 138 | 1.2e-2 | 1.8e-2 | 1280 ms | 558 ms (64), with the first upload |
-| 1 | 131 | 1.7e-2 | 1.6e-2 | 1238 ms | 349 ms (61) |
-| 2 | 82 | 1.1e-2 | 1.1e-2 | 779 ms | 223 ms (34) |
-| 3 | 53 | 9.7e-3 | 1.2e-2 | 493 ms | 192 ms (21) |
+| 1 | 131 | 1.7e-2 | 1.6e-2 | 1256 ms | 218 ms (64) |
+| 2 | 82 | 1.0e-2 | 1.1e-2 | 805 ms | 166 ms (34) |
+| 3 | 53 | 1.2e-2 | 1.2e-2 | 497 ms | 130 ms (21) |
 
-Every block within 2.5e-2 of the largest value on both.
+(GPU times with the attention shader below; 349 / 223 / 192 ms before.)
+Every block within 2.5e-2 of the largest value on both. The audio chat on
+`Backend::Gpu` and `GpuWithCpuDecode` encodes on the GPU and gives the
+same reply as before (`media_chat_runs_its_lm_on_the_gpu`).
+
+## M2: Whisper's encoder on the GPU
+
+`model/whisper_gpu.rs` (`WhisperGpu`): the blocks and the final LayerNorm
+over the 1500 rows of a window; the f32 checkpoint's matrices go up as
+Q8_0 (int8 products, as the other encoders); LayerNorm, the q / v and
+residual biases and GELU in `layernorm` / `bias_act`; `vis_attention`
+bidirectional. The conv stem stays on the CPU. `Whisper::transcribe_with`
+takes the encoder; `Transcriber::load` takes `Backend::Gpu` for Whisper
+(the decoder on every core).
+
+Accuracy (PC Intel GPU; `whisper_*_encoder_gpu_matches_transformers`, 8
+clips; greedy decoding on the CPU from the GPU's rows, 5 speech clips):
+
+| model | encoder RMS error vs transformers | greedy transcripts as the reference's | CPU (f32) | GPU |
+| --- | --- | --- | --- | --- |
+| tiny | ≤ 6.2e-2 | 4 of 5 (clip 2 from token 11) | 0.20 s | 0.31 s |
+| base | ≤ 3.1e-2 | 5 of 5 | 0.44 s | 0.63 s |
+| small | ≤ 4.3e-2 | 5 of 5 | 1.6 s | 2.0 s |
+
+The largest error is 0.2–0.7 of the largest value, the same as the CPU's
+own products with the Q8_0 matrices (`enc2` 1.4e-1 on both for tiny):
+Q8_0 weights alone (f32 activations) give 0.31, so most of it is the
+weights; Whisper has large outlier channels. Through the API
+(`transcriber_runs_whisper_on_the_gpu`, timestamped decoding): tiny 5 of
+5, base 4 of 5 (clip 4 is Spanish forced to English, the reference's own
+text nonsense). On the PC the x86 CPU's f32 path is faster than the Intel
+GPU; the phone decides whether the GPU path is worth having there.
+
+## The encoders' attention (`vis_attention.comp`)
+
+The first shader (a thread per query, its 64 values and output in
+registers) took 1.45 s of Whisper base's 1.65 s on the Intel GPU. Now
+`attention_flash.comp`'s layout: four threads share a query (a quarter
+of its values each, two subgroup shuffles a score), keys and values
+through shared memory as f16, the online softmax rescaled once per tile
+of 8. Whisper base's attention 1.45 s → about 0.43 s; LFM3-VL's
+1024-patch image 2.4 s → 1.4 s. Two queries per group of four (as the
+LM's) spilled registers on Intel: 3.5 s. Tiles of 4 and 8 alike; 16 and
+32 slower. f32 keys and values in shared memory changed nothing but the
+order of the sums: LFM3-VL's projector's largest error then moves between
+5e-2 and 1.4e-1 on image 1, so its test now holds the RMS error (GPU 3.4e-2
+against the CPU's 3.3e-2; image 2, 7.5e-2 on both).
+
+## The C ABI
+
+`aether_open_media_gpu` (LFM3-VL or LFM3-Audio on `Backend::Gpu`, or
+`GpuWithCpuDecode` with cores), `aether_open_media_dsp`, and
+`aether_transcriber_open_gpu` (Whisper). `c_abi_media_on_the_gpu`: the
+audio chat on the GPU gives the jfk transcript, Whisper tiny's words.
 
 ## Progress
 
@@ -151,4 +204,4 @@ Every block within 2.5e-2 of the largest value on both.
 | --- | --- |
 | M0 | waits for the phone |
 | M1 | done on the PC (GPU); the DSP and the phone timing owed |
-| M2 | LFM3-VL's and LFM3-Audio's encoders on the GPU, checked on the PC and used by the API; phone timing owed; Whisper's encoder next |
+| M2 | LFM3-VL's, LFM3-Audio's and Whisper's encoders on the GPU, checked on the PC, in the API and the C ABI; phone timing owed (and whether Whisper's GPU path beats the phone's CPU) |
