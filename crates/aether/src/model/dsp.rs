@@ -439,6 +439,13 @@ impl DspModel {
     /// row of `vocab_size` each, if the model was made with `all_logits`,
     /// else the last token's. Positions must follow those already run.
     pub fn prefill(&mut self, dsp: &Dsp, tokens: &[usize], pos: usize) -> Result<&[f32]> {
+        self.prefill_with(dsp, tokens, pos, &[])
+    }
+
+    /// [`DspModel::prefill`] where the tokens in `embeds` take the given
+    /// rows instead of their own embeddings (`(first position, rows [n,
+    /// dim])`, used as they are; LFM3-VL's and LFM3-Audio's encoder rows).
+    pub fn prefill_with(&mut self, dsp: &Dsp, tokens: &[usize], pos: usize, embeds: &[(usize, &[f32])]) -> Result<&[f32]> {
         let c = &self.config;
         let n = tokens.len();
         assert!(n >= 1 && n <= self.batch && pos + n <= c.seq_len);
@@ -449,6 +456,7 @@ impl DspModel {
         for (i, &t) in tokens.iter().enumerate() {
             self.put_row(i, t, pos + i);
         }
+        self.put_embeds(pos, n, embeds)?;
         if self.gemma.is_some() {
             // The classifier of the last token alone by DMA, as model.c's
             // prefill (its DMA_DEFAULT).
@@ -463,12 +471,37 @@ impl DspModel {
         Ok(&self.state.as_slice::<f32>()[self.logits_at / 4..][..rows * self.config.vocab_size])
     }
 
+    /// Overwrites the input rows of the tokens at positions `pos .. pos +
+    /// n` that `embeds` covers (after [`DspModel::put_row`] wrote their
+    /// token embeddings).
+    fn put_embeds(&mut self, pos: usize, n: usize, embeds: &[(usize, &[f32])]) -> Result<()> {
+        if embeds.is_empty() {
+            return Ok(());
+        }
+        if self.config.ple_dim > 0 {
+            return Err("per-layer embeddings (Gemma 4) need the tokens; given rows are not supported".into());
+        }
+        let dim = self.config.dim;
+        let s = self.state.as_mut_slice::<f32>();
+        for &(first, e) in embeds {
+            assert!(e.len().is_multiple_of(dim) && first >= pos && first + e.len() / dim <= pos + n, "embeddings beyond the tokens");
+            s[self.x_at / 4 + (first - pos) * dim..][..e.len()].copy_from_slice(e);
+        }
+        Ok(())
+    }
+
     /// Runs `tokens` (at most [`MAX_FEW`]) at positions `pos`.. in one
     /// call with every token's logits (one row of `vocab_size` each):
     /// speculative decoding's check of a certain token and its drafts.
     /// Positions must follow those already run. [`DspModel::greedy`] is
     /// the last row's argmax (found on the CPU).
     pub fn few(&mut self, dsp: &Dsp, tokens: &[usize], pos: usize) -> Result<&[f32]> {
+        self.few_with(dsp, tokens, pos, &[])
+    }
+
+    /// [`DspModel::few`] with given rows for some tokens, as
+    /// [`DspModel::prefill_with`].
+    pub fn few_with(&mut self, dsp: &Dsp, tokens: &[usize], pos: usize, embeds: &[(usize, &[f32])]) -> Result<&[f32]> {
         let c = &self.config;
         let n = tokens.len();
         assert!((1..=MAX_FEW).contains(&n) && pos + n <= c.seq_len);
@@ -481,6 +514,7 @@ impl DspModel {
         for (i, &t) in tokens.iter().enumerate() {
             self.put_row(i, t, pos + i);
         }
+        self.put_embeds(pos, n, embeds)?;
         if self.gemma.is_some() {
             self.gemma_pass(dsp, pos, n, gemma::PASS_ALL, self.dma)?;
         } else {

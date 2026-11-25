@@ -625,6 +625,19 @@ impl Drafter {
     }
 }
 
+/// The parts of `embeds` (`(first position, rows [n, dim])`) that fall in
+/// positions `a .. b`, for one batch of a longer prompt.
+#[cfg(any(feature = "vulkan", feature = "hexagon"))]
+pub(crate) fn embeds_within<'a>(embeds: &[(usize, &'a [f32])], a: usize, b: usize, dim: usize) -> Vec<(usize, &'a [f32])> {
+    embeds
+        .iter()
+        .filter_map(|&(first, e)| {
+            let (lo, hi) = (first.max(a), (first + e.len() / dim).min(b));
+            (lo < hi).then(|| (lo, &e[(lo - first) * dim..(hi - first) * dim]))
+        })
+        .collect()
+}
+
 /// A model decoding on the GPU (`--features vulkan`, a Q4_0 or Q4_K_M
 /// GGUF; see `model::gpu`), the prompt batched on the GPU or on a CPU
 /// copy of the model; sampling runs on the CPU.
@@ -749,26 +762,34 @@ impl GpuSession {
     /// then); [`GpuSession::hybrid`] tells callers to restart at 0 for
     /// long ones.
     pub fn prefill(&mut self, tokens: &[usize], start: usize) -> Result<Vec<f32>, String> {
+        self.prefill_with(tokens, start, &[])
+    }
+
+    /// [`GpuSession::prefill`] where the tokens in `embeds` take the given
+    /// rows (`(first position, rows [n, dim])`, positions within `start ..
+    /// start + tokens.len()`): an image's or a clip's encoder rows, on
+    /// whichever engine runs this prompt.
+    pub fn prefill_with(&mut self, tokens: &[usize], start: usize, embeds: &[(usize, &[f32])]) -> Result<Vec<f32>, String> {
+        let dim = self.model.config().dim;
         if let Some(cpu) = &mut self.decode {
             if start == 0 {
-                let b = self.model.batch();
-                let mut logits = Vec::new();
-                for (i, part) in tokens.chunks(b).enumerate() {
-                    logits = self.model.forward_batch(&self.gpu, part, i * b)?.to_vec();
-                }
-                self.model.download_cache(cpu, tokens.len())?;
+                let logits = self.gpu_batches(tokens, 0, embeds, dim)?;
+                self.model.download_cache(self.decode.as_mut().unwrap(), tokens.len())?;
                 return Ok(logits);
             }
             // The CPU's cache is the live one from the handover on; later
             // turns prompt on it (P6a: no upload back to the GPU).
-            return Ok(cpu.forward_batch(tokens, start).to_vec());
+            return Ok(cpu.forward_batch_with(tokens, start, embeds).to_vec());
         }
         if let Some(cpu) = &mut self.cpu {
             if start == 0 {
-                let logits = cpu.forward_batch(tokens, 0).to_vec();
+                let logits = cpu.forward_batch_with(tokens, 0, embeds).to_vec();
                 let (k, v) = cpu.kv_cache();
                 self.model.load_kv(k, v, cpu.config.seq_len, tokens.len())?;
                 return Ok(logits);
+            }
+            if !embeds.is_empty() {
+                return self.gpu_batches(tokens, start, embeds, dim);
             }
             let mut logits = Vec::new();
             for (i, &t) in tokens.iter().enumerate() {
@@ -776,10 +797,18 @@ impl GpuSession {
             }
             return Ok(logits);
         }
+        self.gpu_batches(tokens, start, embeds, dim)
+    }
+
+    /// `tokens` at `start ..` through the GPU's batched pass, a batch at a
+    /// time, each batch with its part of `embeds`.
+    fn gpu_batches(&mut self, tokens: &[usize], start: usize, embeds: &[(usize, &[f32])], dim: usize) -> Result<Vec<f32>, String> {
         let b = self.model.batch();
         let mut logits = Vec::new();
         for (i, part) in tokens.chunks(b).enumerate() {
-            logits = self.model.forward_batch(&self.gpu, part, start + i * b)?.to_vec();
+            let at = start + i * b;
+            let mine = embeds_within(embeds, at, at + part.len(), dim);
+            logits = self.model.forward_batch_with(&self.gpu, part, at, &mine)?.to_vec();
         }
         Ok(logits)
     }
@@ -1003,18 +1032,27 @@ impl DspSession {
     /// no HMX dequantizer, in few-token passes of 8; returns the last
     /// token's logits.
     pub fn prefill(&mut self, tokens: &[usize], start: usize) -> Result<Vec<f32>, String> {
-        let (b, vocab) = (self.model.batch, self.model.config.vocab_size);
+        self.prefill_with(tokens, start, &[])
+    }
+
+    /// [`DspSession::prefill`] where the tokens in `embeds` take the given
+    /// rows (`(first position, rows [n, dim])`), as the GPU session's
+    /// `prefill_with`.
+    pub fn prefill_with(&mut self, tokens: &[usize], start: usize, embeds: &[(usize, &[f32])]) -> Result<Vec<f32>, String> {
+        let (b, vocab, dim) = (self.model.batch, self.model.config.vocab_size, self.model.config.dim);
         let mut logits = Vec::new();
         if !self.model.hmx_prefill {
             let f = crate::kernels::hexagon::MAX_FEW;
             for (i, part) in tokens.chunks(f).enumerate() {
-                let rows = self.model.few(&self.dsp, part, start + i * f)?;
+                let at = start + i * f;
+                let rows = self.model.few_with(&self.dsp, part, at, &embeds_within(embeds, at, at + part.len(), dim))?;
                 logits = rows[rows.len() - vocab..].to_vec();
             }
             return Ok(logits);
         }
         for (i, part) in tokens.chunks(b).enumerate() {
-            logits = self.model.prefill(&self.dsp, part, start + i * b)?.to_vec();
+            let at = start + i * b;
+            logits = self.model.prefill_with(&self.dsp, part, at, &embeds_within(embeds, at, at + part.len(), dim))?.to_vec();
         }
         Ok(logits)
     }

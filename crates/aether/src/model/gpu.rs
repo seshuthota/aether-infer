@@ -1290,6 +1290,16 @@ impl GpuNet {
         }
     }
 
+    /// [`GpuNet::forward_batch`] with given rows for some tokens
+    /// ([`GemmaGpu::forward_batch_with`]; LFM3-VL's and LFM3-Audio's LM).
+    pub fn forward_batch_with(&mut self, gpu: &Gpu, tokens: &[usize], pos: usize, embeds: &[(usize, &[f32])]) -> Result<&[f32]> {
+        match self {
+            GpuNet::Uniform(m) if embeds.is_empty() => m.forward_batch(gpu, tokens, pos),
+            GpuNet::Uniform(_) => Err("given embedding rows run on the per-layer GPU path (LFM3) only".into()),
+            GpuNet::Gemma(m) => m.forward_batch_with(gpu, tokens, pos, embeds),
+        }
+    }
+
     pub fn forward_few(&mut self, gpu: &Gpu, tokens: &[usize], pos: usize) -> Result<&[f32]> {
         match self {
             GpuNet::Uniform(m) => m.forward_few(gpu, tokens, pos),

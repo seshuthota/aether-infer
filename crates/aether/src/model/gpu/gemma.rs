@@ -1096,10 +1096,27 @@ impl GemmaGpu {
     /// per-layer inputs on the GPU; [`GemmaGpu::forward`] does the same
     /// token on the CPU (the same Q8_0 projection).
     pub fn forward_batch(&mut self, gpu: &Gpu, tokens: &[usize], pos: usize) -> Result<&[f32]> {
+        self.forward_batch_with(gpu, tokens, pos, &[])
+    }
+
+    /// [`GemmaGpu::forward_batch`] where the tokens in `embeds` take the
+    /// given rows instead of their own embeddings (an image's or a clip's
+    /// encoder rows; `(first position, rows [n, dim])`, used as they are, as
+    /// the CPU's `Transformer::forward_batch_with`). Positions are the
+    /// sequence's, within `pos .. pos + tokens.len()`.
+    pub fn forward_batch_with(&mut self, gpu: &Gpu, tokens: &[usize], pos: usize, embeds: &[(usize, &[f32])]) -> Result<&[f32]> {
         let n = tokens.len();
         assert!(n > 0 && n <= self.batch && pos + n <= self.config.seq_len, "{n} tokens at {pos}: batch {}, seq_len {}", self.batch, self.config.seq_len);
+        if !embeds.is_empty() && self.ple.is_some() {
+            return Err("per-layer embeddings (Gemma 4) need the tokens; given rows are not supported".into());
+        }
         for (i, &t) in tokens.iter().enumerate() {
             self.set_token(i, t, pos + i, false);
+        }
+        let dim = self.config.dim;
+        for &(first, e) in embeds {
+            assert!(e.len().is_multiple_of(dim) && first >= pos && first + e.len() / dim <= pos + n, "embeddings beyond the tokens");
+            self.x.as_mut_slice::<f32>()[(first - pos) * dim..(first - pos) * dim + e.len()].copy_from_slice(e);
         }
         self.params.as_mut_slice::<u32>()[0] = pos as u32;
         let all = self.logits_all.is_some();
