@@ -743,6 +743,14 @@ Gemma 4 Q4_0 (only its Q8_0 classifier changes): 24.4540 / 0.337853
 against 24.4528 / 0.338459. Whether int8 stays the default is the phone
 A/B's call.
 
+P4 (read, not built): `qx_gemv` (f32) and `qx_gemv_q8` (int8) already
+split each row along its blocks (lane l of 32 takes pieces l, l + 32, …),
+so LFM3's 2048-row down and out_proj launch 512 subgroups, not the
+32-workgroup launch that held `q4_0_gemv_t` back (P1). Their lower GB/s at
+P0 (31–35 against 52) is not that occupancy problem; Q4_K_M's down mixes
+in Q6_K, whose extra unpacking is a candidate. P4 is built only if the
+phone A/B's int8 stage times still show it.
+
 **Done when** P0–P5 are done and the results say, for each model, the GPU
 decode per-token time and what it is made of. Being faster than the CPU
 is **not** required; an explained number is a finished result.
