@@ -344,8 +344,15 @@ C: `aether_open_dsp_cpu_decode`, `aether_open_media_dsp_cpu_decode`
 (`c_abi_dsp_cpu_decode` on the phone). AAR: `Aether.openDspCpuDecode`
 (`DspCpuDecodeTest` on the phone, the DSP opened from an app process).
 
-Next on this evidence: the audio encoders; the AAR's media opens on the
-DSP (it has none yet).
+AAR: `Aether.openMediaDsp(path, mmproj, dir, cores, ...)` (cores "" for
+the DSP's decode), `VisionChatTest#chatsOnTheDsp` on the phone:
+transformers' answer, the prompt on the DSP, decode on the CPU. (The
+first run hung past 300 s, probably the vendor freezer on a cold load;
+three runs after it passed in 3.3–3.5 s.) FastRPC logs two
+`fastrpc_munmap failed` at a DSP session's close, also with plain `-dev
+dsp`: older than this route, not looked into.
+
+Next on this evidence: the audio encoders.
 
 ## Where a speech reply's time goes (2026-11-26)
 

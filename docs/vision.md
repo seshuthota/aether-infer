@@ -120,7 +120,13 @@ counted.
 - LFM3-VL's chat runs on every backend: on the GPU (`Backend::Gpu`,
   `GpuWithCpuDecode`) the vision encoder runs there too (int8 products;
   1.4 s for a 1024-patch image on the PC's Intel GPU, against about 15 s
-  on its CPU), on the DSP it runs on the CPU's cores.
+  on its CPU); on the DSP its matrix products run on HMX (and, from 768
+  patches, its attention), the rest on the CPU's cores. On the phone the
+  fastest image chat is the DSP's prompt with the CPU's decode
+  (`DspWithCpuDecode`, `-dev dsp --cpu-decode`; C
+  `aether_open_media_dsp_cpu_decode`; Android `Aether.openMediaDsp` with
+  cores): a 1024-patch image and 63 reply tokens in 2.85–2.96 s against
+  the CPU's 3.95–4.0, for about 1 GB more memory (`backends.md`).
   `LoadOptions::encoders_on_gpu` (`--mmproj-gpu`; C:
   `aether_open_media_encoders_gpu`) runs the encoder on the GPU beside an
   LM on the CPU or the DSP. Intern-Decision's

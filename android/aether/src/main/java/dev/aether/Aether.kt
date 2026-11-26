@@ -318,6 +318,16 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
             Aether(nativeOpenAudio(path.toByteArray(), mmproj.toByteArray(), cores.toByteArray(), maxSeq))
 
         /**
+         * [openVision] / [openAudio] (LFM3-VL or LFM3-Audio, [mmproj] says which) with the LM's
+         * prompt on the Hexagon DSP, the images' or clips' rows in it; LFM3-VL's vision encoder
+         * runs on the DSP's matrix unit too. [dir] as in [openDsp]. With [cores] (like "2-7")
+         * decode runs on a CPU copy of the model on those cores ([openDspCpuDecode]; on the
+         * phone the fastest image chat, twice the memory); with "" on the DSP.
+         */
+        fun openMediaDsp(path: String, mmproj: String, dir: String, cores: String, maxSeq: Int, imageMaxTokens: Int = 0) =
+            Aether(nativeOpenMediaDsp(path.toByteArray(), mmproj.toByteArray(), dir.toByteArray(), cores.toByteArray(), maxSeq, imageMaxTokens))
+
+        /**
          * Loads a Q4_0 or Q4_K_M .gguf to decode on the GPU (Vulkan). With [cores] (like "2-7"),
          * a CPU copy of the model runs each prompt in one batch; with "" the GPU runs the
          * prompt, batched as well. Gemma 4 runs its prompt on the GPU either way
@@ -376,6 +386,10 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         @JvmStatic private external fun nativeOpenDsp(path: ByteArray, dir: ByteArray, maxSeq: Int): Long
 
         @JvmStatic private external fun nativeOpenDspCpuDecode(path: ByteArray, dir: ByteArray, cores: ByteArray, maxSeq: Int): Long
+
+        @JvmStatic private external fun nativeOpenMediaDsp(
+            path: ByteArray, mmproj: ByteArray, dir: ByteArray, cores: ByteArray, maxSeq: Int, imageMaxTokens: Int,
+        ): Long
 
         @JvmStatic private external fun nativeGenerate(
             handle: Long, prompt: ByteArray, chat: Boolean, temperature: Float, topP: Float,

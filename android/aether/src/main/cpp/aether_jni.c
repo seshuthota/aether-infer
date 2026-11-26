@@ -117,6 +117,26 @@ Java_dev_aether_Aether_nativeOpenDspCpuDecode(JNIEnv *env, jclass cls, jbyteArra
     return (jlong)(intptr_t)s;
 }
 
+/* cores "" (an empty array): the decode on the DSP; else on a CPU copy. */
+JNIEXPORT jlong JNICALL
+Java_dev_aether_Aether_nativeOpenMediaDsp(JNIEnv *env, jclass cls, jbyteArray path, jbyteArray mmproj, jbyteArray dir, jbyteArray cores,
+                                          jint max_seq, jint image_max_tokens) {
+    (void)cls;
+    char *p = cstr(env, path), *m = cstr(env, mmproj), *d = cstr(env, dir), *c = cstr(env, cores);
+    AetherSession *s = NULL;
+    int code = c[0] ? aether_open_media_dsp_cpu_decode(p, m, d, c, (uint32_t)max_seq, (uint32_t)image_max_tokens, &s)
+                    : aether_open_media_dsp(p, m, d, (uint32_t)max_seq, (uint32_t)image_max_tokens, &s);
+    free(p);
+    free(m);
+    free(d);
+    free(c);
+    if (code != AETHER_OK) {
+        throw_error(env);
+        return 0;
+    }
+    return (jlong)(intptr_t)s;
+}
+
 /* What on_text needs to call back into Kotlin. The engine calls on_text on
  * the thread that called aether_generate, so `env` stays valid. */
 struct callback {
