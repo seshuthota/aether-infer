@@ -751,6 +751,19 @@ P0 (31–35 against 52) is not that occupancy problem; Q4_K_M's down mixes
 in Q6_K, whose extra unpacking is a candidate. P4 is built only if the
 phone A/B's int8 stage times still show it.
 
+P5 (phone, 2026-11-26, `../Aether/results/next-six/t5/p5.md`; partly over
+USB while charging). P1–P3 against the old paths, `vk_gemma_decode`:
+Gemma 4 Q4_0 22.8–23.0 / 21.0–21.5 / 15.6–17.4 tok/s at depth 0 / 512 /
+2048 against 21.5–21.7 / 17.5–18.5 / 13.4–13.8; LFM3 Q4_K_M (int8)
+39.2–40.2 / 33.3–34.1 / 25.3–26.4 against 30.6–32.1 / 29.6 / 24.3–24.9.
+Int8 stays the default. Through `aether bench` the GPU is still behind the
+CPU on every model: Gemma 4 0.55–0.65×, LFM3 0.63–0.78×, Qwen2.5-0.5B
+0.45–0.58×. Decode is GPU time (wall − GPU a few ms), the products read
+below the GPU's ceiling, and the CPU's cores stream the same weights
+faster. Gemma 4's depth-512 decode went from 8.5 to 17–19 tok/s. P4 not
+built: LFM3's int8 path already gained what P4 aimed at, and at depth
+attention, not the narrow products, decides.
+
 **Done when** P0–P5 are done and the results say, for each model, the GPU
 decode per-token time and what it is made of. Being faster than the CPU
 is **not** required; an explained number is a finished result.
@@ -861,5 +874,5 @@ Update this table as tasks finish.
 | T2 | H0–H9 done (PR #10); H10 (streaming input) and llama.cpp's mtmd as a second reference not done |
 | T3 | parked (2026-11-14): C0–C4 done on `kv-f16`, draft PR #9 not merged; the f16 cache saves 32–70 MB but is slower on the phone (`plans/kv-cache.md` on that branch). Prompt speed is the next focus instead |
 | T4 | not started |
-| T5 | in progress on `gpu-decode`: P0 done (the submit overhead was a profiler bug); P1, P2 and P3 written and checked on the PC, phone timing owed |
+| T5 | done on `gpu-decode`: P0–P3 and P5 (P4 read, not built). GPU decode +6–30 % (Gemma 4 at depth 512: 8.5 → 17–19 tok/s), still 0.45–0.78× the CPU; why: `../Aether/results/next-six/t5/p5.md` |
 | T6 | done (Open WebUI STT needs MP3, open) |
