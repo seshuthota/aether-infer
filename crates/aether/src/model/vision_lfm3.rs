@@ -151,14 +151,17 @@ impl Lfm3Tower {
         .expect("the CPU's products do not fail")
     }
 
+    #[cfg(feature = "hexagon")]
     pub(crate) fn heads(&self) -> usize {
         self.heads
     }
 
+    #[cfg(feature = "hexagon")]
     pub(crate) fn kv_heads(&self) -> usize {
         self.kv_heads
     }
 
+    #[cfg(feature = "hexagon")]
     pub(crate) fn head_size(&self) -> usize {
         self.dim / self.heads
     }

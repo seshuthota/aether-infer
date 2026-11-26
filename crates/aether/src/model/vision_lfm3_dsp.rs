@@ -13,11 +13,20 @@ use std::collections::HashMap;
 use super::{Attend, Lfm3Tower};
 use crate::image::Patches;
 use crate::kernels::hexagon::{Dsp, DspFormat, Shared, repack_qx};
+// The NEON softmax and quantizer on the phone (the scalar softmax took
+// 11–15 ms of a layer's attention there, NEON 3–4); the portable ones on a
+// host build with the DSP (the simulator's tests).
+#[cfg(target_arch = "aarch64")]
 use crate::kernels::neon::softmax;
+#[cfg(target_arch = "aarch64")]
 use crate::kernels::neon_quant::quantize_q8_0;
+#[cfg(not(target_arch = "aarch64"))]
+use crate::kernels::softmax;
 use crate::model::vision::{Tower, Vision};
 use crate::pool::{ThreadPool, par_chunks_mut};
 use crate::quant::BlockQ8_0;
+#[cfg(not(target_arch = "aarch64"))]
+use crate::quant::quantize_q8_0;
 use crate::weight::{Store, Weight};
 
 /// DSP threads for the products (one drives HMX, the rest dequantize).
