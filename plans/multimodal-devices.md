@@ -242,11 +242,29 @@ rounds, battery:
   LM is what keeps M3's speech output on the GPU from paying), and the NPU
   (M4) for the speech pieces, where the DSP already leads for the LM.
 
+## M4: LFM3-Audio's voice chat on the DSP (2026-11-26)
+
+The DSP's Gemma path (`dsp/gemma.c`, which runs LFM3) now flushes the
+final norm's rows back to the CPU after a pass. `DspModel::hidden` and
+`forward_embed` give the depth decoder its state and feed the frames
+back; `DspLm` implements `SpeechLm`, and `speech_reply` takes
+`Engine::Dsp`. On the phone: the same replies as the CPU, and Whisper
+hears them. The prompt is 1.5x faster than the CPU's (165 tokens with a
+clip: 0.73–0.80 s against 1.1–1.2 s), but a reply is slower (0.84–1.14x
+real time against 1.1–1.5x). A reply is one LM step per frame, and the
+DSP's LFM3 decode is about 26 tok/s against the CPU's 45–48. A DSP load
+takes 20–33 s (the weights repacked at every load).
+
+Open on this evidence: the encoders on HMX (vision, audio, Whisper's), a
+DSP prompt with CPU decode for speech replies (the KV cache and conv
+state handed over), and the DSP's load time.
+
 ## Progress
 
 | Step | State |
 | --- | --- |
 | M0 | done: phone table above (CPU, GPU, DSP, split) |
 | M1 | done: GPU and DSP, on the PC and the phone |
-| M3 | LFM3-Audio's voice chat runs its LM on the GPU (PC); depth decoder, codec and Qwen3-TTS next |
+| M3 | LFM3-Audio's voice chat runs its LM on the GPU (PC, phone); the rest waits on a faster GPU LM (the phone's Adreno runs LFM3 at half the CPU's speed) |
+| M4 | LFM3-Audio's voice chat runs its LM on the DSP (phone); encoders on HMX next |
 | M2 | LFM3-VL's, LFM3-Audio's and Whisper's encoders on the GPU, checked on the PC, in the API and the C ABI; timed on the phone (the split route pays for images; Whisper base's GPU encoder slightly, tiny's not) |
