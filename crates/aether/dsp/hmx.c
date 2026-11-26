@@ -203,3 +203,52 @@ AEEResult aether_dsp_hmx_gemm(remote_handle64 h, int w_fd, int x_fd, int out_fd,
     if (out) release(out_fd);
     return err;
 }
+
+// out = X Wᵀ for `tokens` rows of X (nb * 32 floats each), any number of
+// them: the tokens go through in runs that fit VTCM (each run dequantizes
+// the weights again). W in any HMX format, in our 32-row groups; out rows
+// are `rows` rounded up to 32 floats. The buffers are shared ones at byte
+// offsets (128-byte aligned): a vision or audio encoder's products, its
+// weights and activations in one buffer each.
+AEEResult aether_dsp_hmx_product(remote_handle64 h, const uint32 *a, int an, uint64 *us) {
+    (void) h;
+    if (an != 11) return AEE_EBADPARM;
+    const int w_fd = (int) a[0], x_fd = (int) a[5], out_fd = (int) a[7];
+    const uint32 w_off = a[1], fmt = a[2], rows = a[3], nb = a[4], x_off = a[6], out_off = a[8], tokens = a[9], threads = a[10];
+    if (!tokens || !rows || fmt >= N_FORMATS || threads < 1 || threads > MAX_THREADS || (w_off | x_off | out_off) % 128) return AEE_EBADPARM;
+    // The most tokens of one run: whole tiles of 32 that fit the
+    // activations' space.
+    uint32 run = 32;
+    while (run + 32 <= tokens + 31 && hmx_fits(nb, run + 32)) run += 32;
+    if (!hmx_fits(nb, run)) return AEE_EBADPARM;
+    uint32 bytes = 0;
+    char *v = vtcm_get(&bytes);
+    if (!v || bytes < (8u << 20)) return AEE_ENOMEMORY;
+    char *w = mapped(w_fd), *x = mapped(x_fd), *out = mapped(out_fd);
+    int err = AEE_EBADPARM;
+    *us = 0;
+    if (w && x && out) {
+        const uint32 stride = (rows + 31) / 32 * 32;
+        float *xs = (float *) (x + x_off), *os = (float *) (out + out_off);
+        cpu_wrote(xs, tokens * nb * 128);
+        cpu_wrote(os, tokens * stride * 4);
+        dsp_busy();
+        err = 0;
+        for (uint32 t0 = 0; t0 < tokens && !err; t0 += run) {
+            uint32 n = tokens - t0 < run ? tokens - t0 : run;
+            struct gemm_job j = {{(const HVX_Vector *) (w + w_off), rows, nb, xs + (size_t) t0 * nb * 32, nb * 32, n, os + (size_t) t0 * stride, stride, 0, v, fmt}, threads};
+            qurt_barrier_init(&j.bar, threads);
+            uint64 t = 0;
+            err = run_threads(threads, gemm_thread, &j, &t);
+            qurt_barrier_destroy(&j.bar);
+            if (!err) err = j.err;
+            *us += t;
+        }
+        dsp_free();
+        cpu_reads(os, tokens * stride * 4);
+    }
+    if (w) release(w_fd);
+    if (x) release(x_fd);
+    if (out) release(out_fd);
+    return err;
+}

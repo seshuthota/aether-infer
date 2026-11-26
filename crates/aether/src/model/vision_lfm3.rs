@@ -31,9 +31,17 @@ use crate::weight::Weight;
 /// mmproj GGUF does not carry it.
 const THETA: f32 = 1e6;
 
+/// A device's matrix product for [`Lfm3Tower::run_with`]: `(out, x, w,
+/// n)`, out = x wᵀ for `n` rows.
+pub(crate) type Product<'a> = dyn FnMut(&mut [f32], &[f32], &Weight, usize) -> Result<(), String> + 'a;
+
 #[cfg(feature = "vulkan")]
 #[path = "vision_lfm3_gpu.rs"]
 pub(crate) mod gpu;
+
+#[cfg(feature = "hexagon")]
+#[path = "vision_lfm3_dsp.rs"]
+pub(crate) mod dsp;
 
 enum Operator {
     Attention {
@@ -122,6 +130,50 @@ impl Lfm3Tower {
     /// place; `tap` sees the normed embeddings (`embed`) and each block's
     /// output (`blk{l}`).
     pub(crate) fn run(&self, x: &mut [f32], p: &Patches, pool: Option<&ThreadPool>, tap: &mut dyn FnMut(&str, &[f32])) {
+        let mut scratch = vec![0f32; self.scratch_len(p.pos.len())];
+        self.run_with(x, p, pool, tap, &mut scratch, &mut |out, x, w, n| {
+            k::linear_batch_on(pool, out, x, w, n);
+            Ok(())
+        })
+        .expect("the CPU's products do not fail")
+    }
+
+    /// The floats of [`Lfm3Tower::run_with`]'s scratch for `n` patches.
+    pub(crate) fn scratch_len(&self, n: usize) -> usize {
+        let (dim, kvd) = (self.dim, self.kv_heads * (self.dim / self.heads));
+        // h, o, gate, up; then attention's q, k, v or the conv's B, C, x.
+        n * (2 * dim + 2 * self.ffn + (dim + 2 * kvd).max(3 * dim))
+    }
+
+    /// The matrices of the blocks with their rows and columns, for a
+    /// device that holds its own copy.
+    pub(crate) fn matrices(&self) -> Vec<(&Weight, usize, usize)> {
+        let (dim, kvd, ffn) = (self.dim, self.kv_heads * (self.dim / self.heads), self.ffn);
+        let mut m = Vec::new();
+        for b in &self.blocks {
+            match &b.op {
+                Operator::Attention { q, k, v, out, .. } => m.extend([(q, dim, dim), (k, kvd, dim), (v, kvd, dim), (out, dim, dim)]),
+                Operator::Conv { in_proj, out, .. } => m.extend([(in_proj, 3 * dim, dim), (out, dim, dim)]),
+            }
+            m.extend([(&b.gate, ffn, dim), (&b.up, ffn, dim), (&b.down, dim, ffn)]);
+        }
+        m
+    }
+
+    /// [`Lfm3Tower::run`] with its activations in `scratch` (at least
+    /// [`Lfm3Tower::scratch_len`] floats; each buffer in it starts a
+    /// multiple of 32 floats in) and its matrix products by `product(out,
+    /// x, w, n)`, out = x wᵀ for n rows: a device's products on memory it
+    /// shares with the CPU.
+    pub(crate) fn run_with(
+        &self,
+        x: &mut [f32],
+        p: &Patches,
+        pool: Option<&ThreadPool>,
+        tap: &mut dyn FnMut(&str, &[f32]),
+        scratch: &mut [f32],
+        product: &mut Product<'_>,
+    ) -> Result<(), String> {
         let (dim, n) = (self.dim, p.pos.len());
         let hs = dim / self.heads;
         let kvd = self.kv_heads * hs;
@@ -135,18 +187,21 @@ impl Lfm3Tower {
         for (i, &(r, c)) in p.pos.iter().enumerate() {
             at[r * gw + c] = i;
         }
-        let mut h = vec![0f32; n * dim];
-        let mut o = vec![0f32; n * dim];
-        let mut gate = vec![0f32; n * self.ffn];
-        let mut up = vec![0f32; n * self.ffn];
+        let (h, rest) = scratch.split_at_mut(n * dim);
+        let (o, rest) = rest.split_at_mut(n * dim);
+        let (gate, rest) = rest.split_at_mut(n * self.ffn);
+        let (up, rest) = rest.split_at_mut(n * self.ffn);
+        let rest = &mut rest[..n * (dim + 2 * kvd).max(3 * dim)];
         for (l, b) in self.blocks.iter().enumerate() {
-            par_chunks_mut(pool, &mut h, dim, &|i, out| k::rmsnorm(out, &x[i * dim..(i + 1) * dim], &b.ln1, self.eps));
+            par_chunks_mut(pool, h, dim, &|i, out| k::rmsnorm(out, &x[i * dim..(i + 1) * dim], &b.ln1, self.eps));
             match &b.op {
                 Operator::Attention { q, k: kw, v, out, q_norm, k_norm } => {
-                    let (mut qs, mut ks, mut vs) = (vec![0f32; n * dim], vec![0f32; n * kvd], vec![0f32; n * kvd]);
-                    k::linear_batch_on(pool, &mut qs, &h, q, n);
-                    k::linear_batch_on(pool, &mut ks, &h, kw, n);
-                    k::linear_batch_on(pool, &mut vs, &h, v, n);
+                    let (qs, kv) = rest.split_at_mut(n * dim);
+                    let (ks, vs) = kv.split_at_mut(n * kvd);
+                    let vs = &mut vs[..n * kvd];
+                    product(qs, h, q, n)?;
+                    product(ks, h, kw, n)?;
+                    product(vs, h, v, n)?;
                     let rot = &rot;
                     let norm_rotate = |buf: &mut [f32], width: usize, w: &AlignedBuf| {
                         par_chunks_mut(pool, buf, width, &|i, row| {
@@ -157,10 +212,10 @@ impl Lfm3Tower {
                             }
                         })
                     };
-                    norm_rotate(&mut qs, dim, q_norm);
-                    norm_rotate(&mut ks, kvd, k_norm);
-                    let (qs, ks, vs) = (&qs, &ks, &vs);
-                    par_chunks_mut(pool, &mut h, dim, &|i, att| {
+                    norm_rotate(qs, dim, q_norm);
+                    norm_rotate(ks, kvd, k_norm);
+                    let (qs, ks, vs) = (&*qs, &*ks, &*vs);
+                    par_chunks_mut(pool, h, dim, &|i, att| {
                         let mut scores = vec![0f32; n];
                         for hd in 0..self.heads {
                             let kv = hd / group;
@@ -170,18 +225,18 @@ impl Lfm3Tower {
                             k::attention_head(&mut att[hd * hs..(hd + 1) * hs], query, keys, values, n - 1, &mut scores);
                         }
                     });
-                    k::linear_batch_on(pool, &mut o, &h, out, n);
+                    product(o, h, out, n)?;
                 }
                 Operator::Conv { in_proj, spatial, out } => {
-                    let mut bcx = vec![0f32; n * 3 * dim];
-                    k::linear_batch_on(pool, &mut bcx, &h, in_proj, n);
+                    let bcx = &mut rest[..n * 3 * dim];
+                    product(bcx, h, in_proj, n)?;
                     // u = B · x, kept in the B third of each row.
-                    par_chunks_mut(pool, &mut bcx, 3 * dim, &|_, row| {
+                    par_chunks_mut(pool, bcx, 3 * dim, &|_, row| {
                         let (bc, xs) = row.split_at_mut(2 * dim);
                         bc[..dim].iter_mut().zip(xs.iter()).for_each(|(b, &x)| *b *= x);
                     });
-                    let (bcx, at) = (&bcx, &at);
-                    par_chunks_mut(pool, &mut h, dim, &|i, y| {
+                    let (bcx, at) = (&*bcx, &at);
+                    par_chunks_mut(pool, h, dim, &|i, y| {
                         let (r, c) = p.pos[i];
                         y.fill(0.0);
                         for kr in 0..3 {
@@ -204,19 +259,20 @@ impl Lfm3Tower {
                         // The gate C.
                         y.iter_mut().zip(&bcx[i * 3 * dim + dim..][..dim]).for_each(|(v, &g)| *v *= g);
                     });
-                    k::linear_batch_on(pool, &mut o, &h, out, n);
+                    product(o, h, out, n)?;
                 }
             }
-            k::add_inplace(x, &o);
-            par_chunks_mut(pool, &mut h, dim, &|i, out| k::rmsnorm(out, &x[i * dim..(i + 1) * dim], &b.ln2, self.eps));
-            k::linear_batch_on(pool, &mut gate, &h, &b.gate, n);
-            k::linear_batch_on(pool, &mut up, &h, &b.up, n);
-            let up = &up;
-            par_chunks_mut(pool, &mut gate, self.ffn, &|i, g| k::swiglu(g, &up[i * self.ffn..(i + 1) * self.ffn]));
-            k::linear_batch_on(pool, &mut o, &gate, &b.down, n);
-            k::add_inplace(x, &o);
+            k::add_inplace(x, o);
+            par_chunks_mut(pool, h, dim, &|i, out| k::rmsnorm(out, &x[i * dim..(i + 1) * dim], &b.ln2, self.eps));
+            product(gate, h, &b.gate, n)?;
+            product(up, h, &b.up, n)?;
+            let up = &*up;
+            par_chunks_mut(pool, gate, self.ffn, &|i, g| k::swiglu(g, &up[i * self.ffn..(i + 1) * self.ffn]));
+            product(o, gate, &b.down, n)?;
+            k::add_inplace(x, o);
             tap(&format!("blk{l}"), x);
         }
+        Ok(())
     }
 }
 

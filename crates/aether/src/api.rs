@@ -4678,7 +4678,7 @@ mod tests {
                 Media::Audio(x) => m.shared.audio.as_ref().unwrap().encode(x, None),
             };
             let got = encode_media(&mut s.engine, &s.shared, &media).unwrap();
-            let rel = crate::model::vision_lfm3::gpu::tests::rms_rel(&got, &want);
+            let rel = crate::testutil::rms_rel(&got, &want);
             println!("{name}: GPU encoder rows {rel:.2e} RMS of the CPU's");
             assert!(rel < 0.1, "{name}: GPU encoder rows off the CPU's by {rel:.2e} RMS");
             let mut reply = Vec::new();

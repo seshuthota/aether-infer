@@ -260,6 +260,40 @@ Open on this evidence: the encoders on HMX (vision, audio, Whisper's), a
 DSP prompt with CPU decode for speech replies (the KV cache and conv
 state handed over), and the DSP's load time.
 
+## M4: LFM3-VL's vision encoder products on HMX (2026-11-26, phone checks owed)
+
+Phone CPU profile of the tower (14 blocks, dim 1024, FFN 2560, 1024
+patches): products 1.0–1.3 s (about 65 %), attention 0.43–0.48 s, the rest
+about 8 %. The products are about 320 GFLOP an image; the DSP's HMX prompt
+pass runs LFM3's LM at roughly 1.5 TFLOP/s, so the products could take
+0.2–0.3 s there.
+
+Written, built for `aarch64-linux-android` with `hexagon`, not yet run (the
+phone dropped off adb):
+- `dsp/hmx.c` `hmx_product` (IDL method 17; `Dsp::hmx_product`): out = X Wᵀ
+  on HMX in any HMX format, shared buffers at byte offsets, the tokens in
+  runs that fit VTCM.
+- `Lfm3Tower::run_with(x, p, pool, tap, scratch, product)`; `run` passes a
+  Vec and `linear_batch_on` (the f32 encoder test against transformers
+  unchanged, ~2e-5). `Vision::encode_with` takes a device tower.
+- `model/vision_lfm3_dsp.rs`, `VisionDsp`: the tower's matrices repacked
+  once into a shared buffer, the activations in another, products on HMX
+  by pointer offset, the rest on the CPU.
+
+**Owed on the phone** (in this order):
+1. `cargo test --release --target aarch64-linux-android -p aether-infer
+   --features hexagon --lib dsp_hmx_product_matches_reference` (every
+   format against numpy, 1000 tokens: the VTCM runs join).
+2. `... --lib lfm3_vl_vision_dsp_matches_transformers` (the four images
+   against transformers, held to 1.5x the CPU's RMS; prints CPU and DSP
+   times). The mmproj reaches the phone through the link
+   `testdata/lfm3-vl/mmproj-LFM3-VL-2B-Q8_0.gguf` (200 MB, pushed once).
+3. If both pass and the DSP is faster: route `encode_media` for a DSP model
+   through `VisionDsp`, then time the image chat (CPU / DSP / DSP + GPU
+   encoder) as in the table above.
+4. Restore the phone's `screen_off_timeout` to 30000 (left at 1800000
+   when adb dropped).
+
 ## Progress
 
 | Step | State |

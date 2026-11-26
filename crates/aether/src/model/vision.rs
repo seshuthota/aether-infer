@@ -233,12 +233,25 @@ impl Vision {
     /// [`Vision::encode`], showing `tap` the first block's input (`embed`)
     /// and each block's output (`blk{l}`).
     pub fn encode_traced(&self, p: &Patches, pool: Option<&ThreadPool>, tap: &mut dyn FnMut(&str, &[f32])) -> Vec<f32> {
+        self.encode_with(p, pool, tap, None).expect("the CPU's tower does not fail")
+    }
+
+    /// [`Vision::encode_traced`] with the blocks run by `tower(x, tap)`
+    /// instead of on the CPU (a device's), when given.
+    pub(crate) fn encode_with(
+        &self,
+        p: &Patches,
+        pool: Option<&ThreadPool>,
+        tap: &mut dyn FnMut(&str, &[f32]),
+        tower: Option<&mut DeviceTower<'_>>,
+    ) -> Result<Vec<f32>, String> {
         let (dim, n) = (self.dim, p.pos.len());
         let mut x = vec![0f32; n * dim];
         k::linear_batch_on(pool, &mut x, &p.data, &self.patch, n);
-        match &self.tower {
-            Tower::Qwen(t) => t.run(&mut x, dim, p, pool, tap),
-            Tower::Lfm3(t) => t.run(&mut x, p, pool, tap),
+        match (&self.tower, tower) {
+            (_, Some(run)) => run(&mut x, tap)?,
+            (Tower::Qwen(t), None) => t.run(&mut x, dim, p, pool, tap),
+            (Tower::Lfm3(t), None) => t.run(&mut x, p, pool, tap),
         }
         // The merger: each run of merge² patches is one LM token.
         let mut h = vec![0f32; n * dim];
@@ -254,9 +267,13 @@ impl Vision {
         let mut out = vec![0f32; m * self.out_dim];
         k::linear_batch_on(pool, &mut out, &mid, &self.fc2, m);
         par_chunks_mut(pool, &mut out, self.out_dim, &|_, row| add(row, &self.fc2_b));
-        out
+        Ok(out)
     }
 }
+
+/// A device's run of the encoder's blocks for [`Vision::encode_with`]:
+/// `(x, tap)`, the patch embeddings in place, as the CPU's tower.
+pub(crate) type DeviceTower<'a> = dyn FnMut(&mut [f32], &mut dyn FnMut(&str, &[f32])) -> Result<(), String> + 'a;
 
 impl QwenTower {
     fn run(&self, x: &mut [f32], dim: usize, p: &Patches, pool: Option<&ThreadPool>, tap: &mut dyn FnMut(&str, &[f32])) {

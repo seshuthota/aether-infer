@@ -229,8 +229,8 @@ mod tests {
     use super::super::tests::{features, get, model_dir, pool, reference};
     use super::*;
     use crate::format::safetensors::SafeTensors;
-    use crate::model::vision_lfm3::gpu::tests::rms_rel;
     use crate::testutil::max_errors;
+    use crate::testutil::rms_rel;
 
     /// M2: the GPU encoder (Q8_0 matrices, 8-bit activations) on every
     /// reference clip: the encoder's output against transformers', beside

@@ -67,6 +67,7 @@ const MODEL_PREFILL: u32 = 13;
 const MODEL_FEW: u32 = 14;
 const GEMMA_LOAD: u32 = 15;
 const GEMMA_PASS: u32 = 16;
+const HMX_PRODUCT: u32 = 17;
 
 /// Held by the tests that load a model on the DSP: the DSP keeps one model
 /// (dsp/model.c's static), which tests running at once would overwrite.
@@ -345,6 +346,38 @@ impl Dsp {
         assert!(x.len >= tokens * w.nb * 128 && out.len >= tokens * stride * 4);
         let mut t = [0u8; 8];
         self.call(HMX_GEMM, &[&words(&[w.buf.fd as u32, x.fd as u32, out.fd as u32, w.rows as u32, w.nb as u32, tokens as u32, threads])], &mut [&mut t])?;
+        Ok(u64::from_le_bytes(t))
+    }
+
+    /// out = X Wᵀ on HMX (dsp/hmx.c's `hmx_product`) for `tokens` rows of
+    /// X, any number of them: W is `rows` rows of `nb` blocks in format
+    /// `fmt` ([`repack_qx`]'s layout, one HMX takes) at byte `w_off` of `w`; X is `tokens`
+    /// rows of `nb` · 32 f32 at byte `x_off` of `x`; out gets `tokens` rows
+    /// of `rows` rounded up to 32 f32 at byte `out_off` of `out` (offsets
+    /// 128-byte aligned). X and W are rounded to fp16 for the products.
+    /// Returns the DSP's own time in microseconds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hmx_product(
+        &self,
+        w: &Shared,
+        w_off: usize,
+        fmt: DspFormat,
+        rows: usize,
+        nb: usize,
+        x: &Shared,
+        x_off: usize,
+        out: &Shared,
+        out_off: usize,
+        tokens: usize,
+        threads: u32,
+    ) -> Result<u64> {
+        let stride = rows.div_ceil(32) * 32;
+        assert!(w_off + fmt.bytes(rows, nb) <= w.len, "the weights beyond their buffer");
+        assert!(x_off + tokens * nb * 128 <= x.len && out_off + tokens * stride * 4 <= out.len, "the activations beyond their buffers");
+        let a =
+            [w.fd as u32, w_off as u32, fmt as u32, rows as u32, nb as u32, x.fd as u32, x_off as u32, out.fd as u32, out_off as u32, tokens as u32, threads];
+        let mut t = [0u8; 8];
+        self.call(HMX_PRODUCT, &[&(a.len() as u32).to_le_bytes(), &words(&a)], &mut [&mut t])?;
         Ok(u64::from_le_bytes(t))
     }
 
@@ -1316,6 +1349,56 @@ mod tests {
         let silu = |i: usize| g[i] as f64 / (1.0 + (-g[i] as f64).exp()) * u[i] as f64;
         let (err, i) = worst(&y, &silu);
         assert!(err < 2e-6 || silu(i).abs() < 1e-30, "silu({}) * {}: {} against {} (relative error {err:.2e})", g[i], u[i], y[i], silu(i));
+    }
+
+    /// [`Dsp::hmx_product`] in every HMX format against numpy's dequant(W)
+    /// @ X (the goldens' `out_<fmt>_a`): the weights, X and out at
+    /// offsets into their buffers, and X's rows repeated to 1000 tokens,
+    /// past one run of what fits VTCM at the widest inputs (768 tokens at
+    /// nb 64), so the runs are checked to join.
+    #[test]
+    fn dsp_hmx_product_matches_reference() {
+        use crate::weight::Store;
+        let (Some(root), Some(root_k)) = (crate::testutil::golden("quant_batch"), crate::testutil::golden("quant_k")) else { return };
+        let Some(d) = dsp() else { return };
+        let dirs = |r: &Path| std::fs::read_dir(r).unwrap().map(|e| e.unwrap().path()).collect::<Vec<_>>();
+        let mut cases = 0;
+        let mut check = |dir: &Path, name: &str, w: Weight, rows: usize, want_file: &str| {
+            let (xs, xv) = crate::testutil::read_npy(&dir.join("x.npy"));
+            let (_, want) = crate::testutil::read_npy(&dir.join(want_file));
+            let (t0, cols) = (xs[0], xs[1]);
+            let (nb, fmt) = (cols / QK, DspFormat::of(&w).unwrap());
+            let mut wb = d.shared(128 + fmt.bytes(rows, nb)).unwrap();
+            repack_qx(&w, rows, &mut wb.as_mut_slice::<u8>()[128..]);
+            let tokens = 1000;
+            let mut x = d.shared(256 + tokens * cols * 4).unwrap();
+            for t in 0..tokens {
+                x.as_mut_slice::<f32>()[64 + t * cols..][..cols].copy_from_slice(&xv[(t % t0) * cols..][..cols]);
+            }
+            let stride = rows.div_ceil(32) * 32;
+            let mut out = d.shared(128 + tokens * stride * 4).unwrap();
+            out.as_mut_slice::<f32>().fill(f32::NAN);
+            d.hmx_product(&wb, 128, fmt, rows, nb, &x, 256, &out, 128, tokens, 6).unwrap_or_else(|e| panic!("{} {name}: {e}", dir.display()));
+            let got: Vec<f32> = (0..tokens).flat_map(|t| out.as_slice::<f32>()[32 + t * stride..][..rows].to_vec()).collect();
+            let want: Vec<f32> = (0..tokens).flat_map(|t| want[(t % t0) * rows..][..rows].to_vec()).collect();
+            let (_, rel) = crate::testutil::max_errors(&got, &want);
+            assert!(rel < 3.0 * 2f32.powi(-11), "{} {name}: rel {rel:.2e}", dir.display());
+            cases += 1;
+        };
+        for dir in dirs(&root) {
+            let (ws, _) = crate::testutil::read_npy(&dir.join("w.npy"));
+            let bytes = |n: &str| std::fs::read(dir.join(format!("w_{n}.bin"))).unwrap();
+            check(&dir, "q4_0", Weight::Q4_0(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q4_0")))), ws[0], "out_q4_0_a.npy");
+            check(&dir, "q5_0", Weight::Q5_0(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q5_0")))), ws[0], "out_q5_0_a.npy");
+            check(&dir, "q8_0", Weight::Q8_0(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q8_0")))), ws[0], "out_q8_0_a.npy");
+        }
+        for dir in dirs(&root_k) {
+            let bytes = |n: &str| std::fs::read(dir.join(format!("w_{n}.bin"))).unwrap();
+            let (ds, _) = crate::testutil::read_npy(&dir.join("deq_q4_k.npy"));
+            check(&dir, "q4_k", Weight::Q4_K(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q4_k")))), ds[0], "out_q4_k_a.npy");
+            check(&dir, "q6_k", Weight::Q6_K(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q6_k")))), ds[0], "out_q6_k_a.npy");
+        }
+        assert!(cases >= 40, "only {cases} golden cases");
     }
 
     /// The matrix unit's product on llama.cpp's Q4_0 bytes against

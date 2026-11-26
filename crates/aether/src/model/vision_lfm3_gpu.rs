@@ -414,7 +414,7 @@ impl VisionGpu {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::format::safetensors::SafeTensors;
     use crate::image::{Image, patches};
@@ -425,17 +425,6 @@ pub(crate) mod tests {
         let mut out = vec![0f32; t.numel()];
         t.to_f32(&mut out);
         out
-    }
-
-    /// RMS of `ours − want` over the RMS of `want`: steadier than the
-    /// largest error, which the 8-bit drift makes depend on the order of
-    /// each sum (f32 keys and values in the attention moved image 1's from
-    /// 8.4e-2 to 1.4e-1).
-    pub(crate) fn rms_rel(ours: &[f32], want: &[f32]) -> f32 {
-        assert_eq!(ours.len(), want.len());
-        let e: f64 = ours.iter().zip(want).map(|(&a, &b)| ((a - b) as f64).powi(2)).sum();
-        let w: f64 = want.iter().map(|&b| (b as f64).powi(2)).sum();
-        (e / w).sqrt() as f32
     }
 
     /// M2: the GPU encoder (Q8_0 mmproj, 8-bit activations) against
@@ -467,7 +456,7 @@ pub(crate) mod tests {
             let t2 = std::time::Instant::now();
             let want = get(&st, &format!("img{i}.proj"));
             let (gpu_proj, cpu_proj) = (max_errors(&ours, &want).1, max_errors(&cpu, &want).1);
-            let (gpu_rms, cpu_rms) = (rms_rel(&ours, &want), rms_rel(&cpu, &want));
+            let (gpu_rms, cpu_rms) = (crate::testutil::rms_rel(&ours, &want), crate::testutil::rms_rel(&cpu, &want));
             let worst = taps.iter().fold(0f32, |m, (_, e)| m.max(*e));
             println!(
                 "image {i}: {} patches; against transformers: GPU worst block {worst:.2e}, projector {gpu_proj:.2e} (RMS {gpu_rms:.2e}); CPU worst block {cpu_worst:.2e}, projector {cpu_proj:.2e} (RMS {cpu_rms:.2e}); CPU {:.0} ms, GPU {:.0} ms",
