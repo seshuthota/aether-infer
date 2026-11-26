@@ -193,6 +193,8 @@ pub(super) struct Rows {
     pub ple_at: usize,
     pub rot_at: usize,
     pub logits_at: usize,
+    /// The final norm's rows after a pass.
+    pub xb_at: usize,
     pub prof_at: usize,
     /// Floats per row of the RoPE tables.
     pub rot_stride: usize,
@@ -551,7 +553,7 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
     desc[g::ROT_STRIDE] = rot_stride as u32;
     desc[g::KV_STRIDE] = s_stride as u32;
     let at = |i: usize| desc[i] as usize;
-    let rows = Rows { x_at: at(g::X), ple_at: at(g::PLE_IN), rot_at: at(g::ROT), logits_at: at(g::LOGITS), prof_at: at(g::PROF), rot_stride, rot_kinds };
+    let rows = Rows { x_at: at(g::X), ple_at: at(g::PLE_IN), rot_at: at(g::ROT), logits_at: at(g::LOGITS), xb_at: at(g::XB), prof_at: at(g::PROF), rot_stride, rot_kinds };
     Ok(Plan { desc, mats, vecs, owned, w_bytes: wl.0, s_bytes: sl.0, batch: b, hmx, rows })
 }
 

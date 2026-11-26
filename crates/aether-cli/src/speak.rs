@@ -48,7 +48,7 @@ top-k 128, repetition penalty 1.1).
   -t, --threads N         CPU threads, one per core
   -C, --cpu-mask M        the cores, as a hex mask
   --cores LIST            the cores as a list (2-7)
-  -dev, --device DEV      cpu or gpu (LFM3-Audio's LM, with --mmproj)
+  -dev, --device DEV      cpu, gpu or dsp (LFM3-Audio's LM, with --mmproj)
   --mmproj-gpu            LFM3-Audio's audio encoder on the GPU, the LM on -dev
 
 The CPU runs this command.";
@@ -100,8 +100,8 @@ pub fn main(items: Vec<String>) {
     }
     // LFM3-Audio's LM runs on the GPU (the depth decoder and the codec on
     // the CPU); Qwen3-TTS on the CPU only, for now.
-    if dev.kind == Kind::Dsp || (dev.kind == Kind::Gpu && mmproj.is_none()) {
-        args.fail("off the CPU, speech runs LFM3-Audio's LM on the GPU (-m with --mmproj, -dev gpu) only, for now");
+    if dev.kind != Kind::Cpu && mmproj.is_none() {
+        args.fail("off the CPU, speech runs LFM3-Audio's LM on the GPU or the DSP (-m with --mmproj) only, for now");
     }
     let model = model.unwrap_or_else(|| args.fail("-m MODEL is required"));
     let start = Instant::now();

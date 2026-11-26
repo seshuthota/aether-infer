@@ -1253,6 +1253,36 @@ impl crate::model::lfm3_audio::SpeechLm for GpuLm<'_> {
     }
 }
 
+/// A DSP session's LM for LFM3-Audio's speech replies
+/// ([`crate::model::lfm3_audio::SpeechLm`]): steps on the DSP, the depth
+/// decoder and the codec on the CPU's `pool`.
+#[cfg(feature = "hexagon")]
+struct DspLm<'a> {
+    s: &'a mut crate::session::DspSession,
+    pool: Option<&'a ThreadPool>,
+}
+
+#[cfg(feature = "hexagon")]
+impl crate::model::lfm3_audio::SpeechLm for DspLm<'_> {
+    fn step(&mut self, token: usize, pos: usize) -> Result<&[f32], String> {
+        let s = &mut *self.s;
+        s.model.forward(&s.dsp, token, pos)
+    }
+
+    fn step_embed(&mut self, row: &[f32], pos: usize) -> Result<&[f32], String> {
+        let s = &mut *self.s;
+        s.model.forward_embed(&s.dsp, row, pos)
+    }
+
+    fn hidden(&self) -> &[f32] {
+        self.s.model.hidden().expect("checked when the reply began: Gemma's DSP path")
+    }
+
+    fn pool(&self) -> Option<&ThreadPool> {
+        self.pool
+    }
+}
+
 /// Whisper's GPU encoder and its device (the encoder's buffers first: they
 /// are dropped before the device).
 #[cfg(feature = "vulkan")]
@@ -2128,16 +2158,18 @@ impl Session {
         let rows: Vec<Vec<f32>> =
             clips.iter().map(|c| encode_media(&mut self.engine, &self.shared, &Media::Audio(c.samples.clone()))).collect::<Result<_, _>>()?;
         let embeds: Vec<(usize, &[f32])> = firsts.iter().zip(&rows).map(|(&f, r)| (f, r.as_slice())).collect();
-        #[cfg(feature = "vulkan")]
+        #[cfg(any(feature = "vulkan", feature = "hexagon"))]
         let n = prompt.len();
         // The LM: the CPU's, or the GPU's (its decode on the GPU, or on its
         // CPU copy). A device runs the prompt but its last token, then a
         // decode step for that one, which leaves the hidden state the depth
         // decoder reads.
-        #[cfg(feature = "vulkan")]
+        #[cfg(any(feature = "vulkan", feature = "hexagon"))]
         let media_pool;
         #[cfg(feature = "vulkan")]
         let mut on_gpu;
+        #[cfg(feature = "hexagon")]
+        let mut on_dsp;
         let (lm, logits): (&mut dyn SpeechLm, Vec<f32>) = match &mut *self.engine {
             Engine::Cpu(cpu) => {
                 let l = cpu.model.forward_batch_with(&prompt, 0, &embeds).to_vec();
@@ -2164,7 +2196,17 @@ impl Session {
                 }
             }
             #[cfg(feature = "hexagon")]
-            Engine::Dsp(_) => return Err(Error::unsupported("speech runs on the cpu and the gpu backends, for now")),
+            Engine::Dsp(s) => {
+                let s = &mut **s;
+                if s.model.hidden().is_none() {
+                    return Err(Error::unsupported("speech on the dsp runs on its per-layer path (LFM3)"));
+                }
+                s.prefill_with(&prompt[..n - 1], 0, &embeds).map_err(Error::backend)?;
+                media_pool = self.shared.media_pool()?;
+                on_dsp = DspLm { s, pool: media_pool.as_ref() };
+                let l = on_dsp.step(prompt[n - 1], n - 1).map_err(Error::backend)?.to_vec();
+                (&mut on_dsp, l)
+            }
         };
         let prefill_time = t0.elapsed();
         let nc = depth.codebooks;

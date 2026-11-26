@@ -707,6 +707,9 @@ AEEResult aether_dsp_gemma_pass(remote_handle64 h, uint32 pos, uint32 n, uint32 
     qurt_barrier_destroy(&st.bar);
     if (!err) err = st.err;
     cpu_reads(G.logits, 4 * ((flags & PASS_ALL) ? n : 1) * G.vocab);
+    // The final norm's rows (every token's, or the last one's in row 0):
+    // the hidden state LFM3-Audio's depth decoder reads.
+    cpu_reads(G.xb, 4 * ((flags & PASS_ALL) ? n : 1) * G.dim);
     cpu_reads(G.prof, 8 * N_GSTAGES);
     cpu_will_write(G.x, 4 * n * G.dim);
     *next = st.next;

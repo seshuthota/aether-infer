@@ -8,7 +8,11 @@ interleaved with its text ([below](#lfm3-audio-speech-from-a-chat-model)).
 The CPU runs Qwen3-TTS; the GPU and the DSP refuse it (`Unsupported`) for
 now. LFM3-Audio's voice chat also runs with its LM on the GPU
 (`Backend::Gpu`, `GpuWithCpuDecode`; its depth decoder and codec on the
-CPU); the DSP refuses it for now.
+CPU) and on the DSP (`Backend::Dsp`, `-dev dsp`; the same). On the phone
+(Q4_K_M, battery) the DSP runs the prompt faster than the CPU (165 tokens
+with a clip: 0.73–0.80 s against 1.1–1.2 s) but a speech reply slower
+(0.84–1.14x real time against 1.1–1.5x): each frame is an LM step, and
+the DSP's decode step is the slower one.
 
 ```
 tools/fetch_models.sh qwen3tts     # the small files in testdata/models/, the 1.8 GB checkpoint and

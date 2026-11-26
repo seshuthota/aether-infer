@@ -165,6 +165,9 @@ pub struct DspModel {
     /// `PASS_STREAM`), else every layer reads its cache from DDR. On by
     /// default; off is the reference the phone checks the stream against.
     pub stream: bool,
+    /// Gemma's path: which row of the final norm's rows is the last pass's
+    /// last token ([`DspModel::hidden`]).
+    hidden_row: usize,
 }
 
 impl DspModel {
@@ -309,6 +312,7 @@ impl DspModel {
             last_us: 0,
             gemma: None,
             stream: true,
+            hidden_row: 0,
         })
     }
 
@@ -358,6 +362,7 @@ impl DspModel {
             last_us: 0,
             gemma: Some(rows),
             stream: true,
+            hidden_row: 0,
         })
     }
 
@@ -374,7 +379,32 @@ impl DspModel {
         let (next, us) = dsp.gemma_pass(pos as u32, n as u32, self.threads, flags, dma)?;
         self.next = next as usize;
         self.last_us = us;
+        self.hidden_row = if flags & gemma::PASS_ALL != 0 { n - 1 } else { 0 };
         Ok(())
+    }
+
+    /// The last pass's last token's hidden state after the final norm (what
+    /// the classifier read), as [`crate::model::Transformer::hidden`]; on
+    /// Gemma's path (Gemma 4, LFM3) only.
+    pub fn hidden(&self) -> Option<&[f32]> {
+        let g = self.gemma.as_ref()?;
+        let dim = self.config.dim;
+        Some(&self.state.as_slice::<f32>()[g.xb_at / 4 + self.hidden_row * dim..][..dim])
+    }
+
+    /// [`DspModel::forward`] of a given input row at `pos` instead of a
+    /// token's embedding (LFM3-Audio's frame rows); Gemma's path only, and
+    /// not with per-layer embeddings.
+    pub fn forward_embed(&mut self, dsp: &Dsp, row: &[f32], pos: usize) -> Result<&[f32]> {
+        assert!(pos < self.config.seq_len && row.len() == self.config.dim);
+        if self.gemma.is_none() {
+            return Err("given rows in decode run on Gemma's DSP path (Gemma 4, LFM3) only".into());
+        }
+        // The RoPE table of `pos` (and a token's row, overwritten).
+        self.put_row(0, 0, pos);
+        self.put_embeds(pos, 1, &[(pos, row)])?;
+        self.gemma_pass(dsp, pos, 1, 0, self.dma)?;
+        Ok(&self.state.as_slice::<f32>()[self.logits_at / 4..][..self.config.vocab_size])
     }
 
     /// Runs `token` at position `pos` and returns the logits for the next
