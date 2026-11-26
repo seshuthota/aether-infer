@@ -66,7 +66,7 @@ writes the indented form for Decision; a compact form is added.
 | --- | --- | --- |
 | T1 | API types; compact `tojson`; LFM3 rendering | goldens from `tools/tool_chat_golden.py` (transformers), byte-equal |
 | T2 | LFM3 parsing; `chat` returns the calls; streaming holds back | unit tests on the template's own call text; greedy LFM3-1.7B Q4_K_M on the PC against llama-server's `tool_calls` |
-| T3 | serve: request and reply, streaming | `tools/serve_check.py` cases against llama-server |
+| T3 | serve: request and reply, streaming | `tools/serve_tools_check.py`: T2's cases through both servers, plain and streamed |
 | T4 | Qwen3 / Qwen2.5, then Qwen3.5 | as T1–T2 |
 | T5 | Llama 3.2, Gemma 4 | as T1–T2 |
 | T6 | C ABI (JSON in, JSON out), docs | C test; `docs/tools.md` |
@@ -76,4 +76,7 @@ writes the indented form for Decision; a compact form is added.
 
 | Step | State |
 | --- | --- |
-| T1 | in progress |
+| T1 | done (`a2466aa`): 11 rendering cases byte-equal to transformers |
+| T2 | done: all 7 greedy replies (`tools/tool_reply_golden.py`) give llama-server's calls, arguments, text and finish (`lfm3_tool_calls_match_llama_server`, 213 s on the PC's 8 cores; with `cores: None` a text session is one thread, about 20 min) |
+| T3 | done: the same 7 through `aether serve`, plain and streamed, equal to llama-server (`tools/serve_tools_check.py`, `bad 0`); reasoning stays in `content` (serve's existing behaviour, `docs/serve.md`), so the check compares the text after `</think>` |
+| T4 | next |
