@@ -320,14 +320,25 @@ impl DspModel {
     /// (as on the GPU), then [`gemma::plan`]'s layout uploaded. `batch` is
     /// capped by what HMX takes (128 tokens at Gemma's widest FFN).
     fn new_gemma(dsp: &Dsp, config: Config, mut weights: Weights, threads: u32, batch: usize, all_logits: bool) -> Result<DspModel> {
+        let prof = std::env::var_os("AETHER_DSP_PROFILE").is_some();
+        let t = std::time::Instant::now();
+        let lap = |what: &str| {
+            if prof {
+                eprintln!("dsp load: {what} at {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+            }
+        };
         weights.ple_to_q8_0(&config);
+        lap("ple to q8_0");
         let (mut desc, w, state, b, hmx, rows) = {
             let p = gemma::plan(&config, &weights, batch, all_logits)?;
+            lap("plan");
             let mut w = dsp.shared(p.w_bytes)?;
+            lap(&format!("shared weights buffer, {} MB", p.w_bytes >> 20));
             let out = w.as_mut_slice::<u8>();
             for &(at, m, rows) in &p.mats {
                 repack_qx(m, rows, &mut out[at..]);
             }
+            lap("repack");
             for &(at, v) in &p.vecs {
                 for (i, x) in v.iter().enumerate() {
                     out[at + 4 * i..][..4].copy_from_slice(&x.to_le_bytes());
@@ -343,7 +354,9 @@ impl DspModel {
         };
         desc[gemma::g::W_FD] = w.fd();
         desc[gemma::g::S_FD] = state.fd();
+        lap("vectors and the state buffer");
         dsp.gemma_load(&desc)?;
+        lap("gemma_load on the DSP");
         Ok(DspModel {
             config,
             weights,

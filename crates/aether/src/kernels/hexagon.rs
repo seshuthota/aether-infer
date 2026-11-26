@@ -360,23 +360,11 @@ impl Dsp {
 /// ([`Dsp::q4_0_matrix`]) into `out` (at least [`q4_0_bytes`] long).
 pub fn repack_q4_0(blocks: &[BlockQ4_0], rows: usize, out: &mut [u8]) {
     let nb = blocks.len() / rows;
-    for g in 0..rows.div_ceil(32) {
-        for b in 0..nb {
-            let at = (g * nb + b) * 640;
-            for j in 0..32.min(rows - 32 * g) {
-                let blk = &blocks[(32 * g + j) * nb + b];
-                for k in 0..4 {
-                    out[at + 128 * k + 4 * j..][..4].copy_from_slice(&blk.qs[4 * k..4 * k + 4]);
-                }
-                out[at + 512 + 4 * j..][..4].copy_from_slice(&f16_to_f32(blk.d).to_le_bytes());
-            }
-            for j in 32.min(rows - 32 * g)..32 {
-                for k in 0..5 {
-                    out[at + 128 * k + 4 * j..][..4].fill(0);
-                }
-            }
-        }
-    }
+    repack_pieces::<5>(rows, nb, out, |r, b| {
+        let blk = &blocks[r * nb + b];
+        let w = |k: usize| -> [u8; 4] { blk.qs[4 * k..4 * k + 4].try_into().unwrap() };
+        [w(0), w(1), w(2), w(3), f16_to_f32(blk.d).to_le_bytes()]
+    });
 }
 
 /// Q8_0 blocks in the layout the DSP's Q4_0 products read (40 bytes a
@@ -445,18 +433,36 @@ impl DspFormat {
 /// DSP's layout of 32-row groups (dsp/qx_hvx.h): `piece(row, b)` gives
 /// row's 4-byte word in each of the V vectors of piece b. Rows past the
 /// last of a group are zeros.
-fn repack_pieces<const V: usize>(rows: usize, nb: usize, out: &mut [u8], piece: impl Fn(usize, usize) -> [[u8; 4]; V]) {
-    for g in 0..rows.div_ceil(32) {
-        for b in 0..nb {
-            let at = (g * nb + b) * V * 128;
-            for j in 0..32 {
-                let words = if 32 * g + j < rows { piece(32 * g + j, b) } else { [[0; 4]; V] };
-                for (v, w) in words.iter().enumerate() {
-                    out[at + 128 * v + 4 * j..][..4].copy_from_slice(w);
+fn repack_pieces<const V: usize>(rows: usize, nb: usize, out: &mut [u8], piece: impl Fn(usize, usize) -> [[u8; 4]; V] + Sync) {
+    // Each group of 32 rows is one contiguous run of `nb` tiles: the
+    // groups go to the cores in turn (a 1.4 GB model took 20 s on one
+    // phone core), each tile built in a local buffer and written once.
+    let group = nb * V * 128;
+    let groups = rows.div_ceil(32);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(groups).max(1);
+    let chunks = std::sync::Mutex::new(out[..groups * group].chunks_mut(group).enumerate());
+    let work = || {
+        let mut tile = vec![0u8; V * 128];
+        loop {
+            let next = chunks.lock().unwrap().next();
+            let Some((g, out)) = next else { break };
+            for b in 0..nb {
+                for j in 0..32 {
+                    let words = if 32 * g + j < rows { piece(32 * g + j, b) } else { [[0; 4]; V] };
+                    for (v, w) in words.iter().enumerate() {
+                        tile[128 * v + 4 * j..][..4].copy_from_slice(w);
+                    }
                 }
+                out[b * V * 128..][..V * 128].copy_from_slice(&tile);
             }
         }
-    }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..threads {
+            s.spawn(work);
+        }
+        work();
+    });
 }
 
 /// Writes `rows` rows of weight `w` (Q4_0, Q5_0, Q8_0, Q4_K or Q6_K) in
@@ -498,9 +504,11 @@ pub fn repack_qx(w: &Weight, rows: usize, out: &mut [u8]) {
             repack_pieces::<6>(rows, nb, out, |r, b| {
                 let blk = &blocks[(r * nb + b) / 8];
                 let j = b % 8;
-                let q = &crate::quant::q4_k_values(blk)[32 * j..][..32];
+                // Values 32j .. 32j + 32 (crate::quant::q4_k_values's
+                // order), without decoding the rest of the block.
+                let q = |i: usize| (blk.qs[32 * (j / 2) + i] >> (4 * (j % 2))) & 0x0F;
                 // Byte i: value i in the low nibble, value i + 16 in the high.
-                let nib: [u8; 16] = std::array::from_fn(|i| q[i] | q[i + 16] << 4);
+                let nib: [u8; 16] = std::array::from_fn(|i| q(i) | q(i + 16) << 4);
                 let (sc, m) = crate::quant::q4_k_scale_min(&blk.scales, j);
                 [word(&nib, 0), word(&nib, 1), word(&nib, 2), word(&nib, 3), f32w(f16_to_f32(blk.d) * sc as f32), f32w(f16_to_f32(blk.dmin) * m as f32)]
             });
@@ -510,8 +518,14 @@ pub fn repack_qx(w: &Weight, rows: usize, out: &mut [u8]) {
             repack_pieces::<10>(rows, nb, out, |r, b| {
                 let blk = &blocks[(r * nb + b) / 8];
                 let j = b % 8;
-                let all = crate::quant::q6_k_values(blk);
-                let q: [u8; 32] = std::array::from_fn(|i| all[32 * j + i] as u8);
+                // Values 32j .. 32j + 32 (crate::quant::q6_k_values's
+                // order), without decoding the rest of the block.
+                let (n, k) = (j / 4, j % 4);
+                let q: [u8; 32] = std::array::from_fn(|l| {
+                    let lo = (blk.ql[64 * n + l + 32 * (k % 2)] >> (4 * (k / 2))) & 0x0F;
+                    let hi = (blk.qh[32 * n + l] >> (2 * k)) & 3;
+                    ((lo | (hi << 4)) as i8 - 32) as u8
+                });
                 let d = f16_to_f32(blk.d);
                 std::array::from_fn(|v| match v {
                     0..8 => word(&q, v),

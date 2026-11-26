@@ -1038,9 +1038,18 @@ impl DspSession {
     /// from (see [`crate::kernels::hexagon::Dsp::open`]); `threads`: DSP
     /// threads (6 is the fastest measured).
     pub fn open(path: &Path, max_seq: usize, dir: &Path, threads: u32) -> io::Result<DspSession> {
+        let t = std::time::Instant::now();
+        let prof = std::env::var_os("AETHER_DSP_PROFILE").is_some();
         let (config, weights, g) = gguf::load(path, max_seq)?;
         let text = Text::from_gguf(&g)?;
+        if prof {
+            eprintln!("dsp load: gguf and tokenizer {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+        }
+        let t = std::time::Instant::now();
         let dsp = crate::kernels::hexagon::Dsp::open(dir).map_err(io::Error::other)?;
+        if prof {
+            eprintln!("dsp load: Dsp::open {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+        }
         // The per-layer path caps by what HMX fits (LFM3: 192, Gemma: 128).
         let batch = if config.uniform() { Self::BATCH } else { 192 }.min(config.seq_len);
         let model = crate::model::dsp::DspModel::new(&dsp, config, weights, threads, batch, false).map_err(io::Error::other)?;
