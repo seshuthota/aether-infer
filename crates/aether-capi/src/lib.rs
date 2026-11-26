@@ -1051,6 +1051,81 @@ pub unsafe extern "C" fn aether_open_dsp(path: *const c_char, dir: *const c_char
     })
 }
 
+/// [`aether_open_dsp`] for the DSP's prompt and the CPU's decode: the
+/// prompt on the DSP, then its KV cache (and LFM3's conv states) copied
+/// to a CPU copy of the model on `cores` (e.g. `"2-7"`), which decodes;
+/// later turns prompt on the CPU. LFM3 and Gemma 4; a uniform model
+/// (Qwen, SmolLM2, Llama) fails with `AETHER_ERR_LOAD`, as does a build
+/// without the `hexagon` feature. Twice the weights in memory.
+///
+/// # Safety
+/// `path`, `dir` and `cores` must be valid NUL-terminated strings; `out`
+/// as in `aether_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_open_dsp_cpu_decode(
+    path: *const c_char,
+    dir: *const c_char,
+    cores: *const c_char,
+    max_seq: u32,
+    out: *mut *mut AetherSession,
+) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let backend = match unsafe { dsp_cpu_decode(dir, cores) } {
+            Ok(b) => b,
+            Err(code) => return code,
+        };
+        // SAFETY: caller's contract.
+        unsafe { open(path, out, max_seq, backend, None) }
+    })
+}
+
+/// [`aether_open_media_dsp`] with the decode on a CPU copy of the model on
+/// `cores`, as [`aether_open_dsp_cpu_decode`]: the image's or clip's
+/// prompt on the DSP, the reply (and LFM3-Audio's speech steps) on the CPU.
+///
+/// # Safety
+/// `path`, `mmproj`, `dir` and `cores` must be NUL-terminated strings;
+/// `out` as in `aether_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_open_media_dsp_cpu_decode(
+    path: *const c_char,
+    mmproj: *const c_char,
+    dir: *const c_char,
+    cores: *const c_char,
+    max_seq: u32,
+    image_max_tokens: u32,
+    out: *mut *mut AetherSession,
+) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let (mmproj, backend) = match unsafe { (str_arg(mmproj, "mmproj"), dsp_cpu_decode(dir, cores)) } {
+            (Ok(m), Ok(b)) => (m, b),
+            (Err(code), _) | (_, Err(code)) => return code,
+        };
+        let n = if image_max_tokens == 0 { LoadOptions::default().image_max_tokens } else { image_max_tokens as usize };
+        // SAFETY: caller's contract.
+        unsafe { open_with(path, out, max_seq, backend, None, Some((PathBuf::from(mmproj), n, false))) }
+    })
+}
+
+/// `Backend::DspWithCpuDecode` from a C caller's `dir` and `cores`.
+///
+/// # Safety
+/// Both must be NUL-terminated strings (null is refused).
+unsafe fn dsp_cpu_decode(dir: *const c_char, cores: *const c_char) -> Result<Backend, c_int> {
+    // SAFETY: caller's contract.
+    let dir = PathBuf::from(unsafe { str_arg(dir, "dir") }?);
+    // SAFETY: caller's contract.
+    match unsafe { cores_arg(cores) }? {
+        Some(cores) if !cores.is_empty() => Ok(Backend::DspWithCpuDecode { dir: Some(dir), threads: 6, cores }),
+        _ => {
+            set_error("the DSP-prompt/CPU-decode backend needs cores");
+            Err(AETHER_ERR_ARGUMENT)
+        }
+    }
+}
+
 /// Keeps a reasoning span (LFM3's and Gemma 4's ` thinking` … `</think>`)
 /// out of `aether_generate`'s callback. Off by default.
 ///
@@ -1174,7 +1249,8 @@ pub unsafe extern "C" fn aether_prompt_on_cpu(session: *const AetherSession) -> 
 }
 
 /// Whether `session` decodes on the CPU behind a GPU prompt
-/// (`aether_open_gpu_cpu_decode`): 0 everywhere else.
+/// (`aether_open_gpu_cpu_decode`) or a DSP prompt
+/// (`aether_open_dsp_cpu_decode`): 0 everywhere else.
 /// `AETHER_ERR_ARGUMENT` for null.
 ///
 /// # Safety
@@ -2909,6 +2985,43 @@ mod tests {
             assert_eq!(aether_decode_on_cpu(s), 1);
             aether_close(s);
             assert!(!out.is_empty() && stats.decode_tokens > 0, "decode {} out {}", stats.decode_tokens, out.len());
+        }
+    }
+
+    /// `aether_open_dsp_cpu_decode`: a uniform model and missing cores are
+    /// refused; LFM3 prompts on the DSP and decodes on the CPU. Phone only
+    /// (the DSP); the library is written next to the test binary.
+    #[test]
+    fn c_abi_dsp_cpu_decode() {
+        if !cfg!(feature = "hexagon") {
+            return;
+        }
+        let dir = std::env::current_exe().unwrap().parent().unwrap().to_str().unwrap().to_string();
+        let dir = CString::new(dir).unwrap();
+        let Some(model) = golden("gguf/LFM3-1.7B-Q4_K_M.gguf") else { return };
+        let path = CString::new(model.to_str().unwrap()).unwrap();
+        let mut s: *mut AetherSession = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(aether_open_dsp_cpu_decode(path.as_ptr(), dir.as_ptr(), std::ptr::null(), 128, &mut s), AETHER_ERR_ARGUMENT);
+            if aether_open_dsp_cpu_decode(path.as_ptr(), dir.as_ptr(), c"2-7".as_ptr(), 128, &mut s) != AETHER_OK {
+                assert!(!cfg!(all(feature = "hexagon", target_os = "android")), "{:?}", CStr::from_ptr(aether_last_error()));
+                return;
+            }
+            assert_eq!((aether_prompt_on_cpu(s), aether_decode_on_cpu(s)), (0, 1));
+            let (mut out, mut stats) = (Vec::<u8>::new(), AetherStats::default());
+            let prompt = CString::new("Once upon a time").unwrap();
+            assert_eq!(aether_generate(s, prompt.as_ptr(), 0, 0.0, 0.9, 8, 1, collect, &mut out as *mut _ as *mut c_void, &mut stats), AETHER_OK);
+            aether_close(s);
+            assert!(!out.is_empty() && stats.decode_tokens > 0, "decode {} out {}", stats.decode_tokens, out.len());
+        }
+        let Some(qwen) = golden("gguf/qwen2.5-0.5b-q4_0.gguf") else { return };
+        let qpath = CString::new(qwen.to_str().unwrap()).unwrap();
+        unsafe {
+            let code = aether_open_dsp_cpu_decode(qpath.as_ptr(), dir.as_ptr(), c"2-7".as_ptr(), 128, &mut s);
+            if code == AETHER_OK {
+                aether_close(s);
+            }
+            assert_eq!(code, AETHER_ERR_LOAD, "a uniform model must be refused: {:?}", CStr::from_ptr(aether_last_error()));
         }
     }
 

@@ -121,6 +121,14 @@ int aether_open_gpu_cpu_decode(const char *path, const char *cores, uint32_t max
  * (Q4_0, Q5_0, Q8_0, Q4_K and Q6_K work). */
 int aether_open_dsp(const char *path, const char *dir, uint32_t max_seq, AetherSession **out);
 
+/* aether_open_dsp for the DSP's prompt and the CPU's decode: the prompt on
+ * the DSP, its KV cache (and LFM3's conv states) copied to a CPU copy of
+ * the model on cores (e.g. "2-7"), which decodes; later turns prompt on the
+ * CPU. LFM3 and Gemma 4; a uniform model (Qwen, SmolLM2, Llama) fails with
+ * AETHER_ERR_LOAD, as does a build without hexagon. Twice the weights in
+ * memory. */
+int aether_open_dsp_cpu_decode(const char *path, const char *dir, const char *cores, uint32_t max_seq, AetherSession **out);
+
 /* Generates a reply. chat != 0 uses the loaded model's chat template;
  * temperature 0 = greedy; seed 0 is taken as 1. A negative temperature or
  * top_p takes the model family's own (a negative top_p its top-k too;
@@ -206,8 +214,9 @@ int aether_set_lookup(AetherSession *session, uint32_t k, uint32_t ngram);
  * DSP, AETHER_ERR_ARGUMENT for NULL. */
 int aether_prompt_on_cpu(const AetherSession *session);
 
-/* 1 if the session decodes on the CPU behind a GPU prompt
- * (aether_open_gpu_cpu_decode), 0 otherwise, AETHER_ERR_ARGUMENT for NULL. */
+/* 1 if the session decodes on the CPU behind a GPU or DSP prompt
+ * (aether_open_gpu_cpu_decode, aether_open_dsp_cpu_decode), 0 otherwise,
+ * AETHER_ERR_ARGUMENT for NULL. */
 int aether_decode_on_cpu(const AetherSession *session);
 
 /* Tokens in the vocabulary: the floats aether_eval writes (0 for NULL). */
@@ -304,6 +313,12 @@ int aether_open_media_gpu(const char *path, const char *mmproj, const char *core
  * with AETHER_ERR_LOAD without the hexagon feature or the DSP. */
 int aether_open_media_dsp(const char *path, const char *mmproj, const char *dir, uint32_t max_seq, uint32_t image_max_tokens,
                           AetherSession **out);
+
+/* aether_open_media_dsp with the decode on a CPU copy of the model on
+ * cores, as aether_open_dsp_cpu_decode: the image's or clip's prompt on the
+ * DSP, the reply (and LFM3-Audio's speech steps) on the CPU. */
+int aether_open_media_dsp_cpu_decode(const char *path, const char *mmproj, const char *dir, const char *cores, uint32_t max_seq,
+                                     uint32_t image_max_tokens, AetherSession **out);
 
 /* aether_open_vision / aether_open_audio with LFM3-VL's vision encoder and
  * LFM3-Audio's audio encoder on the GPU and the LM on the CPU (dir NULL: on

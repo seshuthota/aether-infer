@@ -229,8 +229,8 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         }
 
     /**
-     * Whether decode runs on the CPU behind a GPU prompt ([openGpuCpuDecode]): false
-     * everywhere else. [promptOnCpu] stays false there.
+     * Whether decode runs on the CPU behind a GPU or DSP prompt ([openGpuCpuDecode],
+     * [openDspCpuDecode]): false everywhere else. [promptOnCpu] stays false there.
      */
     val decodeOnCpu: Boolean
         get() {
@@ -341,6 +341,14 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
          */
         fun openDsp(path: String, dir: String, maxSeq: Int) = Aether(nativeOpenDsp(path.toByteArray(), dir.toByteArray(), maxSeq))
 
+        /**
+         * [openDsp] for the DSP's prompt and the CPU's decode: the prompt on the DSP, its KV
+         * cache (and LFM3's conv states) copied into a CPU copy of the model on [cores], which
+         * then decodes. LFM3 and Gemma 4 only. Twice the memory of [openDsp].
+         */
+        fun openDspCpuDecode(path: String, dir: String, cores: String, maxSeq: Int) =
+            Aether(nativeOpenDspCpuDecode(path.toByteArray(), dir.toByteArray(), cores.toByteArray(), maxSeq))
+
         @JvmStatic private external fun nativeOpen(path: ByteArray, cores: ByteArray, maxSeq: Int): Long
 
         @JvmStatic private external fun nativeOpenVision(path: ByteArray, mmproj: ByteArray, cores: ByteArray, maxSeq: Int, imageMaxTokens: Int): Long
@@ -366,6 +374,8 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         @JvmStatic private external fun nativeOpenGpuCpuDecode(path: ByteArray, cores: ByteArray, maxSeq: Int): Long
 
         @JvmStatic private external fun nativeOpenDsp(path: ByteArray, dir: ByteArray, maxSeq: Int): Long
+
+        @JvmStatic private external fun nativeOpenDspCpuDecode(path: ByteArray, dir: ByteArray, cores: ByteArray, maxSeq: Int): Long
 
         @JvmStatic private external fun nativeGenerate(
             handle: Long, prompt: ByteArray, chat: Boolean, temperature: Float, topP: Float,

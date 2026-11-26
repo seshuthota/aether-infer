@@ -34,6 +34,7 @@ cc -O2 -Icrates/aether-capi/include app.c -Ltarget/release -laether
 | `aether_open_gpu(path, cores, max_seq, &s)` | load for the GPU; with `cores`, prompts on the CPU |
 | `aether_open_gpu_cpu_decode(path, cores, max_seq, &s)` | load for the GPU prompt and the CPU decode (Gemma 4, LFM3; twice the memory) |
 | `aether_open_dsp(path, dir, max_seq, &s)` | load for the Hexagon DSP (`dir`: writable) |
+| `aether_open_dsp_cpu_decode(path, dir, cores, max_seq, &s)` | the prompt on the DSP, decode on a CPU copy on `cores` (LFM3, Gemma 4) |
 | `aether_generate(s, prompt, chat, temperature, top_p, max_tokens, seed, cb, user, &stats)` | generate and stream the reply |
 | `aether_chat(s, msgs, n, temperature, top_p, max_tokens, seed, cb, user, &stats_v2)` | the assistant's next message of a conversation, in the chat template |
 | `aether_chat_prompt_len(s, msgs, n, &len)` | the tokens a conversation takes in the template |
@@ -56,6 +57,7 @@ cc -O2 -Icrates/aether-capi/include app.c -Ltarget/release -laether
 | `aether_open_audio(path, mmproj, cores, max_seq, &s)` | `aether_open` with LFM3-Audio's audio mmproj, for audio in and speech out |
 | `aether_open_media_gpu(path, mmproj, cores, max_seq, image_max_tokens, &s)` | LFM3-VL or LFM3-Audio on the GPU, the encoder there too; `cores` given: decode on the CPU |
 | `aether_open_media_dsp(path, mmproj, dir, max_seq, image_max_tokens, &s)` | LFM3-VL or LFM3-Audio with the LM on the DSP, the encoder on the CPU |
+| `aether_open_media_dsp_cpu_decode(path, mmproj, dir, cores, max_seq, image_max_tokens, &s)` | the same with decode on a CPU copy on `cores` |
 | `aether_open_media_encoders_gpu(path, mmproj, cores, dir, max_seq, image_max_tokens, &s)` | LFM3-VL or LFM3-Audio with the encoder on the GPU, the LM on the CPU (`dir` NULL) or the DSP |
 | `aether_chat_audio(s, msgs, n, temperature, top_p, max_tokens, seed, cb, user, &stats_v2)` | `aether_chat` with clips (LFM3-Audio): `AetherAudioMessage`s ([speech.md](speech.md)) |
 | `aether_chat_audio_prompt_len(s, msgs, n, &len)` | the tokens such a conversation takes, its clips included |

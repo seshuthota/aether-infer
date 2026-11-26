@@ -340,8 +340,12 @@ Phone (USB, charging; `../Aether/results/multimodal-devices/phone-2026-11-27-dsp
   the CPU's (1.64–1.66x).
 - Peak RSS 2.5 GB for LFM3-VL against 1.36 (DSP) and 1.53 (CPU).
 
-Next on this evidence: the C ABI and the AAR for this route; the audio
-encoders.
+C: `aether_open_dsp_cpu_decode`, `aether_open_media_dsp_cpu_decode`
+(`c_abi_dsp_cpu_decode` on the phone). AAR: `Aether.openDspCpuDecode`
+(`DspCpuDecodeTest` on the phone, the DSP opened from an app process).
+
+Next on this evidence: the audio encoders; the AAR's media opens on the
+DSP (it has none yet).
 
 ## Where a speech reply's time goes (2026-11-26)
 
@@ -362,5 +366,5 @@ runs near the phone's memory bandwidth (plans/lfm3-devices.md).
 | M0 | done: phone table above (CPU, GPU, DSP, split) |
 | M1 | done: GPU and DSP, on the PC and the phone |
 | M3 | LFM3-Audio's voice chat runs its LM on the GPU (PC, phone); the rest waits on a faster GPU LM (the phone's Adreno runs LFM3 at half the CPU's speed) |
-| M4 | LFM3-Audio's voice chat runs its LM on the DSP (phone); LFM3-VL's vision products and, from 768 patches, attention on HMX (phone: the image prompt on the DSP route 2.05 → 1.65–1.74 s); the DSP prompt with CPU decode (`DspWithCpuDecode`: image chat 2.9 s against the CPU's 4.0; voice chat's first audio 0.86 s against 1.60); the C ABI for it and the audio encoders next |
+| M4 | LFM3-Audio's voice chat runs its LM on the DSP (phone); LFM3-VL's vision products and, from 768 patches, attention on HMX (phone: the image prompt on the DSP route 2.05 → 1.65–1.74 s); the DSP prompt with CPU decode (`DspWithCpuDecode`: image chat 2.9 s against the CPU's 4.0; voice chat's first audio 0.86 s against 1.60); in C and the AAR; the audio encoders next |
 | M2 | LFM3-VL's, LFM3-Audio's and Whisper's encoders on the GPU, checked on the PC, in the API and the C ABI; timed on the phone (the split route pays for images; Whisper base's GPU encoder slightly, tiny's not) |
