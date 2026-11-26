@@ -58,6 +58,14 @@ impl Text {
             let tok = spm_bpe::Tokenizer::from_gguf(g)?;
             let mut stops: Vec<usize> = id("tokenizer.ggml.eos_token_id").into_iter().collect();
             stops.extend(tok.token_id(turn));
+            // Gemma 4's generation config ends a reply at `<eos>` and
+            // `<|tool_response>` too (eos_token_id [1, 106, 50]): after a
+            // call the model waits for the result, or ends.
+            if family == SpmFamily::Gemma4 {
+                stops.extend(tok.token_id("<eos>"));
+                stops.extend(tok.token_id("<|tool_response>"));
+            }
+            stops.dedup();
             let bos = id("tokenizer.ggml.bos_token_id").ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no BOS token"))?;
             return Ok(Text::Spm { tok: Box::new(tok), bos, stops, family });
         }
@@ -65,6 +73,9 @@ impl Text {
         let mut stops: Vec<usize> = id("tokenizer.ggml.eos_token_id").into_iter().collect();
         stops.extend(tok.token_id("<|im_end|>"));
         stops.extend(tok.token_id("<|eot_id|>"));
+        // Llama 3's end of a message that called a tool (128008, in its
+        // generation config's eos_token_id).
+        stops.extend(tok.token_id("<|eom_id|>"));
         stops.extend(tok.token_id("<|endoftext|>"));
         stops.extend(tok.token_id("<|end_of_text|>"));
         let start = id("tokenizer.ggml.bos_token_id").or(stops.first().copied()).unwrap_or(0);
@@ -211,20 +222,38 @@ impl Text {
             Text::Llama2c(_) => None,
             Text::Hf { chat, .. } => chat.render(messages, tools, thinking),
             Text::Spm { family: SpmFamily::Gemma3, .. } => Some(crate::chat::gemma3_messages(messages, thinking)),
-            Text::Spm { family: SpmFamily::Gemma4, .. } => Some(crate::chat::gemma4_messages(messages, thinking)),
+            Text::Spm { family: SpmFamily::Gemma4, .. } => Some(crate::chat::gemma4_messages(messages, tools, thinking)),
         }
     }
 
     /// Whether the engine renders this model's tools, calls and results.
     pub fn has_tools(&self) -> bool {
-        matches!(self, Text::Hf { chat, .. } if chat.has_tools())
+        matches!(self, Text::Hf { chat, .. } if chat.has_tools()) || matches!(self, Text::Spm { family: SpmFamily::Gemma4, .. })
     }
 
-    /// The calls in a reply's text from its first `<tool_call>` on
-    /// ([`crate::chat::ChatTemplate::parse_tool_calls`]).
+    /// The texts a call starts with in a reply.
+    pub(crate) fn tool_call_open(&self) -> &'static [&'static str] {
+        match self {
+            Text::Hf { chat, .. } => chat.call_open(),
+            _ => &[crate::toolcall::GEMMA4_CALL_OPEN],
+        }
+    }
+
+    /// What the model's template refuses to render with tools
+    /// ([`crate::chat::ChatTemplate::check_tools`]).
+    pub fn check_tools(&self, messages: &[crate::chat::Message], tools: &[crate::chat::Tool]) -> Result<(), String> {
+        match self {
+            Text::Hf { chat, .. } => chat.check_tools(messages, tools),
+            _ => Ok(()),
+        }
+    }
+
+    /// The calls in a reply's text from its first call on
+    /// ([`crate::chat::ChatTemplate::parse_tool_calls`]; Gemma 4's own).
     pub(crate) fn parse_tool_calls(&self, text: &str, tools: &[crate::chat::Tool]) -> Option<Vec<crate::chat::ToolCall>> {
         match self {
             Text::Hf { chat, .. } => chat.parse_tool_calls(text, tools),
+            Text::Spm { family: SpmFamily::Gemma4, .. } => crate::toolcall::parse_gemma4(text),
             _ => None,
         }
     }

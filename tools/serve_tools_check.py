@@ -13,6 +13,7 @@ to transformers' (`hf_content`, where it and llama.cpp's differ) passes too.
 import json
 import os
 import sys
+import urllib.error
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -51,8 +52,14 @@ if len(sys.argv) > 3:
 
 bad = 0
 for name, messages, tools, thinking in g.CASES:
-    body = {"messages": [g.openai_message(m) for m in messages], "tools": tools, "temperature": 0, "max_tokens": 400, "cache_prompt": False, "chat_template_kwargs": {"enable_thinking": thinking}}
-    ref = plain(sys.argv[2], body)[:3]
+    kwargs = {"enable_thinking": thinking, "date_string": "26 Jul 2024"}  # Llama 3's date: the engine's fixed one
+    body = {"messages": [g.openai_message(m) for m in messages], "tools": tools, "temperature": 0, "max_tokens": 400, "cache_prompt": False, "chat_template_kwargs": kwargs}
+    try:
+        ref = plain(sys.argv[2], body)[:3]
+    except urllib.error.HTTPError as e:
+        # llama-server could not parse the model's reply: no reference.
+        print("skip", name, e.read().decode()[:80])
+        continue
     ours = plain(sys.argv[1], body)
     ours_s = stream(sys.argv[1], body)
     texts = {ref[0], hf.get(name)}

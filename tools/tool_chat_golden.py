@@ -6,6 +6,8 @@ template (plans/tool-calling.md, T1).
     tools/.venv/bin/python -I tools/tool_chat_golden.py hostdata/Qwen3-0.6B testdata/qwen3-0.6b/tool_chat.json
     tools/.venv/bin/python -I tools/tool_chat_golden.py hostdata/Qwen3.5-2B testdata/qwen35/tool_chat.json
     tools/.venv/bin/python -I tools/tool_chat_golden.py hostdata/Qwen3-0.6B testdata/qwen2.5-0.5b/tool_chat.json testdata/gguf/qwen2.5-0.5b-q4_0.gguf
+    tools/.venv/bin/python -I tools/tool_chat_golden.py hostdata/Llama-3.2-1B-Instruct testdata/llama3.2-1b/tool_chat.json
+    tools/.venv/bin/python -I tools/tool_chat_golden.py hostdata/gemma-4-E2B-it testdata/gemma4/tool_chat.json
 
 With a GGUF after the output path, its `tokenizer.chat_template` is the
 template (rendered by transformers through the given tokenizer: the
@@ -13,7 +15,13 @@ rendering does not depend on the vocabulary).
 
 The output is a JSON list of cases: name, messages (role, content,
 tool_calls [{id, name, arguments}], tool_call_id), tools (as given to the
-template), thinking, and the rendered text.
+template), thinking, and the rendered text, or `error` where the template
+refuses the case (Llama 3.2: more than one call in a message). Where a
+template refuses a bare function object (Gemma 4), the case is rendered
+with it wrapped as {"type": "function", "function": ...} and marked
+`wrapped`. Llama 3.2's
+date is the engine's fixed one (`date_string`; the other templates ignore
+it).
 """
 
 import json
@@ -43,6 +51,24 @@ SEARCH = {
     "description": "Search the web.\nReturns titles and links.",
 }
 DEFERRED = {"type": "function", "function": {"name": "send_email", "description": "Send an email.", "defer_loading": True, "parameters": {}}}
+# Gemma 4 writes nested parameter types its own way.
+PLAN = {
+    "type": "function",
+    "function": {
+        "name": "plan_trip",
+        "description": "Plan a trip.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "stops": {"type": "array", "description": "Cities in order.", "items": {"type": "string"}},
+                "budget": {"type": "number", "nullable": True},
+                "Traveller": {"type": "object", "properties": {"name": {"type": "string"}, "age": {"type": "integer"}}, "required": ["name"]},
+                "legs": {"type": "array", "items": {"type": "object", "properties": {"from": {"type": "string"}, "to": {"type": "string"}}, "required": ["from", "to"]}},
+            },
+            "required": ["stops"],
+        },
+    },
+}
 NOARGS = {"type": "function", "function": {"name": "get_time", "description": "The time now.", "parameters": {"type": "object", "properties": {}}}}
 
 
@@ -111,6 +137,12 @@ CASES = [
     ("a deferred tool", [user("Mail Bob.")], [WEATHER, DEFERRED], True),
     ("a raw tool response", [user("x"), assistant("", [call(None, "search", {"query": "y"})]), tool(None, "<tool_response>\nalready wrapped\n</tool_response>")], [SEARCH], False),
     ("results without ids", [user("x"), assistant("", [call(None, "search", {"query": "y"})]), tool(None, "one"), tool(None, "two")], [SEARCH], True),
+    (
+        "nested parameters",
+        [user("Plan it."), assistant("", [call("p", "plan_trip", {"stops": ["Rome", "Pisa"], "budget": 1200.5, "Traveller": {"name": "Ana", "age": 30}})]), tool("p", '{"ok": true}')],
+        [PLAN, WEATHER],
+        False,
+    ),
     ("a call, no tools given", [user("x"), assistant("", [call("k", "search", {"query": "y"})]), tool("k", "found")], [], True),
 ]
 
@@ -133,10 +165,36 @@ def main():
         tok.chat_template = bytes(field.parts[field.data[0]]).decode()
     out = []
     for name, messages, tools, thinking in CASES:
-        text = tok.apply_chat_template(
-            [hf_message(m) for m in messages], tools=tools or None, add_generation_prompt=True, tokenize=False, enable_thinking=thinking
-        )
-        out.append({"name": name, "messages": messages, "tools": tools, "thinking": thinking, "text": text})
+        case = {"name": name, "messages": messages, "tools": tools, "thinking": thinking}
+        try:
+            case["text"] = tok.apply_chat_template(
+                [hf_message(m) for m in messages],
+                tools=tools or None,
+                add_generation_prompt=True,
+                tokenize=False,
+                enable_thinking=thinking,
+                date_string="26 Jul 2024",
+            )
+        except Exception as e:
+            case["error"] = str(e)
+            # Gemma 4 reads tool["function"] only: a bare function object is
+            # rendered wrapped, which the engine does for every tool.
+            if any("function" not in t for t in tools):
+                wrapped = [t if "function" in t else {"type": "function", "function": t} for t in tools]
+                try:
+                    case["text"] = tok.apply_chat_template(
+                        [hf_message(m) for m in messages],
+                        tools=wrapped,
+                        add_generation_prompt=True,
+                        tokenize=False,
+                        enable_thinking=thinking,
+                        date_string="26 Jul 2024",
+                    )
+                    del case["error"]
+                    case["wrapped"] = True
+                except Exception:
+                    pass
+        out.append(case)
     with open(sys.argv[2], "w") as f:
         json.dump(out, f, ensure_ascii=False, indent=1)
     print(f"{len(out)} cases")

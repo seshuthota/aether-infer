@@ -9,7 +9,7 @@ and, with the checkpoint's directory as a third argument (Qwen3-1.7B):
 
     tools/.venv/bin/python -I tools/tool_reply_golden.py http://localhost:8091 testdata/qwen3-1.7b/tool_replies.json hostdata/Qwen3-1.7B
 
-which also runs transformers (F32, greedy) on each reply without calls,
+(Llama 3.2-1B, Gemma 4 E2B: the same, with their checkpoints) which also runs transformers (F32, greedy) on each reply without calls,
 and records its text as `hf_content` where it differs from llama-server's:
 the two references part on near choices (Qwen3-1.7B's "2 + 2" then " ="
 68.8% / " equals" 25.5% in transformers, llama.cpp's Q8_0 the other way),
@@ -17,11 +17,13 @@ and the engine's text must be one of the two there.
 
 Each case: messages (tools/tool_chat_golden.py's form), tools, thinking,
 and llama-server's reply: content, tool_calls [{name, arguments}] (the
-arguments parsed), finish_reason.
+arguments parsed), finish_reason; or `server_error` where the server
+could not parse the model's reply (no reference for that case).
 """
 
 import json
 import sys
+import urllib.error
 import urllib.request
 
 WEATHER = {
@@ -119,10 +121,19 @@ def main():
             "temperature": 0,
             "max_tokens": 400,
             "cache_prompt": False,
-            "chat_template_kwargs": {"enable_thinking": thinking},
+            # Llama 3's date: the engine's fixed one (other templates ignore it).
+            "chat_template_kwargs": {"enable_thinking": thinking, "date_string": "26 Jul 2024"},
         }
         req = urllib.request.Request(url + "/v1/chat/completions", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
-        r = json.load(urllib.request.urlopen(req))
+        try:
+            r = json.load(urllib.request.urlopen(req))
+        except urllib.error.HTTPError as e:
+            # The server could not parse the model's reply (Llama 3.2-3B's
+            # two calls joined by "; "): no reference for this case.
+            err = e.read().decode()
+            out.append({"name": name, "messages": messages, "tools": tools, "thinking": thinking, "server_error": err})
+            print(f"{name}: server error {err[:100]}")
+            continue
         choice = r["choices"][0]
         msg = choice["message"]
         calls = [{"name": c["function"]["name"], "arguments": json.loads(c["function"]["arguments"])} for c in msg.get("tool_calls") or []]

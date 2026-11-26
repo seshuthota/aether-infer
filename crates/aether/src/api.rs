@@ -2528,7 +2528,7 @@ impl Session {
                 (Some(o), Some(c)) => o > c,
                 (o, _) => o.is_some(),
             };
-            crate::toolcall::ToolCapture::new((open, close), in_think)
+            crate::toolcall::ToolCapture::new(text.tool_call_open(), (open, close), in_think)
         });
         let mut finish = None;
         let mut replied = 0;
@@ -3186,8 +3186,9 @@ fn render_chat(text: &Text, audio: bool, messages: &[Message], tools: &[Tool], t
     }
     let with_tools = !tools.is_empty() || messages.iter().any(|m| m.role == Role::Tool || !m.tool_calls.is_empty());
     if with_tools && (audio || !text.has_tools()) {
-        return Err(Error::unsupported("tools: the engine renders tool calls for LFM3's template only, for now"));
+        return Err(Error::unsupported("tools: the engine renders tool calls for LFM3, Qwen2.5, Qwen3, Qwen3.5, Llama 3 and Gemma 4 only"));
     }
+    text.check_tools(messages, tools).map_err(Error::invalid)?;
     if let Some(m) = messages.iter().find(|m| !m.tool_calls.is_empty() && m.role != Role::Assistant) {
         return Err(Error::invalid(format!("tool calls in a {:?} message (only the assistant's make them)", m.role)));
     }
@@ -4776,60 +4777,92 @@ mod tests {
         }
     }
 
-    /// T2 and T4 (plans/tool-calling.md): LFM3-1.7B Q4_K_M's, Qwen3-1.7B
-    /// Q8_0's and Qwen3.5-2B Q8_0's greedy replies with tools through [`Session::chat`] against
-    /// llama.cpp's server on the same file (tools/tool_reply_golden.py):
-    /// the same finish, the same calls (names, and arguments as JSON
-    /// values), the same text (or transformers', where it and llama.cpp's
-    /// differ); the call markup never reaches the emitted text.
-    #[test]
-    fn tool_calls_match_llama_server() {
+    /// T2, T4 and T5 (plans/tool-calling.md): a model's greedy replies with
+    /// tools through [`Session::chat`] against llama.cpp's server on the same
+    /// file (tools/tool_reply_golden.py): the same finish, the same calls
+    /// (names, and arguments as JSON values), the same text (or
+    /// transformers', where it and llama.cpp's differ); the call markup never
+    /// reaches the emitted text. A case the server could not parse
+    /// (`server_error`) has no reference and is skipped.
+    fn tool_replies_match_llama_server(gguf: &str, gold: &str) {
         use crate::format::json::Json;
-        for (gguf, gold) in [
-            ("gguf/LFM3-1.7B-Q4_K_M.gguf", "lfm3/tool_replies.json"),
-            ("gguf/Qwen3-1.7B-Q8_0.gguf", "qwen3-1.7b/tool_replies.json"),
-            ("gguf/Qwen3.5-2B-q8_0.gguf", "qwen35-2b/tool_replies.json"),
-        ] {
-            let (Some(path), Some(gold)) = (optional_golden(gguf), golden(gold)) else { continue };
-            let cores = (0..std::thread::available_parallelism().map_or(1, |n| n.get())).collect();
-            let model = Model::load(&path, &LoadOptions { backend: Backend::Cpu { cores: Some(cores) }, context: 2048, ..Default::default() }).unwrap();
-            assert!(model.has_tools());
-            let cases = Json::parse(&std::fs::read_to_string(gold).unwrap()).unwrap();
-            for c in cases.as_array().unwrap() {
-                let name = format!("{gguf}: {}", c.get("name").and_then(Json::as_str).unwrap());
-                let (messages, tools) = crate::chat::tests::tool_case(c);
-                let opts = GenerateOptions {
-                    tools,
-                    thinking: c.get("thinking").and_then(Json::as_bool),
-                    hide_think: true,
-                    temperature: Some(0.0),
-                    max_tokens: 400,
-                    ..Default::default()
-                };
-                let mut s = model.session().unwrap();
-                let mut text = Vec::new();
-                let stats = s
-                    .chat(&messages, &opts, |b| {
-                        text.extend_from_slice(b);
-                        true
-                    })
-                    .unwrap();
-                let text = String::from_utf8(text).unwrap();
-                let want_calls = c.get("tool_calls").and_then(Json::as_array).unwrap();
-                let got: Vec<(String, Json)> = stats.tool_calls.iter().map(|k| (k.name.clone(), Json::parse(&k.arguments()).unwrap())).collect();
-                let want: Vec<(String, Json)> =
-                    want_calls.iter().map(|k| (k.get("name").and_then(Json::as_str).unwrap().to_string(), k.get("arguments").unwrap().clone())).collect();
-                println!("{name}: {:?}, {got:?}, {text:?}", stats.finish);
-                assert_eq!(got, want, "{name}: calls");
-                let finish = if want.is_empty() { Finish::EndOfGeneration } else { Finish::ToolCalls };
-                assert_eq!(stats.finish, finish, "{name}");
-                // Where transformers' greedy text (F32) differs from
-                // llama.cpp's (the same quantized file), a near choice the
-                // two references make apart, the engine's is one of them.
-                let refs: Vec<&str> = ["content", "hf_content"].iter().filter_map(|k| c.get(k).and_then(Json::as_str)).map(str::trim).collect();
-                assert!(refs.contains(&text.trim()), "{name}: text {text:?}, the references' {refs:?}");
-                assert!(!text.contains("<tool_call>") && !text.contains("<function="), "{name}: markup in the text");
+        let (Some(path), Some(gold)) = (optional_golden(gguf), golden(gold)) else { return };
+        let cores = (0..std::thread::available_parallelism().map_or(1, |n| n.get())).collect();
+        let model = Model::load(&path, &LoadOptions { backend: Backend::Cpu { cores: Some(cores) }, context: 2048, ..Default::default() }).unwrap();
+        assert!(model.has_tools());
+        let cases = Json::parse(&std::fs::read_to_string(gold).unwrap()).unwrap();
+        for c in cases.as_array().unwrap() {
+            let name = format!("{gguf}: {}", c.get("name").and_then(Json::as_str).unwrap());
+            if c.get("server_error").is_some() {
+                println!("{name}: skipped (llama-server could not parse the model's reply)");
+                continue;
             }
+            let (messages, tools) = crate::chat::tests::tool_case(c);
+            let opts = GenerateOptions {
+                tools,
+                thinking: c.get("thinking").and_then(Json::as_bool),
+                hide_think: true,
+                temperature: Some(0.0),
+                max_tokens: 400,
+                ..Default::default()
+            };
+            let mut s = model.session().unwrap();
+            let mut text = Vec::new();
+            let stats = s
+                .chat(&messages, &opts, |b| {
+                    text.extend_from_slice(b);
+                    true
+                })
+                .unwrap();
+            let text = String::from_utf8(text).unwrap();
+            let want_calls = c.get("tool_calls").and_then(Json::as_array).unwrap();
+            let got: Vec<(String, Json)> = stats.tool_calls.iter().map(|k| (k.name.clone(), Json::parse(&k.arguments()).unwrap())).collect();
+            let want: Vec<(String, Json)> =
+                want_calls.iter().map(|k| (k.get("name").and_then(Json::as_str).unwrap().to_string(), k.get("arguments").unwrap().clone())).collect();
+            println!("{name}: {:?}, {got:?}, {text:?}", stats.finish);
+            assert_eq!(got, want, "{name}: calls");
+            let finish = if want.is_empty() { Finish::EndOfGeneration } else { Finish::ToolCalls };
+            assert_eq!(stats.finish, finish, "{name}");
+            // Where transformers' greedy text (F32) differs from
+            // llama.cpp's (the same quantized file), a near choice the
+            // two references make apart, the engine's is one of them.
+            let refs: Vec<&str> = ["content", "hf_content"].iter().filter_map(|k| c.get(k).and_then(Json::as_str)).map(str::trim).collect();
+            assert!(refs.contains(&text.trim()), "{name}: text {text:?}, the references' {refs:?}");
+            assert!(
+                !["<tool_call>", "<function=", "{\"name\"", "<|tool_call>", "<|python_tag|>"].iter().any(|m| text.contains(m)),
+                "{name}: markup in the text"
+            );
         }
+    }
+
+    /// T2: LFM3-1.7B Q4_K_M.
+    #[test]
+    fn lfm3_tool_calls_match_llama_server() {
+        tool_replies_match_llama_server("gguf/LFM3-1.7B-Q4_K_M.gguf", "lfm3/tool_replies.json");
+    }
+
+    /// T4: Qwen3-1.7B Q8_0.
+    #[test]
+    fn qwen3_tool_calls_match_llama_server() {
+        tool_replies_match_llama_server("gguf/Qwen3-1.7B-Q8_0.gguf", "qwen3-1.7b/tool_replies.json");
+    }
+
+    /// T4: Qwen3.5-2B Q8_0.
+    #[test]
+    fn qwen35_tool_calls_match_llama_server() {
+        tool_replies_match_llama_server("gguf/Qwen3.5-2B-q8_0.gguf", "qwen35-2b/tool_replies.json");
+    }
+
+    /// T5: Llama 3.2-3B Q8_0 (the 1B writes calls llama-server cannot read:
+    /// `{"type": "function", "function": "get_weather", ...}`).
+    #[test]
+    fn llama32_tool_calls_match_llama_server() {
+        tool_replies_match_llama_server("gguf/Llama-3.2-3B-Instruct-Q8_0.gguf", "llama3.2-3b/tool_replies.json");
+    }
+
+    /// T5: Gemma 4 E2B Q4_K_M.
+    #[test]
+    fn gemma4_tool_calls_match_llama_server() {
+        tool_replies_match_llama_server("gguf/gemma-4-E2B-it-Q4_K_M.gguf", "gemma4/tool_replies.json");
     }
 }

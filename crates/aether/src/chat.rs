@@ -84,7 +84,33 @@ impl ChatTemplate {
 
     /// Whether the engine renders this template's tools, calls and results.
     pub fn has_tools(&self) -> bool {
-        matches!(self, ChatTemplate::Lfm3 | ChatTemplate::Qwen25 { .. } | ChatTemplate::Qwen3 | ChatTemplate::Qwen35)
+        matches!(self, ChatTemplate::Lfm3 | ChatTemplate::Qwen25 { .. } | ChatTemplate::Qwen3 | ChatTemplate::Qwen35 | ChatTemplate::Llama3)
+    }
+
+    /// The texts a call starts with in a reply.
+    pub(crate) fn call_open(&self) -> &'static [&'static str] {
+        use crate::toolcall::{CALL_OPEN, LLAMA3_CALL_OPEN, LLAMA3_PYTHON_TAG};
+        match self {
+            ChatTemplate::Llama3 => &[LLAMA3_CALL_OPEN, LLAMA3_PYTHON_TAG],
+            _ => &[CALL_OPEN],
+        }
+    }
+
+    /// What the template refuses to render with tools (its
+    /// `raise_exception`s): Llama 3's one call a message, and its tools
+    /// with no message after the system one to put them in.
+    pub fn check_tools(&self, messages: &[Message], tools: &[Tool]) -> Result<(), String> {
+        if *self != ChatTemplate::Llama3 {
+            return Ok(());
+        }
+        if messages.iter().any(|m| m.tool_calls.len() > 1) {
+            return Err("Llama 3's template takes one tool call a message".into());
+        }
+        let system = messages.first().is_some_and(|m| m.role == Role::System);
+        if !tools.is_empty() && messages.len() == usize::from(system) {
+            return Err("Llama 3's template puts the tools in the first user message, and there is none".into());
+        }
+        Ok(())
     }
 
     /// The calls in the text a reply wrote from its first `<tool_call>` on,
@@ -94,6 +120,7 @@ impl ChatTemplate {
             ChatTemplate::Lfm3 => crate::toolcall::parse_xml(text, tools, false),
             ChatTemplate::Qwen35 => crate::toolcall::parse_xml(text, tools, true),
             ChatTemplate::Qwen25 { .. } | ChatTemplate::Qwen3 => crate::toolcall::parse_hermes(text),
+            ChatTemplate::Llama3 => crate::toolcall::parse_llama3(text),
             _ => None,
         }
     }
@@ -114,7 +141,7 @@ impl ChatTemplate {
             ChatTemplate::Qwen3 => qwen3_messages(messages, tools, thinking),
             ChatTemplate::Qwen35 => qwen35_messages(messages, tools, thinking),
             ChatTemplate::Lfm3 => lfm3_messages(messages, tools, thinking),
-            ChatTemplate::Llama3 => llama3_messages(messages),
+            ChatTemplate::Llama3 => llama3_messages(messages, tools),
             ChatTemplate::Unsupported => return None,
         })
     }
@@ -748,14 +775,25 @@ pub fn lfm3(system: Option<&str>, user: &str, thinking: bool) -> String {
 /// was trained with, and the engine has no clock of its own to read.
 pub const LLAMA3_DATE: &str = "26 Jul 2024";
 
-/// Llama 3's template (text only; checked against HF `apply_chat_template`
-/// with [`LLAMA3_DATE`]): the BOS, an always-present system turn (the
+/// Llama 3's template (checked against HF `apply_chat_template` with
+/// [`LLAMA3_DATE`]): the BOS, an always-present system turn (the
 /// template's "Cutting Knowledge Date" header, then the conversation's
 /// system message if its first message is one), then
 /// `<|start_header_id|>{role}<|end_header_id|>\n\n{content}<|eot_id|>` per
 /// message with the content trimmed, and an open assistant turn.
-pub fn llama3_messages(messages: &[Message]) -> String {
+///
+/// With tools (`tools_in_user_message`, the template's default): the
+/// system turn starts with `Environment: ipython`, and the first message
+/// after the system one becomes a user turn that lists the tools (each as
+/// given, `tojson(indent=4)`) before its text. An assistant message with a
+/// call is the call alone, `{"name": .., "parameters": ..}` (its text is
+/// dropped; one call a message, [`ChatTemplate::check_tools`]); a result is
+/// an `ipython` turn holding its text as a JSON string.
+pub fn llama3_messages(messages: &[Message], tools: &[Tool]) -> String {
     let mut s = String::from("<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n");
+    if !tools.is_empty() {
+        s.push_str("Environment: ipython\n");
+    }
     s.push_str("Cutting Knowledge Date: December 2023\nToday Date: ");
     s.push_str(LLAMA3_DATE);
     s.push_str("\n\n");
@@ -767,8 +805,36 @@ pub fn llama3_messages(messages: &[Message]) -> String {
         rest = after;
     }
     s.push_str("<|eot_id|>");
+    if !tools.is_empty()
+        && let Some((first, after)) = rest.split_first()
+    {
+        s.push_str("<|start_header_id|>user<|end_header_id|>\n\n");
+        s.push_str(
+            "Given the following functions, please respond with a JSON for a function call with its proper arguments that best answers the given prompt.\n\n",
+        );
+        s.push_str("Respond in the format {\"name\": function name, \"parameters\": dictionary of argument name and its value}.Do not use variables.\n\n");
+        for t in tools {
+            s.push_str(&t.as_given().to_python(4));
+            s.push_str("\n\n");
+        }
+        s.push_str(first.content.trim());
+        s.push_str("<|eot_id|>");
+        rest = after;
+    }
     for m in rest {
-        s.push_str(&format!("<|start_header_id|>{}<|end_header_id|>\n\n{}<|eot_id|>", m.role.name(), m.content.trim()));
+        if let Some(call) = m.tool_calls.first() {
+            s.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n{\"name\": \"");
+            s.push_str(&call.name);
+            s.push_str("\", \"parameters\": ");
+            s.push_str(&call.arguments());
+            s.push_str("}<|eot_id|>");
+        } else if m.role == Role::Tool {
+            s.push_str("<|start_header_id|>ipython<|end_header_id|>\n\n");
+            s.push_str(&Json::Str(m.content.clone()).to_python_compact());
+            s.push_str("<|eot_id|>");
+        } else {
+            s.push_str(&format!("<|start_header_id|>{}<|end_header_id|>\n\n{}<|eot_id|>", m.role.name(), m.content.trim()));
+        }
     }
     s.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
     s
@@ -806,18 +872,34 @@ pub fn gemma3(system: Option<&str>, user: &str, thinking: bool) -> String {
 }
 
 /// Gemma 4's template (in the GGUF; checked against HF
-/// `apply_chat_template`), text only: a system turn when thinking is on or
-/// the conversation starts with a system message (`<|think|>` at its top
-/// switches thinking on), then `<|turn>{role}\n{content}<turn|>\n` per
-/// message with the assistant called `model`, and an open model turn.
-/// Contents are trimmed; a model message loses its `<|channel>...<channel|>`
-/// reasoning spans, and consecutive model messages run on in one turn. The
-/// BOS is not part of the text: the tokenizer adds it.
-pub fn gemma4_messages(messages: &[Message], thinking: bool) -> String {
+/// `apply_chat_template`): a system turn when thinking is on, tools are
+/// given or the conversation starts with a system message (`<|think|>` at
+/// its top switches thinking on; the tools' declarations after the system
+/// text), then `<|turn>{role}\n{content}<turn|>\n` per message with the
+/// assistant called `model`, and an open model turn. Contents are trimmed;
+/// a model message loses its `<|channel>...<channel|>` reasoning spans, and
+/// consecutive model messages run on in one turn. The BOS is not part of
+/// the text: the tokenizer adds it.
+///
+/// Calls and results stay in the model's turn: its calls
+/// (`<|tool_call>call:NAME{k:v}<tool_call|>`) come first, then the results
+/// of the `tool` messages that follow it (`<|tool_response>response:NAME{value:..}<tool_response|>`,
+/// NAME the call whose id the result names), then its text. After results
+/// the turn is left open for the model to go on (with thinking on, in a
+/// fresh reasoning span); after calls with no results yet, the prompt ends
+/// with `<|tool_response>`.
+pub fn gemma4_messages(messages: &[Message], tools: &[Tool], thinking: bool) -> String {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Last {
+        Other,
+        Call,
+        Response,
+    }
     let mut s = String::new();
+    let mut last = Last::Other;
     let mut rest = messages;
     let system = messages.first().filter(|m| m.role == Role::System);
-    if thinking || system.is_some() {
+    if thinking || !tools.is_empty() || system.is_some() {
         s.push_str("<|turn>system\n");
         if thinking {
             s.push_str("<|think|>\n");
@@ -826,26 +908,206 @@ pub fn gemma4_messages(messages: &[Message], thinking: bool) -> String {
             s.push_str(m.content.trim());
             rest = &messages[1..];
         }
+        for t in tools {
+            s.push_str("<|tool>");
+            s.push_str(&gemma4_declaration(&t.function));
+            s.push_str("<tool|>");
+        }
         s.push_str("<turn|>\n");
     }
+    let mut prev_role = None;
     for (i, m) in rest.iter().enumerate() {
+        if m.role == Role::Tool {
+            continue;
+        }
+        last = Last::Other;
         let model = m.role == Role::Assistant;
-        let prev_model = i > 0 && rest[i - 1].role == Role::Assistant;
-        if !(model && prev_model) {
+        if !(model && prev_role == Some(Role::Assistant)) {
             s.push_str(&format!("<|turn>{}\n", if model { "model" } else { m.role.name() }));
         }
-        if model {
-            s.push_str(&strip_thinking(&m.content));
-        } else {
-            s.push_str(m.content.trim());
+        for c in &m.tool_calls {
+            s.push_str("<|tool_call>call:");
+            s.push_str(&c.name);
+            s.push('{');
+            let args = c.arguments.as_object().unwrap_or_default();
+            s.push_str(&sorted_keys(args).iter().map(|(k, v)| format!("{k}:{}", gemma4_arg(v, false))).collect::<Vec<_>>().join(","));
+            s.push_str("}<tool_call|>");
+            last = Last::Call;
         }
-        let next_model = rest.get(i + 1).is_some_and(|n| n.role == Role::Assistant);
-        if !(model && next_model) {
+        let mut responded = false;
+        if !m.tool_calls.is_empty() {
+            for r in rest[i + 1..].iter().take_while(|r| r.role == Role::Tool) {
+                // The last call with the result's id (both missing match).
+                let name = m.tool_calls.iter().rfind(|c| c.id == r.tool_call_id).map_or("unknown", |c| c.name.as_str());
+                s.push_str(&format!("<|tool_response>response:{name}{{value:{}}}<tool_response|>", gemma4_arg(&Json::Str(r.content.clone()), false)));
+                responded = true;
+                last = Last::Response;
+            }
+        }
+        let content = if model { strip_thinking(&m.content) } else { m.content.trim().to_string() };
+        s.push_str(&content);
+        let next = rest[i + 1..].iter().find(|n| n.role != Role::Tool).map(|n| n.role);
+        let continues = model && next == Some(Role::Assistant) && (m.tool_calls.is_empty() || responded);
+        if last == Last::Call && !responded {
+            s.push_str("<|tool_response>");
+        } else if !continues && !(responded && content.trim().is_empty() && next.is_none()) {
             s.push_str("<turn|>\n");
         }
+        prev_role = Some(m.role);
     }
-    s.push_str("<|turn>model\n");
+    match last {
+        Last::Other => s.push_str("<|turn>model\n"),
+        Last::Response if thinking => s.push_str("<|channel>thought\n"),
+        _ => {}
+    }
     s
+}
+
+/// Gemma 4's string quote (a special token).
+const GEMMA4_QUOTE: &str = "<|\"|>";
+
+/// An object's pairs sorted as Jinja's `dictsort` sorts them (by key,
+/// ignoring case; equal keys keep their order).
+fn sorted_keys(pairs: &[(String, Json)]) -> Vec<&(String, Json)> {
+    let mut v: Vec<_> = pairs.iter().collect();
+    v.sort_by_key(|(k, _)| k.to_lowercase());
+    v
+}
+
+/// A value as Jinja prints it (`{{ v }}`): a string as it is, the rest as
+/// JSON.
+fn jinja_str(v: Option<&Json>) -> String {
+    match v {
+        None => String::new(),
+        Some(Json::Str(s)) => s.clone(),
+        Some(v) => v.to_python_compact(),
+    }
+}
+
+/// A schema `type` upper-cased (`| upper`), empty when missing.
+fn upper_type(v: Option<&Json>) -> String {
+    v.and_then(Json::as_str).unwrap_or_default().to_uppercase()
+}
+
+/// Gemma 4's `format_argument`: strings between quote tokens, objects with
+/// sorted keys (quoted unless `escape_keys` is off), no spaces.
+fn gemma4_arg(v: &Json, escape_keys: bool) -> String {
+    let q = GEMMA4_QUOTE;
+    match v {
+        Json::Null => "null".into(),
+        Json::Str(s) => format!("{q}{s}{q}"),
+        Json::Bool(b) => b.to_string(),
+        Json::Obj(pairs) => {
+            let items: Vec<String> = sorted_keys(pairs)
+                .iter()
+                .map(|(k, v)| if escape_keys { format!("{q}{k}{q}:{}", gemma4_arg(v, true)) } else { format!("{k}:{}", gemma4_arg(v, false)) })
+                .collect();
+            format!("{{{}}}", items.join(","))
+        }
+        Json::Arr(items) => format!("[{}]", items.iter().map(|v| gemma4_arg(v, escape_keys)).collect::<Vec<_>>().join(",")),
+        // Numbers as Python's `str` writes them (`tojson`'s form).
+        v => v.to_python_compact(),
+    }
+}
+
+/// `required:[..]`'s items, each between quote tokens.
+fn gemma4_names(v: &Json) -> String {
+    let q = GEMMA4_QUOTE;
+    v.as_array().unwrap_or_default().iter().map(|n| format!("{q}{}{q}", jinja_str(Some(n)))).collect::<Vec<_>>().join(",")
+}
+
+/// Gemma 4's `format_function_declaration` of a function object.
+fn gemma4_declaration(f: &Json) -> String {
+    let q = GEMMA4_QUOTE;
+    let mut s = format!("declaration:{}{{description:{q}{}{q}", jinja_str(f.get("name")), jinja_str(f.get("description")));
+    if let Some(params) = f.get("parameters").filter(|p| truthy(p)) {
+        s.push_str(",parameters:{");
+        if let Some(props) = params.get("properties").filter(|p| truthy(p)) {
+            s.push_str("properties:{");
+            s.push_str(&gemma4_params(props, false));
+            s.push_str("},");
+        }
+        if let Some(req) = params.get("required").filter(|r| truthy(r)) {
+            s.push_str(&format!("required:[{}],", gemma4_names(req)));
+        }
+        if params.get("type").is_some_and(truthy) {
+            s.push_str(&format!("type:{q}{}{q}}}", upper_type(params.get("type"))));
+        }
+    }
+    if let Some(r) = f.get("response") {
+        s.push_str(",response:{");
+        if r.get("description").is_some_and(truthy) {
+            s.push_str(&format!("description:{q}{}{q},", jinja_str(r.get("description"))));
+        }
+        if upper_type(r.get("type")) == "OBJECT" {
+            s.push_str(&format!("type:{q}OBJECT{q}}}"));
+        }
+    }
+    s.push('}');
+    s.trim().to_string()
+}
+
+/// Gemma 4's `format_parameters`: each property as
+/// `name:{description:..,enum:..|items:..,nullable:true,properties:..,required:..,type:..}`,
+/// sorted by name; with `filter_keys`, the schema's own keywords are not
+/// properties.
+fn gemma4_params(props: &Json, filter_keys: bool) -> String {
+    const STANDARD: [&str; 5] = ["description", "type", "properties", "required", "nullable"];
+    let q = GEMMA4_QUOTE;
+    let mut out = Vec::new();
+    for (key, value) in sorted_keys(props.as_object().unwrap_or_default()) {
+        if filter_keys && STANDARD.contains(&key.as_str()) {
+            continue;
+        }
+        let mut parts = Vec::new();
+        let ty = upper_type(value.get("type"));
+        if value.get("description").is_some_and(truthy) {
+            parts.push(format!("description:{q}{}{q}", jinja_str(value.get("description"))));
+        }
+        if ty == "STRING" {
+            if let Some(e) = value.get("enum").filter(|e| truthy(e)) {
+                parts.push(format!("enum:{}", gemma4_arg(e, true)));
+            }
+        } else if ty == "ARRAY"
+            && let Some(items) = value.get("items").and_then(Json::as_object).filter(|o| !o.is_empty())
+        {
+            let mut inner = Vec::new();
+            for (ik, iv) in sorted_keys(items) {
+                if iv.is_null() {
+                    continue;
+                }
+                inner.push(match ik.as_str() {
+                    "properties" => format!("properties:{{{}}}", if iv.as_object().is_some() { gemma4_params(iv, false) } else { String::new() }),
+                    "required" => format!("required:[{}]", gemma4_names(iv)),
+                    "type" => match iv {
+                        Json::Str(t) => format!("type:{}", gemma4_arg(&Json::Str(t.to_uppercase()), true)),
+                        Json::Arr(ts) => {
+                            format!("type:{}", gemma4_arg(&Json::Arr(ts.iter().map(|t| Json::Str(jinja_str(Some(t)).to_uppercase())).collect()), true))
+                        }
+                        other => format!("type:{}", gemma4_arg(other, true)),
+                    },
+                    _ => format!("{ik}:{}", gemma4_arg(iv, true)),
+                });
+            }
+            parts.push(format!("items:{{{}}}", inner.join(",")));
+        }
+        if value.get("nullable").is_some_and(truthy) {
+            parts.push("nullable:true".into());
+        }
+        if ty == "OBJECT" {
+            match value.get("properties") {
+                Some(p) if p.as_object().is_some() => parts.push(format!("properties:{{{}}}", gemma4_params(p, false))),
+                _ if value.as_object().is_some() => parts.push(format!("properties:{{{}}}", gemma4_params(value, true))),
+                _ => {}
+            }
+            if let Some(req) = value.get("required").filter(|r| truthy(r)) {
+                parts.push(format!("required:[{}]", gemma4_names(req)));
+            }
+        }
+        parts.push(format!("type:{q}{ty}{q}"));
+        out.push(format!("{key}:{{{}}}", parts.join(",")));
+    }
+    out.join(",")
 }
 
 /// A model message without its `<|channel>...<channel|>` spans, trimmed.
@@ -859,7 +1121,7 @@ fn strip_thinking(text: &str) -> String {
 
 /// Gemma 4's prompt for one question (see [`gemma4_messages`]).
 pub fn gemma4(system: Option<&str>, user: &str, thinking: bool) -> String {
-    gemma4_messages(&one_turn(system, user), thinking)
+    gemma4_messages(&one_turn(system, user), &[], thinking)
 }
 
 /// An optional system message (left out when empty) and a user message.
@@ -990,30 +1252,48 @@ pub(crate) mod tests {
         (messages, tools)
     }
 
-    /// T1 and T4 (plans/tool-calling.md): tools, calls and results in LFM3,
-    /// Qwen2.5, Qwen3 and Qwen3.5 against transformers' `apply_chat_template`
-    /// with each model's own template, byte for byte (tools/tool_chat_golden.py:
-    /// a call and its result, two calls, one call's results in two messages,
-    /// odd argument values, an earlier reasoning turn, a deferred tool, a
-    /// pre-wrapped result, ids missing).
+    /// T1, T4 and T5 (plans/tool-calling.md): tools, calls and results in
+    /// LFM3, Qwen2.5, Qwen3, Qwen3.5, Llama 3.2 and Gemma 4 against
+    /// transformers' `apply_chat_template` with each model's own template,
+    /// byte for byte (tools/tool_chat_golden.py: a call and its result, two
+    /// calls, one call's results in two messages, odd argument values,
+    /// nested parameter schemas, an earlier reasoning turn, a deferred tool,
+    /// a pre-wrapped result, ids missing). Where the template refuses a case
+    /// (Llama 3.2's one call a message), [`ChatTemplate::check_tools`] must
+    /// refuse it; Gemma 4's bare function objects are compared with the
+    /// template's render of them wrapped (the golden's `wrapped`).
     #[test]
     fn tools_match_transformers() {
         let qwen25 = ChatTemplate::Qwen25 { default_system: QWEN_DEFAULT_SYSTEM.into() };
-        for (gold, template) in [
-            ("lfm3/tool_chat.json", ChatTemplate::Lfm3),
-            ("qwen2.5-0.5b/tool_chat.json", qwen25),
-            ("qwen3-0.6b/tool_chat.json", ChatTemplate::Qwen3),
-            ("qwen35/tool_chat.json", ChatTemplate::Qwen35),
-        ] {
+        // `None`: Gemma 4 (its own tokenizer's template, not a `ChatTemplate`).
+        let templates = [
+            ("lfm3/tool_chat.json", Some(ChatTemplate::Lfm3)),
+            ("qwen2.5-0.5b/tool_chat.json", Some(qwen25)),
+            ("qwen3-0.6b/tool_chat.json", Some(ChatTemplate::Qwen3)),
+            ("qwen35/tool_chat.json", Some(ChatTemplate::Qwen35)),
+            ("llama3.2-1b/tool_chat.json", Some(ChatTemplate::Llama3)),
+            ("gemma4/tool_chat.json", None),
+        ];
+        for (gold, template) in templates {
             let Some(path) = golden(gold) else { continue };
             let cases = Json::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
             let cases = cases.as_array().unwrap();
             for c in cases {
                 let (messages, tools) = tool_case(c);
+                let name = c.get("name").and_then(Json::as_str).unwrap();
+                let check = template.as_ref().map_or(Ok(()), |t| t.check_tools(&messages, &tools));
+                if c.get("error").is_some() {
+                    assert!(check.is_err(), "{gold}: {name}: the template refuses it, the engine does not");
+                    continue;
+                }
+                assert_eq!(check, Ok(()), "{gold}: {name}");
                 let thinking = c.get("thinking").and_then(Json::as_bool).unwrap();
                 let want = c.get("text").and_then(Json::as_str).unwrap();
-                let got = template.render(&messages, &tools, thinking).unwrap();
-                assert_eq!(got, want, "{gold}: {}", c.get("name").and_then(Json::as_str).unwrap());
+                let got = match &template {
+                    Some(t) => t.render(&messages, &tools, thinking).unwrap(),
+                    None => format!("<bos>{}", gemma4_messages(&messages, &tools, thinking)),
+                };
+                assert_eq!(got, want, "{gold}: {name}");
             }
             assert!(cases.len() >= 11);
         }
@@ -1141,13 +1421,16 @@ pub(crate) mod tests {
         let header =
             format!("<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: {LLAMA3_DATE}\n\n");
         let open = "<|start_header_id|>assistant<|end_header_id|>\n\n";
-        assert_eq!(llama3_messages(&[Message::user("Hello")]), format!("{header}<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHello<|eot_id|>{open}"));
         assert_eq!(
-            llama3_messages(&[Message::system("You are terse."), Message::user("Hello")]),
+            llama3_messages(&[Message::user("Hello")], &[]),
+            format!("{header}<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHello<|eot_id|>{open}")
+        );
+        assert_eq!(
+            llama3_messages(&[Message::system("You are terse."), Message::user("Hello")], &[]),
             format!("{header}You are terse.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHello<|eot_id|>{open}")
         );
         assert_eq!(
-            llama3_messages(&[Message::user("Hello"), Message::assistant(" Hi there "), Message::user("More")]),
+            llama3_messages(&[Message::user("Hello"), Message::assistant(" Hi there "), Message::user("More")], &[]),
             format!(
                 "{header}<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHello<|eot_id|>\
                  <|start_header_id|>assistant<|end_header_id|>\n\nHi there<|eot_id|>\
