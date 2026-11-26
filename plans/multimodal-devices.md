@@ -253,7 +253,8 @@ hears them. The prompt is 1.5x faster than the CPU's (165 tokens with a
 clip: 0.73–0.80 s against 1.1–1.2 s), but a reply is slower (0.84–1.14x
 real time against 1.1–1.5x). A reply is one LM step per frame, and the
 DSP's LFM3 decode is about 26 tok/s against the CPU's 45–48. A DSP load
-takes 20–33 s (the weights repacked at every load).
+took 20–33 s: the repack ran on one core and decoded each K-quant block
+eight times. Now every core, the same bytes: 1.2–1.5 s (`0d207b9`).
 
 Open on this evidence: the encoders on HMX (vision, audio, Whisper's), a
 DSP prompt with CPU decode for speech replies (the KV cache and conv
