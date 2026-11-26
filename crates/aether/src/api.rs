@@ -1685,6 +1685,12 @@ fn encode_media(engine: &mut Engine, shared: &Shared, media: &Media) -> Result<V
     {
         return rows.map_err(Error::backend);
     }
+    #[cfg(feature = "hexagon")]
+    if let (Engine::Dsp(s), Media::Image(p)) = (&mut *engine, media)
+        && let Some(rows) = s.encode_image(vision(), p, pool.as_ref())
+    {
+        return rows.map_err(Error::backend);
+    }
     #[cfg(feature = "vulkan")]
     if let (Engine::Gpu(s), Media::Audio(x)) = (&mut *engine, media) {
         let a = audio();

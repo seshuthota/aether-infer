@@ -1013,6 +1013,10 @@ pub struct DspSession {
     // Declared before `dsp`: its shared buffers must be freed while the
     // DSP session lives.
     pub model: crate::model::dsp::DspModel,
+    /// LFM3-VL's vision encoder with its products on HMX (before `dsp`,
+    /// as `model`), made at the first image; `Err` once it could not be
+    /// (the CPU's encoder then).
+    pub(crate) vision: Option<Result<crate::model::vision_lfm3::dsp::VisionDsp, String>>,
     pub dsp: crate::kernels::hexagon::Dsp,
     pub text: Arc<Text>,
     /// As [`Session::lookup_fixed`].
@@ -1053,7 +1057,7 @@ impl DspSession {
         // The per-layer path caps by what HMX fits (LFM3: 192, Gemma: 128).
         let batch = if config.uniform() { Self::BATCH } else { 192 }.min(config.seq_len);
         let model = crate::model::dsp::DspModel::new(&dsp, config, weights, threads, batch, false).map_err(io::Error::other)?;
-        Ok(DspSession { model, dsp, text: Arc::new(text), lookup_fixed: false })
+        Ok(DspSession { model, vision: None, dsp, text: Arc::new(text), lookup_fixed: false })
     }
 
     /// As [`Session::generate`] without echoing the prompt.
@@ -1196,6 +1200,29 @@ impl DspSession {
         stats.decode = t1.elapsed();
         stats.decode_tokens = pos - np;
         Ok((stats, look))
+    }
+
+    /// The LM rows of one image from LFM3-VL's encoder with its products
+    /// on HMX (`pool` for the rest), or `None` where the DSP cannot run it
+    /// (another tower, an mmproj in a format HMX does not take), for the
+    /// CPU's encoder. Made at the first image.
+    pub(crate) fn encode_image(
+        &mut self,
+        v: &crate::model::vision::Vision,
+        p: &crate::image::Patches,
+        pool: Option<&ThreadPool>,
+    ) -> Option<Result<Vec<f32>, String>> {
+        if self.vision.is_none() {
+            let t = std::time::Instant::now();
+            self.vision = Some(crate::model::vision_lfm3::dsp::VisionDsp::new(&self.dsp, v));
+            if std::env::var_os("AETHER_DSP_PROFILE").is_some() {
+                eprintln!("vision encoder made on the DSP in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        match self.vision.as_mut() {
+            Some(Ok(vd)) => Some(vd.encode(&self.dsp, v, p, pool)),
+            _ => None,
+        }
     }
 }
 
