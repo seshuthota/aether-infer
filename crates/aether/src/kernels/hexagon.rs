@@ -249,6 +249,14 @@ impl Dsp {
         Ok(DspMatQ4_0 { buf, rows, nb })
     }
 
+    /// Writes back and drops the DSP's cached lines of `buf`'s first
+    /// `bytes`, so the CPU reads what the DSP wrote (and the DSP, later,
+    /// what the CPU writes).
+    pub fn sync(&self, buf: &Shared, bytes: usize) -> Result<()> {
+        assert!(bytes <= buf.len, "{bytes} bytes of a {}-byte buffer", buf.len);
+        self.call(REFRESH, &[&words(&[buf.fd as u32, bytes as u32])], &mut [])
+    }
+
     /// Room for an activation of `nb` Q8_0 blocks ([`Dsp::q4_0_gemv`]).
     pub fn q8_0_vector(&self, nb: usize) -> Result<Shared> {
         self.shared(40 * nb)

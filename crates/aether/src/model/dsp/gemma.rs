@@ -201,6 +201,14 @@ pub(super) struct Rows {
     /// Every distinct (head size, θ, frequency scaling) once: its first pair
     /// in a row, and the divisors its table is built from.
     pub rot_kinds: Vec<(usize, f32, usize, Vec<f32>)>,
+    /// Per layer that owns a cache: its keys' and values' byte offsets
+    /// (keys transposed, `kv_stride` positions a row; values
+    /// position-major), else `None`.
+    pub cache: Vec<Option<(usize, usize)>>,
+    /// Positions per key row of the cache.
+    pub kv_stride: usize,
+    /// Per conv layer: its state's first float (6 · dim floats).
+    pub conv: Vec<Option<usize>>,
 }
 
 /// The two buffers' layout for a Gemma 4 model: `desc` (fds left 0), where
@@ -562,6 +570,9 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
         prof_at: at(g::PROF),
         rot_stride,
         rot_kinds,
+        cache: (0..nl).map(|l| (c.is_attention(l) && c.owns_kv(l)).then(|| (cache[l].0 as usize, cache[l].1 as usize))).collect(),
+        kv_stride: s_stride,
+        conv: (0..nl).map(|l| (!c.is_attention(l)).then(|| desc[g::LAYER0 + l * g::L_N + g::L_CONV_STATE] as usize)).collect(),
     };
     Ok(Plan { desc, mats, vecs, owned, w_bytes: wl.0, s_bytes: sl.0, batch: b, hmx, rows })
 }

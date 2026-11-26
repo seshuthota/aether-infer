@@ -316,7 +316,32 @@ held the previous head's K (found as "two runs differ").
   1.76–1.79, same reply. The DSP with the GPU's encoder is still faster
   (1.52 s).
 
-Next on this evidence: the audio encoders.
+## M4: the DSP's prompt, the CPU's decode (2026-11-27)
+
+`Backend::DspWithCpuDecode { dir, threads, cores }` (CLI `-dev dsp
+--cpu-decode`), as the GPU's `GpuWithCpuDecode`: the prompt on the DSP,
+then `DspModel::download_cache` copies the f16 KV cache (keys transposed
+on the DSP) and LFM3's conv states into a CPU copy of the model through
+`put_kv_range` / `put_conv_state`, and the CPU decodes. The DSP's
+`refresh` now writes back as well as drops its cached lines (`Dsp::sync`),
+so the CPU reads the DSP's last writes. Uniform models are refused.
+
+Phone (USB, charging; `../Aether/results/multimodal-devices/phone-2026-11-27-dsp-cpu-decode.md`):
+- `dsp_prompt_cpu_decode_matches_the_cpu` (LFM3-1.7B Q4_K_M): logits
+  within 4.5e-2 of the max of a CPU session's over 8 steps; a second chat
+  turn (LFM3 re-prompts from 0: the cut reasoning leaves the history)
+  hands off again; lookup and uniform models refused.
+- LFM3-VL image chat, 275-token prompt and 63 tokens, the same reply on
+  every route: 2.85–2.96 s against the CPU's 3.95–4.0, the DSP's
+  4.0–4.15 and the CPU with the GPU's encoder 3.49–3.55.
+- LFM3-Audio voice chat, seed 5: with the jfk clip, prompt 0.72 s and
+  first audio 0.86–0.87 s against the CPU's 1.45 / 1.60 s, at 1.65–1.86x
+  real time (CPU 1.66–1.71x, DSP 1.04–1.16x); a short text question as
+  the CPU's (1.64–1.66x).
+- Peak RSS 2.5 GB for LFM3-VL against 1.36 (DSP) and 1.53 (CPU).
+
+Next on this evidence: the C ABI and the AAR for this route; the audio
+encoders.
 
 ## Where a speech reply's time goes (2026-11-26)
 
@@ -337,5 +362,5 @@ runs near the phone's memory bandwidth (plans/lfm3-devices.md).
 | M0 | done: phone table above (CPU, GPU, DSP, split) |
 | M1 | done: GPU and DSP, on the PC and the phone |
 | M3 | LFM3-Audio's voice chat runs its LM on the GPU (PC, phone); the rest waits on a faster GPU LM (the phone's Adreno runs LFM3 at half the CPU's speed) |
-| M4 | LFM3-Audio's voice chat runs its LM on the DSP (phone); LFM3-VL's vision products and, from 768 patches, attention on HMX (phone: the image prompt on the DSP route 2.05 → 1.65–1.74 s); the audio encoders next |
+| M4 | LFM3-Audio's voice chat runs its LM on the DSP (phone); LFM3-VL's vision products and, from 768 patches, attention on HMX (phone: the image prompt on the DSP route 2.05 → 1.65–1.74 s); the DSP prompt with CPU decode (`DspWithCpuDecode`: image chat 2.9 s against the CPU's 4.0; voice chat's first audio 0.86 s against 1.60); the C ABI for it and the audio encoders next |
 | M2 | LFM3-VL's, LFM3-Audio's and Whisper's encoders on the GPU, checked on the PC, in the API and the C ABI; timed on the phone (the split route pays for images; Whisper base's GPU encoder slightly, tiny's not) |

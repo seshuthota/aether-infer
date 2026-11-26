@@ -405,6 +405,42 @@ impl DspModel {
         Some(&self.state.as_slice::<f32>()[g.xb_at / 4 + self.hidden_row * dim..][..dim])
     }
 
+    /// Copies the KV cache of positions `0..n` (f16 on the DSP, keys
+    /// transposed) and LFM3's conv states into `cpu`, through the CPU
+    /// cache's rings: after this the CPU decodes from position `n`. Gemma's
+    /// path only; `n` is the positions the passes so far have fed.
+    pub fn download_cache(&self, dsp: &Dsp, cpu: &mut crate::model::transformer::Transformer, n: usize) -> Result<()> {
+        let g = self.gemma.as_ref().ok_or("the cache hand-off runs on Gemma's DSP path (Gemma 4, LFM3) only")?;
+        assert!(n > 0 && n <= self.config.seq_len, "{n} positions, seq_len {}", self.config.seq_len);
+        // The DSP's last writes may still be in its cache.
+        dsp.sync(&self.state, self.state.as_slice::<u8>().len())?;
+        let half = self.state.as_slice::<u16>();
+        let f16 = crate::format::safetensors::f16_to_f32;
+        let (mut k, mut v) = (Vec::new(), Vec::new());
+        for l in 0..self.config.n_layers {
+            if let Some((kc, vc)) = g.cache[l] {
+                let Some((_, rows, kv)) = cpu.cache_place(l) else {
+                    return Err(format!("layer {l}: the CPU's KV cache has no rows"));
+                };
+                // The CPU keeps `min(n, rows)` positions (a sliding ring);
+                // the DSP keeps all n. Feed the tail.
+                let first = n - rows.min(n);
+                let (kc, vc, s) = (kc / 2, vc / 2, g.kv_stride);
+                k.clear();
+                v.clear();
+                for p in first..n {
+                    k.extend((0..kv).map(|e| f16(half[kc + e * s + p])));
+                    v.extend(half[vc + p * kv..][..kv].iter().map(|&h| f16(h)));
+                }
+                cpu.put_kv_range(l, n, &k, &v);
+            }
+            if let Some(at) = g.conv[l] {
+                cpu.put_conv_state(l, &self.state.as_slice::<f32>()[at..at + 6 * self.config.dim]);
+            }
+        }
+        Ok(())
+    }
+
     /// [`DspModel::forward`] of a given input row at `pos` instead of a
     /// token's embedding (LFM3-Audio's frame rows); Gemma's path only, and
     /// not with per-layer embeddings.

@@ -219,6 +219,12 @@ pub enum Backend {
     /// loaded from (default: next to the executable); `threads` is the
     /// number of DSP threads (6 is the fastest measured).
     Dsp { dir: Option<PathBuf>, threads: u32 },
+    /// The prompt on the DSP (as [`Backend::Dsp`]), whose KV cache (and
+    /// LFM3's conv states) is then copied to a CPU copy of the model over
+    /// `cores`, which decodes. For Gemma's DSP path (LFM3, Gemma 4): the
+    /// DSP's prompt is faster than the CPU's, its decode slower. Costs a
+    /// second copy of the weights in memory. Later turns prompt on the CPU.
+    DspWithCpuDecode { dir: Option<PathBuf>, threads: u32, cores: Vec<usize> },
 }
 
 impl Default for Backend {
@@ -452,7 +458,7 @@ impl Model {
             media_pool: Mutex::new(None),
             media_cores: match &opts.backend {
                 Backend::Cpu { cores: Some(c) } => c.clone(),
-                Backend::GpuWithCpuDecode { cores } | Backend::GpuWithCpuPrompt { cores } => cores.clone(),
+                Backend::GpuWithCpuDecode { cores } | Backend::GpuWithCpuPrompt { cores } | Backend::DspWithCpuDecode { cores, .. } => cores.clone(),
                 _ => (0..std::thread::available_parallelism().map_or(1, |n| n.get())).collect(),
             },
             #[cfg(feature = "vulkan")]
@@ -1817,8 +1823,9 @@ impl Session {
         }
     }
 
-    /// Whether decode runs on the CPU behind a GPU prompt
-    /// ([`Backend::GpuWithCpuDecode`]): false everywhere else.
+    /// Whether decode runs on the CPU behind a GPU or DSP prompt
+    /// ([`Backend::GpuWithCpuDecode`], [`Backend::DspWithCpuDecode`]):
+    /// false everywhere else.
     pub fn decode_on_cpu(&self) -> bool {
         self.engine.decode_on_cpu()
     }
@@ -1940,6 +1947,17 @@ impl Session {
                     s.model.forward(&s.gpu, t, pos).map_err(Error::backend)?.to_vec()
                 } else {
                     s.model.forward_batch(&s.gpu, &ids, pos).map_err(Error::backend)?.to_vec()
+                }
+            }
+            #[cfg(feature = "hexagon")]
+            (Engine::Dsp(s), _) if s.decode.is_some() => {
+                // As the GPU's: a pass from 0 is the DSP prompt (then the
+                // hand-off); later positions run on the CPU copy.
+                if pos == 0 {
+                    s.prefill(&ids, 0).map_err(Error::backend)?
+                } else {
+                    let cpu = s.decode.as_mut().unwrap();
+                    if let &[t] = &ids[..] { cpu.forward(t, pos).to_vec() } else { cpu.forward_batch(&ids, pos).to_vec() }
                 }
             }
             #[cfg(feature = "hexagon")]
@@ -2226,10 +2244,18 @@ impl Session {
                     return Err(Error::unsupported("speech on the dsp runs on its per-layer path (LFM3)"));
                 }
                 s.prefill_with(&prompt[..n - 1], 0, &embeds).map_err(Error::backend)?;
-                media_pool = self.shared.media_pool()?;
-                on_dsp = DspLm { s, pool: media_pool.as_ref() };
-                let l = on_dsp.step(prompt[n - 1], n - 1).map_err(Error::backend)?.to_vec();
-                (&mut on_dsp, l)
+                match &mut s.decode {
+                    Some(cpu) => {
+                        let l = cpu.forward(prompt[n - 1], n - 1).to_vec();
+                        (cpu, l)
+                    }
+                    None => {
+                        media_pool = self.shared.media_pool()?;
+                        on_dsp = DspLm { s, pool: media_pool.as_ref() };
+                        let l = on_dsp.step(prompt[n - 1], n - 1).map_err(Error::backend)?.to_vec();
+                        (&mut on_dsp, l)
+                    }
+                }
             }
         };
         let prefill_time = t0.elapsed();
@@ -2707,7 +2733,7 @@ impl Session {
     ) -> Result<Stats, Error> {
         if self.engine.decode_on_cpu() {
             return Err(Error::unsupported(
-                "lookup/draft decoding needs the GPU's decode loop; this backend decodes on the CPU (LFM3's conv rollback and the GPU's speculative pass are not part of it)",
+                "lookup/draft decoding needs the device's decode loop; this backend decodes on the CPU (LFM3's conv rollback and the device's speculative pass are not part of it)",
             ));
         }
         Ok(match &mut *self.engine {
@@ -2941,6 +2967,8 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Engine::Gpu(s) => s.model.batch(),
             #[cfg(feature = "hexagon")]
+            Engine::Dsp(s) if s.decode.is_some() => usize::MAX,
+            #[cfg(feature = "hexagon")]
             Engine::Dsp(s) => s.model.batch,
         }
     }
@@ -2993,6 +3021,10 @@ impl Engine {
             }
             #[cfg(feature = "hexagon")]
             Engine::Dsp(s) => {
+                if let Some(cpu) = &mut s.decode {
+                    logits.copy_from_slice(cpu.forward(token, pos));
+                    return Ok(None);
+                }
                 let l = s.model.forward(&s.dsp, token, pos).map_err(Error::backend)?;
                 if device_argmax {
                     return Ok(Some(s.model.greedy()));
@@ -3010,16 +3042,18 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Engine::Gpu(s) => s.decode.is_none(),
             #[cfg(feature = "hexagon")]
-            Engine::Dsp(_) => true,
+            Engine::Dsp(s) => s.decode.is_none(),
         }
     }
 
-    /// Whether decode runs on a CPU copy behind a GPU prompt
-    /// ([`Backend::GpuWithCpuDecode`]).
+    /// Whether decode runs on a CPU copy behind a GPU or DSP prompt
+    /// ([`Backend::GpuWithCpuDecode`], [`Backend::DspWithCpuDecode`]).
     fn decode_on_cpu(&self) -> bool {
         match self {
             #[cfg(feature = "vulkan")]
             Engine::Gpu(s) => s.decode.is_some(),
+            #[cfg(feature = "hexagon")]
+            Engine::Dsp(s) => s.decode.is_some(),
             _ => false,
         }
     }
@@ -3071,7 +3105,14 @@ fn load_engine(path: &Path, opts: &LoadOptions) -> Result<Engine, Error> {
             if *threads == 0 {
                 return Err(Error::invalid("the dsp backend needs at least one thread"));
             }
-            dsp(path, opts, dir.as_deref(), *threads)
+            dsp(path, opts, dir.as_deref(), *threads, None)
+        }
+        Backend::DspWithCpuDecode { dir, threads, cores } => {
+            if *threads == 0 {
+                return Err(Error::invalid("the dsp backend needs at least one thread"));
+            }
+            validate_cores(cores)?;
+            dsp(path, opts, dir.as_deref(), *threads, Some(cores))
         }
     }
 }
@@ -3093,7 +3134,7 @@ fn gpu(_: &Path, _: &LoadOptions, _: Option<&[usize]>, _: Option<&[usize]>) -> R
 }
 
 #[cfg(feature = "hexagon")]
-fn dsp(path: &Path, opts: &LoadOptions, dir: Option<&Path>, threads: u32) -> Result<Engine, Error> {
+fn dsp(path: &Path, opts: &LoadOptions, dir: Option<&Path>, threads: u32, cpu_decode: Option<&[usize]>) -> Result<Engine, Error> {
     let default_dir;
     let dir = match dir {
         Some(d) => d,
@@ -3102,12 +3143,16 @@ fn dsp(path: &Path, opts: &LoadOptions, dir: Option<&Path>, threads: u32) -> Res
             &default_dir
         }
     };
-    let s = DspSession::open(path, opts.context, dir, threads).map_err(|e| Error::load(path, e))?;
+    let s = match cpu_decode {
+        Some(cores) => DspSession::open_prompt_dsp(path, opts.context, dir, threads, cores),
+        None => DspSession::open(path, opts.context, dir, threads),
+    }
+    .map_err(|e| Error::load(path, e))?;
     Ok(Engine::Dsp(Box::new(s)))
 }
 
 #[cfg(not(feature = "hexagon"))]
-fn dsp(_: &Path, _: &LoadOptions, _: Option<&Path>, _: u32) -> Result<Engine, Error> {
+fn dsp(_: &Path, _: &LoadOptions, _: Option<&Path>, _: u32, _: Option<&[usize]>) -> Result<Engine, Error> {
     Err(Error::unsupported("the dsp backend needs a build with the `hexagon` feature"))
 }
 
@@ -3231,6 +3276,12 @@ fn summary(engine: &Engine, draft: Option<&Drafter>) -> String {
     }
     #[cfg(feature = "vulkan")]
     if let Engine::Gpu(s) = engine
+        && s.decode.is_some()
+    {
+        lines.push(format!("CPU decode: {} cores {:?}", s.decode_cores.len(), s.decode_cores));
+    }
+    #[cfg(feature = "hexagon")]
+    if let Engine::Dsp(s) = engine
         && s.decode.is_some()
     {
         lines.push(format!("CPU decode: {} cores {:?}", s.decode_cores.len(), s.decode_cores));
@@ -4620,6 +4671,85 @@ mod tests {
         // Lookup runs the GPU's decode loop: refused here.
         let lookup = GenerateOptions { lookup: 1, ..opts };
         let err = s.generate("Name a colour.", &lookup, |_| true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported, "{err}");
+    }
+
+    /// [`Backend::DspWithCpuDecode`]: the prompt on the DSP (HMX), its f16
+    /// cache and LFM3's conv states handed to the CPU copy, decode there.
+    /// Its logits follow a CPU session's (a misplaced cache row or conv
+    /// state is >= 0.5 of the max), later positions run on the CPU, a
+    /// second chat turn hands off again, the summary says where decode
+    /// runs, lookup is refused, and a uniform model is refused. Phone only
+    /// (the DSP).
+    #[cfg(feature = "hexagon")]
+    #[test]
+    fn dsp_prompt_cpu_decode_matches_the_cpu() {
+        let Some(path) = optional_golden("gguf/LFM3-1.7B-Q4_K_M.gguf") else { return };
+        let cores: Vec<usize> = crate::sys::affinity::online_cpus().unwrap().into_iter().rev().take(6).collect();
+        let load = |backend| LoadOptions { backend, context: 256, ..Default::default() };
+        let dsp = Backend::DspWithCpuDecode { dir: None, threads: 6, cores: cores.clone() };
+        let dm = match Model::load(&path, &load(dsp)) {
+            Ok(m) => m,
+            Err(e) => {
+                assert!(!cfg!(target_os = "android"), "{e}");
+                return;
+            }
+        };
+        let cm = Model::load(&path, &load(Backend::Cpu { cores: Some(cores.clone()) })).unwrap();
+        assert!(dm.summary().contains("CPU decode"), "{}", dm.summary());
+        let mut ds = dm.session().unwrap();
+        let mut cs = cm.session().unwrap();
+        assert!(!ds.prompt_on_cpu() && ds.decode_on_cpu());
+        assert_eq!(ds.batch(), usize::MAX);
+        let ids = ds.tokenize("The ocean covers most of the Earth, and its deepest point is");
+        let (mut ld, mut lc) = (ds.eval(&ids, 0).unwrap(), cs.eval(&ids, 0).unwrap());
+        let (_, mut worst) = max_errors(&ld, &lc);
+        for k in 0..8 {
+            let (a, b) = (crate::kernels::argmax(&ld), crate::kernels::argmax(&lc));
+            if a != b {
+                let scale = lc.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+                assert!((lc[a] - lc[b]).abs() / scale < 2e-2, "step {k}: {a} vs {b}, gap {:.2e}", (lc[a] - lc[b]).abs() / scale);
+            }
+            // The same token through both, so a fork cannot hide a bad row.
+            ld = ds.eval(&[b as u32], ids.len() + k).unwrap();
+            lc = cs.eval(&[b as u32], ids.len() + k).unwrap();
+            worst = worst.max(max_errors(&ld, &lc).1);
+        }
+        println!("DSP prompt -> CPU decode through eval: {worst:.2e} of max over 8 steps");
+        // The DSP prompt's fp16 products and f16 cache against the CPU's
+        // 8-bit activations, as the GPU route's bound.
+        assert!(worst < 1.5e-1, "the handed-over cache's logits drift: {worst:.2e}");
+        drop(ds);
+        let opts = GenerateOptions { temperature: Some(0.0), max_tokens: 6, ..Default::default() };
+        let mut s = dm.session().unwrap();
+        let reply = |s: &mut Session, chat: &[Message]| {
+            let mut out = Vec::new();
+            let stats = s
+                .chat(chat, &opts, |b| {
+                    out.extend_from_slice(b);
+                    true
+                })
+                .unwrap();
+            (String::from_utf8(out).unwrap(), stats)
+        };
+        let mut chat = vec![Message::user("Name a colour.")];
+        let (first, stats) = reply(&mut s, &chat);
+        assert!(!first.is_empty() && stats.decode_tokens > 0, "{stats:?}");
+        chat.push(Message::assistant(first));
+        chat.push(Message::user("Another one."));
+        // LFM3's template drops the cut reasoning from the history and its
+        // conv state cannot roll back, so this turn prompts from 0 again:
+        // a second DSP prompt and hand-off over the CPU's used cache.
+        let (second, stats) = reply(&mut s, &chat);
+        assert!(!second.is_empty() && stats.decode_tokens > 0, "{second:?} {stats:?}");
+        let lookup = GenerateOptions { lookup: 1, ..opts };
+        let err = s.generate("Name a colour.", &lookup, |_| true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported, "{err}");
+        drop(s);
+        let Some(qwen) = optional_golden("gguf/qwen2.5-0.5b-q4_0.gguf") else { return };
+        let Err(err) = Model::load(&qwen, &load(Backend::DspWithCpuDecode { dir: None, threads: 6, cores })) else {
+            panic!("a uniform model loaded on the DSP-prompt/CPU-decode backend")
+        };
         assert_eq!(err.kind(), ErrorKind::Unsupported, "{err}");
     }
 

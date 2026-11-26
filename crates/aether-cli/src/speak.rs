@@ -50,6 +50,7 @@ top-k 128, repetition penalty 1.1).
   --cores LIST            the cores as a list (2-7)
   -dev, --device DEV      cpu, gpu or dsp (LFM3-Audio's LM, with --mmproj)
   --mmproj-gpu            LFM3-Audio's audio encoder on the GPU, the LM on -dev
+  --cpu-decode            with -dev gpu or dsp: the prompt there, the LM's steps on the CPU
 
 The CPU runs this command.";
 

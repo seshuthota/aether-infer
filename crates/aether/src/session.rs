@@ -1065,6 +1065,12 @@ pub struct DspSession {
     pub text: Arc<Text>,
     /// As [`Session::lookup_fixed`].
     pub lookup_fixed: bool,
+    /// With [`DspSession::open_prompt_dsp`]: the CPU model that decodes,
+    /// after the DSP prompt's KV cache (and LFM3's conv states) are copied
+    /// into it.
+    pub decode: Option<Transformer>,
+    /// The cores [`DspSession::decode`]'s pool runs on (for the summary).
+    pub decode_cores: Vec<usize>,
 }
 
 // SAFETY: a DspSession owns its FastRPC handle and its shared buffers (ION /
@@ -1101,7 +1107,37 @@ impl DspSession {
         // The per-layer path caps by what HMX fits (LFM3: 192, Gemma: 128).
         let batch = if config.uniform() { Self::BATCH } else { 192 }.min(config.seq_len);
         let model = crate::model::dsp::DspModel::new(&dsp, config, weights, threads, batch, false).map_err(io::Error::other)?;
-        Ok(DspSession { model, vision: None, dsp, text: Arc::new(text), lookup_fixed: false })
+        Ok(DspSession { model, vision: None, dsp, text: Arc::new(text), lookup_fixed: false, decode: None, decode_cores: Vec::new() })
+    }
+
+    /// [`DspSession::open`] for the DSP prompt and the CPU decode: the
+    /// prompt runs on HMX, then its KV cache (and LFM3's conv states) is
+    /// copied into a CPU copy of the model on `cores`, which decodes. For
+    /// Gemma's DSP path (LFM3, Gemma 4), whose prompt is the DSP's
+    /// strength and whose decode step is slower than the CPU's (LFM3: about
+    /// 26 tok/s against 45–48 on the phone). Costs a second copy of the
+    /// weights in memory (the CPU's, beside the DSP's repacked one).
+    pub fn open_prompt_dsp(path: &Path, max_seq: usize, dir: &Path, threads: u32, cores: &[usize]) -> io::Result<DspSession> {
+        let (config, _, _) = gguf::load(path, max_seq)?;
+        if config.uniform() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the DSP-prompt/CPU-decode backend is for Gemma's DSP path (LFM3, Gemma 4); for a uniform model (Qwen, SmolLM2, Llama) use the CPU or the DSP",
+            ));
+        }
+        let mut s = DspSession::open(path, max_seq, dir, threads)?;
+        let (config, weights, _) = gguf::load(path, max_seq)?;
+        let mut cpu = Transformer::new(config, weights);
+        cpu.set_pool(ThreadPool::new(cores)?);
+        s.decode = Some(cpu);
+        s.decode_cores = cores.to_vec();
+        Ok(s)
+    }
+
+    /// Whether the prompt runs on the DSP and decode on a CPU copy of the
+    /// model ([`DspSession::open_prompt_dsp`]).
+    pub fn decode_on_cpu(&self) -> bool {
+        self.decode.is_some()
     }
 
     /// As [`Session::generate`] without echoing the prompt.
@@ -1154,6 +1190,21 @@ impl DspSession {
     /// rows (`(first position, rows [n, dim])`), as the GPU session's
     /// `prefill_with`.
     pub fn prefill_with(&mut self, tokens: &[usize], start: usize, embeds: &[(usize, &[f32])]) -> Result<Vec<f32>, String> {
+        if self.decode.is_some() {
+            if start == 0 {
+                let logits = self.dsp_passes(tokens, 0, embeds)?;
+                self.model.download_cache(&self.dsp, self.decode.as_mut().unwrap(), tokens.len())?;
+                return Ok(logits);
+            }
+            // The CPU's cache is the live one from the hand-off on; later
+            // turns prompt on it (no upload back to the DSP).
+            return Ok(self.decode.as_mut().unwrap().forward_batch_with(tokens, start, embeds).to_vec());
+        }
+        self.dsp_passes(tokens, start, embeds)
+    }
+
+    /// `tokens` at `start ..` through the DSP's passes.
+    fn dsp_passes(&mut self, tokens: &[usize], start: usize, embeds: &[(usize, &[f32])]) -> Result<Vec<f32>, String> {
         let (b, vocab, dim) = (self.model.batch, self.model.config.vocab_size, self.model.config.dim);
         let mut logits = Vec::new();
         if !self.model.hmx_prefill {
