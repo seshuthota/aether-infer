@@ -220,6 +220,15 @@ impl Text {
         matches!(self, Text::Hf { chat, .. } if chat.has_tools())
     }
 
+    /// The calls in a reply's text from its first `<tool_call>` on
+    /// ([`crate::chat::ChatTemplate::parse_tool_calls`]).
+    pub(crate) fn parse_tool_calls(&self, text: &str, tools: &[crate::chat::Tool]) -> Option<Vec<crate::chat::ToolCall>> {
+        match self {
+            Text::Hf { chat, .. } => chat.parse_tool_calls(text, tools),
+            _ => None,
+        }
+    }
+
     /// The tokens [`Text::is_stop`] accepts.
     pub fn stop_tokens(&self) -> Vec<usize> {
         match self {

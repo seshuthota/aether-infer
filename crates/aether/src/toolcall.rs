@@ -9,7 +9,8 @@
 //! follows the span's tags itself (the filter after it may hide them).
 //!
 //! The formats are each template's own (what the model was trained to
-//! write); [`parse_lfm3`] reads LFM3's.
+//! write): [`parse_xml`] reads LFM3's and Qwen3.5's, [`parse_hermes`]
+//! Qwen2.5's and Qwen3's.
 
 use crate::chat::{Tool, ToolCall};
 use crate::format::json::Json;
@@ -95,7 +96,7 @@ fn prefix_tail(held: &[u8], tag: &[u8]) -> usize {
     (1..tag.len().min(held.len() + 1)).rev().find(|&k| held.ends_with(&tag[..k])).unwrap_or(0)
 }
 
-/// LFM3's calls, as its template writes them: one or more
+/// LFM3's and Qwen3.5's calls, as their templates write them: one or more
 ///
 /// ```text
 /// <tool_call>
@@ -107,11 +108,13 @@ fn prefix_tail(held: &[u8], tag: &[u8]) -> usize {
 /// </tool_call>
 /// ```
 ///
-/// separated by blank lines, nothing but whitespace after. A value is a
+/// separated by whitespace, nothing but whitespace after. A value is a
 /// string as written when the tool's schema says `string` (or the text is
-/// not JSON), else the JSON it reads as (the template writes non-strings
-/// with `tojson`). `None` if the text is not that.
-pub(crate) fn parse_lfm3(text: &str, tools: &[Tool]) -> Option<Vec<ToolCall>> {
+/// not JSON), else the JSON it reads as (LFM3's template writes
+/// non-strings with `tojson`; Qwen3.5's writes scalars with Python's `str`,
+/// so with `python` `True`, `False` and `None` read as JSON's). `None` if
+/// the text is not that.
+pub(crate) fn parse_xml(text: &str, tools: &[Tool], python: bool) -> Option<Vec<ToolCall>> {
     let mut rest = text.trim_start();
     let mut calls = Vec::new();
     while !rest.is_empty() {
@@ -138,7 +141,7 @@ pub(crate) fn parse_lfm3(text: &str, tools: &[Tool]) -> Option<Vec<ToolCall>> {
             let after = after.strip_prefix('\n').unwrap_or(after);
             let (value, after) = after.split_once("</parameter>")?;
             let value = value.strip_suffix('\n').unwrap_or(value);
-            args.push((arg.to_string(), lfm3_value(value, tool.and_then(|t| t.parameter_type(arg)))));
+            args.push((arg.to_string(), xml_value(value, tool.and_then(|t| t.parameter_type(arg)), python)));
             rest = after;
         }
         rest = rest.trim_start().strip_prefix("</tool_call>")?.trim_start();
@@ -147,11 +150,46 @@ pub(crate) fn parse_lfm3(text: &str, tools: &[Tool]) -> Option<Vec<ToolCall>> {
     (!calls.is_empty()).then_some(calls)
 }
 
-fn lfm3_value(text: &str, schema_type: Option<&str>) -> Json {
+fn xml_value(text: &str, schema_type: Option<&str>, python: bool) -> Json {
     if schema_type == Some("string") {
         return Json::Str(text.to_string());
     }
-    Json::parse(text).unwrap_or_else(|_| Json::Str(text.to_string()))
+    match text {
+        "True" if python => Json::Bool(true),
+        "False" if python => Json::Bool(false),
+        "None" if python => Json::Null,
+        _ => Json::parse(text).unwrap_or_else(|_| Json::Str(text.to_string())),
+    }
+}
+
+/// Qwen2.5's and Qwen3's calls (Hermes' form): one or more
+///
+/// ```text
+/// <tool_call>
+/// {"name": NAME, "arguments": {...}}
+/// </tool_call>
+/// ```
+///
+/// separated by whitespace, nothing but whitespace after. `arguments` may
+/// be missing (none), or a string holding the JSON object. `None` if the
+/// text is not that.
+pub(crate) fn parse_hermes(text: &str) -> Option<Vec<ToolCall>> {
+    let mut rest = text.trim_start();
+    let mut calls = Vec::new();
+    while !rest.is_empty() {
+        let (body, after) = rest.strip_prefix(CALL_OPEN)?.split_once("</tool_call>")?;
+        let v = Json::parse(body.trim()).ok()?;
+        let name = v.get("name").and_then(Json::as_str).filter(|n| !n.is_empty())?;
+        let arguments = match v.get("arguments") {
+            None => Json::Obj(Vec::new()),
+            Some(Json::Str(a)) => Json::parse(a).ok()?,
+            Some(a) => a.clone(),
+        };
+        arguments.as_object()?;
+        calls.push(ToolCall::from_parts(name, arguments));
+        rest = after.trim_start();
+    }
+    (!calls.is_empty()).then_some(calls)
 }
 
 #[cfg(test)]
@@ -198,7 +236,7 @@ mod tests {
     #[test]
     fn lfm3_calls_parse_back() {
         let text = "<tool_call>\n<function=get_weather>\n<parameter=city>\nZürich\n</parameter>\n<parameter=days>\n3\n</parameter>\n<parameter=code>\n007\n</parameter>\n<parameter=nested>\n{\"a\": [1, 2.5, \"x\"], \"b\": {}}\n</parameter>\n<parameter=note>\ntwo\nlines \"quoted\"\n</parameter>\n<parameter=maybe>\nnull\n</parameter>\n</function>\n</tool_call>\n\n<tool_call>\n<function=get_time>\n</function>\n</tool_call>\n";
-        let calls = parse_lfm3(text, &[weather()]).unwrap();
+        let calls = parse_xml(text, &[weather()], false).unwrap();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].name, "get_weather");
         // `code` is a string by its schema; unknown parameters read as JSON
@@ -216,7 +254,41 @@ mod tests {
             "<tool_call>\n<function=>\n</function>\n</tool_call>",
             "<tool_call>{\"name\": \"f\"}</tool_call>",
         ] {
-            assert_eq!(parse_lfm3(bad, &[]), None, "{bad:?}");
+            assert_eq!(parse_xml(bad, &[], false), None, "{bad:?}");
+        }
+    }
+
+    /// Qwen3.5's template writes scalars with Python's `str`.
+    #[test]
+    fn qwen35_calls_parse_back() {
+        let text = "<tool_call>\n<function=get_weather>\n<parameter=city>\nNone\n</parameter>\n<parameter=exact>\nTrue\n</parameter>\n<parameter=maybe>\nNone\n</parameter>\n<parameter=tiny>\n1e-05\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=get_time>\n</function>\n</tool_call>";
+        let calls = parse_xml(text, &[weather()], true).unwrap();
+        assert_eq!(calls[0].arguments(), r#"{"city": "None", "exact": true, "maybe": null, "tiny": 1e-05}"#);
+        assert_eq!(calls[1].name, "get_time");
+        // LFM3 writes JSON's literals; Python's are text there.
+        assert_eq!(parse_xml(text, &[], false).unwrap()[0].arguments(), r#"{"city": "None", "exact": "True", "maybe": "None", "tiny": 1e-05}"#);
+    }
+
+    /// Qwen2.5's and Qwen3's calls, as their templates write them
+    /// (tools/tool_chat_golden.py's "two calls and two results").
+    #[test]
+    fn hermes_calls_parse_back() {
+        let text = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Oslo\", \"unit\": \"celsius\"}}\n</tool_call>";
+        let calls = parse_hermes(text).unwrap();
+        assert_eq!((calls[0].name.as_str(), calls[0].arguments()), ("get_weather", r#"{"city": "Paris"}"#.to_string()));
+        assert_eq!(calls[1].arguments(), r#"{"city": "Oslo", "unit": "celsius"}"#);
+        // Arguments as a string, or none.
+        let calls =
+            parse_hermes("<tool_call>{\"name\": \"f\", \"arguments\": \"{\\\"a\\\": 1}\"}</tool_call><tool_call>{\"name\": \"g\"}</tool_call>").unwrap();
+        assert_eq!((calls[0].arguments(), calls[1].arguments()), (r#"{"a": 1}"#.to_string(), "{}".to_string()));
+        for bad in [
+            "<tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n</tool_call>\nAnd then",
+            "<tool_call>\n{\"name\": \"f\", \"arguments\": {}}",
+            "<tool_call>\n{\"arguments\": {}}\n</tool_call>",
+            "<tool_call>\n{\"name\": \"f\", \"arguments\": [1]}\n</tool_call>",
+            "<tool_call>\nnot json\n</tool_call>",
+        ] {
+            assert_eq!(parse_hermes(bad), None, "{bad:?}");
         }
     }
 }

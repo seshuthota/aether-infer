@@ -79,4 +79,5 @@ writes the indented form for Decision; a compact form is added.
 | T1 | done (`a2466aa`): 11 rendering cases byte-equal to transformers |
 | T2 | done: all 7 greedy replies (`tools/tool_reply_golden.py`) give llama-server's calls, arguments, text and finish (`lfm3_tool_calls_match_llama_server`, 213 s on the PC's 8 cores; with `cores: None` a text session is one thread, about 20 min) |
 | T3 | done: the same 7 through `aether serve`, plain and streamed, equal to llama-server (`tools/serve_tools_check.py`, `bad 0`); reasoning stays in `content` (serve's existing behaviour, `docs/serve.md`), so the check compares the text after `</think>` |
-| T4 | next |
+| T4 | done: Qwen2.5 (its own `ChatTemplate::Qwen25`: ChatML, default system, Hermes tools), Qwen3 and Qwen3.5 render the 11 cases byte-equal to transformers; Qwen2.5/Qwen3 calls parse as Hermes JSON (`parse_hermes`), Qwen3.5's as LFM3's XML with Python literals (`parse_xml(.., true)`). End to end against llama-server: Qwen3-1.7B Q8_0 and Qwen3.5-2B Q8_0, all 7 replies (and Qwen3 through `aether serve`, plain and streamed). Where llama.cpp (Q8_0) and transformers (F32) part on a near choice in a text reply, the golden keeps both and the engine's must be one of them: Qwen3's "2 + 2" then " =" (ours, transformers 68.8%) or " equals" (llama.cpp); "answer from a result" went llama.cpp's way |
+| T5 | next |

@@ -5,6 +5,16 @@ with tools, each run fresh, their text, calls and finish reason.
     llama-server -m LFM3-1.7B-Q4_K_M.gguf --jinja --port 8091 -c 4096 &
     tools/.venv/bin/python -I tools/tool_reply_golden.py http://localhost:8091 testdata/lfm3/tool_replies.json
 
+and, with the checkpoint's directory as a third argument (Qwen3-1.7B):
+
+    tools/.venv/bin/python -I tools/tool_reply_golden.py http://localhost:8091 testdata/qwen3-1.7b/tool_replies.json hostdata/Qwen3-1.7B
+
+which also runs transformers (F32, greedy) on each reply without calls,
+and records its text as `hf_content` where it differs from llama-server's:
+the two references part on near choices (Qwen3-1.7B's "2 + 2" then " ="
+68.8% / " equals" 25.5% in transformers, llama.cpp's Q8_0 the other way),
+and the engine's text must be one of the two there.
+
 Each case: messages (tools/tool_chat_golden.py's form), tools, thinking,
 and llama-server's reply: content, tool_calls [{name, arguments}] (the
 arguments parsed), finish_reason.
@@ -77,8 +87,30 @@ def openai_message(m):
     return out
 
 
+def hf_reply(hf, url, body):
+    """transformers' greedy reply to llama-server's rendering of the same
+    request (the same prompt: checked equal to apply_chat_template), the
+    text after any reasoning."""
+    import torch
+
+    tok, model = hf
+    req = urllib.request.Request(url + "/apply-template", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    prompt = json.load(urllib.request.urlopen(req))["prompt"]
+    ids = tok(prompt, add_special_tokens=False, return_tensors="pt")["input_ids"]
+    with torch.no_grad():
+        out = model.generate(ids, max_new_tokens=body["max_tokens"], do_sample=False)
+    text = tok.decode(out[0, ids.shape[1] :], skip_special_tokens=True)
+    return text.split("</think>")[-1].strip()
+
+
 def main():
     url, out_path = sys.argv[1], sys.argv[2]
+    hf = None
+    if len(sys.argv) > 3:
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        hf = (AutoTokenizer.from_pretrained(sys.argv[3]), AutoModelForCausalLM.from_pretrained(sys.argv[3], dtype=torch.float32))
     out = []
     for name, messages, tools, thinking in CASES:
         body = {
@@ -106,6 +138,11 @@ def main():
                 "finish_reason": choice["finish_reason"],
             }
         )
+        if hf and not calls:
+            hf_text = hf_reply(hf, url, body)
+            if hf_text.strip() != (msg.get("content") or "").strip():
+                out[-1]["hf_content"] = hf_text
+                print(f"  transformers: {hf_text[:60]!r}")
         print(f"{name}: {choice['finish_reason']}, {calls}, {(msg.get('content') or '')[:60]!r}")
     with open(out_path, "w") as f:
         json.dump(out, f, ensure_ascii=False, indent=1)

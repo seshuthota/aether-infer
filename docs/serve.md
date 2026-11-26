@@ -22,7 +22,7 @@ print(r.choices[0].message.content)
 
 | Endpoint | What it takes |
 | --- | --- |
-| `POST /v1/chat/completions` | `messages` (system / developer, user, assistant (with `tool_calls`), tool (with `tool_call_id`); text, or a list of text parts and, with an LFM3-VL `--mmproj`, `image_url` parts as data URLs: [vision.md](vision.md); with an LFM3-Audio `--mmproj`, `input_audio` parts, base64 16 kHz WAV: [speech.md](speech.md)), `stream`, `stream_options.include_usage`, `max_tokens` / `max_completion_tokens` / `n_predict`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `repeat_last_n`, `chat_template_kwargs.enable_thinking`, `cache_prompt` (`false`: run the whole prompt fresh), `tools` and `tool_choice` (`auto` or `none`; LFM3 for now: [Tool calls](#tool-calls)) |
+| `POST /v1/chat/completions` | `messages` (system / developer, user, assistant (with `tool_calls`), tool (with `tool_call_id`); text, or a list of text parts and, with an LFM3-VL `--mmproj`, `image_url` parts as data URLs: [vision.md](vision.md); with an LFM3-Audio `--mmproj`, `input_audio` parts, base64 16 kHz WAV: [speech.md](speech.md)), `stream`, `stream_options.include_usage`, `max_tokens` / `max_completion_tokens` / `n_predict`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `repeat_last_n`, `chat_template_kwargs.enable_thinking`, `cache_prompt` (`false`: run the whole prompt fresh), `tools` and `tool_choice` (`auto` or `none`; LFM3, Qwen2.5, Qwen3, Qwen3.5: [Tool calls](#tool-calls)) |
 | `POST /v1/completions` | `prompt` (a string), and the same parameters |
 | `GET /v1/models` | The one loaded model (its name: `-a`, else the file's) |
 | `GET /health` | `{"status":"ok"}`; the server listens once the model is loaded |
@@ -135,8 +135,9 @@ slot (`-np 1`).
 
 ## Tool calls
 
-With `tools`, the model's template renders them into the prompt (LFM3
-for now; the other families are planned, `plans/tool-calling.md`). The
+With `tools`, the model's template renders them into the prompt (LFM3,
+Qwen2.5, Qwen3 and Qwen3.5, each in its own format; Llama 3.2 and Gemma 4
+are planned, `plans/tool-calling.md`). The
 model's calls are taken out of the text as it streams: a reply that calls
 tools has `"finish_reason": "tool_calls"` and `message.tool_calls` (ids
 `call_…`, `arguments` a JSON string), and a stream sends them as one
@@ -144,15 +145,16 @@ tools has `"finish_reason": "tool_calls"` and `message.tool_calls` (ids
 `tool` messages after the assistant message with its `tool_calls`. Text
 before the first call stays `content`; a call inside the reasoning span,
 or markup that does not parse as a call, is text. Checked against
-`llama-server` on the same GGUF (LFM3-1.7B Q4_K_M, greedy): the same
-calls, arguments, content and finish for one call, two calls, integer
-and boolean arguments, an answer from a result and reasoning on, plain
-and streamed (reasoning compared apart: it stays in `content`, below).
+`llama-server` on the same GGUF (LFM3-1.7B Q4_K_M and Qwen3-1.7B Q8_0,
+greedy): the same calls, arguments, content and finish for one call, two
+calls, integer and boolean arguments, an answer from a result and
+reasoning on, plain and streamed (reasoning compared apart: it stays in
+`content`, below).
 
 ## Not here yet
 
 - `logprobs`, JSON mode / grammars, forcing a tool call (`tool_choice`
-  `required` or a named function), tools for the other families, embeddings,
+  `required` or a named function), tools for Llama 3.2 and Gemma 4, embeddings,
   `n` > 1 (plan `release-and-llamacpp-compat.md`, section 4.1).
 - The model's own Jinja chat template: the templates are the family's own,
   checked against Hugging Face's `apply_chat_template` (ChatML for Qwen2.5

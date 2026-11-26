@@ -25,6 +25,9 @@ pub enum ChatTemplate {
     /// Plain ChatML ([`chatml_messages`]), with the system message the
     /// template puts first when the conversation has none.
     ChatMl { default_system: Option<String> },
+    /// Qwen2.5's ChatML ([`qwen25_messages`]): its default system message,
+    /// and tools, calls and results in Hermes' JSON form.
+    Qwen25 { default_system: String },
     /// Qwen3's ChatML with a reasoning block ([`qwen3_messages`]).
     Qwen3,
     /// Qwen3.5's ChatML with a reasoning block ([`qwen35_messages`]).
@@ -67,12 +70,32 @@ impl ChatTemplate {
         if t.contains("enable_thinking is defined and enable_thinking is true") {
             return ChatTemplate::Qwen35;
         }
-        ChatTemplate::ChatMl { default_system: default_system(t) }
+        // Qwen2.5's: ChatML with its tools block (`<tools>`, and calls as
+        // JSON in `<tool_call>`).
+        let system = default_system(t);
+        if let Some(d) = &system
+            && t.contains("<tools>")
+            && t.contains("<tool_call>")
+        {
+            return ChatTemplate::Qwen25 { default_system: d.clone() };
+        }
+        ChatTemplate::ChatMl { default_system: system }
     }
 
     /// Whether the engine renders this template's tools, calls and results.
     pub fn has_tools(&self) -> bool {
-        matches!(self, ChatTemplate::Lfm3)
+        matches!(self, ChatTemplate::Lfm3 | ChatTemplate::Qwen25 { .. } | ChatTemplate::Qwen3 | ChatTemplate::Qwen35)
+    }
+
+    /// The calls in the text a reply wrote from its first `<tool_call>` on,
+    /// in this template's format; `None` if it is not that.
+    pub(crate) fn parse_tool_calls(&self, text: &str, tools: &[Tool]) -> Option<Vec<ToolCall>> {
+        match self {
+            ChatTemplate::Lfm3 => crate::toolcall::parse_xml(text, tools, false),
+            ChatTemplate::Qwen35 => crate::toolcall::parse_xml(text, tools, true),
+            ChatTemplate::Qwen25 { .. } | ChatTemplate::Qwen3 => crate::toolcall::parse_hermes(text),
+            _ => None,
+        }
     }
 
     /// Whether the template reasons unless told not to (LFM3 and Qwen3 do;
@@ -87,8 +110,9 @@ impl ChatTemplate {
     pub fn render(&self, messages: &[Message], tools: &[Tool], thinking: bool) -> Option<String> {
         Some(match self {
             ChatTemplate::ChatMl { default_system } => chatml_messages(messages, default_system.as_deref()),
-            ChatTemplate::Qwen3 => qwen3_messages(messages, thinking),
-            ChatTemplate::Qwen35 => qwen35_messages(messages, thinking),
+            ChatTemplate::Qwen25 { default_system } => qwen25_messages(messages, tools, default_system),
+            ChatTemplate::Qwen3 => qwen3_messages(messages, tools, thinking),
+            ChatTemplate::Qwen35 => qwen35_messages(messages, tools, thinking),
             ChatTemplate::Lfm3 => lfm3_messages(messages, tools, thinking),
             ChatTemplate::Llama3 => llama3_messages(messages),
             ChatTemplate::Unsupported => return None,
@@ -191,6 +215,12 @@ impl Tool {
     /// The function object as the caller gave it.
     pub fn function_json(&self) -> String {
         self.function.to_python_compact()
+    }
+
+    /// The tool as given (the outer object when there is one): what the
+    /// Qwen templates print.
+    fn as_given(&self) -> &Json {
+        self.outer.as_ref().unwrap_or(&self.function)
     }
 
     /// The JSON Schema `type` of parameter `arg`, if the tool gives one.
@@ -316,31 +346,53 @@ pub fn chatml(system: &str, user: &str) -> String {
 /// first output), with an empty `<think>\n\n</think>\n\n` block with it
 /// off. HF refuses a conversation without a user message; this renders it
 /// as ChatML turns as they are.
-pub fn qwen3_messages(messages: &[Message], thinking: bool) -> String {
+pub fn qwen3_messages(messages: &[Message], tools: &[Tool], thinking: bool) -> String {
     let mut s = String::new();
-    let last_user = messages.iter().rposition(|m| m.role == Role::User);
+    // With tools, the first system message goes in the tools' system turn.
+    let mut skip_first = false;
+    if !tools.is_empty() {
+        s.push_str("<|im_start|>system\n");
+        if let Some(first) = messages.first().filter(|m| m.role == Role::System) {
+            s.push_str(&first.content);
+            s.push_str("\n\n");
+            skip_first = true;
+        }
+        s.push_str(&hermes_tools(tools));
+        s.push_str("<|im_end|>\n");
+    }
+    let last_user = last_query(messages, |c| c);
     for (i, m) in messages.iter().enumerate() {
         let content = m.content.as_str();
-        if m.role != Role::Assistant {
-            s.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", m.role.name(), content));
-            continue;
-        }
-        // The reasoning spans the text before the first closing tag; the
-        // answer is what follows the last one.
-        let (reasoning, answer) = match content.split_once("</think>") {
-            Some((before, _)) => {
-                let reasoning = before.trim_end_matches('\n').rsplit_once("<think>").map_or("", |(_, r)| r).trim_start_matches('\n');
-                let answer = content.rsplit_once("</think>").map_or("", |(_, a)| a).trim_start_matches('\n');
-                (reasoning.trim_matches('\n'), answer)
+        match m.role {
+            Role::System if i == 0 && skip_first => {}
+            Role::System | Role::User => s.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", m.role.name(), content)),
+            Role::Tool => tool_response(&mut s, messages, i, content, i == 0),
+            Role::Assistant => {
+                // The reasoning spans the text before the first closing tag;
+                // the answer is what follows the last one.
+                let (reasoning, answer) = match content.split_once("</think>") {
+                    Some((before, _)) => {
+                        let reasoning = before.trim_end_matches('\n').rsplit_once("<think>").map_or("", |(_, r)| r).trim_start_matches('\n');
+                        let answer = content.rsplit_once("</think>").map_or("", |(_, a)| a).trim_start_matches('\n');
+                        (reasoning.trim_matches('\n'), answer)
+                    }
+                    None => ("", content),
+                };
+                s.push_str("<|im_start|>assistant\n");
+                if last_user.is_some_and(|u| i > u) && (i + 1 == messages.len() || !reasoning.is_empty()) {
+                    s.push_str(&format!("<think>\n{reasoning}\n</think>\n\n{}", answer.trim_start_matches('\n')));
+                } else {
+                    s.push_str(answer);
+                }
+                for (k, call) in m.tool_calls.iter().enumerate() {
+                    if k > 0 || !answer.is_empty() {
+                        s.push('\n');
+                    }
+                    s.push_str(&hermes_call(call));
+                }
+                s.push_str("<|im_end|>\n");
             }
-            None => ("", content),
-        };
-        s.push_str("<|im_start|>assistant\n");
-        if last_user.is_some_and(|u| i > u) && (i + 1 == messages.len() || !reasoning.is_empty()) {
-            s.push_str(&format!("<think>\n{reasoning}\n</think>\n\n"));
         }
-        s.push_str(answer);
-        s.push_str("<|im_end|>\n");
     }
     s.push_str("<|im_start|>assistant\n");
     // Thinking on writes nothing more: the model opens the block itself.
@@ -348,6 +400,91 @@ pub fn qwen3_messages(messages: &[Message], thinking: bool) -> String {
         s.push_str("<think>\n\n</think>\n\n");
     }
     s
+}
+
+/// Qwen2.5's template (checked against HF `apply_chat_template`): ChatML,
+/// its default system message when the conversation starts without one;
+/// with tools, the system turn carries them after the system text.
+/// Calls and results are written as Qwen3's ([`hermes_call`]), an
+/// assistant message with calls dropping an empty text.
+pub fn qwen25_messages(messages: &[Message], tools: &[Tool], default_system: &str) -> String {
+    let first_system = messages.first().filter(|m| m.role == Role::System);
+    let system = first_system.map_or(default_system, |m| m.content.as_str());
+    let mut s = String::from("<|im_start|>system\n");
+    s.push_str(system);
+    if !tools.is_empty() {
+        s.push_str("\n\n");
+        s.push_str(&hermes_tools(tools));
+    }
+    s.push_str("<|im_end|>\n");
+    for (i, m) in messages.iter().enumerate() {
+        match m.role {
+            Role::System if i == 0 => {}
+            Role::Tool => tool_response(&mut s, messages, i, &m.content, i == 0),
+            Role::Assistant if !m.tool_calls.is_empty() => {
+                s.push_str("<|im_start|>assistant");
+                if !m.content.is_empty() {
+                    s.push('\n');
+                    s.push_str(&m.content);
+                }
+                for call in &m.tool_calls {
+                    s.push('\n');
+                    s.push_str(&hermes_call(call));
+                }
+                s.push_str("<|im_end|>\n");
+            }
+            _ => s.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", m.role.name(), m.content)),
+        }
+    }
+    s.push_str("<|im_start|>assistant\n");
+    s
+}
+
+/// The index of the last user message that is not a wrapped tool result
+/// (`<tool_response>...</tool_response>`, after `view` of its text): the
+/// Qwen templates' `last_query_index`.
+fn last_query(messages: &[Message], view: impl Fn(&str) -> &str) -> Option<usize> {
+    messages.iter().rposition(|m| {
+        let c = view(&m.content);
+        m.role == Role::User && !(c.starts_with("<tool_response>") && c.ends_with("</tool_response>"))
+    })
+}
+
+/// A tool result in the Qwen templates: consecutive results share one user
+/// turn. `open_first`: whether a result that starts the conversation opens
+/// the turn (Qwen2.5 and Qwen3; Qwen3.5 does not).
+fn tool_response(s: &mut String, messages: &[Message], i: usize, content: &str, open_first: bool) {
+    let after_other = i > 0 && messages[i - 1].role != Role::Tool;
+    if after_other || (i == 0 && open_first) {
+        s.push_str("<|im_start|>user");
+    }
+    s.push_str(&format!("\n<tool_response>\n{content}\n</tool_response>"));
+    if messages.get(i + 1).is_none_or(|n| n.role != Role::Tool) {
+        s.push_str("<|im_end|>\n");
+    }
+}
+
+/// The tools block of Qwen2.5 and Qwen3 (Hermes' form): each tool as given,
+/// `tojson`, then how to call one.
+fn hermes_tools(tools: &[Tool]) -> String {
+    let mut s = String::from(
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+         You are provided with function signatures within <tools></tools> XML tags:\n<tools>",
+    );
+    for t in tools {
+        s.push('\n');
+        s.push_str(&t.as_given().to_python_compact());
+    }
+    s.push_str(
+        "\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n\
+         <tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
+    );
+    s
+}
+
+/// One call in Hermes' form: `<tool_call>\n{"name": ..., "arguments": ...}\n</tool_call>`.
+fn hermes_call(call: &ToolCall) -> String {
+    format!("<tool_call>\n{{\"name\": \"{}\", \"arguments\": {}}}\n</tool_call>", call.name, call.arguments())
 }
 
 /// Qwen3.5's template (text only; checked against HF
@@ -359,34 +496,91 @@ pub fn qwen3_messages(messages: &[Message], thinking: bool) -> String {
 /// empty `<think>\n\n</think>\n\n` block with it off (the default). HF
 /// refuses a system message after the first, or a conversation without a
 /// user message; these render them as ChatML turns as they are.
-pub fn qwen35_messages(messages: &[Message], thinking: bool) -> String {
+pub fn qwen35_messages(messages: &[Message], tools: &[Tool], thinking: bool) -> String {
     let mut s = String::new();
-    let last_user = messages.iter().rposition(|m| m.role == Role::User);
-    for (i, m) in messages.iter().enumerate() {
-        let content = m.content.trim();
-        s.push_str(&format!("<|im_start|>{}\n", m.role.name()));
-        if m.role == Role::Assistant {
-            let (reasoning, answer) = match content.split_once("</think>") {
-                Some((before, _)) => {
-                    let reasoning = before.trim_end_matches('\n');
-                    let reasoning = reasoning.rsplit_once("<think>").map_or(reasoning, |(_, r)| r).trim_start_matches('\n');
-                    let after = content.rsplit_once("</think>").map_or("", |(_, a)| a);
-                    (reasoning.trim(), after.trim_start_matches('\n'))
-                }
-                None => ("", content),
-            };
-            if last_user.is_some_and(|u| i > u) {
-                s.push_str(&format!("<think>\n{reasoning}\n</think>\n\n"));
+    // With tools, the system turn is the tools block, then the first system
+    // message's text (trimmed) if it has any.
+    let mut skip_first = false;
+    if !tools.is_empty() {
+        s.push_str("<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>");
+        for t in tools {
+            s.push('\n');
+            s.push_str(&t.as_given().to_python_compact());
+        }
+        s.push_str("\n</tools>");
+        s.push_str(QWEN35_CALL_FORMAT);
+        if let Some(first) = messages.first().filter(|m| m.role == Role::System) {
+            let c = first.content.trim();
+            if !c.is_empty() {
+                s.push_str("\n\n");
+                s.push_str(c);
             }
-            s.push_str(answer);
-        } else {
-            s.push_str(content);
+            skip_first = true;
         }
         s.push_str("<|im_end|>\n");
+    }
+    let last_user = last_query(messages, str::trim);
+    for (i, m) in messages.iter().enumerate() {
+        let content = m.content.trim();
+        match m.role {
+            Role::System if i == 0 && skip_first => {}
+            Role::Tool => tool_response(&mut s, messages, i, content, false),
+            Role::Assistant => {
+                s.push_str("<|im_start|>assistant\n");
+                let (reasoning, answer) = match content.split_once("</think>") {
+                    Some((before, _)) => {
+                        let reasoning = before.trim_end_matches('\n');
+                        let reasoning = reasoning.rsplit_once("<think>").map_or(reasoning, |(_, r)| r).trim_start_matches('\n');
+                        let after = content.rsplit_once("</think>").map_or("", |(_, a)| a);
+                        (reasoning.trim(), after.trim_start_matches('\n'))
+                    }
+                    None => ("", content),
+                };
+                if last_user.is_some_and(|u| i > u) {
+                    s.push_str(&format!("<think>\n{reasoning}\n</think>\n\n"));
+                }
+                s.push_str(answer);
+                for (k, call) in m.tool_calls.iter().enumerate() {
+                    if k > 0 {
+                        s.push('\n');
+                    } else if !answer.trim().is_empty() {
+                        s.push_str("\n\n");
+                    }
+                    s.push_str(&format!("<tool_call>\n<function={}>\n", call.name));
+                    for (name, v) in call.arguments.as_object().unwrap_or_default() {
+                        s.push_str(&format!("<parameter={name}>\n{}\n</parameter>\n", python_str(v)));
+                    }
+                    s.push_str("</function>\n</tool_call>");
+                }
+                s.push_str("<|im_end|>\n");
+            }
+            Role::System | Role::User => s.push_str(&format!("<|im_start|>{}\n{content}<|im_end|>\n", m.role.name())),
+        }
     }
     s.push_str("<|im_start|>assistant\n");
     s.push_str(if thinking { "<think>\n" } else { "<think>\n\n</think>\n\n" });
     s
+}
+
+/// What Qwen3.5's tools block says after the list.
+const QWEN35_CALL_FORMAT: &str = "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n\
+<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n\
+<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n\
+<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n\
+- Required parameters MUST be specified\n\
+- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n\
+- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
+
+/// Qwen3.5's argument value: an object or array as `tojson`, anything else
+/// as Python's `str` (`True`, `None`, a string as it is).
+fn python_str(v: &Json) -> String {
+    match v {
+        Json::Str(s) => s.clone(),
+        Json::Bool(true) => "True".into(),
+        Json::Bool(false) => "False".into(),
+        Json::Null => "None".into(),
+        v => v.to_python_compact(),
+    }
 }
 
 /// One image in LFM3-VL's template, before the processor expands it.
@@ -796,24 +990,33 @@ pub(crate) mod tests {
         (messages, tools)
     }
 
-    /// T1 (plans/tool-calling.md): LFM3's tools, calls and results against
-    /// transformers' `apply_chat_template` with LFM3-1.7B's own template,
-    /// byte for byte (tools/tool_chat_golden.py: a call and its result, two
-    /// calls, one call's results merged, odd argument values, an earlier
-    /// reasoning turn, a deferred tool, a pre-wrapped result, ids missing).
+    /// T1 and T4 (plans/tool-calling.md): tools, calls and results in LFM3,
+    /// Qwen2.5, Qwen3 and Qwen3.5 against transformers' `apply_chat_template`
+    /// with each model's own template, byte for byte (tools/tool_chat_golden.py:
+    /// a call and its result, two calls, one call's results in two messages,
+    /// odd argument values, an earlier reasoning turn, a deferred tool, a
+    /// pre-wrapped result, ids missing).
     #[test]
-    fn lfm3_tools_match_transformers() {
-        let Some(path) = golden("lfm3/tool_chat.json") else { return };
-        let cases = Json::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
-        let cases = cases.as_array().unwrap();
-        for c in cases {
-            let (messages, tools) = tool_case(c);
-            let thinking = c.get("thinking").and_then(Json::as_bool).unwrap();
-            let want = c.get("text").and_then(Json::as_str).unwrap();
-            let got = lfm3_messages(&messages, &tools, thinking);
-            assert_eq!(got, want, "{}", c.get("name").and_then(Json::as_str).unwrap());
+    fn tools_match_transformers() {
+        let qwen25 = ChatTemplate::Qwen25 { default_system: QWEN_DEFAULT_SYSTEM.into() };
+        for (gold, template) in [
+            ("lfm3/tool_chat.json", ChatTemplate::Lfm3),
+            ("qwen2.5-0.5b/tool_chat.json", qwen25),
+            ("qwen3-0.6b/tool_chat.json", ChatTemplate::Qwen3),
+            ("qwen35/tool_chat.json", ChatTemplate::Qwen35),
+        ] {
+            let Some(path) = golden(gold) else { continue };
+            let cases = Json::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
+            let cases = cases.as_array().unwrap();
+            for c in cases {
+                let (messages, tools) = tool_case(c);
+                let thinking = c.get("thinking").and_then(Json::as_bool).unwrap();
+                let want = c.get("text").and_then(Json::as_str).unwrap();
+                let got = template.render(&messages, &tools, thinking).unwrap();
+                assert_eq!(got, want, "{gold}: {}", c.get("name").and_then(Json::as_str).unwrap());
+            }
+            assert!(cases.len() >= 11);
         }
-        assert!(cases.len() >= 11);
     }
 
     /// The four prompts HF `apply_chat_template` (transformers 5.20.2,
@@ -910,6 +1113,8 @@ pub(crate) mod tests {
         let qwen = "{%- else %}{{- '<|im_start|>system\\n' + messages[0]['content'] + '<|im_end|>\\n' }}{%- else %}\
                     {{- '<|im_start|>system\\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\\n' }}";
         assert_eq!(ChatTemplate::detect(Some(qwen), false), ChatTemplate::ChatMl { default_system: Some(QWEN_DEFAULT_SYSTEM.into()) });
+        let qwen_tools = format!("{qwen}{{{{- '<tools>' }}}}{{{{- '<tool_call>' }}}}");
+        assert_eq!(ChatTemplate::detect(Some(&qwen_tools), false), ChatTemplate::Qwen25 { default_system: QWEN_DEFAULT_SYSTEM.into() });
         let smol = "{% if loop.first and messages[0]['role'] != 'system' %}{{ '<|im_start|>system\nYou are a helpful AI assistant named SmolLM, \
                     trained by Hugging Face<|im_end|>\n' }}{% endif %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n'}}";
         let want = "You are a helpful AI assistant named SmolLM, trained by Hugging Face";
@@ -956,7 +1161,7 @@ pub(crate) mod tests {
     #[test]
     fn gguf_templates_are_detected() {
         let cases = [
-            ("gguf/qwen2.5-0.5b-q4_0.gguf", ChatTemplate::ChatMl { default_system: Some(QWEN_DEFAULT_SYSTEM.into()) }),
+            ("gguf/qwen2.5-0.5b-q4_0.gguf", ChatTemplate::Qwen25 { default_system: QWEN_DEFAULT_SYSTEM.into() }),
             (
                 "gguf/smollm2-360m-instruct-q8_0.gguf",
                 ChatTemplate::ChatMl { default_system: Some("You are a helpful AI assistant named SmolLM, trained by Hugging Face".into()) },

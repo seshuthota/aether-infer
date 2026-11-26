@@ -3,6 +3,13 @@ renders for conversations with tools, calls and results, from a model's own
 template (plans/tool-calling.md, T1).
 
     tools/.venv/bin/python -I tools/tool_chat_golden.py hostdata/LFM3-1.7B testdata/lfm3/tool_chat.json
+    tools/.venv/bin/python -I tools/tool_chat_golden.py hostdata/Qwen3-0.6B testdata/qwen3-0.6b/tool_chat.json
+    tools/.venv/bin/python -I tools/tool_chat_golden.py hostdata/Qwen3.5-2B testdata/qwen35/tool_chat.json
+    tools/.venv/bin/python -I tools/tool_chat_golden.py hostdata/Qwen3-0.6B testdata/qwen2.5-0.5b/tool_chat.json testdata/gguf/qwen2.5-0.5b-q4_0.gguf
+
+With a GGUF after the output path, its `tokenizer.chat_template` is the
+template (rendered by transformers through the given tokenizer: the
+rendering does not depend on the vocabulary).
 
 The output is a JSON list of cases: name, messages (role, content,
 tool_calls [{id, name, arguments}], tool_call_id), tools (as given to the
@@ -119,6 +126,11 @@ def hf_message(m):
 
 def main():
     tok = AutoTokenizer.from_pretrained(sys.argv[1])
+    if len(sys.argv) > 3:
+        import gguf
+
+        field = gguf.GGUFReader(sys.argv[3]).fields["tokenizer.chat_template"]
+        tok.chat_template = bytes(field.parts[field.data[0]]).decode()
     out = []
     for name, messages, tools, thinking in CASES:
         text = tok.apply_chat_template(
