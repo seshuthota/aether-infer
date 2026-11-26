@@ -89,9 +89,9 @@ error; so does a model the backend has no path for.
   first audio after 0.86 s against the CPU's 1.60, at the CPU's 1.65–1.86x
   real time (the DSP alone: 1.04–1.16x). It costs a second copy of the
   weights (peak RSS 2.5 GB against 1.4–1.5 for LFM3-VL). For a short
-  prompt the CPU alone is as fast. Gemma 4's CPU decode on this route ran
-  at 29 tok/s against a CPU session's 35 in one short run (its first steps
-  page in the CPU copy's weights; not measured further).
+  prompt the CPU alone is as fast. Gemma 4 works too; its first CPU steps
+  page in the CPU copy's weights (29 tok/s over 63 tokens), and over 200
+  tokens decode is a CPU session's (33.6–35.1 against 34.2–34.8 tok/s).
 - **Simulator.** The DSP kernels are tested on the PC with the SDK's
   `hexagon-sim` (HVX v79), without a phone.
 
