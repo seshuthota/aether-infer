@@ -193,6 +193,11 @@ impl Tool {
         self.function.to_python_compact()
     }
 
+    /// The JSON Schema `type` of parameter `arg`, if the tool gives one.
+    pub(crate) fn parameter_type(&self, arg: &str) -> Option<&str> {
+        self.function.get("parameters")?.get("properties")?.get(arg)?.get("type")?.as_str()
+    }
+
     /// LFM3's `defer_loading`: a tool the template leaves out of the list
     /// (the app hands it over later in a tool result).
     fn deferred(&self) -> bool {
@@ -218,6 +223,11 @@ impl ToolCall {
             return Err(crate::api::Error::invalid("a tool call's arguments must be a JSON object"));
         }
         Ok(ToolCall { id, name: name.into(), arguments: v })
+    }
+
+    /// A parsed call (no id: the caller assigns one if it keeps them).
+    pub(crate) fn from_parts(name: &str, arguments: Json) -> ToolCall {
+        ToolCall { id: None, name: name.to_string(), arguments }
     }
 
     /// The arguments as JSON text (Python's `json.dumps` form).
@@ -746,7 +756,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::testutil::golden;
     use crate::tokenizer::bytelevel::Tokenizer;

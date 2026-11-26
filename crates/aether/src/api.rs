@@ -73,7 +73,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// What one [`Session::generate`] call did, and how long it took.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Stats {
     /// Prompt tokens processed in the batched prefill.
     pub prefill_tokens: usize,
@@ -92,6 +92,9 @@ pub struct Stats {
     pub reply_tokens: usize,
     /// Why the generation ended.
     pub finish: Finish,
+    /// The reply's calls to [`GenerateOptions::tools`], in order (with
+    /// [`Finish::ToolCalls`]); their markup is not in the emitted text.
+    pub tool_calls: Vec<ToolCall>,
 }
 
 /// Counts of a speculative run (prompt lookup or a draft model).
@@ -1971,6 +1974,9 @@ impl Session {
     /// prompt that continues the cache exactly, and restart at 0 otherwise.
     pub fn generate(&mut self, prompt: &str, opts: &GenerateOptions, emit: impl FnMut(&[u8]) -> bool) -> Result<Stats, Error> {
         validate(opts)?;
+        if !opts.tools.is_empty() {
+            return Err(Error::invalid("tools are given to a chat (Session::chat), not to a plain prompt"));
+        }
         let text = Arc::clone(&self.shared.text);
         let rendered = render(&text, prompt, opts);
         self.run(&text.encode(&rendered), &[], opts, emit)
@@ -2502,7 +2508,8 @@ impl Session {
         // (LFM3 ends the assistant turn with `<think>`), so the filter has
         // to see it. With `echo`, what it lets through is emitted first.
         let ids32: Vec<u32> = prompt_ids.iter().map(|&t| t as u32).collect();
-        let echoed = filter.prompt(&detokenize(&text, &ids32)?);
+        let prompt_text = detokenize(&text, &ids32)?;
+        let echoed = filter.prompt(&prompt_text);
         if opts.echo && !echoed.is_empty() && !emit(&echoed) {
             return Ok(Stats { finish: Finish::Stopped, ..Stats::default() });
         }
@@ -2510,11 +2517,28 @@ impl Session {
         // is matched on the model's own text (a reasoning span included) and
         // is not emitted.
         let mut stops = StopMatcher::new(&opts.stop);
+        // With tools, a call's markup is taken out after the stop strings
+        // and before the think filter (the capture follows the reasoning
+        // span itself: a call inside it is text).
+        let mut capture = (!opts.tools.is_empty()).then(|| {
+            // The prompt leaves the span open when its last opening tag
+            // comes after its last closing one (LFM3 with thinking on).
+            let last = |tag: &[u8]| if tag.is_empty() { None } else { prompt_text.windows(tag.len()).rposition(|w| w == tag) };
+            let in_think = match (last(open), last(close)) {
+                (Some(o), Some(c)) => o > c,
+                (o, _) => o.is_some(),
+            };
+            crate::toolcall::ToolCapture::new((open, close), in_think)
+        });
         let mut finish = None;
         let mut replied = 0;
         let mut write = |piece: &[u8]| {
             replied += 1;
             let (out, hit) = stops.feed(piece);
+            let out = match &mut capture {
+                Some(c) => c.feed(&out),
+                None => out,
+            };
             let more = emit(&filter.feed(&out));
             if hit {
                 finish = Some(Finish::StopString);
@@ -2539,6 +2563,23 @@ impl Session {
         };
         drop(write);
         let mut tail = stops.finish();
+        let mut calls = Vec::new();
+        if let Some(c) = &mut capture {
+            if finish != Some(Finish::StopString) {
+                let more = c.feed(&tail);
+                tail = more;
+            }
+            let (held, captured) = c.finish();
+            tail.extend(held);
+            if let Some(captured) = captured {
+                let parsed = std::str::from_utf8(&captured).ok().and_then(|t| crate::toolcall::parse_lfm3(t, &opts.tools));
+                match parsed {
+                    Some(p) => calls = p,
+                    // Not a well-formed call (cut short, or not one): text.
+                    None => tail.extend(captured),
+                }
+            }
+        }
         if finish != Some(Finish::StopString) {
             tail = filter.feed(&tail);
         }
@@ -2548,6 +2589,10 @@ impl Session {
         }
         stats.reply_tokens = replied;
         stats.finish = finish.unwrap_or(if replied >= opts.max_tokens || n_prompt + replied > limit { Finish::Length } else { Finish::EndOfGeneration });
+        if !calls.is_empty() && stats.finish != Finish::Stopped {
+            stats.finish = Finish::ToolCalls;
+            stats.tool_calls = calls;
+        }
         Ok(stats)
     }
 
@@ -2708,6 +2753,9 @@ pub enum Finish {
     StopString,
     /// `emit` returned `false`.
     Stopped,
+    /// The model called tools ([`Stats::tool_calls`]; OpenAI's
+    /// `"tool_calls"`).
+    ToolCalls,
 }
 
 /// Holds back the end of the reply while it could still be the start of a
@@ -4725,6 +4773,52 @@ mod tests {
             drop(m);
             let g = Model::load(lm, &load(Backend::Gpu, true)).unwrap();
             assert!(g.shared.media_gpu.is_none(), "{name}: a GPU model made a second set of encoders");
+        }
+    }
+
+    /// T2 (plans/tool-calling.md): LFM3-1.7B Q4_K_M's greedy replies with
+    /// tools through [`Session::chat`] against llama.cpp's server on the
+    /// same file (tools/tool_reply_golden.py): the same finish, the same
+    /// calls (names, and arguments as JSON values), the same text; the
+    /// call markup never reaches the emitted text.
+    #[test]
+    fn lfm3_tool_calls_match_llama_server() {
+        use crate::format::json::Json;
+        let (Some(path), Some(gold)) = (optional_golden("gguf/LFM3-1.7B-Q4_K_M.gguf"), golden("lfm3/tool_replies.json")) else { return };
+        let cores = (0..std::thread::available_parallelism().map_or(1, |n| n.get())).collect();
+        let model = Model::load(&path, &LoadOptions { backend: Backend::Cpu { cores: Some(cores) }, context: 2048, ..Default::default() }).unwrap();
+        assert!(model.has_tools());
+        let cases = Json::parse(&std::fs::read_to_string(gold).unwrap()).unwrap();
+        for c in cases.as_array().unwrap() {
+            let name = c.get("name").and_then(Json::as_str).unwrap();
+            let (messages, tools) = crate::chat::tests::tool_case(c);
+            let opts = GenerateOptions {
+                tools,
+                thinking: c.get("thinking").and_then(Json::as_bool),
+                hide_think: true,
+                temperature: Some(0.0),
+                max_tokens: 400,
+                ..Default::default()
+            };
+            let mut s = model.session().unwrap();
+            let mut text = Vec::new();
+            let stats = s
+                .chat(&messages, &opts, |b| {
+                    text.extend_from_slice(b);
+                    true
+                })
+                .unwrap();
+            let text = String::from_utf8(text).unwrap();
+            let want_calls = c.get("tool_calls").and_then(Json::as_array).unwrap();
+            let got: Vec<(String, Json)> = stats.tool_calls.iter().map(|k| (k.name.clone(), Json::parse(&k.arguments()).unwrap())).collect();
+            let want: Vec<(String, Json)> =
+                want_calls.iter().map(|k| (k.get("name").and_then(Json::as_str).unwrap().to_string(), k.get("arguments").unwrap().clone())).collect();
+            println!("{name}: {:?}, {got:?}, {text:?}", stats.finish);
+            assert_eq!(got, want, "{name}: calls");
+            let finish = if want.is_empty() { Finish::EndOfGeneration } else { Finish::ToolCalls };
+            assert_eq!(stats.finish, finish, "{name}");
+            assert_eq!(text.trim(), c.get("content").and_then(Json::as_str).unwrap().trim(), "{name}: text");
+            assert!(!text.contains("<tool_call>") && !text.contains("<function="), "{name}: markup in the text");
         }
     }
 }

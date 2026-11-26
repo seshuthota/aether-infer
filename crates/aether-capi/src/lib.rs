@@ -623,7 +623,7 @@ pub unsafe extern "C" fn aether_generate(
             Ok(st) => st,
             Err(e) => return error_code(&e),
         };
-        s.last = st;
+        s.last = st.clone();
         if !stats.is_null() {
             // SAFETY: non-null and writable (caller's contract).
             unsafe {
@@ -705,7 +705,7 @@ unsafe fn chat_with(
         Ok(st) => st,
         Err(e) => return error_code(&e),
     };
-    s.last = st;
+    s.last = st.clone();
     // SAFETY: caller's contract.
     unsafe { write_stats(&st, stats) }
 }
@@ -1896,7 +1896,7 @@ pub unsafe extern "C" fn aether_chat_speech(
         });
         match r {
             Ok(st) => {
-                s.last = st;
+                s.last = st.clone();
                 // SAFETY: caller's contract.
                 unsafe { write_stats(&st, stats) }
             }
