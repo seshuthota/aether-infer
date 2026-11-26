@@ -44,6 +44,8 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         STOP,
         /** [OnText] returned false. */
         CANCELLED,
+        /** The model called tools ([chatJson]). */
+        TOOL_CALLS,
     }
 
     /**
@@ -89,6 +91,31 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         }
         val p = Pixels(messages)
         return stats(nativeChatVision(handle, roles, contents, p.counts, p.widths, p.heights, p.rgb, temperature, topP, maxTokens, seed, onText))
+    }
+
+    /** Whether the model renders tools for [chatJson] (LFM3, Qwen2.5, Qwen3, Qwen3.5, Llama 3, Gemma 4). */
+    fun hasTools(): Boolean {
+        check(handle != 0L) { "session is closed" }
+        return nativeHasTools(handle)
+    }
+
+    /** A [chatJson] reply: its [stats], and the reply as an OpenAI assistant message in JSON ([message]). */
+    class JsonReply(val stats: Stats, val message: String)
+
+    /**
+     * [chat] with the conversation and tools as JSON, for tool calling (docs/tools.md):
+     * [messages] is OpenAI's `messages` array (text only: system, user, assistant with
+     * `tool_calls`, tool with `tool_call_id`), [tools] OpenAI's `tools` array or null.
+     * [onText] gets the reply's text without the call markup. A reply that calls tools has
+     * [Finish.TOOL_CALLS], and its [JsonReply.message] carries `tool_calls` (ids `call_0`, …,
+     * `arguments` a JSON string): append it to the messages, then a `tool` message per result,
+     * and chat again.
+     */
+    fun chatJson(messages: String, tools: String?, temperature: Float, topP: Float, maxTokens: Int, seed: Long, onText: OnText): JsonReply {
+        check(handle != 0L) { "session is closed" }
+        val reply = arrayOfNulls<ByteArray>(1)
+        val st = stats(nativeChatJson(handle, messages.toByteArray(), tools?.toByteArray(), temperature, topP, maxTokens, seed, onText, reply))
+        return JsonReply(st, String(reply[0] ?: ByteArray(0)))
     }
 
     /**
@@ -351,6 +378,13 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         ): DoubleArray
 
         @JvmStatic private external fun nativeChatPromptLen(handle: Long, roles: IntArray, contents: Array<ByteArray>): Int
+
+        @JvmStatic private external fun nativeHasTools(handle: Long): Boolean
+
+        @JvmStatic private external fun nativeChatJson(
+            handle: Long, messages: ByteArray, tools: ByteArray?, temperature: Float, topP: Float,
+            maxTokens: Int, seed: Long, onText: OnText, reply: Array<ByteArray?>,
+        ): DoubleArray
 
         @JvmStatic private external fun nativeChatVision(
             handle: Long, roles: IntArray, contents: Array<ByteArray>, counts: IntArray, widths: IntArray, heights: IntArray, rgb: ByteArray,

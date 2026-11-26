@@ -92,6 +92,20 @@ if (rc == AETHER_OK && st.finish == AETHER_FINISH_TOOL_CALLS) {
 `aether_close`. Messages are text only here (images and audio go through
 `aether_chat_vision` and `aether_chat_audio`, which take no tools yet).
 
+## Android
+
+The AAR has the same call: `Aether.chatJson(messages, tools, temperature,
+topP, maxTokens, seed, onText)` returns a `JsonReply` whose `message` is
+the reply in OpenAI's form and whose `stats.finish` is `TOOL_CALLS` when
+the model called; `hasTools()` says whether the model renders tools.
+
+```kotlin
+val r = session.chatJson(messagesJson, toolsJson, 0f, 1f, 300, 1) { piece -> show(piece); true }
+if (r.stats.finish == Aether.Finish.TOOL_CALLS) {
+    // r.message: {"role": "assistant", "content": "", "tool_calls": [...]}
+}
+```
+
 ## The server
 
 `aether serve` takes `tools`, `tool_choice` (`auto` or `none`), assistant
@@ -132,3 +146,5 @@ streamed: [serve.md](serve.md#tool-calls).
   Qwen3 and Llama 3.2-3B.
 - **C**: `c_abi_chat_json_tools`, LFM3's call and its answer from a result
   through `aether_chat_json`, as llama-server's.
+- **Android**: `ToolChatTest` (instrumented, on the phone): the same two
+  through `chatJson`, and bad JSON refused.
