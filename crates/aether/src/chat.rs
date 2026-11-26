@@ -338,6 +338,120 @@ impl Message {
     }
 }
 
+impl Message {
+    /// A conversation from OpenAI's `messages` JSON array, text only: each
+    /// `{"role", "content", "tool_calls", "tool_call_id"}`, the role
+    /// `system` (or `developer`), `user`, `assistant` or `tool`, the content
+    /// a string, null, or an array of `{"type": "text", "text"}` parts, the
+    /// calls `{"id", "type": "function", "function": {"name", "arguments"}}`
+    /// with the arguments a JSON string or an object. What the C ABI's
+    /// `aether_chat_json` takes.
+    pub fn list_from_json(text: &str) -> Result<Vec<Message>, crate::api::Error> {
+        let bad = |m: String| crate::api::Error::invalid(m);
+        let v = Json::parse(text).map_err(|e| bad(format!("messages: {e}")))?;
+        let list = v.as_array().ok_or_else(|| bad("messages: expected a JSON array".into()))?;
+        list.iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let role = match m.get("role").and_then(Json::as_str) {
+                    Some("system" | "developer") => Role::System,
+                    Some("user") => Role::User,
+                    Some("assistant") => Role::Assistant,
+                    Some("tool") => Role::Tool,
+                    Some(r) => return Err(bad(format!("messages[{i}]: the role {r:?} is not one of system, user, assistant, tool"))),
+                    None => return Err(bad(format!("messages[{i}] has no \"role\""))),
+                };
+                let content = match m.get("content") {
+                    None | Some(Json::Null) => String::new(),
+                    Some(Json::Str(s)) => s.clone(),
+                    Some(Json::Arr(parts)) => {
+                        let mut text = String::new();
+                        for p in parts {
+                            match (p.get("type").and_then(Json::as_str), p.get("text").and_then(Json::as_str)) {
+                                (Some("text"), Some(t)) => text.push_str(t),
+                                (t, _) => return Err(bad(format!("messages[{i}]: content parts of type {t:?}: only text parts here"))),
+                            }
+                        }
+                        text
+                    }
+                    Some(_) => return Err(bad(format!("messages[{i}]: \"content\" must be a string or an array of text parts"))),
+                };
+                let tool_calls = match m.get("tool_calls") {
+                    None | Some(Json::Null) => Vec::new(),
+                    Some(Json::Arr(calls)) => calls
+                        .iter()
+                        .enumerate()
+                        .map(|(k, c)| {
+                            let at = |e: String| bad(format!("messages[{i}].tool_calls[{k}]: {e}"));
+                            let f = c.get("function").ok_or_else(|| at("no \"function\"".into()))?;
+                            let name = f.get("name").and_then(Json::as_str).ok_or_else(|| at("no function \"name\"".into()))?;
+                            let args = match f.get("arguments") {
+                                None | Some(Json::Null) => "{}".to_string(),
+                                Some(Json::Str(s)) if s.trim().is_empty() => "{}".to_string(),
+                                Some(Json::Str(s)) => s.clone(),
+                                Some(v) => v.to_python_compact(),
+                            };
+                            let id = c.get("id").and_then(Json::as_str).map(str::to_string);
+                            ToolCall::new(id, name, &args).map_err(|e| at(e.to_string()))
+                        })
+                        .collect::<Result<_, _>>()?,
+                    Some(_) => return Err(bad(format!("messages[{i}]: \"tool_calls\" must be an array"))),
+                };
+                if !tool_calls.is_empty() && role != Role::Assistant {
+                    return Err(bad(format!("messages[{i}]: only the assistant's messages make tool calls")));
+                }
+                let tool_call_id = m.get("tool_call_id").and_then(Json::as_str).map(str::to_string);
+                Ok(Message { tool_calls, tool_call_id, ..Message::new(role, content) })
+            })
+            .collect()
+    }
+
+    /// The message as OpenAI's JSON: `{"role", "content", "tool_calls"}`
+    /// (the calls with `"type": "function"` and their arguments as a JSON
+    /// string, a call without an id given `call_<n>`, its index), ready to
+    /// send back in the next request's `messages`.
+    pub fn to_json(&self) -> String {
+        let mut pairs = vec![("role".to_string(), Json::Str(self.role.name().into())), ("content".to_string(), Json::Str(self.content.clone()))];
+        if !self.tool_calls.is_empty() {
+            let calls = self
+                .tool_calls
+                .iter()
+                .enumerate()
+                .map(|(n, c)| {
+                    let function = Json::Obj(vec![("name".into(), Json::Str(c.name.clone())), ("arguments".into(), Json::Str(c.arguments()))]);
+                    let id = c.id.clone().unwrap_or_else(|| format!("call_{n}"));
+                    Json::Obj(vec![("id".into(), Json::Str(id)), ("type".into(), Json::Str("function".into())), ("function".into(), function)])
+                })
+                .collect();
+            pairs.push(("tool_calls".into(), Json::Arr(calls)));
+        }
+        if let Some(id) = &self.tool_call_id {
+            pairs.push(("tool_call_id".into(), Json::Str(id.clone())));
+        }
+        Json::Obj(pairs).to_python_compact()
+    }
+}
+
+impl Tool {
+    /// The tools of OpenAI's `tools` JSON array (each as
+    /// [`Tool::from_json`]); `null` or an empty text is none.
+    pub fn list_from_json(text: &str) -> Result<Vec<Tool>, crate::api::Error> {
+        if text.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let v = Json::parse(text).map_err(|e| crate::api::Error::invalid(format!("tools: {e}")))?;
+        match v {
+            Json::Null => Ok(Vec::new()),
+            Json::Arr(items) => items
+                .iter()
+                .enumerate()
+                .map(|(i, t)| Tool::from_json(&t.to_python_compact()).map_err(|e| crate::api::Error::invalid(format!("tools[{i}]: {e}"))))
+                .collect(),
+            _ => Err(crate::api::Error::invalid("tools: expected a JSON array")),
+        }
+    }
+}
+
 /// The conversation in ChatML (Qwen2.5's and SmolLM2's templates, text
 /// only): every message is `<|im_start|>{role}\n{content}<|im_end|>\n`, the
 /// template's default system message (if it has one) goes first when the

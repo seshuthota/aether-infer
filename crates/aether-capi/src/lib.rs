@@ -15,7 +15,7 @@
 
 use aether::{
     Audio, Backend, Error, ErrorKind, Finish, Format, GenerateOptions, LoadOptions, Message, Model, Penalties, Role, Session, SpeakOptions, SpeechEvent, Stats,
-    Synthesizer, SynthesizerOptions, TranscribeOptions, Transcriber,
+    Synthesizer, SynthesizerOptions, Tool, TranscribeOptions, Transcriber,
 };
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -36,6 +36,7 @@ pub const AETHER_FINISH_LENGTH: c_int = 0;
 pub const AETHER_FINISH_EOG: c_int = 1;
 pub const AETHER_FINISH_STOP: c_int = 2;
 pub const AETHER_FINISH_CANCELLED: c_int = 3;
+pub const AETHER_FINISH_TOOL_CALLS: c_int = 4;
 
 /// What C holds: a session of the Rust API ([`aether::Session`]) and the
 /// prompt lookup settings (`aether_set_lookup`; draft length 0 = off).
@@ -56,6 +57,9 @@ pub struct AetherSession {
     last: Stats,
     /// The JSON answer of the last `aether_decide`, owned until the next one.
     decision: CString,
+    /// The reply of the last `aether_chat_json` (an OpenAI assistant
+    /// message), owned until the next one.
+    reply: CString,
 }
 
 /// Timings of one `aether_generate` call (milliseconds).
@@ -111,6 +115,7 @@ impl AetherStatsV2 {
                 Finish::EndOfGeneration => AETHER_FINISH_EOG,
                 Finish::StopString => AETHER_FINISH_STOP,
                 Finish::Stopped => AETHER_FINISH_CANCELLED,
+                Finish::ToolCalls => AETHER_FINISH_TOOL_CALLS,
                 // A later reason: the closest old one.
                 _ => AETHER_FINISH_LENGTH,
             },
@@ -388,6 +393,7 @@ unsafe fn open_with(
                 penalties: Penalties::default(),
                 last: Stats::default(),
                 decision: CString::default(),
+                reply: CString::default(),
             };
             // SAFETY: `out` is non-null and writable (caller's contract).
             unsafe { *out = Box::into_raw(Box::new(s)) };
@@ -691,7 +697,27 @@ unsafe fn chat_with(
     user: *mut c_void,
     stats: *mut AetherStatsV2,
 ) -> c_int {
-    let opts = options(s, temperature, top_p, max_tokens, seed);
+    // SAFETY: caller's contract.
+    unsafe { chat_tools_with(s, messages, Vec::new(), (temperature, top_p, max_tokens, seed), on_text, user, stats, None) }
+}
+
+/// [`chat_with`] with tools; `text`, if given, receives what the callback
+/// was given.
+///
+/// # Safety
+/// As [`chat_with`].
+#[allow(clippy::too_many_arguments)]
+unsafe fn chat_tools_with(
+    s: &mut AetherSession,
+    messages: &[Message],
+    tools: Vec<Tool>,
+    (temperature, top_p, max_tokens, seed): (f32, f32, u32, u64),
+    on_text: AetherTokenCallback,
+    user: *mut c_void,
+    stats: *mut AetherStatsV2,
+    mut text: Option<&mut Vec<u8>>,
+) -> c_int {
+    let opts = GenerateOptions { tools, ..options(s, temperature, top_p, max_tokens, seed) };
     let prompt_len = match s.session.chat_prompt_len(messages, &opts) {
         Ok(n) => n,
         Err(e) => return error_code(&e),
@@ -701,13 +727,103 @@ unsafe fn chat_with(
         set_error(format!("conversation ({prompt_len} tokens) + max_tokens ({max_tokens}) exceeds the context ({context})"));
         return AETHER_ERR_ARGUMENT;
     }
-    let st = match s.session.chat(messages, &opts, |piece| on_text(piece.as_ptr(), piece.len(), user) != 0) {
+    let st = match s.session.chat(messages, &opts, |piece| {
+        if let Some(t) = text.as_deref_mut() {
+            t.extend_from_slice(piece);
+        }
+        on_text(piece.as_ptr(), piece.len(), user) != 0
+    }) {
         Ok(st) => st,
         Err(e) => return error_code(&e),
     };
     s.last = st.clone();
     // SAFETY: caller's contract.
     unsafe { write_stats(&st, stats) }
+}
+
+/// Whether the session's model renders tools (`aether_chat_json`'s
+/// `tools`): LFM3, Qwen2.5, Qwen3, Qwen3.5, Llama 3 and Gemma 4. 1 or 0;
+/// a null session is 0.
+///
+/// # Safety
+/// `session` null or from `aether_open*`, not closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_has_tools(session: *const AetherSession) -> c_int {
+    // SAFETY: caller's contract.
+    match unsafe { session.as_ref() } {
+        Some(s) => c_int::from(s.session.model().has_tools()),
+        None => 0,
+    }
+}
+
+/// [`aether_chat`] with the conversation and tools as JSON, for tool
+/// calling: `messages` is OpenAI's `messages` array (text only; roles
+/// system, user, assistant with `tool_calls`, tool with `tool_call_id`),
+/// `tools` OpenAI's `tools` array (null or `"[]"` for none). The reply's
+/// text streams to `on_text` without any call markup; `*reply` receives
+/// the reply as an OpenAI assistant message
+/// (`{"role": "assistant", "content": .., "tool_calls": [{"id": "call_0",
+/// "type": "function", "function": {"name": .., "arguments": "<JSON>"}}]}`),
+/// to append to `messages` before the tools' results; it is owned by the
+/// session and valid until the next `aether_chat_json` or `aether_close`.
+/// A reply with calls finishes with `AETHER_FINISH_TOOL_CALLS`. Malformed
+/// JSON, or a conversation the template refuses (Llama 3: two calls in
+/// one message), is `AETHER_ERR_ARGUMENT`; tools for a model without them
+/// (`aether_has_tools`) `AETHER_ERR_LOAD`.
+///
+/// # Safety
+/// As [`aether_chat`]; `messages` NUL-terminated, `tools` null or
+/// NUL-terminated, `reply` writable.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn aether_chat_json(
+    session: *mut AetherSession,
+    messages: *const c_char,
+    tools: *const c_char,
+    temperature: f32,
+    top_p: f32,
+    max_tokens: u32,
+    seed: u64,
+    on_text: AetherTokenCallback,
+    user: *mut c_void,
+    stats: *mut AetherStatsV2,
+    reply: *mut *const c_char,
+) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let (s, messages) = match unsafe { (session_arg(session), str_arg(messages, "messages")) } {
+            (Ok(s), Ok(m)) => (s, m),
+            (Err(code), _) | (_, Err(code)) => return code,
+        };
+        if reply.is_null() {
+            set_error("reply is null");
+            return AETHER_ERR_ARGUMENT;
+        }
+        let tools = if tools.is_null() {
+            ""
+        } else {
+            // SAFETY: NUL-terminated (caller's contract).
+            match unsafe { str_arg(tools, "tools") } {
+                Ok(t) => t,
+                Err(code) => return code,
+            }
+        };
+        let (messages, tools) = match (Message::list_from_json(messages), Tool::list_from_json(tools)) {
+            (Ok(m), Ok(t)) => (m, t),
+            (Err(e), _) | (_, Err(e)) => return error_code(&e),
+        };
+        // SAFETY: caller's contract.
+        let mut text = Vec::new();
+        let code = unsafe { chat_tools_with(s, &messages, tools, (temperature, top_p, max_tokens, seed), on_text, user, stats, Some(&mut text)) };
+        if code == AETHER_OK {
+            let message = Message::assistant_with_tool_calls(String::from_utf8_lossy(&text), s.last.tool_calls.clone());
+            // JSON escapes control characters, so there is no NUL inside.
+            s.reply = CString::new(message.to_json()).unwrap_or_default();
+            // SAFETY: non-null and writable (caller's contract).
+            unsafe { *reply = s.reply.as_ptr() };
+        }
+        code
+    })
 }
 
 /// [`aether_chat`] with images, for an LFM3-VL session from
@@ -2551,6 +2667,80 @@ mod tests {
             assert_eq!(code, AETHER_ERR_ARGUMENT);
             aether_close(s);
             aether_close(fresh);
+        }
+    }
+
+    /// Tool calling through the C ABI (plans/tool-calling.md, T6), on
+    /// LFM3-1.7B Q4_K_M against llama-server's greedy replies
+    /// (tools/tool_reply_golden.py, testdata/lfm3/tool_replies.json): "one
+    /// call" gives its call; the reply JSON sent back with a result gives
+    /// "answer from a result"'s text (the same conversation but for the
+    /// call's id, which LFM3's template does not print). Bad JSON and tools
+    /// for a model without them are errors.
+    #[test]
+    fn c_abi_chat_json_tools() {
+        let Some(model) = golden("gguf/LFM3-1.7B-Q4_K_M.gguf") else { return };
+        let path = CString::new(model.to_str().unwrap()).unwrap();
+        let cores = CString::new(format!("0-{}", std::thread::available_parallelism().map_or(1, |n| n.get()) - 1)).unwrap();
+        let mut s: *mut AetherSession = std::ptr::null_mut();
+        assert_eq!(unsafe { aether_open(path.as_ptr(), cores.as_ptr(), 2048, &mut s) }, AETHER_OK);
+        assert_eq!(unsafe { (aether_has_tools(s), aether_set_thinking(s, 0)) }, (1, AETHER_OK));
+        let weather = r#"{"type": "function", "function": {"name": "get_weather", "description": "The current weather in a city.", "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "The city"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}}, "required": ["city"]}}}"#;
+        let search = r#"{"type": "function", "function": {"name": "search", "description": "Search the web.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "description": "How many results"}}, "required": ["query"]}}}"#;
+        let chat = |messages: &str, tools: &str| {
+            let (messages, tools) = (CString::new(messages).unwrap(), CString::new(tools).unwrap());
+            let (mut out, mut st, mut reply) = (Vec::<u8>::new(), v2(), std::ptr::null());
+            let code = unsafe {
+                aether_chat_json(s, messages.as_ptr(), tools.as_ptr(), 0.0, 1.0, 300, 1, collect, &mut out as *mut _ as *mut c_void, &mut st, &mut reply)
+            };
+            assert_eq!(code, AETHER_OK, "{:?}", unsafe { CStr::from_ptr(aether_last_error()) });
+            (String::from_utf8(out).unwrap(), st.finish, unsafe { CStr::from_ptr(reply) }.to_str().unwrap().to_string())
+        };
+        let (text, finish, reply) = chat(r#"[{"role": "user", "content": "What's the weather like in Paris right now?"}]"#, &format!("[{weather}, {search}]"));
+        assert_eq!((text.as_str(), finish), ("", AETHER_FINISH_TOOL_CALLS));
+        assert_eq!(
+            reply,
+            r#"{"role": "assistant", "content": "", "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}}]}"#
+        );
+        let result = r#"{"role": "tool", "content": "{\"temperature\": 21, \"unit\": \"celsius\", \"sky\": \"clear\"}", "tool_call_id": "call_0"}"#;
+        let (text, finish, reply) =
+            chat(&format!(r#"[{{"role": "user", "content": "What's the weather in Paris?"}}, {reply}, {result}]"#), &format!("[{weather}]"));
+        assert_eq!((text.as_str(), finish), ("The current weather in Paris is 21°C with clear skies.", AETHER_FINISH_EOG));
+        assert_eq!(reply, r#"{"role": "assistant", "content": "The current weather in Paris is 21°C with clear skies."}"#);
+        unsafe {
+            let mut reply = std::ptr::null();
+            let bad = |m: &CStr, t: &CStr, reply: &mut *const c_char| {
+                aether_chat_json(s, m.as_ptr(), t.as_ptr(), 0.0, 1.0, 8, 1, collect, std::ptr::null_mut(), std::ptr::null_mut(), reply)
+            };
+            assert_eq!(bad(c"[{\"role\": \"user\"", c"[]", &mut reply), AETHER_ERR_ARGUMENT);
+            assert_eq!(bad(c"[{\"role\": \"user\", \"content\": \"x\"}]", c"{}", &mut reply), AETHER_ERR_ARGUMENT);
+            assert_eq!(bad(c"[{\"role\": \"robot\", \"content\": \"x\"}]", c"[]", &mut reply), AETHER_ERR_ARGUMENT);
+            aether_close(s);
+        }
+        // A model whose template has no tools.
+        let Some(other) = golden("gguf/smollm2-135m-q8_0.gguf") else { return };
+        let path = CString::new(other.to_str().unwrap()).unwrap();
+        let mut s: *mut AetherSession = std::ptr::null_mut();
+        assert_eq!(unsafe { aether_open(path.as_ptr(), std::ptr::null(), 256, &mut s) }, AETHER_OK);
+        let tools = CString::new(format!("[{weather}]")).unwrap();
+        let mut reply = std::ptr::null();
+        unsafe {
+            assert_eq!(aether_has_tools(s), 0);
+            let code = aether_chat_json(
+                s,
+                c"[{\"role\": \"user\", \"content\": \"x\"}]".as_ptr(),
+                tools.as_ptr(),
+                0.0,
+                1.0,
+                8,
+                1,
+                collect,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut reply,
+            );
+            assert_eq!(code, AETHER_ERR_LOAD, "{:?}", CStr::from_ptr(aether_last_error()));
+            aether_close(s);
         }
     }
 

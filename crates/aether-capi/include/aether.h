@@ -33,6 +33,7 @@ extern "C" {
 #define AETHER_FINISH_EOG       1  /* the model's end-of-turn / end-of-text token */
 #define AETHER_FINISH_STOP      2  /* a stop string */
 #define AETHER_FINISH_CANCELLED 3  /* the callback returned 0 */
+#define AETHER_FINISH_TOOL_CALLS 4 /* the model called tools (aether_chat_json) */
 
 /* The library's version, e.g. "0.1.0" (a static string). */
 const char *aether_version(void);
@@ -147,6 +148,28 @@ int aether_chat(AetherSession *session, const AetherMessage *msgs, size_t n,
  * them now: check *len + max_tokens against aether_n_ctx before a turn, and
  * drop old turns when it does not fit. */
 int aether_chat_prompt_len(AetherSession *session, const AetherMessage *msgs, size_t n, size_t *len);
+
+/* Whether the session's model renders tools for aether_chat_json (LFM3,
+ * Qwen2.5, Qwen3, Qwen3.5, Llama 3, Gemma 4): 1 or 0. docs/tools.md. */
+int aether_has_tools(const AetherSession *session);
+
+/* aether_chat with the conversation and tools as JSON, for tool calling.
+ * messages is OpenAI's "messages" array (text only: system, user,
+ * assistant with "tool_calls", tool with "tool_call_id"); tools is OpenAI's
+ * "tools" array, or NULL for none. The reply's text streams to on_text
+ * without the call markup; *reply receives the reply as an OpenAI assistant
+ * message, {"role": "assistant", "content": ..., "tool_calls": [{"id":
+ * "call_0", "type": "function", "function": {"name": ..., "arguments":
+ * "<JSON>"}}]}, to append to messages before the tools' results (role
+ * "tool", "tool_call_id" the call's id). *reply is owned by the session,
+ * valid until the next aether_chat_json or aether_close. A reply with calls
+ * finishes with AETHER_FINISH_TOOL_CALLS. Malformed JSON, or a conversation
+ * the template refuses (Llama 3: two calls in one message), is
+ * AETHER_ERR_ARGUMENT; tools for a model without them AETHER_ERR_LOAD. */
+int aether_chat_json(AetherSession *session, const char *messages, const char *tools,
+                     float temperature, float top_p, uint32_t max_tokens, uint64_t seed,
+                     AetherTokenCallback on_text, void *user, AetherStatsV2 *stats,
+                     const char **reply);
 
 /* The full stats of the session's last aether_generate or aether_chat (zeros
  * before the first). stats->size must be set. */
