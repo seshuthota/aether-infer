@@ -12,6 +12,7 @@
 //! `tokenizer.chat_template` names ([`ChatTemplate::detect`]).
 
 use crate::audio::Audio;
+use crate::format::json::Json;
 use crate::image::Image;
 
 /// The system message Qwen2.5's template uses when none is given.
@@ -69,6 +70,11 @@ impl ChatTemplate {
         ChatTemplate::ChatMl { default_system: default_system(t) }
     }
 
+    /// Whether the engine renders this template's tools, calls and results.
+    pub fn has_tools(&self) -> bool {
+        matches!(self, ChatTemplate::Lfm3)
+    }
+
     /// Whether the template reasons unless told not to (LFM3 and Qwen3 do;
     /// Qwen3.5's `enable_thinking` is off unless set).
     pub fn thinks_by_default(&self) -> bool {
@@ -76,13 +82,14 @@ impl ChatTemplate {
     }
 
     /// The conversation in this template, ready for the assistant's next
-    /// message; `None` for [`ChatTemplate::Unsupported`].
-    pub fn render(&self, messages: &[Message], thinking: bool) -> Option<String> {
+    /// message; `None` for [`ChatTemplate::Unsupported`]. `tools` only for a
+    /// template that [`ChatTemplate::has_tools`].
+    pub fn render(&self, messages: &[Message], tools: &[Tool], thinking: bool) -> Option<String> {
         Some(match self {
             ChatTemplate::ChatMl { default_system } => chatml_messages(messages, default_system.as_deref()),
             ChatTemplate::Qwen3 => qwen3_messages(messages, thinking),
             ChatTemplate::Qwen35 => qwen35_messages(messages, thinking),
-            ChatTemplate::Lfm3 => lfm3_messages(messages, thinking),
+            ChatTemplate::Lfm3 => lfm3_messages(messages, tools, thinking),
             ChatTemplate::Llama3 => llama3_messages(messages),
             ChatTemplate::Unsupported => return None,
         })
@@ -114,6 +121,9 @@ pub enum Role {
     System,
     User,
     Assistant,
+    /// A tool's result ([`Message::tool`]), for the call its
+    /// [`Message::tool_call_id`] names.
+    Tool,
 }
 
 impl Role {
@@ -122,6 +132,7 @@ impl Role {
             Role::System => "system",
             Role::User => "user",
             Role::Assistant => "assistant",
+            Role::Tool => "tool",
         }
     }
 }
@@ -138,19 +149,108 @@ pub struct Message {
     /// The audio clips, in order (16 kHz mono for LFM3-Audio); the
     /// template puts them before the text, after any images.
     pub audio: Vec<Audio>,
+    /// An assistant message's calls to tools, after its text.
+    pub tool_calls: Vec<ToolCall>,
+    /// A [`Role::Tool`] message: the id of the call it answers.
+    pub tool_call_id: Option<String>,
+}
+
+/// A function the model may call: OpenAI's `{"type": "function",
+/// "function": {...}}` or the function object itself (`name`,
+/// `description`, `parameters` as a JSON Schema). Kept as given, keys in
+/// order: the templates print it as it is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tool {
+    /// The function object.
+    function: Json,
+    /// The tool object around it, when given (`defer_loading` may be set
+    /// there).
+    outer: Option<Json>,
+}
+
+impl Tool {
+    /// A tool from its JSON (an object with a string `name`, or one whose
+    /// `function` is).
+    pub fn from_json(text: &str) -> Result<Tool, crate::api::Error> {
+        let bad = |m: &str| crate::api::Error::invalid(format!("a tool: {m}"));
+        let v = Json::parse(text).map_err(|e| bad(&e.to_string()))?;
+        let (function, outer) = match v.get("function") {
+            Some(f) => (f.clone(), Some(v)),
+            None => (v, None),
+        };
+        if function.as_object().is_none() || function.get("name").and_then(Json::as_str).is_none_or(str::is_empty) {
+            return Err(bad("expected an object with a string \"name\" (or a \"function\" that is one)"));
+        }
+        Ok(Tool { function, outer })
+    }
+
+    pub fn name(&self) -> &str {
+        self.function.get("name").and_then(Json::as_str).unwrap_or_default()
+    }
+
+    /// The function object as the caller gave it.
+    pub fn function_json(&self) -> String {
+        self.function.to_python_compact()
+    }
+
+    /// LFM3's `defer_loading`: a tool the template leaves out of the list
+    /// (the app hands it over later in a tool result).
+    fn deferred(&self) -> bool {
+        let on = |v: Option<&Json>| v.is_some_and(truthy);
+        on(self.function.get("defer_loading")) || on(self.outer.as_ref().and_then(|o| o.get("defer_loading")))
+    }
+}
+
+/// A call to a tool: its function's name and its arguments (a JSON object,
+/// keys in order). `id` ties a [`Role::Tool`] result to it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCall {
+    pub id: Option<String>,
+    pub name: String,
+    arguments: Json,
+}
+
+impl ToolCall {
+    /// `arguments`: a JSON object (`{}` for none).
+    pub fn new(id: Option<String>, name: impl Into<String>, arguments: &str) -> Result<ToolCall, crate::api::Error> {
+        let v = Json::parse(arguments).map_err(|e| crate::api::Error::invalid(format!("a tool call's arguments: {e}")))?;
+        if v.as_object().is_none() {
+            return Err(crate::api::Error::invalid("a tool call's arguments must be a JSON object"));
+        }
+        Ok(ToolCall { id, name: name.into(), arguments: v })
+    }
+
+    /// The arguments as JSON text (Python's `json.dumps` form).
+    pub fn arguments(&self) -> String {
+        self.arguments.to_python_compact()
+    }
+}
+
+/// Jinja's truth of a value: false, null, 0, "" and empty containers are
+/// false.
+fn truthy(v: &Json) -> bool {
+    match v {
+        Json::Null => false,
+        Json::Bool(b) => *b,
+        Json::Num(n) => *n != 0.0,
+        Json::Int(d) => d.trim_start_matches('-').chars().any(|c| c != '0'),
+        Json::Str(s) => !s.is_empty(),
+        Json::Arr(a) => !a.is_empty(),
+        Json::Obj(o) => !o.is_empty(),
+    }
 }
 
 impl Message {
     pub fn new(role: Role, content: impl Into<String>) -> Message {
-        Message { role, content: content.into(), images: Vec::new(), audio: Vec::new() }
+        Message { role, content: content.into(), images: Vec::new(), audio: Vec::new(), tool_calls: Vec::new(), tool_call_id: None }
     }
     /// A user message with pictures, which come before its text.
     pub fn user_with_images(content: impl Into<String>, images: Vec<Image>) -> Message {
-        Message { role: Role::User, content: content.into(), images, audio: Vec::new() }
+        Message { images, ..Message::user(content) }
     }
     /// A user message with recordings, which come before its text.
     pub fn user_with_audio(content: impl Into<String>, audio: Vec<Audio>) -> Message {
-        Message { role: Role::User, content: content.into(), images: Vec::new(), audio }
+        Message { audio, ..Message::user(content) }
     }
     pub fn system(content: impl Into<String>) -> Message {
         Message::new(Role::System, content)
@@ -160,6 +260,14 @@ impl Message {
     }
     pub fn assistant(content: impl Into<String>) -> Message {
         Message::new(Role::Assistant, content)
+    }
+    /// An assistant message that calls tools (after its text, if any).
+    pub fn assistant_with_tool_calls(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Message {
+        Message { tool_calls, ..Message::assistant(content) }
+    }
+    /// A tool's result, for the call `call_id` names (if the app keeps ids).
+    pub fn tool(call_id: Option<String>, content: impl Into<String>) -> Message {
+        Message { tool_call_id: call_id, ..Message::new(Role::Tool, content) }
     }
 }
 
@@ -282,48 +390,107 @@ pub const LFM3_IMAGE: &str = "<|vision_start|><|image|><|vision_end|>";
 /// in front if it has none). The open assistant turn starts with `<think>`
 /// with thinking on (the model's default), with `<think></think>` with it
 /// off.
-pub fn lfm3_messages(messages: &[Message], thinking: bool) -> String {
+pub fn lfm3_messages(messages: &[Message], tools: &[Tool], thinking: bool) -> String {
     let mut s = String::from("<|startoftext|>");
     let mut rest = messages;
+    let mut system = String::new();
     if let Some((first, after)) = messages.split_first()
         && first.role == Role::System
     {
-        if !first.content.is_empty() {
-            s.push_str(&format!("<|im_start|>system\n{}<|im_end|>\n", first.content));
-        }
+        system.push_str(&first.content);
         rest = after;
     }
+    // The tools (but those loaded later), one `tojson` line each, after the
+    // system message.
+    let lines: Vec<String> = tools.iter().filter(|t| !t.deferred()).map(|t| lfm3_tool_json(&t.function)).collect();
+    if !lines.is_empty() {
+        if !system.is_empty() {
+            system.push_str("\n\n");
+        }
+        system.push_str(&format!("<tools>\n{}\n</tools>", lines.join("\n")));
+    }
+    if !system.is_empty() {
+        s.push_str(&format!("<|im_start|>system\n{system}<|im_end|>\n"));
+    }
     let last_user = rest.iter().rposition(|m| m.role == Role::User);
+    // Results for one call in consecutive messages go in one turn.
+    let mut pending: Vec<&str> = Vec::new();
     for (i, m) in rest.iter().enumerate() {
+        let same_call =
+            |n: &Message| n.role == Role::Tool && m.tool_call_id.as_deref().is_some_and(|id| !id.is_empty() && n.tool_call_id.as_deref() == Some(id));
+        if m.role == Role::Tool && rest.get(i + 1).is_some_and(same_call) {
+            if !m.content.is_empty() {
+                pending.push(&m.content);
+            }
+            continue;
+        }
         s.push_str(&format!("<|im_start|>{}\n", m.role.name()));
-        if m.role == Role::Assistant {
-            let keep_thinking = last_user.is_none_or(|u| i > u);
-            if keep_thinking {
-                if !m.content.contains("</think>") {
+        match m.role {
+            Role::Assistant => {
+                let keep_thinking = last_user.is_none_or(|u| i > u);
+                if keep_thinking {
+                    if !m.content.contains("</think>") {
+                        s.push_str("<think></think>");
+                    }
+                    s.push_str(&m.content);
+                } else {
+                    let answer = match m.content.rsplit_once("</think>") {
+                        Some((_, after)) => after.trim(),
+                        None => &m.content,
+                    };
                     s.push_str("<think></think>");
+                    s.push_str(answer);
+                }
+                for (k, call) in m.tool_calls.iter().enumerate() {
+                    if k > 0 {
+                        s.push_str("\n\n");
+                    }
+                    s.push_str(&format!("<tool_call>\n<function={}>\n", call.name));
+                    for (name, v) in call.arguments.as_object().unwrap_or_default() {
+                        s.push_str(&format!("<parameter={name}>\n{}\n</parameter>\n", lfm3_value(v)));
+                    }
+                    s.push_str("</function>\n</tool_call>");
+                }
+            }
+            Role::Tool if !pending.is_empty() => {
+                if !m.content.is_empty() {
+                    pending.push(&m.content);
+                }
+                s.push_str(&format!("<tool_response>\n{}\n</tool_response>", pending.join("\n")));
+                pending.clear();
+            }
+            Role::Tool if m.content.contains("<tool_response>") => s.push_str(&m.content),
+            Role::Tool => s.push_str(&format!("<tool_response>\n{}\n</tool_response>", m.content)),
+            Role::User | Role::System => {
+                // LFM3-VL's template writes an image part as one placeholder;
+                // the processor then repeats `<|image|>` once per image token.
+                for _ in &m.images {
+                    s.push_str(LFM3_IMAGE);
                 }
                 s.push_str(&m.content);
-            } else {
-                let answer = match m.content.rsplit_once("</think>") {
-                    Some((_, after)) => after.trim(),
-                    None => &m.content,
-                };
-                s.push_str("<think></think>");
-                s.push_str(answer);
             }
-        } else {
-            // LFM3-VL's template writes an image part as one placeholder;
-            // the processor then repeats `<|image|>` once per image token.
-            for _ in &m.images {
-                s.push_str(LFM3_IMAGE);
-            }
-            s.push_str(&m.content);
         }
         s.push_str("<|im_end|>\n");
     }
     s.push_str("<|im_start|>assistant\n");
     s.push_str(if thinking { "<think>" } else { "<think></think>" });
     s
+}
+
+/// LFM3's `tool_to_json`: the function's keys but `defer_loading`, each
+/// `tojson`.
+fn lfm3_tool_json(f: &Json) -> String {
+    let pairs: Vec<(String, Json)> = f.as_object().unwrap_or_default().iter().filter(|(k, _)| k != "defer_loading").cloned().collect();
+    Json::Obj(pairs).to_python_compact()
+}
+
+/// LFM3's `render_value`: a string as it is, true / false / null, an
+/// object or array as `tojson`, a number as Python prints it.
+fn lfm3_value(v: &Json) -> String {
+    match v {
+        Json::Str(s) => s.clone(),
+        v => v.to_python_compact(),
+    }
 }
 
 /// One audio clip in LFM3-Audio's template, before the processor repeats
@@ -369,7 +536,7 @@ pub fn lfm3_audio_messages(messages: &[Message], prefill: &str) -> String {
 /// model's default) the assistant turn starts with `<think>`; with it off it
 /// starts with an empty `<think></think>` block.
 pub fn lfm3(system: Option<&str>, user: &str, thinking: bool) -> String {
-    lfm3_messages(&one_turn(system, user), thinking)
+    lfm3_messages(&one_turn(system, user), &[], thinking)
 }
 
 /// The date Llama 3.2's template writes when no clock is given (its own
@@ -584,6 +751,61 @@ mod tests {
     use crate::testutil::golden;
     use crate::tokenizer::bytelevel::Tokenizer;
 
+    /// A golden case's conversation and tools (tools/tool_chat_golden.py's
+    /// form) as the engine's types.
+    pub(crate) fn tool_case(c: &Json) -> (Vec<Message>, Vec<Tool>) {
+        let text = |v: Option<&Json>| v.and_then(Json::as_str).unwrap_or_default().to_string();
+        let messages = c
+            .get("messages")
+            .and_then(Json::as_array)
+            .unwrap()
+            .iter()
+            .map(|m| {
+                let role = match m.get("role").and_then(Json::as_str).unwrap() {
+                    "system" => Role::System,
+                    "user" => Role::User,
+                    "assistant" => Role::Assistant,
+                    _ => Role::Tool,
+                };
+                let calls = m.get("tool_calls").and_then(Json::as_array).unwrap_or_default();
+                let calls = calls
+                    .iter()
+                    .map(|k| {
+                        let id = k.get("id").and_then(Json::as_str).map(str::to_string);
+                        ToolCall::new(id, text(k.get("name")), &k.get("arguments").unwrap().to_python_compact()).unwrap()
+                    })
+                    .collect();
+                Message {
+                    tool_calls: calls,
+                    tool_call_id: m.get("tool_call_id").and_then(Json::as_str).map(str::to_string),
+                    ..Message::new(role, text(m.get("content")))
+                }
+            })
+            .collect();
+        let tools = c.get("tools").and_then(Json::as_array).unwrap().iter().map(|t| Tool::from_json(&t.to_python_compact()).unwrap()).collect();
+        (messages, tools)
+    }
+
+    /// T1 (plans/tool-calling.md): LFM3's tools, calls and results against
+    /// transformers' `apply_chat_template` with LFM3-1.7B's own template,
+    /// byte for byte (tools/tool_chat_golden.py: a call and its result, two
+    /// calls, one call's results merged, odd argument values, an earlier
+    /// reasoning turn, a deferred tool, a pre-wrapped result, ids missing).
+    #[test]
+    fn lfm3_tools_match_transformers() {
+        let Some(path) = golden("lfm3/tool_chat.json") else { return };
+        let cases = Json::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let cases = cases.as_array().unwrap();
+        for c in cases {
+            let (messages, tools) = tool_case(c);
+            let thinking = c.get("thinking").and_then(Json::as_bool).unwrap();
+            let want = c.get("text").and_then(Json::as_str).unwrap();
+            let got = lfm3_messages(&messages, &tools, thinking);
+            assert_eq!(got, want, "{}", c.get("name").and_then(Json::as_str).unwrap());
+        }
+        assert!(cases.len() >= 11);
+    }
+
     /// The four prompts HF `apply_chat_template` (transformers 5.20.2,
     /// `google/gemma-4-E2B-it`, `add_generation_prompt=True`) renders, less
     /// the `<bos>` the tokenizer adds.
@@ -661,7 +883,7 @@ mod tests {
                 let want_text = case.get("text").and_then(Json::as_str).unwrap();
                 let Some(ids) = case.get("ids").and_then(Json::as_array) else { panic!("{line}") };
                 let want_ids: Vec<usize> = ids.iter().map(|i| i.as_usize().unwrap()).collect();
-                let got = text.render_chat(&messages, thinking).unwrap();
+                let got = text.render_chat(&messages, &[], thinking).unwrap();
                 // Gemma 4's BOS comes from the tokenizer, not the template.
                 assert_eq!(got, want_text.strip_prefix("<bos>").unwrap_or(want_text), "{}: {line}", cases.display());
                 assert_eq!(text.encode(&got), want_ids, "{}: {line}", cases.display());
@@ -692,7 +914,7 @@ mod tests {
         let llama3 = "{{- '<|start_header_id|>' + message['role'] + '<|end_header_id|>\\n\\n' + message['content'] | trim + '<|eot_id|>' }}";
         assert_eq!(ChatTemplate::detect(Some(llama3), false), ChatTemplate::Llama3);
         assert_eq!(ChatTemplate::detect(Some(llama3), true), ChatTemplate::Lfm3);
-        assert_eq!(ChatTemplate::Unsupported.render(&[Message::user("hi")], false), None);
+        assert_eq!(ChatTemplate::Unsupported.render(&[Message::user("hi")], &[], false), None);
         assert!(!ChatTemplate::Qwen35.thinks_by_default() && ChatTemplate::Qwen3.thinks_by_default() && ChatTemplate::Lfm3.thinks_by_default());
     }
 

@@ -1321,7 +1321,7 @@ unsafe fn vision_messages_arg(msgs: *const AetherVisionMessage, n: usize) -> Res
             let (role, content) = unsafe { message_arg(i, m.role, m.content) }?;
             // SAFETY: caller's contract.
             let images = unsafe { images_arg(m.images, m.n_images, &format!("message {i}'s ")) }?;
-            Ok(Message { role, content, images, audio: Vec::new() })
+            Ok(Message { images, ..Message::new(role, content) })
         })
         .collect()
 }
@@ -1388,7 +1388,7 @@ unsafe fn audio_messages_arg(msgs: *const AetherAudioMessage, n: usize) -> Resul
                 }
             }
         }
-        out.push(Message { role, content, images: Vec::new(), audio });
+        out.push(Message { audio, ..Message::new(role, content) });
     }
     Ok(out)
 }

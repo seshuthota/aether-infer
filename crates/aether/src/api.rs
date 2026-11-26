@@ -41,7 +41,7 @@
 
 pub use crate::audio::Audio;
 use crate::chat::ThinkFilter;
-pub use crate::chat::{Message, Role};
+pub use crate::chat::{Message, Role, Tool, ToolCall};
 pub use crate::decision::{Answer, Decision, QuestionKind};
 use crate::format::gguf::Gguf;
 use crate::format::imatrix::Collector;
@@ -499,7 +499,19 @@ impl Model {
     /// ([`ErrorKind::Unsupported`]); no messages is
     /// [`ErrorKind::InvalidInput`].
     pub fn render_chat(&self, messages: &[Message], thinking: Option<bool>) -> Result<String, Error> {
-        render_chat(&self.shared.text, self.shared.audio.is_some(), messages, thinking)
+        render_chat(&self.shared.text, self.shared.audio.is_some(), messages, &[], thinking)
+    }
+
+    /// [`Model::render_chat`] with `tools` the model may call (and messages
+    /// that may carry calls and results): [`ErrorKind::Unsupported`] for a
+    /// template whose tools the engine does not render.
+    pub fn render_chat_with_tools(&self, messages: &[Message], tools: &[Tool], thinking: Option<bool>) -> Result<String, Error> {
+        render_chat(&self.shared.text, self.shared.audio.is_some(), messages, tools, thinking)
+    }
+
+    /// Whether the engine renders this model's tools ([`GenerateOptions::tools`]).
+    pub fn has_tools(&self) -> bool {
+        self.shared.audio.is_none() && self.shared.text.has_tools()
     }
 
     /// Whether `token` ends a generation: the family's end-of-text and
@@ -1821,7 +1833,7 @@ impl Session {
     /// when to drop old ones. Errors as [`Model::render_chat`].
     pub fn chat_prompt_len(&self, messages: &[Message], opts: &GenerateOptions) -> Result<usize, Error> {
         let text = self.engine.text();
-        let n = text.encode(&render_chat(text, self.shared.audio.is_some(), messages, opts.thinking)?).len();
+        let n = text.encode(&render_chat(text, self.shared.audio.is_some(), messages, &opts.tools, opts.thinking)?).len();
         if let Some(a) = self.chat_audio_model(messages)? {
             // Each clip's one placeholder becomes a row per 80 ms.
             return Ok(n + messages.iter().flat_map(|m| &m.audio).map(|c| a.tokens(c.samples.len()) - 1).sum::<usize>());
@@ -1980,7 +1992,7 @@ impl Session {
     pub fn chat(&mut self, messages: &[Message], opts: &GenerateOptions, emit: impl FnMut(&[u8]) -> bool) -> Result<Stats, Error> {
         validate(opts)?;
         let text = Arc::clone(&self.shared.text);
-        let rendered = render_chat(&text, self.shared.audio.is_some(), messages, opts.thinking)?;
+        let rendered = render_chat(&text, self.shared.audio.is_some(), messages, &opts.tools, opts.thinking)?;
         let ids = text.encode(&rendered);
         if let Some(a) = self.chat_audio_model(messages)? {
             return self.chat_audio(&a, messages, &ids, opts, emit);
@@ -2750,6 +2762,10 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 pub struct GenerateOptions {
     /// Wrap the prompt in the family's chat template.
     pub chat: bool,
+    /// Functions the model may call in a chat ([`Session::chat`]); its
+    /// calls end the reply ([`Finish::ToolCalls`], [`Stats::tool_calls`]).
+    /// Only for a model that [`Model::has_tools`].
+    pub tools: Vec<Tool>,
     /// The system message for `chat` (default: the family's own).
     pub system: Option<String>,
     /// The template's reasoning switch (default: the family's).
@@ -2796,6 +2812,7 @@ impl Default for GenerateOptions {
     fn default() -> GenerateOptions {
         GenerateOptions {
             chat: false,
+            tools: Vec::new(),
             system: None,
             thinking: None,
             temperature: None,
@@ -3115,9 +3132,16 @@ fn sampler(text: &Text, opts: &GenerateOptions) -> Result<Sampler, Error> {
 
 /// `audio`: an LFM3-Audio model (loaded with its mmproj), whose template
 /// is its own: no think block, the clips as `<|audio|>`.
-fn render_chat(text: &Text, audio: bool, messages: &[Message], thinking: Option<bool>) -> Result<String, Error> {
+fn render_chat(text: &Text, audio: bool, messages: &[Message], tools: &[Tool], thinking: Option<bool>) -> Result<String, Error> {
     if messages.is_empty() {
         return Err(Error::invalid("a chat needs at least one message"));
+    }
+    let with_tools = !tools.is_empty() || messages.iter().any(|m| m.role == Role::Tool || !m.tool_calls.is_empty());
+    if with_tools && (audio || !text.has_tools()) {
+        return Err(Error::unsupported("tools: the engine renders tool calls for LFM3's template only, for now"));
+    }
+    if let Some(m) = messages.iter().find(|m| !m.tool_calls.is_empty() && m.role != Role::Assistant) {
+        return Err(Error::invalid(format!("tool calls in a {:?} message (only the assistant's make them)", m.role)));
     }
     if audio {
         // The model card: `<think>` to reason first, `<think></think>` to
@@ -3129,7 +3153,7 @@ fn render_chat(text: &Text, audio: bool, messages: &[Message], thinking: Option<
         };
         return Ok(crate::chat::lfm3_audio_messages(messages, prefill));
     }
-    text.render_chat(messages, thinking.unwrap_or(text.thinks_by_default())).ok_or_else(|| match text.chat_template() {
+    text.render_chat(messages, tools, thinking.unwrap_or(text.thinks_by_default())).ok_or_else(|| match text.chat_template() {
         Some(_) => Error::unsupported("this model's chat template is not one the engine renders (ChatML, Qwen3.5, LFM3, Gemma 3, Gemma 4)"),
         None => Error::unsupported("this model has no chat template"),
     })
@@ -4158,7 +4182,7 @@ mod tests {
         let stats = s.chat(&talk, &opts, |_| true).unwrap();
         assert_eq!(stats.reused_tokens, 0, "LFM3 cannot step back, so a changed image restarts at 0: {stats:?}");
         // Refusals.
-        let user_only = [Message::user("hi"), Message { role: Role::Assistant, content: "look".into(), images: vec![images[3].clone()], audio: Vec::new() }];
+        let user_only = [Message::user("hi"), Message { images: vec![images[3].clone()], ..Message::assistant("look") }];
         assert_eq!(s.chat(&user_only, &opts, |_| true).unwrap_err().kind(), ErrorKind::InvalidInput);
         let lookup = GenerateOptions { lookup: 4, ..opts.clone() };
         assert_eq!(s.chat(&ask(&images[3]), &lookup, |_| true).unwrap_err().kind(), ErrorKind::Unsupported);
@@ -4239,7 +4263,7 @@ mod tests {
         // Refusals: another rate, audio from the assistant, an image.
         let loud = Audio::new(44100, vec![0.0; 44100]).unwrap();
         assert_eq!(s.chat(&ask("English", &loud), &opts, |_| true).unwrap_err().kind(), ErrorKind::InvalidInput);
-        let from_assistant = [Message { role: Role::Assistant, content: String::new(), images: Vec::new(), audio: vec![clips[3].clone()] }];
+        let from_assistant = [Message { audio: vec![clips[3].clone()], ..Message::assistant("") }];
         assert_eq!(s.chat(&from_assistant, &opts, |_| true).unwrap_err().kind(), ErrorKind::InvalidInput);
         let img = Image::new(2, 2, vec![0; 12]).unwrap();
         assert_eq!(s.chat(&[Message::user_with_images("what is it", vec![img])], &opts, |_| true).unwrap_err().kind(), ErrorKind::Unsupported);
@@ -4591,7 +4615,7 @@ mod tests {
             let mut cs = cm.session().unwrap();
             // The prompt as chat builds it: placeholders expanded, the rows encoded once.
             let text = Arc::clone(&cs.shared.text);
-            let ids = text.encode(&render_chat(&text, cm.shared.audio.is_some(), &messages, Some(false)).unwrap());
+            let ids = text.encode(&render_chat(&text, cm.shared.audio.is_some(), &messages, &[], Some(false)).unwrap());
             let (placeholder, counts, rows): (usize, Vec<usize>, Vec<Vec<f32>>) = match (&cm.shared.vision, &cm.shared.audio) {
                 (Some(v), _) => {
                     let p = crate::image::patches(&messages[0].images[0], &v.geometry).unwrap();

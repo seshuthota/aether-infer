@@ -147,6 +147,7 @@ impl Lfm3Tower {
 
     /// The matrices of the blocks with their rows and columns, for a
     /// device that holds its own copy.
+    #[cfg(feature = "hexagon")]
     pub(crate) fn matrices(&self) -> Vec<(&Weight, usize, usize)> {
         let (dim, kvd, ffn) = (self.dim, self.kv_heads * (self.dim / self.heads), self.ffn);
         let mut m = Vec::new();
@@ -330,7 +331,7 @@ mod tests {
             let (h, w) = (rgb.shape[0], rgb.shape[1]);
             let img = Image::new(w, h, get(&st, &format!("img{i}.rgb")).iter().map(|&x| x as u8).collect()).unwrap();
             let p = patches(&img, &v.geometry).unwrap();
-            let rendered = lfm3_messages(&[Message::user_with_images(QUESTION, vec![img])], false);
+            let rendered = lfm3_messages(&[Message::user_with_images(QUESTION, vec![img])], &[], false);
             let (ids, firsts) = expand_image_tokens(&s.text.encode(&rendered), image, &[v.tokens(&p)]).unwrap();
             let want: Vec<usize> = get(&st, &format!("img{i}.ids")).iter().map(|&x| x as usize).collect();
             assert_eq!(ids, want, "image {i}: prompt ids");

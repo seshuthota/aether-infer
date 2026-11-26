@@ -204,14 +204,20 @@ impl Text {
 
     /// A conversation in this model's chat template, ready for the
     /// assistant's next message; `None` for llama2.c, which has none, and
-    /// for a template the engine does not render.
-    pub fn render_chat(&self, messages: &[crate::chat::Message], thinking: bool) -> Option<String> {
+    /// for a template the engine does not render. `tools` only where
+    /// [`Text::has_tools`].
+    pub fn render_chat(&self, messages: &[crate::chat::Message], tools: &[crate::chat::Tool], thinking: bool) -> Option<String> {
         match self {
             Text::Llama2c(_) => None,
-            Text::Hf { chat, .. } => chat.render(messages, thinking),
+            Text::Hf { chat, .. } => chat.render(messages, tools, thinking),
             Text::Spm { family: SpmFamily::Gemma3, .. } => Some(crate::chat::gemma3_messages(messages, thinking)),
             Text::Spm { family: SpmFamily::Gemma4, .. } => Some(crate::chat::gemma4_messages(messages, thinking)),
         }
+    }
+
+    /// Whether the engine renders this model's tools, calls and results.
+    pub fn has_tools(&self) -> bool {
+        matches!(self, Text::Hf { chat, .. } if chat.has_tools())
     }
 
     /// The tokens [`Text::is_stop`] accepts.
@@ -227,7 +233,7 @@ impl Text {
     pub fn chat_prompt(&self, system: Option<&str>, user: &str, thinking: bool) -> String {
         let system = system.filter(|s| !s.is_empty()).map(crate::chat::Message::system);
         let messages: Vec<_> = system.into_iter().chain([crate::chat::Message::user(user)]).collect();
-        self.render_chat(&messages, thinking).unwrap_or_else(|| user.to_string())
+        self.render_chat(&messages, &[], thinking).unwrap_or_else(|| user.to_string())
     }
 }
 
@@ -1239,7 +1245,7 @@ mod tests {
         let Some(p) = crate::testutil::optional_golden("gguf/Llama-3.2-1B-Instruct-Q8_0.gguf") else { return };
         let text = Text::from_gguf(&crate::format::gguf::Gguf::open(p).unwrap()).unwrap();
         assert_eq!(text.encode("Hello")[0], 128000);
-        let chat = text.render_chat(&[crate::chat::Message::user("Hello")], false).unwrap();
+        let chat = text.render_chat(&[crate::chat::Message::user("Hello")], &[], false).unwrap();
         let ids = text.encode(&chat);
         assert_eq!((ids[0], ids.iter().filter(|&&id| id == 128000).count()), (128000, 1));
     }

@@ -1161,7 +1161,7 @@ fn messages(v: Option<&Value>) -> Result<Vec<Message>, ApiError> {
             if m.get("tool_calls").and_then(Value::as_array).is_some_and(|t| !t.is_empty()) {
                 return Err(ApiError::bad(format!("messages[{i}]: tool calls are not supported yet")));
             }
-            Ok(Message { role, content, images, audio })
+            Ok(Message { images, audio, ..Message::new(role, content) })
         })
         .collect()
 }
