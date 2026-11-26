@@ -260,7 +260,7 @@ Open on this evidence: the encoders on HMX (vision, audio, Whisper's), a
 DSP prompt with CPU decode for speech replies (the KV cache and conv
 state handed over), and the DSP's load time.
 
-## M4: LFM3-VL's vision encoder products on HMX (2026-11-26, phone checks owed)
+## M4: LFM3-VL's vision encoder products on HMX (2026-11-26)
 
 Phone CPU profile of the tower (14 blocks, dim 1024, FFN 2560, 1024
 patches): products 1.0–1.3 s (about 65 %), attention 0.43–0.48 s, the rest
@@ -280,19 +280,23 @@ phone dropped off adb):
   once into a shared buffer, the activations in another, products on HMX
   by pointer offset, the rest on the CPU.
 
-**Owed on the phone** (in this order):
-1. `cargo test --release --target aarch64-linux-android -p aether-infer
-   --features hexagon --lib dsp_hmx_product_matches_reference` (every
-   format against numpy, 1000 tokens: the VTCM runs join).
-2. `... --lib lfm3_vl_vision_dsp_matches_transformers` (the four images
-   against transformers, held to 1.5x the CPU's RMS; prints CPU and DSP
-   times). The mmproj reaches the phone through the link
-   `testdata/lfm3-vl/mmproj-LFM3-VL-2B-Q8_0.gguf` (200 MB, pushed once).
-3. If both pass and the DSP is faster: route `encode_media` for a DSP model
-   through `VisionDsp`, then time the image chat (CPU / DSP / DSP + GPU
-   encoder) as in the table above.
-4. Restore the phone's `screen_off_timeout` to 30000 (left at 1800000
-   when adb dropped).
+**Checked on the phone** (2026-11-26, USB, so charging;
+`../Aether/results/multimodal-devices/phone-2026-11-26.md`):
+- `dsp_hmx_product_matches_reference` passes in every format. Its bound is
+  now fp16's per output, against Σ|x·w|, not the largest output: a single
+  Q4_K output that cancels to 0.187 of a sum of 49 failed the old bound
+  at 5.6e-5 of the sum.
+- `lfm3_vl_vision_dsp_matches_transformers` passes: projector RMS 2.6–3.3e-2
+  against the CPU's 3.1–8.3e-2; 1024 patches 494 ms against the CPU's 686.
+- `encode_media` already routes a DSP model's images through `VisionDsp`.
+  Image chat (1024 patches, 275-token prompt), alternated at the same
+  caps: DSP route 1.76–1.79 s with the HMX encoder against 2.05–2.06 s with
+  the CPU's (–13 %), same memory, same reply. The DSP with the GPU's
+  encoder is still faster (1.53–1.56 s, +0.27 GB). The encoder takes
+  0.68–0.73 s in the CLI; its attention and the rest are on the CPU.
+
+Next on this evidence: the tower's attention on HMX or the CDSP's HVX
+(the rest of the encoder's time), then the audio encoders.
 
 ## Where a speech reply's time goes (2026-11-26)
 
@@ -313,5 +317,5 @@ runs near the phone's memory bandwidth (plans/lfm3-devices.md).
 | M0 | done: phone table above (CPU, GPU, DSP, split) |
 | M1 | done: GPU and DSP, on the PC and the phone |
 | M3 | LFM3-Audio's voice chat runs its LM on the GPU (PC, phone); the rest waits on a faster GPU LM (the phone's Adreno runs LFM3 at half the CPU's speed) |
-| M4 | LFM3-Audio's voice chat runs its LM on the DSP (phone); encoders on HMX next |
+| M4 | LFM3-Audio's voice chat runs its LM on the DSP (phone); LFM3-VL's vision products on HMX (phone: –13 % image prompt on the DSP route); the audio encoders next |
 | M2 | LFM3-VL's, LFM3-Audio's and Whisper's encoders on the GPU, checked on the PC, in the API and the C ABI; timed on the phone (the split route pays for images; Whisper base's GPU encoder slightly, tiny's not) |

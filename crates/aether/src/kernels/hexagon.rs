@@ -1356,6 +1356,12 @@ mod tests {
     /// offsets into their buffers, and X's rows repeated to 1000 tokens,
     /// past one run of what fits VTCM at the widest inputs (768 tokens at
     /// nb 64), so the runs are checked to join.
+    ///
+    /// The bound is fp16's per output: X and W are rounded to 11-bit
+    /// mantissas, so an output's error scales with Σ|x·w| (from the
+    /// goldens' weights: `w.npy`, or `deq_<fmt>.npy` for the K-quants),
+    /// not with the output, which can cancel to a few hundredths of that
+    /// sum (quant_k_1x256_t1's Q4_K: 0.187 against 49).
     #[test]
     fn dsp_hmx_product_matches_reference() {
         use crate::weight::Store;
@@ -1363,9 +1369,10 @@ mod tests {
         let Some(d) = dsp() else { return };
         let dirs = |r: &Path| std::fs::read_dir(r).unwrap().map(|e| e.unwrap().path()).collect::<Vec<_>>();
         let mut cases = 0;
-        let mut check = |dir: &Path, name: &str, w: Weight, rows: usize, want_file: &str| {
+        let mut check = |dir: &Path, name: &str, w: Weight, rows: usize, want_file: &str, scale_file: &str| {
             let (xs, xv) = crate::testutil::read_npy(&dir.join("x.npy"));
             let (_, want) = crate::testutil::read_npy(&dir.join(want_file));
+            let (_, wf) = crate::testutil::read_npy(&dir.join(scale_file));
             let (t0, cols) = (xs[0], xs[1]);
             let (nb, fmt) = (cols / QK, DspFormat::of(&w).unwrap());
             let mut wb = d.shared(128 + fmt.bytes(rows, nb)).unwrap();
@@ -1381,22 +1388,36 @@ mod tests {
             d.hmx_product(&wb, 128, fmt, rows, nb, &x, 256, &out, 128, tokens, 6).unwrap_or_else(|e| panic!("{} {name}: {e}", dir.display()));
             let got: Vec<f32> = (0..tokens).flat_map(|t| out.as_slice::<f32>()[32 + t * stride..][..rows].to_vec()).collect();
             let want: Vec<f32> = (0..tokens).flat_map(|t| want[(t % t0) * rows..][..rows].to_vec()).collect();
-            let (_, rel) = crate::testutil::max_errors(&got, &want);
-            assert!(rel < 3.0 * 2f32.powi(-11), "{} {name}: rel {rel:.2e}", dir.display());
+            // Σ|x·w| per (token, row) of the golden's t0 tokens.
+            let sums: Vec<f32> = (0..t0 * rows)
+                .map(|i| {
+                    let (t, r) = (i / rows, i % rows);
+                    xv[t * cols..][..cols].iter().zip(&wf[r * cols..][..cols]).map(|(a, b)| (a * b).abs()).sum()
+                })
+                .collect();
+            let mut worst = (0.0f32, 0usize);
+            for (i, (g, r)) in got.iter().zip(&want).enumerate() {
+                let e = if g.is_nan() { f32::INFINITY } else { (g - r).abs() / sums[i % (t0 * rows)] };
+                if e > worst.0 {
+                    worst = (e, i);
+                }
+            }
+            let (e, i) = worst;
+            assert!(e < 3.0 * 2f32.powi(-11), "{} {name}: output {i}: {} against {}, {e:.2e} of sum |x·w|", dir.display(), got[i], want[i]);
             cases += 1;
         };
         for dir in dirs(&root) {
             let (ws, _) = crate::testutil::read_npy(&dir.join("w.npy"));
             let bytes = |n: &str| std::fs::read(dir.join(format!("w_{n}.bin"))).unwrap();
-            check(&dir, "q4_0", Weight::Q4_0(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q4_0")))), ws[0], "out_q4_0_a.npy");
-            check(&dir, "q5_0", Weight::Q5_0(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q5_0")))), ws[0], "out_q5_0_a.npy");
-            check(&dir, "q8_0", Weight::Q8_0(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q8_0")))), ws[0], "out_q8_0_a.npy");
+            check(&dir, "q4_0", Weight::Q4_0(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q4_0")))), ws[0], "out_q4_0_a.npy", "w.npy");
+            check(&dir, "q5_0", Weight::Q5_0(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q5_0")))), ws[0], "out_q5_0_a.npy", "w.npy");
+            check(&dir, "q8_0", Weight::Q8_0(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q8_0")))), ws[0], "out_q8_0_a.npy", "w.npy");
         }
         for dir in dirs(&root_k) {
             let bytes = |n: &str| std::fs::read(dir.join(format!("w_{n}.bin"))).unwrap();
             let (ds, _) = crate::testutil::read_npy(&dir.join("deq_q4_k.npy"));
-            check(&dir, "q4_k", Weight::Q4_K(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q4_k")))), ds[0], "out_q4_k_a.npy");
-            check(&dir, "q6_k", Weight::Q6_K(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q6_k")))), ds[0], "out_q6_k_a.npy");
+            check(&dir, "q4_k", Weight::Q4_K(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q4_k")))), ds[0], "out_q4_k_a.npy", "deq_q4_k.npy");
+            check(&dir, "q6_k", Weight::Q6_K(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q6_k")))), ds[0], "out_q6_k_a.npy", "deq_q6_k.npy");
         }
         assert!(cases >= 40, "only {cases} golden cases");
     }

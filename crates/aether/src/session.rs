@@ -1235,7 +1235,14 @@ impl DspSession {
             }
         }
         match self.vision.as_mut() {
-            Some(Ok(vd)) => Some(vd.encode(&self.dsp, v, p, pool)),
+            Some(Ok(vd)) => {
+                let t = std::time::Instant::now();
+                let rows = vd.encode(&self.dsp, v, p, pool);
+                if std::env::var_os("AETHER_DSP_PROFILE").is_some() {
+                    eprintln!("image encoded on the DSP in {:.0} ms ({} patches)", t.elapsed().as_secs_f64() * 1e3, p.pos.len());
+                }
+                Some(rows)
+            }
             _ => None,
         }
     }
