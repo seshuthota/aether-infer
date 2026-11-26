@@ -209,10 +209,14 @@ AEEResult aether_dsp_hmx_gemm(remote_handle64 h, int w_fd, int x_fd, int out_fd,
 // the weights again). W in any HMX format, in our 32-row groups; out rows
 // are `rows` rounded up to 32 floats. The buffers are shared ones at byte
 // offsets (128-byte aligned): a vision or audio encoder's products, its
-// weights and activations in one buffer each.
+// weights and activations in one buffer each. An optional twelfth word is
+// the bytes of W the CPU wrote since W was last read here (attention's K
+// and Vᵀ, rewritten every call): those lines are dropped from the cache
+// first. Without it W is taken as unchanged (a model's weights).
 AEEResult aether_dsp_hmx_product(remote_handle64 h, const uint32 *a, int an, uint64 *us) {
     (void) h;
-    if (an != 11) return AEE_EBADPARM;
+    if (an != 11 && an != 12) return AEE_EBADPARM;
+    const uint32 w_fresh = an == 12 ? a[11] : 0;
     const int w_fd = (int) a[0], x_fd = (int) a[5], out_fd = (int) a[7];
     const uint32 w_off = a[1], fmt = a[2], rows = a[3], nb = a[4], x_off = a[6], out_off = a[8], tokens = a[9], threads = a[10];
     if (!tokens || !rows || fmt >= N_FORMATS || threads < 1 || threads > MAX_THREADS || (w_off | x_off | out_off) % 128) return AEE_EBADPARM;
@@ -230,6 +234,7 @@ AEEResult aether_dsp_hmx_product(remote_handle64 h, const uint32 *a, int an, uin
     if (w && x && out) {
         const uint32 stride = (rows + 31) / 32 * 32;
         float *xs = (float *) (x + x_off), *os = (float *) (out + out_off);
+        if (w_fresh) cpu_wrote(w + w_off, w_fresh);
         cpu_wrote(xs, tokens * nb * 128);
         cpu_wrote(os, tokens * stride * 4);
         dsp_busy();

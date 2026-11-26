@@ -371,13 +371,36 @@ impl Dsp {
         tokens: usize,
         threads: u32,
     ) -> Result<u64> {
+        self.hmx_product_with(w, w_off, fmt, rows, nb, x, x_off, out, out_off, tokens, threads, false)
+    }
+
+    /// [`Dsp::hmx_product`] with weights the CPU has just written (an
+    /// attention's K and Vᵀ): the DSP drops its cached copy of them first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hmx_product_with(
+        &self,
+        w: &Shared,
+        w_off: usize,
+        fmt: DspFormat,
+        rows: usize,
+        nb: usize,
+        x: &Shared,
+        x_off: usize,
+        out: &Shared,
+        out_off: usize,
+        tokens: usize,
+        threads: u32,
+        fresh: bool,
+    ) -> Result<u64> {
         let stride = rows.div_ceil(32) * 32;
-        assert!(w_off + fmt.bytes(rows, nb) <= w.len, "the weights beyond their buffer");
+        let w_bytes = fmt.bytes(rows, nb);
+        assert!(w_off + w_bytes <= w.len, "the weights beyond their buffer");
         assert!(x_off + tokens * nb * 128 <= x.len && out_off + tokens * stride * 4 <= out.len, "the activations beyond their buffers");
         let a =
             [w.fd as u32, w_off as u32, fmt as u32, rows as u32, nb as u32, x.fd as u32, x_off as u32, out.fd as u32, out_off as u32, tokens as u32, threads];
+        let a: &[u32] = &if fresh { [&a[..], &[w_bytes as u32]].concat() } else { a.to_vec() };
         let mut t = [0u8; 8];
-        self.call(HMX_PRODUCT, &[&(a.len() as u32).to_le_bytes(), &words(&a)], &mut [&mut t])?;
+        self.call(HMX_PRODUCT, &[&(a.len() as u32).to_le_bytes(), &words(a)], &mut [&mut t])?;
         Ok(u64::from_le_bytes(t))
     }
 

@@ -34,6 +34,11 @@ const THETA: f32 = 1e6;
 /// A device's matrix product for [`Lfm3Tower::run_with`]: `(out, x, w,
 /// n)`, out = x wᵀ for `n` rows.
 pub(crate) type Product<'a> = dyn FnMut(&mut [f32], &[f32], &Weight, usize) -> Result<(), String> + 'a;
+/// A device's bidirectional attention for [`Lfm3Tower::run_with`]:
+/// `attend(att, q, k, v, n)` writes each query head's output into `att`
+/// (`[n, dim]`) from the normed, rotated `q` (`[n, dim]`), `k` and `v`
+/// (`[n, kv_heads · head_size]`), softmax(q kᵀ / √head_size) v per head.
+pub(crate) type Attend<'a> = dyn FnMut(&mut [f32], &[f32], &[f32], &[f32], usize) -> Result<(), String> + 'a;
 
 #[cfg(feature = "vulkan")]
 #[path = "vision_lfm3_gpu.rs"]
@@ -131,11 +136,31 @@ impl Lfm3Tower {
     /// output (`blk{l}`).
     pub(crate) fn run(&self, x: &mut [f32], p: &Patches, pool: Option<&ThreadPool>, tap: &mut dyn FnMut(&str, &[f32])) {
         let mut scratch = vec![0f32; self.scratch_len(p.pos.len())];
-        self.run_with(x, p, pool, tap, &mut scratch, &mut |out, x, w, n| {
-            k::linear_batch_on(pool, out, x, w, n);
-            Ok(())
-        })
+        self.run_with(
+            x,
+            p,
+            pool,
+            tap,
+            &mut scratch,
+            &mut |out, x, w, n| {
+                k::linear_batch_on(pool, out, x, w, n);
+                Ok(())
+            },
+            None,
+        )
         .expect("the CPU's products do not fail")
+    }
+
+    pub(crate) fn heads(&self) -> usize {
+        self.heads
+    }
+
+    pub(crate) fn kv_heads(&self) -> usize {
+        self.kv_heads
+    }
+
+    pub(crate) fn head_size(&self) -> usize {
+        self.dim / self.heads
     }
 
     /// The floats of [`Lfm3Tower::run_with`]'s scratch for `n` patches.
@@ -165,7 +190,9 @@ impl Lfm3Tower {
     /// [`Lfm3Tower::scratch_len`] floats; each buffer in it starts a
     /// multiple of 32 floats in) and its matrix products by `product(out,
     /// x, w, n)`, out = x wᵀ for n rows: a device's products on memory it
-    /// shares with the CPU.
+    /// shares with the CPU. With `attend`, the attention blocks' attention
+    /// is the device's too (else the CPU's).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_with(
         &self,
         x: &mut [f32],
@@ -174,6 +201,7 @@ impl Lfm3Tower {
         tap: &mut dyn FnMut(&str, &[f32]),
         scratch: &mut [f32],
         product: &mut Product<'_>,
+        mut attend: Option<&mut Attend<'_>>,
     ) -> Result<(), String> {
         let (dim, n) = (self.dim, p.pos.len());
         let hs = dim / self.heads;
@@ -216,16 +244,20 @@ impl Lfm3Tower {
                     norm_rotate(qs, dim, q_norm);
                     norm_rotate(ks, kvd, k_norm);
                     let (qs, ks, vs) = (&*qs, &*ks, &*vs);
-                    par_chunks_mut(pool, h, dim, &|i, att| {
-                        let mut scores = vec![0f32; n];
-                        for hd in 0..self.heads {
-                            let kv = hd / group;
-                            let query = &qs[i * dim + hd * hs..][..hs];
-                            let keys = |j: usize| &ks[j * kvd + kv * hs..][..hs];
-                            let values = |j: usize| &vs[j * kvd + kv * hs..][..hs];
-                            k::attention_head(&mut att[hd * hs..(hd + 1) * hs], query, keys, values, n - 1, &mut scores);
-                        }
-                    });
+                    if let Some(attend) = attend.as_deref_mut() {
+                        attend(h, qs, ks, vs, n)?;
+                    } else {
+                        par_chunks_mut(pool, h, dim, &|i, att| {
+                            let mut scores = vec![0f32; n];
+                            for hd in 0..self.heads {
+                                let kv = hd / group;
+                                let query = &qs[i * dim + hd * hs..][..hs];
+                                let keys = |j: usize| &ks[j * kvd + kv * hs..][..hs];
+                                let values = |j: usize| &vs[j * kvd + kv * hs..][..hs];
+                                k::attention_head(&mut att[hd * hs..(hd + 1) * hs], query, keys, values, n - 1, &mut scores);
+                            }
+                        });
+                    }
                     product(o, h, out, n)?;
                 }
                 Operator::Conv { in_proj, spatial, out } => {

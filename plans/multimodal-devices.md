@@ -295,8 +295,28 @@ phone dropped off adb):
   encoder is still faster (1.53–1.56 s, +0.27 GB). The encoder takes
   0.68–0.73 s in the CLI; its attention and the rest are on the CPU.
 
-Next on this evidence: the tower's attention on HMX or the CDSP's HVX
-(the rest of the encoder's time), then the audio encoders.
+**The tower's attention on HMX** (2026-11-27, phone on USB, charging).
+`run_with` takes an optional `attend` (`vision_lfm3::Attend`); `VisionDsp`
+runs it per key-value head for its two query heads together: S = Q Kᵀ (K
+Q8_0 as the weights, the 1/√hs scale in Q), the softmax on the CPU (NEON),
+then Oᵀ = Vᵀ Pᵀ with P quantized to Q8_0 as the weights. The first try
+(O = P V, P as the activations) spent 18 ms a layer streaming P's f32 rows
+through one DSP thread, twice S's time; as weights P is a quarter of the
+bytes and every DSP thread dequantizes it. `hmx_product` takes an optional
+twelfth word, the bytes of weights the CPU just wrote: the DSP's cache
+held the previous head's K (found as "two runs differ").
+- `lfm3_vl_vision_dsp_matches_transformers` passes, and now also times
+  the DSP encoder with the CPU's attention. Three runs: 1024 patches
+  437–476 ms against 534–552; 512 even (197–204 against 198–203); 256
+  slower (103–123 against 104–106). So HMX attention starts at 768
+  patches (`HMX_ATTENTION_FROM`). Projector RMS 3.0–3.3e-2 against
+  2.7–2.8e-2 with the CPU's attention; the CPU encoder's is 3.3–4.2e-2.
+- Image chat (CLI, same image): the DSP encoder 605–607 ms (774 cold)
+  against M4's 681–728; the DSP route's prompt 1.65–1.74 s against
+  1.76–1.79, same reply. The DSP with the GPU's encoder is still faster
+  (1.52 s).
+
+Next on this evidence: the audio encoders.
 
 ## Where a speech reply's time goes (2026-11-26)
 
@@ -317,5 +337,5 @@ runs near the phone's memory bandwidth (plans/lfm3-devices.md).
 | M0 | done: phone table above (CPU, GPU, DSP, split) |
 | M1 | done: GPU and DSP, on the PC and the phone |
 | M3 | LFM3-Audio's voice chat runs its LM on the GPU (PC, phone); the rest waits on a faster GPU LM (the phone's Adreno runs LFM3 at half the CPU's speed) |
-| M4 | LFM3-Audio's voice chat runs its LM on the DSP (phone); LFM3-VL's vision products on HMX (phone: –13 % image prompt on the DSP route); the audio encoders next |
+| M4 | LFM3-Audio's voice chat runs its LM on the DSP (phone); LFM3-VL's vision products and, from 768 patches, attention on HMX (phone: the image prompt on the DSP route 2.05 → 1.65–1.74 s); the audio encoders next |
 | M2 | LFM3-VL's, LFM3-Audio's and Whisper's encoders on the GPU, checked on the PC, in the API and the C ABI; timed on the phone (the split route pays for images; Whisper base's GPU encoder slightly, tiny's not) |
