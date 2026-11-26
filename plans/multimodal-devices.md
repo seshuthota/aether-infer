@@ -294,6 +294,18 @@ phone dropped off adb):
 4. Restore the phone's `screen_off_timeout` to 30000 (left at 1800000
    when adb dropped).
 
+## Where a speech reply's time goes (2026-11-26)
+
+PC CPU, `speak --chat` with the jfk clip, 118 frames in 147 slots, two
+runs: LM steps 34.3–35.9 s, depth decoder 7.4–7.8 s, codec 1.2–1.3 s (the
+LM about 80 %; the PC's x86 Q4_K path is slow, so the absolute numbers are
+not the phone's). On the phone the LM step is about 22 ms (45 tok/s), so
+147 steps ≈ 3.2 s of the CPU's ~3.9 s of generation: the LM step dominates
+there too. Moving the depth decoder or the codec to the GPU would save at
+most about 0.7 s of 3.9 s, which is why M3's remaining GPU pieces wait.
+The lever for speech output is the LM's decode step, which the CPU already
+runs near the phone's memory bandwidth (plans/lfm3-devices.md).
+
 ## Progress
 
 | Step | State |
