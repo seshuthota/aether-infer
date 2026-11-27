@@ -1711,6 +1711,47 @@ pub unsafe fn gemv4_q4_0x4(group: &[BlockQ4_0x4], x: &[BlockQ8_0], xd: &[f32]) -
     unsafe { gemv4::<4>(x, xd, |b| load_q4_0x4(group.get_unchecked(b))) }
 }
 
+/// Every repacked group of `groups` (each `nb` blocks: four rows) · one Q8_0
+/// token, into `out` (four floats a group): decode's whole row range in one
+/// call, so the per-group format dispatch and call of [`gemv4_q4_0x4`] are
+/// not paid every four rows (a 640-wide matrix has only 20 blocks a group).
+/// Each group's arithmetic is [`gemv4`]'s, so the result is the same.
+///
+/// # Safety
+/// The CPU must have `dotprod`; `groups.len() == out.len() / 4 * nb`, and
+/// `x`, `xd` hold `nb` blocks.
+#[target_feature(enable = "dotprod")]
+pub unsafe fn gemv_rows_q4_0x4(groups: &[BlockQ4_0x4], nb: usize, x: &[BlockQ8_0], xd: &[f32], out: &mut [f32]) {
+    for (g, o) in groups.chunks_exact(nb).zip(out.chunks_exact_mut(4)) {
+        // SAFETY: forwarded from the caller; each group has nb blocks.
+        o.copy_from_slice(&unsafe { gemv4::<4>(x, xd, |b| load_q4_0x4(g.get_unchecked(b))) });
+    }
+}
+
+/// [`gemv_rows_q4_0x4`] for Q8_0.
+///
+/// # Safety
+/// As for [`gemv_rows_q4_0x4`].
+#[target_feature(enable = "dotprod")]
+pub unsafe fn gemv_rows_q8_0x4(groups: &[BlockQ8_0x4], nb: usize, x: &[BlockQ8_0], xd: &[f32], out: &mut [f32]) {
+    for (g, o) in groups.chunks_exact(nb).zip(out.chunks_exact_mut(4)) {
+        // SAFETY: as in gemv_rows_q4_0x4.
+        o.copy_from_slice(&unsafe { gemv4::<0>(x, xd, |b| load_q8_0x4(g.get_unchecked(b))) });
+    }
+}
+
+/// [`gemv_rows_q4_0x4`] for Q5_0.
+///
+/// # Safety
+/// As for [`gemv_rows_q4_0x4`].
+#[target_feature(enable = "dotprod")]
+pub unsafe fn gemv_rows_q5_0x4(groups: &[BlockQ5_0x4], nb: usize, x: &[BlockQ8_0], xd: &[f32], out: &mut [f32]) {
+    for (g, o) in groups.chunks_exact(nb).zip(out.chunks_exact_mut(4)) {
+        // SAFETY: as in gemv_rows_q4_0x4.
+        o.copy_from_slice(&unsafe { gemv4::<3>(x, xd, |b| load_q5_0x4(g.get_unchecked(b))) });
+    }
+}
+
 /// One repacked group of four Q5_0 rows · one Q8_0 token; see [`gemv4`].
 ///
 /// # Safety

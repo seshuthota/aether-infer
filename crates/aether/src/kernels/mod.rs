@@ -771,6 +771,24 @@ unsafe fn quant_rows(
 ) {
     let nb = n / QK;
     let nbk = n / QK_K;
+    // Decode over the four-row repacked formats: the whole range in one
+    // kernel call (`gemv_rows_*`), the same arithmetic as `dot4` per group.
+    #[cfg(target_arch = "aarch64")]
+    if t == 1 && has_dot4() && r.start.is_multiple_of(4) && r.end.is_multiple_of(4) && matches!(w, Weight::Q4_0x4(_) | Weight::Q8_0x4(_) | Weight::Q5_0x4(_)) {
+        let (g, x, s) = (r.start / 4 * nb..r.end / 4 * nb, &xq[..nb], &xd[..nb]);
+        // SAFETY: the caller owns rows `r` of `out`; dotprod is present;
+        // groups `g` hold rows `r`, `nb` blocks each.
+        unsafe {
+            let o = std::slice::from_raw_parts_mut(out.ptr().add(r.start), r.len());
+            match w {
+                Weight::Q4_0x4(b) => neon_quant::gemv_rows_q4_0x4(&b[g], nb, x, s, o),
+                Weight::Q8_0x4(b) => neon_quant::gemv_rows_q8_0x4(&b[g], nb, x, s, o),
+                Weight::Q5_0x4(b) => neon_quant::gemv_rows_q5_0x4(&b[g], nb, x, s, o),
+                _ => unreachable!(),
+            }
+        }
+        return;
+    }
     // IQ1_S has no four-row kernel yet: its rows take the scalar path.
     let fast = has_dot4() && !matches!(w, Weight::IQ1_S(_));
     let mut i = r.start;
