@@ -114,3 +114,6 @@ required-features = ["vulkan"]
 [[example]]
 name = "vk_gemma_decode"
 required-features = ["vulkan"]
+
+[[example]]
+name = "mem_read"

@@ -1392,6 +1392,16 @@ mod tests {
         check_qwen3_q8("gguf/Qwen3-1.7B-Q8_0.gguf", "qwen3-1.7b/ref.safetensors");
     }
 
+    /// Supra2.5's published F16 GGUF (re-labelled, `tools/supra_gguf.py`)
+    /// against transformers' f32 run: logits and 16 greedy tokens. Its
+    /// Q8_0 leaves HF's greedy path at the second token (KL against the
+    /// F16 0.0016, the same as llama.cpp's on the file;
+    /// `../Aether/results/supra/`), so it is checked by KL, not here.
+    #[test]
+    fn supra25_f16_gguf_matches_transformers() {
+        check_qwen3_q8("gguf/Supra2.5-65M-fixed.F16.gguf", "supra2.5/ref.safetensors");
+    }
+
     /// llama.cpp's own f32 conversion of Qwen3-0.6B (host-only) against the
     /// HF dump: the converter's round trip (the same weights, and no Q/K
     /// row permutation) at the f32 bound of 1e-3, logits and greedy tokens.

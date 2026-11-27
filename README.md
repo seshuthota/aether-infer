@@ -109,6 +109,7 @@ Hugging Face checkpoint above as it is.
 | SmolLM2 | 135M, 360M | byte-level BPE, ChatML |
 | Qwen2.5 | 0.5B | byte-level BPE, ChatML; also the base (non-chat) models |
 | Qwen3 | 0.6B, 1.7B | `qwen3`: Qwen2 without q/k/v biases, an RMSNorm per head on Q and K; thinking-mode template |
+| Supra2.5 | 65M Pro Instruct | `qwen3` with a 16k vocabulary and a 512-token context; plain ChatML. The published GGUFs mislabel their pre-tokenizer: use the re-labelled copies from `tools/supra_gguf.py` ([`plans/supra.md`](plans/supra.md)) |
 | LFM3 | 1.7B | hybrid conv / attention layers; ChatML with a reasoning turn |
 | Gemma 4 | E2B (text) | SentencePiece-style BPE, per-layer head sizes and a sliding window |
 | Gemma 3 | 270M, 1B Instruct | `gemma3`: 5 local layers to 1 global, two RoPE bases (10^4 local, 10^6 global), no KV sharing or per-layer table, no logit softcap |

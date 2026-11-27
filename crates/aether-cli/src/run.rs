@@ -7,7 +7,7 @@
 //!
 //! The differences from llama.cpp are in `docs/llama-cpp-migration.md`.
 
-use crate::args::{Args, Device, unescape};
+use crate::args::{Args, CacheType, Device, unescape};
 use aether::{GenerateOptions, LoadOptions, Message, Model, Sampler};
 use std::io::Write;
 use std::path::PathBuf;
@@ -20,6 +20,8 @@ llama.cpp's flags (llama-completion / llama-cli -no-cnv):
   -f, --file FILE           read the prompt from FILE
   -n, --n-predict N         tokens to generate (default -1: until the context is full)
   -c, --ctx-size N          context positions (default 4096; 0 = the model's own)
+  -ctk, --cache-type-k T    KV cache format on the CPU: f32 (default) or f16
+  -ctv, --cache-type-v T    the same as -ctk (keys and values share one format)
   -t, --threads N           CPU threads, pinned one per core (default: one per physical core)
   -C, --cpu-mask M          the cores, as a hex mask (0xfc = cores 2-7)
   -ngl, --n-gpu-layers N    0 = CPU, more = the whole model on the GPU (Vulkan builds)
@@ -67,8 +69,9 @@ pub fn main(items: Vec<String>) {
     let (mut escape, mut reverse) = (true, Vec::<String>::new());
     let mut last_n = 64i64;
     let (mut mmproj, mut image_files, mut image_max_tokens) = (None::<PathBuf>, Vec::<PathBuf>::new(), 256usize);
+    let mut cache = CacheType::default();
     while let Some(flag) = args.next() {
-        if dev.take(&flag, &mut args) || args.ignored(&flag) || sampling(&flag, &mut args, &mut opts, &mut last_n) {
+        if dev.take(&flag, &mut args) || cache.take(&flag, &mut args) || args.ignored(&flag) || sampling(&flag, &mut args, &mut opts, &mut last_n) {
             continue;
         }
         match flag.as_str() {
@@ -156,6 +159,7 @@ pub fn main(items: Vec<String>) {
         mmproj,
         image_max_tokens,
         encoders_on_gpu: dev.mmproj_gpu,
+        kv_cache: cache.get(&args, LoadOptions::default().kv_cache),
         ..Default::default()
     };
     let model = Model::load(&model_path, &load).unwrap_or_else(|e| crate::die(e));

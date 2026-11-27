@@ -7,6 +7,7 @@
 
 #[cfg(feature = "hexagon")]
 pub mod hexagon;
+pub mod kv;
 #[cfg(target_arch = "aarch64")]
 pub mod neon;
 #[cfg(target_arch = "aarch64")]
@@ -16,6 +17,8 @@ pub mod scalar;
 pub mod vulkan;
 #[cfg(target_arch = "x86_64")]
 pub mod x86;
+
+pub use kv::{F16Row, KvRow};
 
 use crate::pool::{SharedOut, ThreadPool};
 use crate::quant::{BlockQ8_0, BlockQ8_K, QK, QK_K};
@@ -122,7 +125,7 @@ pub fn matmul_batch(out: &mut [f32], x: &[f32], w: &[f32], t: usize) {
 /// Attention of one query head over positions `0..=pos` (see
 /// [`scalar::attention_head`] for the contract).
 #[inline]
-pub fn attention_head<'a>(out: &mut [f32], q: &[f32], keys: impl Fn(usize) -> &'a [f32], values: impl Fn(usize) -> &'a [f32], pos: usize, scores: &mut [f32]) {
+pub fn attention_head<R: KvRow>(out: &mut [f32], q: &[f32], keys: impl Fn(usize) -> R, values: impl Fn(usize) -> R, pos: usize, scores: &mut [f32]) {
     #[cfg(target_arch = "aarch64")]
     neon::attention_head(out, q, keys, values, pos, scores);
     #[cfg(target_arch = "x86_64")]
@@ -138,12 +141,12 @@ pub fn attention_head<'a>(out: &mut [f32], q: &[f32], keys: impl Fn(usize) -> &'
 /// needs one row of `pos + 1` per head. Same results as calling
 /// [`attention_head`] once per head.
 #[inline]
-pub fn attention_group<'a>(
+pub fn attention_group<R: KvRow>(
     out: &mut [f32],
     q: &[f32],
     hs: usize,
-    keys: impl Fn(usize) -> &'a [f32],
-    values: impl Fn(usize) -> &'a [f32],
+    keys: impl Fn(usize) -> R,
+    values: impl Fn(usize) -> R,
     pos: usize,
     scores: &mut [f32],
 ) {
@@ -158,12 +161,12 @@ pub fn attention_group<'a>(
 /// [`attention_group`] over only the last `window` positions ending at
 /// `pos` (a sliding-window layer). `scores` needs `min(window, pos + 1)`
 /// entries. A full layer passes `usize::MAX`.
-pub fn attention_group_window<'a>(
+pub fn attention_group_window<R: KvRow>(
     out: &mut [f32],
     q: &[f32],
     hs: usize,
-    keys: impl Fn(usize) -> &'a [f32],
-    values: impl Fn(usize) -> &'a [f32],
+    keys: impl Fn(usize) -> R,
+    values: impl Fn(usize) -> R,
     pos: usize,
     window: usize,
     scores: &mut [f32],
@@ -175,11 +178,11 @@ pub fn attention_group_window<'a>(
 
 /// [`attention_head`] with a sliding window.
 #[allow(clippy::too_many_arguments)]
-pub fn attention_head_window<'a>(
+pub fn attention_head_window<R: KvRow>(
     out: &mut [f32],
     q: &[f32],
-    keys: impl Fn(usize) -> &'a [f32],
-    values: impl Fn(usize) -> &'a [f32],
+    keys: impl Fn(usize) -> R,
+    values: impl Fn(usize) -> R,
     pos: usize,
     window: usize,
     scores: &mut [f32],
@@ -767,10 +770,32 @@ unsafe fn quant_rows(
     xd: &[f32],
     xk: Option<&[BlockQ8_K]>,
     xsum: Option<&[i32]>,
+    xb: &[i8],
     t: usize,
 ) {
     let nb = n / QK;
     let nbk = n / QK_K;
+    // Only the AArch64 decode kernels read the broadcast.
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = xb;
+    // Decode over the four-row repacked formats: the whole range in one
+    // kernel call (`gemv_rows_*`), the same arithmetic as `dot4` per group.
+    #[cfg(target_arch = "aarch64")]
+    if t == 1 && has_dot4() && r.start.is_multiple_of(4) && r.end.is_multiple_of(4) && matches!(w, Weight::Q4_0x4(_) | Weight::Q8_0x4(_) | Weight::Q5_0x4(_)) {
+        let (g, x, s) = (r.start / 4 * nb..r.end / 4 * nb, &xq[..nb], &xd[..nb]);
+        // SAFETY: the caller owns rows `r` of `out`; dotprod is present;
+        // groups `g` hold rows `r`, `nb` blocks each.
+        unsafe {
+            let o = std::slice::from_raw_parts_mut(out.ptr().add(r.start), r.len());
+            match w {
+                Weight::Q4_0x4(b) => neon_quant::gemv_rows_q4_0x4(&b[g], nb, &xb[..64 * nb], s, o),
+                Weight::Q8_0x4(b) => neon_quant::gemv_rows_q8_0x4(&b[g], nb, x, s, o),
+                Weight::Q5_0x4(b) => neon_quant::gemv_rows_q5_0x4(&b[g], nb, &xb[..64 * nb], s, o),
+                _ => unreachable!(),
+            }
+        }
+        return;
+    }
     // IQ1_S has no four-row kernel yet: its rows take the scalar path.
     let fast = has_dot4() && !matches!(w, Weight::IQ1_S(_));
     let mut i = r.start;
@@ -793,6 +818,37 @@ unsafe fn quant_rows(
         }
         i += step;
     }
+}
+
+/// The smallest decode block worth splitting a product into, in bytes of
+/// weights. Supra2.5 at 6 threads on the iQOO 13 (Q4_0 / Q8_0 tok/s):
+/// 16-row blocks 1060 / 691, 32 KB 1119 / 710, 64 KB 1179 / 734, 128 KB
+/// 1102-1191 / 724 (plans/supra.md, S6).
+const DECODE_BLOCK_BYTES: usize = 64 * 1024;
+
+/// Rows per block of a product of `len` rows and `bytes` of weights split
+/// across `threads`. Prefill (`t > 1`): [`crate::pool::block_size`]'s eight
+/// blocks a thread. Decode: as many blocks a thread (1 to 8) as keep each
+/// block at least [`DECODE_BLOCK_BYTES`], aligned to the four-row groups. A
+/// short block restarts the hardware prefetcher (Supra2.5's 640-wide
+/// matrices in 16-row blocks are about 6 KB); many blocks balance cores of
+/// different speed on big matrices (LFM3-1.7B lost 12 % at 6 threads with
+/// one block a thread).
+fn rows_block(len: usize, bytes: usize, threads: usize, t: usize) -> usize {
+    let k = (bytes / (threads * DECODE_BLOCK_BYTES)).clamp(1, 8);
+    if t > 1 || k == 8 { crate::pool::block_size(len, threads, ROW_BLOCK) } else { len.div_ceil(threads * k).div_ceil(4).max(1) * 4 }
+}
+
+/// Decode's activation broadcast for the Q4_0 / Q5_0 four-row kernels
+/// ([`neon_quant::broadcast_q8_0`]), made once per product on the calling
+/// thread; empty when no matrix uses it.
+fn decode_broadcast(ws: &[&Weight], xq: &[BlockQ8_0], t: usize) -> Vec<i8> {
+    #[cfg(target_arch = "aarch64")]
+    if t == 1 && has_dot4() && ws.iter().any(|w| matches!(w, Weight::Q4_0x4(_) | Weight::Q5_0x4(_))) {
+        return neon_quant::broadcast_q8_0(xq);
+    }
+    let _ = (ws, xq, t);
+    Vec::new()
 }
 
 /// `out[t] = W · x[t]` for `t` tokens and any storage format of W, split by
@@ -831,13 +887,14 @@ pub fn linear_batch_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w:
             return;
         }
         let xk = wants_q8_k(w, n).then(|| quantize_q8_k_activations(pool, x, t));
+        let xb = decode_broadcast(&[w], &xq, t);
         match pool.filter(|p| p.threads() > 1) {
             // SAFETY: each thread writes only its own rows of `out`.
-            Some(p) => p.for_blocks(d, crate::pool::block_size(d, p.threads(), ROW_BLOCK), &|r| unsafe {
-                quant_rows(o, d, r, w, n, &xq, &xd, xk.as_deref(), xsum.as_deref(), t)
+            Some(p) => p.for_blocks(d, rows_block(d, w.bytes(), p.threads(), t), &|r| unsafe {
+                quant_rows(o, d, r, w, n, &xq, &xd, xk.as_deref(), xsum.as_deref(), &xb, t)
             }),
             // SAFETY: single thread, all rows.
-            None => unsafe { quant_rows(o, d, 0..d, w, n, &xq, &xd, xk.as_deref(), xsum.as_deref(), t) },
+            None => unsafe { quant_rows(o, d, 0..d, w, n, &xq, &xd, xk.as_deref(), xsum.as_deref(), &xb, t) },
         }
         return;
     };
@@ -880,10 +937,11 @@ pub fn linear_many_batch_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], 
     let xp = mmla.then(|| neon_quant::interleave_pairs(pool, &xq, &xd, t));
     #[cfg(target_arch = "aarch64")]
     let xk = (!mmla && ws.iter().any(|w| wants_q8_k(w, n))).then(|| quantize_q8_k_activations(pool, x, t));
+    let xb = if mmla { Vec::new() } else { decode_broadcast(ws, &xq, t) };
     #[cfg(not(target_arch = "aarch64"))]
     let xk = ws.iter().any(|w| wants_q8_k(w, n)).then(|| quantize_q8_k_activations(pool, x, t));
     let total: usize = outs.iter().map(|o| o.len() / t).sum();
-    let block = crate::pool::block_size(total, p.threads(), ROW_BLOCK);
+    let block = rows_block(total, ws.iter().map(|w| w.bytes()).sum(), p.threads(), t);
     // (matrix, rows) pieces, each at most `block` rows, aligned within its
     // own matrix.
     let pieces: Vec<(usize, std::ops::Range<usize>)> = outs
@@ -906,7 +964,7 @@ pub fn linear_many_batch_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], 
                 continue;
             }
             // SAFETY: as above.
-            unsafe { quant_rows(o, d, rows, ws[k], n, &xq, &xd, xk.as_deref(), xsum.as_deref(), t) }
+            unsafe { quant_rows(o, d, rows, ws[k], n, &xq, &xd, xk.as_deref(), xsum.as_deref(), &xb, t) }
         }
     });
 }
@@ -1564,6 +1622,103 @@ mod tests {
                 assert!(one.iter().zip(&out[h * hs..]).all(|(a, b)| a.to_bits() == b.to_bits()), "{} head {h}", dir.display());
             }
         }
+    }
+
+    /// The f16 KV cache (plans/kv-cache.md, C2): every attention case with
+    /// its keys and values stored as f16 ([`kv::f32_to_f16`]) and read
+    /// through [`F16Row`], against numpy's answer for k and v rounded to
+    /// float16 (`out_f16kv`), within the f32 tests' bounds: one head
+    /// (dispatched and scalar), three grouped heads, and on aarch64 the
+    /// flash-decoding parts; and the sliding-window cases. Each result also
+    /// equals, bit for bit, the f32 kernel run on the rounded rows widened
+    /// back, since widening is exact and the order of operations is the
+    /// same.
+    #[test]
+    fn attention_f16_kv_matches_numpy() {
+        let half = |x: &[f32]| {
+            let mut h = vec![0u16; x.len()];
+            kv::f32_to_f16(&mut h, x);
+            let mut w = vec![0.0f32; x.len()];
+            kv::f16_to_f32_row(&mut w, &h);
+            (h, w)
+        };
+        let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+        let mut worst: f32 = 0.0;
+        let cs = attention_cases();
+        for dir in &cs {
+            let (q, k, v) = (arr(dir, "q"), arr(dir, "k"), arr(dir, "v"));
+            let Some(want) = dir.join("out_f16kv.npy").exists().then(|| arr(dir, "out_f16kv")) else {
+                return eprintln!("skipping: {} has no out_f16kv; rerun tools/gen_kernels.py", dir.display());
+            };
+            let hs = q.len();
+            let n = k.len() / hs;
+            let bound = 2e-6 * ((hs as f32).sqrt() + (n as f32).sqrt()).max(4.0);
+            let ((kh, kw), (vh, vw)) = (half(&k), half(&v));
+            let (keys, values) = (|t: usize| F16Row(&kh[t * hs..(t + 1) * hs]), |t: usize| F16Row(&vh[t * hs..(t + 1) * hs]));
+            let (wkeys, wvalues) = (|t: usize| &kw[t * hs..(t + 1) * hs], |t: usize| &vw[t * hs..(t + 1) * hs]);
+            for scalar in [false, true] {
+                let (mut out, mut wide, mut scores) = (vec![f32::NAN; hs], vec![f32::NAN; hs], vec![f32::NAN; n + 3]);
+                if scalar {
+                    scalar::attention_head(&mut out, &q, keys, values, n - 1, &mut scores);
+                    scalar::attention_head(&mut wide, &q, wkeys, wvalues, n - 1, &mut scores);
+                } else {
+                    attention_head(&mut out, &q, keys, values, n - 1, &mut scores);
+                    attention_head(&mut wide, &q, wkeys, wvalues, n - 1, &mut scores);
+                }
+                let (_, rel) = max_errors(&out, &want);
+                assert!(rel <= bound, "scalar {scalar} {}: rel {rel:.2e} > {bound:.2e}", dir.display());
+                assert!(same(&out, &wide), "scalar {scalar} {}: f16 rows differ from the widened f32 rows", dir.display());
+                worst = worst.max(rel);
+            }
+            let qg: Vec<f32> = [1.0f32, -0.5, 2.0].iter().flat_map(|&a| q.iter().map(move |x| x * a)).collect();
+            let (mut out, mut wide, mut scores) = (vec![f32::NAN; 3 * hs], vec![f32::NAN; 3 * hs], vec![f32::NAN; 3 * n + 5]);
+            attention_group(&mut out, &qg, hs, keys, values, n - 1, &mut scores);
+            attention_group(&mut wide, &qg, hs, wkeys, wvalues, n - 1, &mut scores);
+            let (_, rel) = max_errors(&out[..hs], &want);
+            assert!(rel <= bound, "group {}: rel {rel:.2e} > {bound:.2e}", dir.display());
+            assert!(same(&out, &wide), "group {}: f16 rows differ from the widened f32 rows", dir.display());
+            #[cfg(target_arch = "aarch64")]
+            if hs == 64 || hs == 48 || hs == 128 {
+                for chunk in [7, 64] {
+                    let parts: Vec<Vec<f32>> = (0..n)
+                        .step_by(chunk)
+                        .map(|t0| {
+                            let len = chunk.min(n - t0);
+                            let (mut part, mut scores) = (vec![f32::NAN; hs + 2], vec![f32::NAN; len]);
+                            neon::attention_group_part(&mut part, &q, hs, |t| keys(t0 + t), |t| values(t0 + t), len, &mut scores);
+                            part
+                        })
+                        .collect();
+                    let ps: Vec<(&[f32], f32, f32)> = parts.iter().map(|p| (&p[..hs], p[hs], p[hs + 1])).collect();
+                    let mut out = vec![f32::NAN; hs];
+                    neon::merge_parts(&mut out, &ps);
+                    let (_, rel) = max_errors(&out, &want);
+                    assert!(rel <= bound, "parts {} chunk {chunk}: rel {rel:.2e} > {bound:.2e}", dir.display());
+                }
+            }
+        }
+        let ws = cases("window_attention_");
+        for dir in &ws {
+            let (q, k, v, window, want) = (arr(dir, "q"), arr(dir, "k"), arr(dir, "v"), arr(dir, "window"), arr(dir, "out_f16kv"));
+            let hs = q.len();
+            let n = k.len() / hs;
+            let name = dir.file_name().unwrap().to_str().unwrap().to_string();
+            let pos: usize = name.rsplit("_p").next().unwrap().split('_').next().unwrap().parse().unwrap();
+            let ((kh, _), (vh, _)) = (half(&k), half(&v));
+            let (mut out, mut scores) = (vec![f32::NAN; hs], vec![f32::NAN; n + 3]);
+            attention_head_window(
+                &mut out,
+                &q,
+                |t| F16Row(&kh[t * hs..(t + 1) * hs]),
+                |t| F16Row(&vh[t * hs..(t + 1) * hs]),
+                pos,
+                window[0] as usize,
+                &mut scores,
+            );
+            let (_, rel) = max_errors(&out, &want);
+            assert!(rel < 1e-5, "{}: rel {rel:.2e}", dir.display());
+        }
+        println!("attention with an f16 cache: {} + {} window cases vs numpy, worst relative error {worst:.2e}", cs.len(), ws.len());
     }
 
     /// The angle `pos * freq` is rounded to f32 before sin/cos (as llama2.c

@@ -5,7 +5,7 @@
 //! Every unknown flag is an error that names it, so a copied llama.cpp
 //! command never runs with part of it silently dropped.
 
-use aether::Backend;
+use aether::{Backend, KvCache};
 use std::collections::VecDeque;
 use std::str::FromStr;
 
@@ -83,6 +83,57 @@ impl Args {
         };
         eprintln!("aether {}: ignoring {flag}: {why}", self.cmd);
         true
+    }
+}
+
+/// llama.cpp's `-ctk` / `-ctv` (`--cache-type-k` / `--cache-type-v`): the
+/// element format of the CPU KV cache, `f32` or `f16`. Keys and values take
+/// one format together here, so the two flags must agree.
+#[derive(Default)]
+pub struct CacheType {
+    k: Vec<KvCache>,
+    v: Vec<KvCache>,
+}
+
+impl CacheType {
+    /// Takes `flag` (and its value, a comma-separated list for
+    /// llama-bench) if it is a cache-type flag.
+    pub fn take(&mut self, flag: &str, args: &mut Args) -> bool {
+        let to = match flag {
+            "-ctk" | "--cache-type-k" => &mut self.k,
+            "-ctv" | "--cache-type-v" => &mut self.v,
+            _ => return false,
+        };
+        let v = args.value(flag);
+        for name in v.split(',').map(str::trim) {
+            to.push(match name.to_ascii_lowercase().as_str() {
+                "f32" => KvCache::F32,
+                "f16" => KvCache::F16,
+                "q8_0" => args.fail(&format!("{flag} q8_0: a Q8_0 cache is not supported yet (f32, f16)")),
+                _ => args.fail(&format!("{flag} {name}: expected f32 or f16")),
+            });
+        }
+        true
+    }
+
+    /// The formats to run, one per list entry (`default` when neither
+    /// flag is given); -ctk and -ctv must name the same ones.
+    pub fn list(&self, args: &Args, default: KvCache) -> Vec<KvCache> {
+        match (&self.k[..], &self.v[..]) {
+            ([], []) => vec![default],
+            (k, []) => k.to_vec(),
+            ([], v) => v.to_vec(),
+            (k, v) if k == v => k.to_vec(),
+            _ => args.fail("-ctk and -ctv must be the same: keys and values take one format here"),
+        }
+    }
+
+    /// The one format (`default` when neither flag is given).
+    pub fn get(&self, args: &Args, default: KvCache) -> KvCache {
+        match self.list(args, default)[..] {
+            [one] => one,
+            _ => args.fail("-ctk / -ctv take one format here"),
+        }
     }
 }
 

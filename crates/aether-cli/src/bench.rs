@@ -11,9 +11,9 @@
 //! timed) and runs the test after them. Every step goes through the public
 //! `Session::eval`, the same calls a program on the library makes.
 
-use crate::args::{Args, Device, Kind};
+use crate::args::{Args, CacheType, Device, Kind};
 use aether::format::gguf::Gguf;
-use aether::{LoadOptions, Model, Session};
+use aether::{KvCache, LoadOptions, Model, Session};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -30,6 +30,8 @@ llama.cpp's flags (llama-bench; lists are comma-separated, flags may repeat):
   -t, --threads LIST        CPU threads, one per core (default: one per physical core)
   -C, --cpu-mask M          the cores, as a hex mask (threads take the first ones)
   -ngl, --n-gpu-layers LIST 0 = CPU, more = the whole model on the GPU
+  -ctk, --cache-type-k LIST KV cache formats on the CPU: f32 (default), f16
+  -ctv, --cache-type-v LIST the same as -ctk (keys and values share one format)
   -dev, --device D          cpu | gpu | dsp
   -o, --output FMT          md (default), csv, json or jsonl, on stdout
   --progress                a line on stderr per test
@@ -78,6 +80,8 @@ struct Record {
     backend: Kind,
     gpu_info: String,
     threads: usize,
+    /// The cache format (the GPU keeps its own f32 cache, the DSP f16).
+    kv: KvCache,
     mask: String,
     batch: usize,
     test: Test,
@@ -107,6 +111,7 @@ pub fn main(items: Vec<String>) {
     let (mut prompts, mut gens, mut pgs, mut depths) = (None::<Vec<usize>>, None::<Vec<usize>>, Vec::<(usize, usize)>::new(), None::<Vec<usize>>);
     let (mut threads, mut kinds) = (None::<Vec<usize>>, None::<Vec<Kind>>);
     let (mut reps, mut output, mut progress) = (5usize, String::from("md"), false);
+    let mut cache = CacheType::default();
     let extend = |v: &mut Option<Vec<usize>>, more: Vec<usize>| v.get_or_insert_with(Vec::new).extend(more);
     while let Some(flag) = args.next() {
         // -t and -ngl take lists here, so they are read before Device's.
@@ -125,7 +130,7 @@ pub fn main(items: Vec<String>) {
             }
             _ => {}
         }
-        if dev.take(&flag, &mut args) || args.ignored(&flag) {
+        if dev.take(&flag, &mut args) || cache.take(&flag, &mut args) || args.ignored(&flag) {
             continue;
         }
         match flag.as_str() {
@@ -177,14 +182,15 @@ pub fn main(items: Vec<String>) {
         args.fail("no tests: every -p, -n and -pg is 0");
     }
     let context = tests.iter().map(|t| t.depth + t.prompt + t.n_gen).max().unwrap();
+    let caches = cache.list(&args, KvCache::F32);
 
     let mut records = Vec::new();
     for path in &models {
         let info = std::rc::Rc::new(model_info(path));
         for &kind in &kinds {
-            for &t in &threads {
+            for (&t, &kv) in threads.iter().flat_map(|t| caches.iter().map(move |c| (t, c))) {
                 let d = Device { kind, threads: t, ..dev.clone() };
-                let load = LoadOptions { backend: d.backend(), context, ..Default::default() };
+                let load = LoadOptions { backend: d.backend(), context, kv_cache: kv, ..Default::default() };
                 let model = Model::load(path, &load).unwrap_or_else(|e| crate::die(e));
                 let gpu_info = if kind == Kind::Cpu { String::new() } else { model.summary() };
                 let mut s = model.session().unwrap_or_else(|e| crate::die(e));
@@ -206,6 +212,11 @@ pub fn main(items: Vec<String>) {
                         backend: kind,
                         gpu_info: gpu_info.clone(),
                         threads: n_threads,
+                        kv: match kind {
+                            Kind::Cpu => kv,
+                            Kind::Gpu => KvCache::F32,
+                            Kind::Dsp => KvCache::F16,
+                        },
                         mask: d.mask_hex(),
                         batch: s.batch().min(1 << 31),
                         test,
@@ -364,6 +375,8 @@ fn fields(r: &Record) -> Vec<(&'static str, Value)> {
         ("n_batch", Int(r.batch as i64)),
         ("n_threads", Int(r.threads as i64)),
         ("cpu_mask", Str(r.mask.clone())),
+        ("type_k", Str(r.kv.name().into())),
+        ("type_v", Str(r.kv.name().into())),
         ("n_gpu_layers", Int(if r.backend == Kind::Gpu { 99 } else { 0 })),
         ("n_prompt", Int(r.test.prompt as i64)),
         ("n_gen", Int(r.test.n_gen as i64)),

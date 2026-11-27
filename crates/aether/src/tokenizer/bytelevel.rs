@@ -319,8 +319,12 @@ fn merge_ranks(vocab: &HashMap<String, usize>, list: &[(String, String)]) -> io:
 
 impl Tokenizer {
     pub fn load(path: impl AsRef<Path>) -> io::Result<Tokenizer> {
-        let text = std::fs::read_to_string(path.as_ref())?;
-        let j = Json::parse(&text).map_err(|e| bad(format!("tokenizer.json: {e}")))?;
+        Tokenizer::from_json_text(&std::fs::read_to_string(path.as_ref())?)
+    }
+
+    /// A tokenizer from the text of a Hugging Face `tokenizer.json`.
+    pub fn from_json_text(text: &str) -> io::Result<Tokenizer> {
+        let j = Json::parse(text).map_err(|e| bad(format!("tokenizer.json: {e}")))?;
         let model = j.get("model").ok_or_else(|| bad("no model".into()))?;
         if model.get("type").and_then(Json::as_str) != Some("BPE") {
             return Err(bad("only BPE tokenizers are supported".into()));
@@ -474,11 +478,26 @@ impl Tokenizer {
     /// `qwen2` (Qwen2 regex, plus the NFC normalisation Hugging Face applies),
     /// `llama-bpe` / `llama3` / `lfm2` (digit runs of three, ignore merges),
     /// `gpt-2`.
+    ///
+    /// A file that also embeds the checkpoint's own tokenizer.json (the GGUF
+    /// spec's `tokenizer.huggingface.json`, which llama.cpp ignores) is
+    /// tokenized from that instead: the pre-tokenizer and the normalizer are
+    /// then exactly the checkpoint's, where `tokenizer.ggml.pre` is only a
+    /// name. Supra2.5's files need it (plans/supra.md): its regex is
+    /// `qwen35`'s, but without the NFC step Qwen3.5's tokenizer has.
     pub fn from_gguf(g: &crate::format::gguf::Gguf) -> io::Result<Tokenizer> {
         use crate::format::gguf::Value;
         let arr = |k: &str| g.get(k).and_then(Value::as_array).ok_or_else(|| bad(format!("GGUF has no {k}")));
         if g.get("tokenizer.ggml.model").and_then(Value::as_str) != Some("gpt2") {
             return Err(bad("only GGUF tokenizers of type gpt2 (byte-level BPE) are supported".into()));
+        }
+        if let Some(json) = g.get("tokenizer.huggingface.json").and_then(Value::as_str) {
+            let t = Tokenizer::from_json_text(json)?;
+            let n = arr("tokenizer.ggml.tokens")?.len();
+            if t.vocab_size() != n {
+                return Err(bad(format!("tokenizer.huggingface.json has {} tokens, tokenizer.ggml.tokens {n}", t.vocab_size())));
+            }
+            return Ok(t);
         }
         let id_to_token: Vec<String> = arr("tokenizer.ggml.tokens")?.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect();
         let types: Vec<u64> = arr("tokenizer.ggml.token_type")?.iter().map(|v| v.as_u64().unwrap_or(1)).collect();
@@ -752,6 +771,18 @@ mod tests {
     fn qwen3_matches_hf_tokenizers_on_corpus() {
         check_corpus("models/Qwen3-0.6B/tokenizer.json", "qwen3-0.6b");
         check_corpus("gguf/Qwen3-0.6B-Q8_0.gguf", "qwen3-0.6b");
+    }
+
+    /// Supra2.5's tokenizer (plans/supra.md): Qwen3.5's regex, no
+    /// normalizer, 16384 tokens. The tokenizer.json, and our fixed GGUF that
+    /// embeds it (`tools/supra_gguf.py`, `tokenizer.huggingface.json`),
+    /// against HF tokenizers. The published GGUFs say `default` and split
+    /// with GPT-2's regex here: 86 of the 456 strings differ, mostly runs
+    /// of newlines and contractions.
+    #[test]
+    fn supra25_matches_hf_tokenizers_on_corpus() {
+        check_corpus("models/Supra2.5-Pro-Instruct/tokenizer.json", "supra2.5");
+        check_corpus("gguf/Supra2.5-65M-fixed.Q4_K_M.gguf", "supra2.5");
     }
 
     /// The tokenizer embedded in the official Q4_K_M GGUF must behave the

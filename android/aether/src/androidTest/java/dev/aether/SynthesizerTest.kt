@@ -26,6 +26,10 @@ import java.io.IOException
 class SynthesizerTest {
     private val model = File("/data/local/tmp/aether/qwen3-tts-0.6b-q4_k_m.gguf")
 
+    // Two short tests rather than one: the iQOO 13's vendor freezer freezes an
+    // instrumentation process about 10 s after it starts, so each runs in its own process
+    // (`am instrument -e class dev.aether.SynthesizerTest#speaksThroughTheBinding ...`).
+
     @Test
     fun speaksThroughTheBinding() {
         assumeTrue("$model missing; adb push it first", model.isFile)
@@ -34,17 +38,25 @@ class SynthesizerTest {
             assertEquals(Synthesizer.SAMPLE_RATE, info.getInt("sample_rate"))
             assertEquals(9, info.getJSONArray("voices").length())
 
-            // Greedy, so two runs agree; the first chunk is one frame (80 ms).
+            // The first chunk is one frame (80 ms).
             val chunks = mutableListOf<FloatArray>()
             tts.speak("Hello from the phone.", "ryan", "en", 0f, 1) { chunks.add(it); true }
             assertEquals(1920, chunks[0].size)
             val total = chunks.sumOf { it.size }
             assertTrue("$total samples", total in 24000..24000 * 6)
             assertTrue(chunks.all { c -> c.all { it in -1f..1f } })
+        }
+    }
 
+    @Test
+    fun greedyRunsAgreeAndStop() {
+        assumeTrue("$model missing; adb push it first", model.isFile)
+        Synthesizer.open(model.path, "0-5").use { tts ->
+            var first = 0
+            tts.speak("Hello.", "ryan", "en", 0f, 1) { first += it.size; true }
             var again = 0
-            tts.speak("Hello from the phone.", "ryan", "en", 0f, 1) { again += it.size; true }
-            assertEquals(total, again)
+            tts.speak("Hello.", "ryan", "en", 0f, 1) { again += it.size; true }
+            assertEquals(first, again)
 
             // Stopping after the first chunk.
             var calls = 0

@@ -44,7 +44,7 @@ fn bad(msg: String) -> io::Error {
 /// a model without scaling; a kind other than `llama3` is refused rather
 /// than run with unscaled RoPE silently.
 fn rope_freqs(j: &Json, theta: f32, head_dim: usize) -> io::Result<Vec<f32>> {
-    let Some(s) = j.get("rope_scaling").filter(|v| !matches!(v, Json::Null)) else { return Ok(Vec::new()) };
+    let Some(s) = rope_params(j) else { return Ok(Vec::new()) };
     let kind = s.get("rope_type").or_else(|| s.get("type")).and_then(Json::as_str).unwrap_or("?");
     if kind == "default" {
         // No scaling (Qwen3-TTS states it, with M-RoPE sections that its
@@ -77,6 +77,13 @@ fn rope_freqs(j: &Json, theta: f32, head_dim: usize) -> io::Result<Vec<f32>> {
         .collect())
 }
 
+/// The RoPE parameters: `rope_scaling`, or transformers 5's
+/// `rope_parameters`, which holds `rope_theta` and the scaling kind in one
+/// object (Supra2.5: `{"rope_theta": 10000.0, "rope_type": "default"}`).
+fn rope_params(j: &Json) -> Option<&Json> {
+    ["rope_scaling", "rope_parameters"].into_iter().find_map(|k| j.get(k).filter(|v| !matches!(v, Json::Null)))
+}
+
 /// Reads `config.json` into a [`Config`]. The KV cache is sized for
 /// `max_seq` positions (or the model's own limit, if smaller): SmolLM2
 /// allows 8192, which for 30 layers would cost ~380 MB of cache in f32.
@@ -99,7 +106,7 @@ pub fn config_from_json(j: &Json, arch: &str, max_seq: usize) -> io::Result<Conf
     let n_heads = num("num_attention_heads")?;
     let dim = num("hidden_size")?;
     let head_dim = j.get("head_dim").and_then(Json::as_usize).unwrap_or(dim / n_heads);
-    let theta = float("rope_theta", 10000.0);
+    let theta = j.get("rope_theta").or_else(|| j.get("rope_parameters").and_then(|p| p.get("rope_theta"))).and_then(Json::as_f64).unwrap_or(10000.0) as f32;
     let mut config = Config {
         dim,
         hidden_dim: num("intermediate_size")?,
@@ -494,6 +501,21 @@ mod tests {
         // the embeddings; its values are the embedding table's.
         assert!(a.bq.is_none() && a.bk.is_none() && a.bv.is_none() && t.weights.classifier.is_some());
         check_qwen3(&mut t, &st, "Qwen3-0.6B", true);
+    }
+
+    /// Supra2.5-Pro-Instruct (plans/supra.md): a 65M Qwen3, 12 layers of
+    /// 10 heads of 64 with no grouping (10 K/V heads), a 640-wide residual,
+    /// a 16384-token vocabulary, f32 weights, and transformers 5's
+    /// `rope_parameters` for its RoPE. The long prompt is its whole
+    /// 512-position context.
+    #[test]
+    fn supra25_matches_transformers() {
+        let Some((mut t, st)) = qwen3("Supra2.5-Pro-Instruct", "supra2.5/ref.safetensors", 512) else { return };
+        let c = t.config.clone();
+        assert_eq!((c.n_layers, c.dim, c.hidden_dim, c.head_dim, c.n_heads, c.n_kv_heads, c.vocab_size, c.seq_len), (12, 640, 1600, 64, 10, 10, 16384, 512));
+        assert_eq!((c.rope_theta, c.rope_layout, c.norm_eps), (10000.0, RopeLayout::Halves, 1e-6));
+        assert!(c.qk_norm && c.rope(0).freqs.is_empty());
+        check_qwen3(&mut t, &st, "Supra2.5", true);
     }
 
     /// Qwen3-1.7B: the sharded checkpoint (two safetensors files behind

@@ -49,6 +49,7 @@ pub use crate::image::Image;
 use crate::model::Transformer;
 use crate::model::codec12hz::Codec;
 use crate::model::config::Config;
+pub use crate::model::kvcache::KvCache;
 use crate::model::lfm3_audio::{Lfm3Audio, SpeechIds};
 use crate::model::moonshine::Moonshine;
 use crate::model::qwen3tts::{self, Qwen3Tts};
@@ -271,6 +272,11 @@ pub struct LoadOptions {
     /// ([`ErrorKind::Unsupported`] otherwise). With [`Backend::Gpu`] and
     /// [`Backend::GpuWithCpuDecode`] the encoders run on the GPU anyway.
     pub encoders_on_gpu: bool,
+    /// The element format of a CPU session's KV cache (keys and values, and
+    /// a draft model's): f32, or f16 at half the memory and half the bytes
+    /// attention reads per token (llama.cpp's default). The GPU and DSP
+    /// paths keep their own caches and ignore this.
+    pub kv_cache: KvCache,
 }
 
 impl Default for LoadOptions {
@@ -285,6 +291,7 @@ impl Default for LoadOptions {
             mmproj: None,
             image_max_tokens: 256,
             encoders_on_gpu: false,
+            kv_cache: KvCache::F32,
         }
     }
 }
@@ -347,6 +354,7 @@ struct CpuParts {
     config: Config,
     weights: Arc<Weights>,
     cores: Option<Vec<usize>>,
+    kv: KvCache,
     /// The draft model's, likewise.
     draft: Option<(Config, Arc<Weights>)>,
 }
@@ -419,7 +427,8 @@ impl Model {
         let draft = match &opts.draft {
             None => None,
             Some(p) => {
-                let d = CpuSession::open(p, None, opts.context, opts.format, None).map_err(|e| Error::load(p, e))?;
+                let mut d = CpuSession::open(p, None, opts.context, opts.format, None).map_err(|e| Error::load(p, e))?;
+                d.model.set_kv_type(opts.kv_cache);
                 let (target, draft) = (engine.vocab_size(), d.model.config.vocab_size);
                 if draft != target {
                     return Err(Error::invalid(format!("the draft model's vocabulary has {draft} tokens, the model's {target}")));
@@ -431,7 +440,7 @@ impl Model {
             (Engine::Cpu(s), Backend::Cpu { cores }) => {
                 let parts = |m: &Transformer| (m.config.clone(), Arc::clone(&m.weights));
                 let (config, weights) = parts(&s.model);
-                Some(CpuParts { config, weights, cores: cores.clone(), draft: draft.as_ref().map(|d| parts(&d.model)) })
+                Some(CpuParts { config, weights, cores: cores.clone(), kv: opts.kv_cache, draft: draft.as_ref().map(|d| parts(&d.model)) })
             }
             _ => None,
         };
@@ -579,7 +588,7 @@ impl Model {
         let Idle { mut engine, draft } = match (idle, &self.shared.cpu) {
             (Some(idle), _) => idle,
             (None, Some(cpu)) => {
-                let mut model = Transformer::on(cpu.config.clone(), Arc::clone(&cpu.weights));
+                let mut model = Transformer::on_kv(cpu.config.clone(), Arc::clone(&cpu.weights), cpu.kv);
                 // A new engine gets the model's cores unless it has its own.
                 if let (None, Some(c)) = (&own, &cpu.cores) {
                     own = Some(pool(c)?);
@@ -588,7 +597,7 @@ impl Model {
                     model.set_pool(p);
                 }
                 let engine = Engine::Cpu(CpuSession { model, text: Arc::clone(&self.shared.text), lookup_fixed: false });
-                Idle { engine, draft: cpu.draft.as_ref().map(|(c, w)| Drafter::on(Transformer::on(c.clone(), Arc::clone(w)))) }
+                Idle { engine, draft: cpu.draft.as_ref().map(|(c, w)| Drafter::on(Transformer::on_kv(c.clone(), Arc::clone(w), cpu.kv))) }
             }
             (None, None) => return Err(Error::unsupported("this backend runs one session at a time; drop the other session first")),
         };
@@ -796,11 +805,14 @@ pub struct SynthesizerOptions {
     /// An importance matrix for the quantization, from
     /// [`Synthesizer::collect_imatrix`] (ignored for `F32`).
     pub imatrix: Option<PathBuf>,
+    /// The talker's and the code predictor's KV caches, as
+    /// [`LoadOptions::kv_cache`]: `F32` (the default) or `F16`.
+    pub kv_cache: KvCache,
 }
 
 impl Default for SynthesizerOptions {
     fn default() -> SynthesizerOptions {
-        SynthesizerOptions { format: Format::F32, imatrix: None }
+        SynthesizerOptions { format: Format::F32, imatrix: None, kv_cache: KvCache::F32 }
     }
 }
 
@@ -830,7 +842,7 @@ impl Synthesizer {
     /// [`Synthesizer::load`] with the talker's and the code predictor's
     /// matrices stored as `format` ([`SynthesizerOptions::format`]).
     pub fn load_as(path: impl AsRef<Path>, backend: &Backend, format: Format) -> Result<Synthesizer, Error> {
-        Synthesizer::load_with(path, backend, &SynthesizerOptions { format, imatrix: None })
+        Synthesizer::load_with(path, backend, &SynthesizerOptions { format, ..SynthesizerOptions::default() })
     }
 
     /// [`Synthesizer::load`] as `opts` says; a format or an importance
@@ -869,7 +881,8 @@ impl Synthesizer {
             model.set_pool(ThreadPool::new(&cores).map_err(|e| Error::load(path, e))?);
         }
         let (voices, languages) = (model.voices(), model.languages());
-        let full_precision = !path.is_file() && format == Format::F32;
+        model.set_kv_type(opts.kv_cache);
+        let full_precision = !path.is_file() && format == Format::F32 && opts.kv_cache == KvCache::F32;
         let inner = SynthesizerInner { model: Mutex::new(model), codec, tokenizer, voices, languages, full_precision };
         Ok(Synthesizer { voice: Arc::new(Voice::Qwen3(inner)) })
     }
@@ -3088,8 +3101,9 @@ fn load_engine(path: &Path, opts: &LoadOptions) -> Result<Engine, Error> {
                 Some(p) => Some(crate::format::imatrix::Imatrix::open(p).map_err(|e| Error::load(p, e))?),
                 None => None,
             };
-            let s = CpuSession::open_imatrix(path, opts.l2c_tokenizer.as_deref(), opts.context, opts.format, imatrix.as_ref(), cores.as_deref())
+            let mut s = CpuSession::open_imatrix(path, opts.l2c_tokenizer.as_deref(), opts.context, opts.format, imatrix.as_ref(), cores.as_deref())
                 .map_err(|e| Error::load(path, e))?;
+            s.model.set_kv_type(opts.kv_cache);
             Ok(Engine::Cpu(s))
         }
         Backend::Gpu => gpu(path, opts, None, None),
@@ -3265,7 +3279,13 @@ fn render(text: &Text, prompt: &str, opts: &GenerateOptions) -> String {
 fn summary(engine: &Engine, draft: Option<&Drafter>) -> String {
     let mb = |b: usize| b as f64 / 1e6;
     let mut lines = vec![match engine {
-        Engine::Cpu(s) => format!("weights: {}, {:.1} MB", s.model.weights.format_name(), mb(s.model.weights.bytes())),
+        Engine::Cpu(s) => format!(
+            "weights: {}, {:.1} MB\nKV cache: {}, {:.1} MB",
+            s.model.weights.format_name(),
+            mb(s.model.weights.bytes()),
+            s.model.kv_type().name(),
+            mb(s.model.kv_bytes())
+        ),
         #[cfg(feature = "vulkan")]
         Engine::Gpu(s) => format!("GPU: {}", s.gpu.info.name),
         #[cfg(feature = "hexagon")]
@@ -3573,7 +3593,10 @@ mod tests {
         assert_eq!(tts.collect_imatrix(&["Hi.".to_string()], &im).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
         assert!(!im.exists());
         drop(tts);
-        for opts in [SynthesizerOptions { format: Format::Q4_K_M, imatrix: None }, SynthesizerOptions { format: Format::F32, imatrix: Some(path.clone()) }] {
+        for opts in [
+            SynthesizerOptions { format: Format::Q4_K_M, ..SynthesizerOptions::default() },
+            SynthesizerOptions { format: Format::F32, imatrix: Some(path.clone()), ..SynthesizerOptions::default() },
+        ] {
             assert_eq!(Synthesizer::load_with(&path, &cpu, &opts).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
         }
         std::fs::remove_file(&path).unwrap();
