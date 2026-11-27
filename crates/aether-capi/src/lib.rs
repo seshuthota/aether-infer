@@ -14,8 +14,8 @@
 //!   and are only read during the call.
 
 use aether::{
-    Audio, Backend, Error, ErrorKind, Finish, Format, GenerateOptions, LoadOptions, Message, Model, Penalties, Role, Session, SpeakOptions, SpeechEvent, Stats,
-    Synthesizer, SynthesizerOptions, Tool, TranscribeOptions, Transcriber,
+    Audio, Backend, Error, ErrorKind, Finish, Format, GenerateOptions, KvCache, LoadOptions, Message, Model, Penalties, Role, Session, SpeakOptions,
+    SpeechEvent, Stats, Synthesizer, SynthesizerOptions, Tool, TranscribeOptions, Transcriber,
 };
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -37,6 +37,9 @@ pub const AETHER_FINISH_EOG: c_int = 1;
 pub const AETHER_FINISH_STOP: c_int = 2;
 pub const AETHER_FINISH_CANCELLED: c_int = 3;
 pub const AETHER_FINISH_TOOL_CALLS: c_int = 4;
+
+pub const AETHER_KV_F32: c_int = 0;
+pub const AETHER_KV_F16: c_int = 1;
 
 /// What C holds: a session of the Rust API ([`aether::Session`]) and the
 /// prompt lookup settings (`aether_set_lookup`; draft length 0 = off).
@@ -339,7 +342,7 @@ unsafe fn cores_arg(cores: *const c_char) -> Result<Option<Vec<usize>>, c_int> {
 /// `path` must be null or NUL-terminated; `out` null or writable.
 unsafe fn open(path: *const c_char, out: *mut *mut AetherSession, max_seq: u32, backend: Backend, fallback: Option<Backend>) -> c_int {
     // SAFETY: caller's contract.
-    unsafe { open_with(path, out, max_seq, backend, fallback, None) }
+    unsafe { open_with(path, out, max_seq, backend, fallback, None, LoadOptions::default().kv_cache) }
 }
 
 /// [`open`] with a vision encoder: (mmproj path, image token cap).
@@ -353,6 +356,7 @@ unsafe fn open_with(
     backend: Backend,
     fallback: Option<Backend>,
     vision: Option<(PathBuf, usize, bool)>,
+    kv_cache: KvCache,
 ) -> c_int {
     if out.is_null() {
         set_error("out is null");
@@ -368,7 +372,10 @@ unsafe fn open_with(
         None => (None, LoadOptions::default().image_max_tokens, false),
     };
     let load = |backend| {
-        Model::load(path, &LoadOptions { backend, context: max_seq as usize, mmproj: mmproj.clone(), image_max_tokens, encoders_on_gpu, ..Default::default() })
+        Model::load(
+            path,
+            &LoadOptions { backend, context: max_seq as usize, mmproj: mmproj.clone(), image_max_tokens, encoders_on_gpu, kv_cache, ..Default::default() },
+        )
     };
     let mut model = load(backend);
     if let (Err(e), Some(b)) = (&model, fallback)
@@ -450,7 +457,7 @@ pub unsafe extern "C" fn aether_open_vision(
         };
         let n = if image_max_tokens == 0 { LoadOptions::default().image_max_tokens } else { image_max_tokens as usize };
         // SAFETY: caller's contract.
-        unsafe { open_with(path, out, max_seq, Backend::Cpu { cores }, None, Some((PathBuf::from(mmproj), n, false))) }
+        unsafe { open_with(path, out, max_seq, Backend::Cpu { cores }, None, Some((PathBuf::from(mmproj), n, false)), LoadOptions::default().kv_cache) }
     })
 }
 
@@ -507,7 +514,7 @@ pub unsafe extern "C" fn aether_open_media_gpu(
         };
         let n = if image_max_tokens == 0 { LoadOptions::default().image_max_tokens } else { image_max_tokens as usize };
         // SAFETY: caller's contract.
-        unsafe { open_with(path, out, max_seq, backend, None, Some((PathBuf::from(mmproj), n, false))) }
+        unsafe { open_with(path, out, max_seq, backend, None, Some((PathBuf::from(mmproj), n, false)), LoadOptions::default().kv_cache) }
     })
 }
 
@@ -536,7 +543,17 @@ pub unsafe extern "C" fn aether_open_media_dsp(
         };
         let n = if image_max_tokens == 0 { LoadOptions::default().image_max_tokens } else { image_max_tokens as usize };
         // SAFETY: caller's contract.
-        unsafe { open_with(path, out, max_seq, Backend::Dsp { dir: Some(dir), threads: 6 }, None, Some((PathBuf::from(mmproj), n, false))) }
+        unsafe {
+            open_with(
+                path,
+                out,
+                max_seq,
+                Backend::Dsp { dir: Some(dir), threads: 6 },
+                None,
+                Some((PathBuf::from(mmproj), n, false)),
+                LoadOptions::default().kv_cache,
+            )
+        }
     })
 }
 
@@ -578,7 +595,33 @@ pub unsafe extern "C" fn aether_open_media_encoders_gpu(
         };
         let n = if image_max_tokens == 0 { LoadOptions::default().image_max_tokens } else { image_max_tokens as usize };
         // SAFETY: caller's contract.
-        unsafe { open_with(path, out, max_seq, backend, None, Some((PathBuf::from(mmproj), n, true))) }
+        unsafe { open_with(path, out, max_seq, backend, None, Some((PathBuf::from(mmproj), n, true)), LoadOptions::default().kv_cache) }
+    })
+}
+
+/// [`aether_open`] with the KV cache's element format: `AETHER_KV_F32` or
+/// `AETHER_KV_F16` (half the cache's memory; `LoadOptions::kv_cache`).
+///
+/// # Safety
+/// As [`aether_open`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_open_kv(path: *const c_char, cores: *const c_char, max_seq: u32, kv_cache: c_int, out: *mut *mut AetherSession) -> c_int {
+    guard(|| {
+        let kv = match kv_cache {
+            AETHER_KV_F32 => KvCache::F32,
+            AETHER_KV_F16 => KvCache::F16,
+            _ => {
+                set_error(format!("kv_cache {kv_cache}: expected AETHER_KV_F32 or AETHER_KV_F16"));
+                return AETHER_ERR_ARGUMENT;
+            }
+        };
+        // SAFETY: caller's contract.
+        let cores = match unsafe { cores_arg(cores) } {
+            Ok(c) => c,
+            Err(code) => return code,
+        };
+        // SAFETY: caller's contract.
+        unsafe { open_with(path, out, max_seq, Backend::Cpu { cores }, None, None, kv) }
     })
 }
 
@@ -1105,7 +1148,7 @@ pub unsafe extern "C" fn aether_open_media_dsp_cpu_decode(
         };
         let n = if image_max_tokens == 0 { LoadOptions::default().image_max_tokens } else { image_max_tokens as usize };
         // SAFETY: caller's contract.
-        unsafe { open_with(path, out, max_seq, backend, None, Some((PathBuf::from(mmproj), n, false))) }
+        unsafe { open_with(path, out, max_seq, backend, None, Some((PathBuf::from(mmproj), n, false)), LoadOptions::default().kv_cache) }
     })
 }
 
@@ -1908,7 +1951,7 @@ pub unsafe extern "C" fn aether_synthesizer_open(
             set_error("out is null");
             return AETHER_ERR_ARGUMENT;
         }
-        match Synthesizer::load_with(dir, &Backend::Cpu { cores }, &SynthesizerOptions { format, imatrix }) {
+        match Synthesizer::load_with(dir, &Backend::Cpu { cores }, &SynthesizerOptions { format, imatrix, ..SynthesizerOptions::default() }) {
             Ok(synthesizer) => {
                 // SAFETY: non-null and writable (caller's contract).
                 unsafe { *out = Box::into_raw(Box::new(AetherSynthesizer { synthesizer, json: CString::default() })) };
@@ -2296,6 +2339,28 @@ mod tests {
             let mut json: *const c_char = std::ptr::null();
             assert_eq!(aether_decide(s, req.as_ptr(), &mut json), AETHER_ERR_LOAD);
             assert!(CStr::from_ptr(aether_last_error()).to_str().unwrap().contains("not a decision model"));
+            aether_close(s);
+        }
+    }
+
+    /// `aether_open_kv` with an f16 cache: stories15M's greedy text is still
+    /// llama2.c's (whose cache is f32; no near-tie in these 60 tokens), and
+    /// an unknown format is an argument error.
+    #[test]
+    fn c_abi_open_kv() {
+        let Some(model) = golden("models/stories15M/stories15M.bin") else { return };
+        let path = CString::new(model.to_str().unwrap()).unwrap();
+        let mut s: *mut AetherSession = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(aether_open_kv(path.as_ptr(), std::ptr::null(), 256, 7, &mut s), AETHER_ERR_ARGUMENT);
+            assert!(CStr::from_ptr(aether_last_error()).to_str().unwrap().contains("AETHER_KV_F16"));
+            assert_eq!(aether_open_kv(path.as_ptr(), std::ptr::null(), 256, AETHER_KV_F16, &mut s), AETHER_OK);
+            let mut out = Vec::<u8>::new();
+            let prompt = CString::new("Once upon a time").unwrap();
+            let code = aether_generate(s, prompt.as_ptr(), 0, 0.0, 0.9, 60, 1, collect, &mut out as *mut _ as *mut c_void, std::ptr::null_mut());
+            assert_eq!(code, AETHER_OK);
+            let want = std::fs::read_to_string(golden("stories15M/greedy.txt").unwrap()).unwrap();
+            assert_eq!(String::from_utf8(out).unwrap(), want.trim_end().trim_start_matches("Once upon a time"));
             aether_close(s);
         }
     }

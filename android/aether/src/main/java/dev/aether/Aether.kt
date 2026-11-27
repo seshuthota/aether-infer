@@ -4,6 +4,15 @@ import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
 
+/** The element format of a CPU session's KV cache (ordinals are the C ABI's AETHER_KV_*). */
+enum class KvCache {
+    /** 4 bytes an element. */
+    F32,
+
+    /** 2 bytes an element: half the cache's memory and the bytes attention reads per token. */
+    F16,
+}
+
 /**
  * A loaded model: the engine's C interface (crates/aether-capi/include/aether.h)
  * through the JNI shim in src/main/cpp/aether_jni.c. Use one instance from one thread
@@ -298,7 +307,11 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         }
 
         /** Loads a .gguf file; [cores] like "2-7" (one thread per core). */
-        fun open(path: String, cores: String, maxSeq: Int) = Aether(nativeOpen(path.toByteArray(), cores.toByteArray(), maxSeq))
+        fun open(path: String, cores: String, maxSeq: Int) = Aether(nativeOpen(path.toByteArray(), cores.toByteArray(), maxSeq, -1))
+
+        /** [open] with the KV cache's element format ([KvCache.F16]: half the cache's memory). */
+        fun open(path: String, cores: String, maxSeq: Int, kvCache: KvCache) =
+            Aether(nativeOpen(path.toByteArray(), cores.toByteArray(), maxSeq, kvCache.ordinal))
 
         /**
          * [open] with a vision encoder ([mmproj], llama.cpp's mmproj GGUF): Intern-Decision's
@@ -359,7 +372,7 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         fun openDspCpuDecode(path: String, dir: String, cores: String, maxSeq: Int) =
             Aether(nativeOpenDspCpuDecode(path.toByteArray(), dir.toByteArray(), cores.toByteArray(), maxSeq))
 
-        @JvmStatic private external fun nativeOpen(path: ByteArray, cores: ByteArray, maxSeq: Int): Long
+        @JvmStatic private external fun nativeOpen(path: ByteArray, cores: ByteArray, maxSeq: Int, kvCache: Int): Long
 
         @JvmStatic private external fun nativeOpenVision(path: ByteArray, mmproj: ByteArray, cores: ByteArray, maxSeq: Int, imageMaxTokens: Int): Long
 

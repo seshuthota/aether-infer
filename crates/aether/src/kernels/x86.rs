@@ -15,10 +15,12 @@ use std::sync::OnceLock;
 
 use std::arch::x86_64::*;
 
+use super::kv::KvRow;
+
 /// Whether this CPU has AVX2 and FMA (checked once).
 pub fn has_avx2() -> bool {
     static HAS: OnceLock<bool> = OnceLock::new();
-    *HAS.get_or_init(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"))
+    *HAS.get_or_init(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c"))
 }
 
 #[inline]
@@ -93,37 +95,31 @@ unsafe fn gemv_avx2(out: &mut [f32], x: &[f32], w: &[f32]) {
 
 /// [`crate::kernels::scalar::attention_head`] with AVX2 dots and value sums:
 /// the same scores, softmax and weighted sum, eight floats at a time.
-pub fn attention_head<'a>(out: &mut [f32], q: &[f32], keys: impl Fn(usize) -> &'a [f32], values: impl Fn(usize) -> &'a [f32], pos: usize, scores: &mut [f32]) {
+pub fn attention_head<R: KvRow>(out: &mut [f32], q: &[f32], keys: impl Fn(usize) -> R, values: impl Fn(usize) -> R, pos: usize, scores: &mut [f32]) {
     // SAFETY: `has_avx2` is the dispatch condition.
     unsafe { attention_head_avx2(out, q, keys, values, pos, scores) }
 }
 
-#[target_feature(enable = "avx2,fma")]
-unsafe fn attention_head_avx2<'a>(
-    out: &mut [f32],
-    q: &[f32],
-    keys: impl Fn(usize) -> &'a [f32],
-    values: impl Fn(usize) -> &'a [f32],
-    pos: usize,
-    scores: &mut [f32],
-) {
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn attention_head_avx2<R: KvRow>(out: &mut [f32], q: &[f32], keys: impl Fn(usize) -> R, values: impl Fn(usize) -> R, pos: usize, scores: &mut [f32]) {
     let hs = q.len();
     let scores = &mut scores[..=pos];
     let norm = (hs as f32).sqrt();
     let n8 = hs / 8 * 8;
     let qp = q.as_ptr();
     for (t, s) in scores.iter_mut().enumerate() {
-        let kp = keys(t).as_ptr();
-        // SAFETY: q and this key head both hold hs floats; every vector load
-        // reads 8 floats at j + 8 <= n8 <= hs.
+        let k = keys(t);
+        assert_eq!(k.len(), hs);
+        // SAFETY: q and this key head both hold hs elements; every vector
+        // load reads 8 at j + 8 <= n8 <= hs; F16C comes with `has_avx2`.
         unsafe {
             let mut acc = _mm256_setzero_ps();
             for j in (0..n8).step_by(8) {
-                acc = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add(j)), _mm256_loadu_ps(kp.add(j)), acc);
+                acc = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add(j)), k.load8(j), acc);
             }
             let mut dot = hsum(acc);
             for j in n8..hs {
-                dot += *qp.add(j) * *kp.add(j);
+                dot += *qp.add(j) * k.at(j);
             }
             *s = dot / norm;
         }
@@ -132,17 +128,18 @@ unsafe fn attention_head_avx2<'a>(
     out.fill(0.0);
     let op = out.as_mut_ptr();
     for (t, &a) in scores.iter().enumerate() {
-        let vp = values(t).as_ptr();
+        let v = values(t);
+        assert_eq!(v.len(), hs);
         let a8 = _mm256_set1_ps(a);
-        // SAFETY: out and this value head both hold hs floats; every vector
-        // access is at j + 8 <= n8 <= hs.
+        // SAFETY: out and this value head both hold hs elements; every
+        // vector access is at j + 8 <= n8 <= hs.
         unsafe {
             for j in (0..n8).step_by(8) {
                 let o = _mm256_loadu_ps(op.add(j));
-                _mm256_storeu_ps(op.add(j), _mm256_fmadd_ps(a8, _mm256_loadu_ps(vp.add(j)), o));
+                _mm256_storeu_ps(op.add(j), _mm256_fmadd_ps(a8, v.load8(j), o));
             }
             for j in n8..hs {
-                *op.add(j) += a * *vp.add(j);
+                *op.add(j) += a * v.at(j);
             }
         }
     }

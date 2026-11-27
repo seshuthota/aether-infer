@@ -6,8 +6,8 @@
 //!   aether speak -m LFM3-Audio-2B-Q4_K_M.gguf --mmproj mmproj-LFM3-Audio-2B-Q8_0.gguf -p "Hello there." --voice male
 //!   aether speak -m LFM3-Audio-2B-Q4_K_M.gguf --mmproj MMPROJ --chat -p "What is the capital of France?" -o reply.wav
 
-use crate::args::{Args, Device, Kind};
-use aether::{Audio, Format, GenerateOptions, LoadOptions, Message, Model, SpeakOptions, SpeechEvent, Synthesizer, SynthesizerOptions};
+use crate::args::{Args, CacheType, Device, Kind};
+use aether::{Audio, Format, GenerateOptions, KvCache, LoadOptions, Message, Model, SpeakOptions, SpeechEvent, Synthesizer, SynthesizerOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -40,6 +40,7 @@ top-k 128, repetition penalty 1.1).
   -q FORMAT               a directory's talker and code predictor quantized at load time:
                           f32 (default), q8_0, q5_0, q4_0 or q4_k_m (a GGUF is already quantized)
   --imatrix FILE          quantize -q with this importance matrix (aether imatrix -m DIR)
+  -ctk, -ctv T            KV cache format: f32 (default) or f16 (one for both)
   --list-voices           print the voices and languages, then exit
   --chat                  LFM3-Audio: answer the text (or --audio) as a voice chat, text and
                           speech interleaved; the text on stdout, the speech in -o
@@ -62,8 +63,9 @@ pub fn main(items: Vec<String>) {
     let (mut chat, mut question, mut n_predict) = (false, None::<PathBuf>, 1024usize);
     let mut opts = SpeakOptions::default();
     let mut load = SynthesizerOptions::default();
+    let mut cache = CacheType::default();
     while let Some(flag) = args.next() {
-        if dev.take(&flag, &mut args) {
+        if dev.take(&flag, &mut args) || cache.take(&flag, &mut args) {
             continue;
         }
         match flag.as_str() {
@@ -105,6 +107,7 @@ pub fn main(items: Vec<String>) {
         args.fail("off the CPU, speech runs LFM3-Audio's LM on the GPU or the DSP (-m with --mmproj) only, for now");
     }
     let model = model.unwrap_or_else(|| args.fail("-m MODEL is required"));
+    load.kv_cache = cache.get(&args, KvCache::F32);
     let start = Instant::now();
     if (chat || question.is_some()) && mmproj.is_none() {
         args.fail("--chat and --audio need LFM3-Audio (-m and --mmproj)");

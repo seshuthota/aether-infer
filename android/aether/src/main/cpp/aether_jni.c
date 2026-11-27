@@ -25,11 +25,12 @@ static void throw_error(JNIEnv *env) {
 }
 
 JNIEXPORT jlong JNICALL
-Java_dev_aether_Aether_nativeOpen(JNIEnv *env, jclass cls, jbyteArray path, jbyteArray cores, jint max_seq) {
+Java_dev_aether_Aether_nativeOpen(JNIEnv *env, jclass cls, jbyteArray path, jbyteArray cores, jint max_seq, jint kv_cache) {
     (void)cls;
     char *p = cstr(env, path), *c = cstr(env, cores);
     AetherSession *s = NULL;
-    int code = aether_open(p, c, (uint32_t)max_seq, &s);
+    /* kv_cache < 0: the library's default format. */
+    int code = kv_cache < 0 ? aether_open(p, c, (uint32_t)max_seq, &s) : aether_open_kv(p, c, (uint32_t)max_seq, kv_cache, &s);
     free(p);
     free(c);
     if (code != AETHER_OK) {
