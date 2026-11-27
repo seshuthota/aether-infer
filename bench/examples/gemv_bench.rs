@@ -18,10 +18,13 @@ type Kernel = fn(&mut [f32], &[f32], &[f32]);
 
 fn main() {
     let mut cores = vec![7];
+    let mut supra = false;
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         match flag.as_str() {
             "--cores" => cores = affinity::parse_cpu_list(&it.next().expect("--cores LIST")).unwrap(),
+            // Supra2.5's shapes (plans/supra.md, S6), quantized formats only.
+            "--supra" => supra = true,
             other => panic!("unknown flag {other}"),
         }
     }
@@ -38,7 +41,7 @@ fn main() {
     }
 
     // (rows, cols, what): cache-resident, real layers, DRAM-sized.
-    let shapes = [
+    let classic = [
         (288, 288, "stories15M wq (324 KB, L2)"),
         (768, 288, "stories15M w1 (864 KB, L2)"),
         (32000, 288, "stories15M classifier (36.9 MB)"),
@@ -46,9 +49,17 @@ fn main() {
         (896, 4864, "Qwen2.5-0.5B down (17.4 MB)"),
         (8192, 8192, "synthetic (256 MB, DRAM)"),
     ];
+    let supra_shapes = [
+        (640, 640, "Supra wq (Q4_0 230 KB, L2)"),
+        (1600, 640, "Supra gate (Q4_0 576 KB, L2)"),
+        (640, 1600, "Supra down (Q4_0 576 KB, L2)"),
+        (16384, 640, "Supra classifier (Q8_0 11 MB)"),
+        (8192, 8192, "synthetic (Q4_0 36 MB, DRAM)"),
+    ];
+    let shapes: &[(usize, usize, &str)] = if supra { &supra_shapes } else { &classic };
     println!("# gemv_bench, cores {cores:?}");
     println!("kernel,rows,cols,weight_bytes,median_us,median_gbps,best_gbps,what");
-    for (d, n, what) in shapes {
+    for &(d, n, what) in shapes {
         let mut w = AlignedBuf::zeros(d * n);
         for (i, v) in w.iter_mut().enumerate() {
             *v = ((i % 13) as f32 - 6.0) * 0.01;
@@ -58,7 +69,7 @@ fn main() {
         let bytes = (d * n * 4) as f64;
         // Enough runs for ~0.5 s of samples at a few GB/s, at least 5.
         let iters = ((2e9 / bytes) as usize).clamp(5, 2000);
-        for (name, k) in &kernels {
+        for (name, k) in kernels.iter().filter(|_| !supra) {
             let s = bench(3, iters, || k(black_box(&mut out), black_box(&x), black_box(&w)));
             println!("{name},{d},{n},{},{:.1},{:.2},{:.2},{what}", d * n * 4, s.median / 1e3, bytes / s.median, bytes / s.min);
         }
