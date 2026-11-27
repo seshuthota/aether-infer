@@ -1,0 +1,45 @@
+#version 450
+// LFM3-VL's vision attention, after the q, k, v products of a batch of
+// patches: RMSNorm of each query and key head (its own weight per side),
+// then the axial 2D rotary embedding in the rotate-half layout (pair j is
+// (head[j], head[j + hs/2]); rot[t · hs/2 + j] = (sin, cos) of pair j's
+// angle for patch t, as `vision::axial_rotation`).
+//
+// Workgroup (t, h): patch t, head h of the q heads then the k heads. A
+// patch's row of `qkv` is `stride` floats: q (hq heads), k (hk heads), v.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Qkv { float qkv[]; };
+layout(std430, binding = 1) readonly buffer Qn { float qn[]; };
+layout(std430, binding = 2) readonly buffer Kn { float kn[]; };
+layout(std430, binding = 3) readonly buffer Rot { vec2 rot[]; };
+layout(push_constant) uniform P { uint hs; uint hq; uint stride; float eps; };
+
+shared float v[256];
+shared float part[64];
+
+void main() {
+    uint t = gl_WorkGroupID.x, h = gl_WorkGroupID.y, id = gl_LocalInvocationID.x;
+    uint at = t * stride + h * hs;
+    bool isq = h < hq;
+    float s = 0.0;
+    for (uint i = id; i < hs; i += 64) {
+        v[i] = qkv[at + i];
+        s += v[i] * v[i];
+    }
+    part[id] = s;
+    barrier();
+    for (uint m = 32; m > 0; m >>= 1) {
+        if (id < m) part[id] += part[id + m];
+        barrier();
+    }
+    float inv = inversesqrt(part[0] / float(hs) + eps);
+    for (uint i = id; i < hs; i += 64) v[i] *= inv * (isq ? qn[i] : kn[i]);
+    barrier();
+    uint half_hs = hs / 2;
+    for (uint j = id; j < half_hs; j += 64) {
+        vec2 sc = rot[t * half_hs + j];
+        float a = v[j], z = v[j + half_hs];
+        qkv[at + j] = a * sc.y - z * sc.x;
+        qkv[at + j + half_hs] = a * sc.x + z * sc.y;
+    }
+}

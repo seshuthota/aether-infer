@@ -61,7 +61,7 @@ enum Mat {
 
 /// The matrices `ws` (all the same format), one under the other, as one
 /// owned weight.
-fn concat(ws: &[(&Weight, usize)]) -> Option<Weight> {
+pub(crate) fn concat(ws: &[(&Weight, usize)]) -> Option<Weight> {
     macro_rules! join {
         ($v:ident) => {
             Weight::$v(Store::Owned(ws.iter().map(|(w, _)| if let Weight::$v(b) = w { Some(b.to_vec()) } else { None }).collect::<Option<Vec<_>>>()?.concat()))
@@ -1293,10 +1293,37 @@ impl GpuNet {
         }
     }
 
+    /// [`GemmaGpu::forward_embed`]: a decode step of a given input row
+    /// (LFM3-Audio's speech frames).
+    pub fn forward_embed(&mut self, gpu: &Gpu, row: &[f32], pos: usize) -> Result<&[f32]> {
+        match self {
+            GpuNet::Uniform(_) => Err("given input rows run on the per-layer GPU path (LFM3) only".into()),
+            GpuNet::Gemma(m) => m.forward_embed(gpu, row, pos),
+        }
+    }
+
+    /// [`GemmaGpu::hidden`], on the per-layer path; `None` on the uniform one.
+    pub fn hidden(&self) -> Option<&[f32]> {
+        match self {
+            GpuNet::Uniform(_) => None,
+            GpuNet::Gemma(m) => Some(m.hidden()),
+        }
+    }
+
     pub fn forward_batch(&mut self, gpu: &Gpu, tokens: &[usize], pos: usize) -> Result<&[f32]> {
         match self {
             GpuNet::Uniform(m) => m.forward_batch(gpu, tokens, pos),
             GpuNet::Gemma(m) => m.forward_batch(gpu, tokens, pos),
+        }
+    }
+
+    /// [`GpuNet::forward_batch`] with given rows for some tokens
+    /// ([`GemmaGpu::forward_batch_with`]; LFM3-VL's and LFM3-Audio's LM).
+    pub fn forward_batch_with(&mut self, gpu: &Gpu, tokens: &[usize], pos: usize, embeds: &[(usize, &[f32])]) -> Result<&[f32]> {
+        match self {
+            GpuNet::Uniform(m) if embeds.is_empty() => m.forward_batch(gpu, tokens, pos),
+            GpuNet::Uniform(_) => Err("given embedding rows run on the per-layer GPU path (LFM3) only".into()),
+            GpuNet::Gemma(m) => m.forward_batch_with(gpu, tokens, pos, embeds),
         }
     }
 

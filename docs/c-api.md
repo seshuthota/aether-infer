@@ -34,6 +34,7 @@ cc -O2 -Icrates/aether-capi/include app.c -Ltarget/release -laether
 | `aether_open_gpu(path, cores, max_seq, &s)` | load for the GPU; with `cores`, prompts on the CPU |
 | `aether_open_gpu_cpu_decode(path, cores, max_seq, &s)` | load for the GPU prompt and the CPU decode (Gemma 4, LFM3; twice the memory) |
 | `aether_open_dsp(path, dir, max_seq, &s)` | load for the Hexagon DSP (`dir`: writable) |
+| `aether_open_dsp_cpu_decode(path, dir, cores, max_seq, &s)` | the prompt on the DSP, decode on a CPU copy on `cores` (LFM3, Gemma 4) |
 | `aether_generate(s, prompt, chat, temperature, top_p, max_tokens, seed, cb, user, &stats)` | generate and stream the reply |
 | `aether_chat(s, msgs, n, temperature, top_p, max_tokens, seed, cb, user, &stats_v2)` | the assistant's next message of a conversation, in the chat template |
 | `aether_chat_prompt_len(s, msgs, n, &len)` | the tokens a conversation takes in the template |
@@ -50,12 +51,19 @@ cc -O2 -Icrates/aether-capi/include app.c -Ltarget/release -laether
 | `aether_open_vision(path, mmproj, cores, max_seq, image_max_tokens, &s)` | `aether_open` with a vision encoder (an mmproj GGUF), for images |
 | `aether_decide_images(s, request, images, n, &json)` | `aether_decide` with `n` `AetherImage`s (RGB pixels) |
 | `aether_chat_vision(s, msgs, n, temperature, top_p, max_tokens, seed, cb, user, &stats_v2)` | `aether_chat` with pictures (LFM3-VL): `AetherVisionMessage`s ([vision.md](vision.md)) |
+| `aether_chat_json(s, messages_json, tools_json, temperature, top_p, max_tokens, seed, cb, user, &stats_v2, &reply)` | `aether_chat` with OpenAI-style JSON messages and tools; `reply` the assistant message with its `tool_calls`, finish `AETHER_FINISH_TOOL_CALLS` ([tools.md](tools.md)) |
+| `aether_has_tools(s)` | 1 if the model renders tools |
 | `aether_chat_vision_prompt_len(s, msgs, n, &len)` | the tokens such a conversation takes, its images included |
 | `aether_open_audio(path, mmproj, cores, max_seq, &s)` | `aether_open` with LFM3-Audio's audio mmproj, for audio in and speech out |
+| `aether_open_media_gpu(path, mmproj, cores, max_seq, image_max_tokens, &s)` | LFM3-VL or LFM3-Audio on the GPU, the encoder there too; `cores` given: decode on the CPU |
+| `aether_open_media_dsp(path, mmproj, dir, max_seq, image_max_tokens, &s)` | LFM3-VL or LFM3-Audio with the LM on the DSP, the encoder on the CPU |
+| `aether_open_media_dsp_cpu_decode(path, mmproj, dir, cores, max_seq, image_max_tokens, &s)` | the same with decode on a CPU copy on `cores` |
+| `aether_open_media_encoders_gpu(path, mmproj, cores, dir, max_seq, image_max_tokens, &s)` | LFM3-VL or LFM3-Audio with the encoder on the GPU, the LM on the CPU (`dir` NULL) or the DSP |
 | `aether_chat_audio(s, msgs, n, temperature, top_p, max_tokens, seed, cb, user, &stats_v2)` | `aether_chat` with clips (LFM3-Audio): `AetherAudioMessage`s ([speech.md](speech.md)) |
 | `aether_chat_audio_prompt_len(s, msgs, n, &len)` | the tokens such a conversation takes, its clips included |
 | `aether_chat_speech(s, msgs, n, temperature, top_p, max_tokens, seed, on_text, on_audio, user, &stats_v2)` | a reply in text and speech, interleaved (LFM3-Audio's voice chat; [text-to-speech.md](text-to-speech.md)) |
 | `aether_transcriber_open(dir, cores, &t)` | load a Whisper or Moonshine checkpoint directory for speech to text ([speech.md](speech.md)) |
+| `aether_transcriber_open_gpu(dir, &t)` | Whisper with its encoder on the GPU |
 | `aether_transcriber_from_session(s, &t)` | a transcriber on an LFM3-Audio session's weights (shared; it may outlive the session) |
 | `aether_transcribe(t, samples, n, rate, language, translate, &json)` | 16 kHz mono f32 samples to a transcript: text, language and timed segments as JSON |
 | `aether_transcriber_close(t)` | free the transcriber |
@@ -102,8 +110,9 @@ int role; const char *content; const AetherAudio *audio; size_t n_audio;
 Fields are only added at the end and only `size` bytes are written, so a
 program built against an older header keeps working. `finish` is one of
 `AETHER_FINISH_LENGTH` (`max_tokens` or the context: the reply was cut),
-`_EOG` (the model ended its turn), `_STOP` (a stop string) and `_CANCELLED`
-(the callback returned 0).
+`_EOG` (the model ended its turn), `_STOP` (a stop string), `_CANCELLED`
+(the callback returned 0) and `_TOOL_CALLS` (the model called tools,
+`aether_chat_json`). Values may be added later: treat an unknown one as `_LENGTH`.
 
 Sampling: temperature 0 is greedy; a negative temperature or top-p takes
 the model family's defaults (LFM3's differ: temperature 0.1, top-p 1.0,

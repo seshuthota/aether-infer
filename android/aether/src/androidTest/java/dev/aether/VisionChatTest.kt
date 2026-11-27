@@ -2,6 +2,7 @@ package dev.aether
 
 import android.graphics.BitmapFactory
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -34,6 +35,27 @@ class VisionChatTest {
     private val icon = File(dir, "icon.png")
 
     private fun files() = assumeTrue("$model, $mmproj or $icon missing; adb push them first", model.isFile && mmproj.isFile && icon.isFile)
+
+    /**
+     * [Aether.openMediaDsp] with CPU decode: the prompt (and the vision encoder) on the
+     * DSP, the reply on the CPU; the same answer as transformers' (and as [chatsAboutABitmap]).
+     */
+    @Test
+    fun chatsOnTheDsp() {
+        files()
+        val image = Aether.Image.of(BitmapFactory.decodeFile(icon.path))
+        val files = InstrumentationRegistry.getInstrumentation().targetContext.filesDir.path
+        Aether.openMediaDsp(model.path, mmproj.path, files, "2-7", 1024).use { s ->
+            assertTrue(s.decodeOnCpu)
+            s.setThinking(false)
+            val ask = listOf(Aether.Message(Aether.Role.USER, "Describe the image in one sentence.", listOf(image)))
+            assertEquals(84, s.promptLength(ask))
+            val out = StringBuilder()
+            val st = s.chat(ask, 0f, 1f, 32, 1) { out.append(String(it, Charsets.UTF_8)); true }
+            assertTrue(out.toString(), out.startsWith("The image shows a red circle with a white cross"))
+            assertEquals(84, st.prefillTokens)
+        }
+    }
 
     @Test
     fun chatsAboutABitmap() {

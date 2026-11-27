@@ -12,6 +12,7 @@
 //! `tokenizer.chat_template` names ([`ChatTemplate::detect`]).
 
 use crate::audio::Audio;
+use crate::format::json::Json;
 use crate::image::Image;
 
 /// The system message Qwen2.5's template uses when none is given.
@@ -24,6 +25,9 @@ pub enum ChatTemplate {
     /// Plain ChatML ([`chatml_messages`]), with the system message the
     /// template puts first when the conversation has none.
     ChatMl { default_system: Option<String> },
+    /// Qwen2.5's ChatML ([`qwen25_messages`]): its default system message,
+    /// and tools, calls and results in Hermes' JSON form.
+    Qwen25 { default_system: String },
     /// Qwen3's ChatML with a reasoning block ([`qwen3_messages`]).
     Qwen3,
     /// Qwen3.5's ChatML with a reasoning block ([`qwen35_messages`]).
@@ -66,7 +70,59 @@ impl ChatTemplate {
         if t.contains("enable_thinking is defined and enable_thinking is true") {
             return ChatTemplate::Qwen35;
         }
-        ChatTemplate::ChatMl { default_system: default_system(t) }
+        // Qwen2.5's: ChatML with its tools block (`<tools>`, and calls as
+        // JSON in `<tool_call>`).
+        let system = default_system(t);
+        if let Some(d) = &system
+            && t.contains("<tools>")
+            && t.contains("<tool_call>")
+        {
+            return ChatTemplate::Qwen25 { default_system: d.clone() };
+        }
+        ChatTemplate::ChatMl { default_system: system }
+    }
+
+    /// Whether the engine renders this template's tools, calls and results.
+    pub fn has_tools(&self) -> bool {
+        matches!(self, ChatTemplate::Lfm3 | ChatTemplate::Qwen25 { .. } | ChatTemplate::Qwen3 | ChatTemplate::Qwen35 | ChatTemplate::Llama3)
+    }
+
+    /// The texts a call starts with in a reply.
+    pub(crate) fn call_open(&self) -> &'static [&'static str] {
+        use crate::toolcall::{CALL_OPEN, LLAMA3_CALL_OPEN, LLAMA3_PYTHON_TAG};
+        match self {
+            ChatTemplate::Llama3 => &[LLAMA3_CALL_OPEN, LLAMA3_PYTHON_TAG],
+            _ => &[CALL_OPEN],
+        }
+    }
+
+    /// What the template refuses to render with tools (its
+    /// `raise_exception`s): Llama 3's one call a message, and its tools
+    /// with no message after the system one to put them in.
+    pub fn check_tools(&self, messages: &[Message], tools: &[Tool]) -> Result<(), String> {
+        if *self != ChatTemplate::Llama3 {
+            return Ok(());
+        }
+        if messages.iter().any(|m| m.tool_calls.len() > 1) {
+            return Err("Llama 3's template takes one tool call a message".into());
+        }
+        let system = messages.first().is_some_and(|m| m.role == Role::System);
+        if !tools.is_empty() && messages.len() == usize::from(system) {
+            return Err("Llama 3's template puts the tools in the first user message, and there is none".into());
+        }
+        Ok(())
+    }
+
+    /// The calls in the text a reply wrote from its first `<tool_call>` on,
+    /// in this template's format; `None` if it is not that.
+    pub(crate) fn parse_tool_calls(&self, text: &str, tools: &[Tool]) -> Option<Vec<ToolCall>> {
+        match self {
+            ChatTemplate::Lfm3 => crate::toolcall::parse_xml(text, tools, false),
+            ChatTemplate::Qwen35 => crate::toolcall::parse_xml(text, tools, true),
+            ChatTemplate::Qwen25 { .. } | ChatTemplate::Qwen3 => crate::toolcall::parse_hermes(text),
+            ChatTemplate::Llama3 => crate::toolcall::parse_llama3(text),
+            _ => None,
+        }
     }
 
     /// Whether the template reasons unless told not to (LFM3 and Qwen3 do;
@@ -76,14 +132,16 @@ impl ChatTemplate {
     }
 
     /// The conversation in this template, ready for the assistant's next
-    /// message; `None` for [`ChatTemplate::Unsupported`].
-    pub fn render(&self, messages: &[Message], thinking: bool) -> Option<String> {
+    /// message; `None` for [`ChatTemplate::Unsupported`]. `tools` only for a
+    /// template that [`ChatTemplate::has_tools`].
+    pub fn render(&self, messages: &[Message], tools: &[Tool], thinking: bool) -> Option<String> {
         Some(match self {
             ChatTemplate::ChatMl { default_system } => chatml_messages(messages, default_system.as_deref()),
-            ChatTemplate::Qwen3 => qwen3_messages(messages, thinking),
-            ChatTemplate::Qwen35 => qwen35_messages(messages, thinking),
-            ChatTemplate::Lfm3 => lfm3_messages(messages, thinking),
-            ChatTemplate::Llama3 => llama3_messages(messages),
+            ChatTemplate::Qwen25 { default_system } => qwen25_messages(messages, tools, default_system),
+            ChatTemplate::Qwen3 => qwen3_messages(messages, tools, thinking),
+            ChatTemplate::Qwen35 => qwen35_messages(messages, tools, thinking),
+            ChatTemplate::Lfm3 => lfm3_messages(messages, tools, thinking),
+            ChatTemplate::Llama3 => llama3_messages(messages, tools),
             ChatTemplate::Unsupported => return None,
         })
     }
@@ -114,6 +172,9 @@ pub enum Role {
     System,
     User,
     Assistant,
+    /// A tool's result ([`Message::tool`]), for the call its
+    /// [`Message::tool_call_id`] names.
+    Tool,
 }
 
 impl Role {
@@ -122,6 +183,7 @@ impl Role {
             Role::System => "system",
             Role::User => "user",
             Role::Assistant => "assistant",
+            Role::Tool => "tool",
         }
     }
 }
@@ -138,19 +200,124 @@ pub struct Message {
     /// The audio clips, in order (16 kHz mono for LFM3-Audio); the
     /// template puts them before the text, after any images.
     pub audio: Vec<Audio>,
+    /// An assistant message's calls to tools, after its text.
+    pub tool_calls: Vec<ToolCall>,
+    /// A [`Role::Tool`] message: the id of the call it answers.
+    pub tool_call_id: Option<String>,
+}
+
+/// A function the model may call: OpenAI's `{"type": "function",
+/// "function": {...}}` or the function object itself (`name`,
+/// `description`, `parameters` as a JSON Schema). Kept as given, keys in
+/// order: the templates print it as it is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tool {
+    /// The function object.
+    function: Json,
+    /// The tool object around it, when given (`defer_loading` may be set
+    /// there).
+    outer: Option<Json>,
+}
+
+impl Tool {
+    /// A tool from its JSON (an object with a string `name`, or one whose
+    /// `function` is).
+    pub fn from_json(text: &str) -> Result<Tool, crate::api::Error> {
+        let bad = |m: &str| crate::api::Error::invalid(format!("a tool: {m}"));
+        let v = Json::parse(text).map_err(|e| bad(&e.to_string()))?;
+        let (function, outer) = match v.get("function") {
+            Some(f) => (f.clone(), Some(v)),
+            None => (v, None),
+        };
+        if function.as_object().is_none() || function.get("name").and_then(Json::as_str).is_none_or(str::is_empty) {
+            return Err(bad("expected an object with a string \"name\" (or a \"function\" that is one)"));
+        }
+        Ok(Tool { function, outer })
+    }
+
+    pub fn name(&self) -> &str {
+        self.function.get("name").and_then(Json::as_str).unwrap_or_default()
+    }
+
+    /// The function object as the caller gave it.
+    pub fn function_json(&self) -> String {
+        self.function.to_python_compact()
+    }
+
+    /// The tool as given (the outer object when there is one): what the
+    /// Qwen templates print.
+    fn as_given(&self) -> &Json {
+        self.outer.as_ref().unwrap_or(&self.function)
+    }
+
+    /// The JSON Schema `type` of parameter `arg`, if the tool gives one.
+    pub(crate) fn parameter_type(&self, arg: &str) -> Option<&str> {
+        self.function.get("parameters")?.get("properties")?.get(arg)?.get("type")?.as_str()
+    }
+
+    /// LFM3's `defer_loading`: a tool the template leaves out of the list
+    /// (the app hands it over later in a tool result).
+    fn deferred(&self) -> bool {
+        let on = |v: Option<&Json>| v.is_some_and(truthy);
+        on(self.function.get("defer_loading")) || on(self.outer.as_ref().and_then(|o| o.get("defer_loading")))
+    }
+}
+
+/// A call to a tool: its function's name and its arguments (a JSON object,
+/// keys in order). `id` ties a [`Role::Tool`] result to it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCall {
+    pub id: Option<String>,
+    pub name: String,
+    arguments: Json,
+}
+
+impl ToolCall {
+    /// `arguments`: a JSON object (`{}` for none).
+    pub fn new(id: Option<String>, name: impl Into<String>, arguments: &str) -> Result<ToolCall, crate::api::Error> {
+        let v = Json::parse(arguments).map_err(|e| crate::api::Error::invalid(format!("a tool call's arguments: {e}")))?;
+        if v.as_object().is_none() {
+            return Err(crate::api::Error::invalid("a tool call's arguments must be a JSON object"));
+        }
+        Ok(ToolCall { id, name: name.into(), arguments: v })
+    }
+
+    /// A parsed call (no id: the caller assigns one if it keeps them).
+    pub(crate) fn from_parts(name: &str, arguments: Json) -> ToolCall {
+        ToolCall { id: None, name: name.to_string(), arguments }
+    }
+
+    /// The arguments as JSON text (Python's `json.dumps` form).
+    pub fn arguments(&self) -> String {
+        self.arguments.to_python_compact()
+    }
+}
+
+/// Jinja's truth of a value: false, null, 0, "" and empty containers are
+/// false.
+fn truthy(v: &Json) -> bool {
+    match v {
+        Json::Null => false,
+        Json::Bool(b) => *b,
+        Json::Num(n) => *n != 0.0,
+        Json::Int(d) => d.trim_start_matches('-').chars().any(|c| c != '0'),
+        Json::Str(s) => !s.is_empty(),
+        Json::Arr(a) => !a.is_empty(),
+        Json::Obj(o) => !o.is_empty(),
+    }
 }
 
 impl Message {
     pub fn new(role: Role, content: impl Into<String>) -> Message {
-        Message { role, content: content.into(), images: Vec::new(), audio: Vec::new() }
+        Message { role, content: content.into(), images: Vec::new(), audio: Vec::new(), tool_calls: Vec::new(), tool_call_id: None }
     }
     /// A user message with pictures, which come before its text.
     pub fn user_with_images(content: impl Into<String>, images: Vec<Image>) -> Message {
-        Message { role: Role::User, content: content.into(), images, audio: Vec::new() }
+        Message { images, ..Message::user(content) }
     }
     /// A user message with recordings, which come before its text.
     pub fn user_with_audio(content: impl Into<String>, audio: Vec<Audio>) -> Message {
-        Message { role: Role::User, content: content.into(), images: Vec::new(), audio }
+        Message { audio, ..Message::user(content) }
     }
     pub fn system(content: impl Into<String>) -> Message {
         Message::new(Role::System, content)
@@ -160,6 +327,128 @@ impl Message {
     }
     pub fn assistant(content: impl Into<String>) -> Message {
         Message::new(Role::Assistant, content)
+    }
+    /// An assistant message that calls tools (after its text, if any).
+    pub fn assistant_with_tool_calls(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Message {
+        Message { tool_calls, ..Message::assistant(content) }
+    }
+    /// A tool's result, for the call `call_id` names (if the app keeps ids).
+    pub fn tool(call_id: Option<String>, content: impl Into<String>) -> Message {
+        Message { tool_call_id: call_id, ..Message::new(Role::Tool, content) }
+    }
+}
+
+impl Message {
+    /// A conversation from OpenAI's `messages` JSON array, text only: each
+    /// `{"role", "content", "tool_calls", "tool_call_id"}`, the role
+    /// `system` (or `developer`), `user`, `assistant` or `tool`, the content
+    /// a string, null, or an array of `{"type": "text", "text"}` parts, the
+    /// calls `{"id", "type": "function", "function": {"name", "arguments"}}`
+    /// with the arguments a JSON string or an object. What the C ABI's
+    /// `aether_chat_json` takes.
+    pub fn list_from_json(text: &str) -> Result<Vec<Message>, crate::api::Error> {
+        let bad = |m: String| crate::api::Error::invalid(m);
+        let v = Json::parse(text).map_err(|e| bad(format!("messages: {e}")))?;
+        let list = v.as_array().ok_or_else(|| bad("messages: expected a JSON array".into()))?;
+        list.iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let role = match m.get("role").and_then(Json::as_str) {
+                    Some("system" | "developer") => Role::System,
+                    Some("user") => Role::User,
+                    Some("assistant") => Role::Assistant,
+                    Some("tool") => Role::Tool,
+                    Some(r) => return Err(bad(format!("messages[{i}]: the role {r:?} is not one of system, user, assistant, tool"))),
+                    None => return Err(bad(format!("messages[{i}] has no \"role\""))),
+                };
+                let content = match m.get("content") {
+                    None | Some(Json::Null) => String::new(),
+                    Some(Json::Str(s)) => s.clone(),
+                    Some(Json::Arr(parts)) => {
+                        let mut text = String::new();
+                        for p in parts {
+                            match (p.get("type").and_then(Json::as_str), p.get("text").and_then(Json::as_str)) {
+                                (Some("text"), Some(t)) => text.push_str(t),
+                                (t, _) => return Err(bad(format!("messages[{i}]: content parts of type {t:?}: only text parts here"))),
+                            }
+                        }
+                        text
+                    }
+                    Some(_) => return Err(bad(format!("messages[{i}]: \"content\" must be a string or an array of text parts"))),
+                };
+                let tool_calls = match m.get("tool_calls") {
+                    None | Some(Json::Null) => Vec::new(),
+                    Some(Json::Arr(calls)) => calls
+                        .iter()
+                        .enumerate()
+                        .map(|(k, c)| {
+                            let at = |e: String| bad(format!("messages[{i}].tool_calls[{k}]: {e}"));
+                            let f = c.get("function").ok_or_else(|| at("no \"function\"".into()))?;
+                            let name = f.get("name").and_then(Json::as_str).ok_or_else(|| at("no function \"name\"".into()))?;
+                            let args = match f.get("arguments") {
+                                None | Some(Json::Null) => "{}".to_string(),
+                                Some(Json::Str(s)) if s.trim().is_empty() => "{}".to_string(),
+                                Some(Json::Str(s)) => s.clone(),
+                                Some(v) => v.to_python_compact(),
+                            };
+                            let id = c.get("id").and_then(Json::as_str).map(str::to_string);
+                            ToolCall::new(id, name, &args).map_err(|e| at(e.to_string()))
+                        })
+                        .collect::<Result<_, _>>()?,
+                    Some(_) => return Err(bad(format!("messages[{i}]: \"tool_calls\" must be an array"))),
+                };
+                if !tool_calls.is_empty() && role != Role::Assistant {
+                    return Err(bad(format!("messages[{i}]: only the assistant's messages make tool calls")));
+                }
+                let tool_call_id = m.get("tool_call_id").and_then(Json::as_str).map(str::to_string);
+                Ok(Message { tool_calls, tool_call_id, ..Message::new(role, content) })
+            })
+            .collect()
+    }
+
+    /// The message as OpenAI's JSON: `{"role", "content", "tool_calls"}`
+    /// (the calls with `"type": "function"` and their arguments as a JSON
+    /// string, a call without an id given `call_<n>`, its index), ready to
+    /// send back in the next request's `messages`.
+    pub fn to_json(&self) -> String {
+        let mut pairs = vec![("role".to_string(), Json::Str(self.role.name().into())), ("content".to_string(), Json::Str(self.content.clone()))];
+        if !self.tool_calls.is_empty() {
+            let calls = self
+                .tool_calls
+                .iter()
+                .enumerate()
+                .map(|(n, c)| {
+                    let function = Json::Obj(vec![("name".into(), Json::Str(c.name.clone())), ("arguments".into(), Json::Str(c.arguments()))]);
+                    let id = c.id.clone().unwrap_or_else(|| format!("call_{n}"));
+                    Json::Obj(vec![("id".into(), Json::Str(id)), ("type".into(), Json::Str("function".into())), ("function".into(), function)])
+                })
+                .collect();
+            pairs.push(("tool_calls".into(), Json::Arr(calls)));
+        }
+        if let Some(id) = &self.tool_call_id {
+            pairs.push(("tool_call_id".into(), Json::Str(id.clone())));
+        }
+        Json::Obj(pairs).to_python_compact()
+    }
+}
+
+impl Tool {
+    /// The tools of OpenAI's `tools` JSON array (each as
+    /// [`Tool::from_json`]); `null` or an empty text is none.
+    pub fn list_from_json(text: &str) -> Result<Vec<Tool>, crate::api::Error> {
+        if text.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let v = Json::parse(text).map_err(|e| crate::api::Error::invalid(format!("tools: {e}")))?;
+        match v {
+            Json::Null => Ok(Vec::new()),
+            Json::Arr(items) => items
+                .iter()
+                .enumerate()
+                .map(|(i, t)| Tool::from_json(&t.to_python_compact()).map_err(|e| crate::api::Error::invalid(format!("tools[{i}]: {e}"))))
+                .collect(),
+            _ => Err(crate::api::Error::invalid("tools: expected a JSON array")),
+        }
     }
 }
 
@@ -198,31 +487,53 @@ pub fn chatml(system: &str, user: &str) -> String {
 /// first output), with an empty `<think>\n\n</think>\n\n` block with it
 /// off. HF refuses a conversation without a user message; this renders it
 /// as ChatML turns as they are.
-pub fn qwen3_messages(messages: &[Message], thinking: bool) -> String {
+pub fn qwen3_messages(messages: &[Message], tools: &[Tool], thinking: bool) -> String {
     let mut s = String::new();
-    let last_user = messages.iter().rposition(|m| m.role == Role::User);
+    // With tools, the first system message goes in the tools' system turn.
+    let mut skip_first = false;
+    if !tools.is_empty() {
+        s.push_str("<|im_start|>system\n");
+        if let Some(first) = messages.first().filter(|m| m.role == Role::System) {
+            s.push_str(&first.content);
+            s.push_str("\n\n");
+            skip_first = true;
+        }
+        s.push_str(&hermes_tools(tools));
+        s.push_str("<|im_end|>\n");
+    }
+    let last_user = last_query(messages, |c| c);
     for (i, m) in messages.iter().enumerate() {
         let content = m.content.as_str();
-        if m.role != Role::Assistant {
-            s.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", m.role.name(), content));
-            continue;
-        }
-        // The reasoning spans the text before the first closing tag; the
-        // answer is what follows the last one.
-        let (reasoning, answer) = match content.split_once("</think>") {
-            Some((before, _)) => {
-                let reasoning = before.trim_end_matches('\n').rsplit_once("<think>").map_or("", |(_, r)| r).trim_start_matches('\n');
-                let answer = content.rsplit_once("</think>").map_or("", |(_, a)| a).trim_start_matches('\n');
-                (reasoning.trim_matches('\n'), answer)
+        match m.role {
+            Role::System if i == 0 && skip_first => {}
+            Role::System | Role::User => s.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", m.role.name(), content)),
+            Role::Tool => tool_response(&mut s, messages, i, content, i == 0),
+            Role::Assistant => {
+                // The reasoning spans the text before the first closing tag;
+                // the answer is what follows the last one.
+                let (reasoning, answer) = match content.split_once("</think>") {
+                    Some((before, _)) => {
+                        let reasoning = before.trim_end_matches('\n').rsplit_once("<think>").map_or("", |(_, r)| r).trim_start_matches('\n');
+                        let answer = content.rsplit_once("</think>").map_or("", |(_, a)| a).trim_start_matches('\n');
+                        (reasoning.trim_matches('\n'), answer)
+                    }
+                    None => ("", content),
+                };
+                s.push_str("<|im_start|>assistant\n");
+                if last_user.is_some_and(|u| i > u) && (i + 1 == messages.len() || !reasoning.is_empty()) {
+                    s.push_str(&format!("<think>\n{reasoning}\n</think>\n\n{}", answer.trim_start_matches('\n')));
+                } else {
+                    s.push_str(answer);
+                }
+                for (k, call) in m.tool_calls.iter().enumerate() {
+                    if k > 0 || !answer.is_empty() {
+                        s.push('\n');
+                    }
+                    s.push_str(&hermes_call(call));
+                }
+                s.push_str("<|im_end|>\n");
             }
-            None => ("", content),
-        };
-        s.push_str("<|im_start|>assistant\n");
-        if last_user.is_some_and(|u| i > u) && (i + 1 == messages.len() || !reasoning.is_empty()) {
-            s.push_str(&format!("<think>\n{reasoning}\n</think>\n\n"));
         }
-        s.push_str(answer);
-        s.push_str("<|im_end|>\n");
     }
     s.push_str("<|im_start|>assistant\n");
     // Thinking on writes nothing more: the model opens the block itself.
@@ -230,6 +541,91 @@ pub fn qwen3_messages(messages: &[Message], thinking: bool) -> String {
         s.push_str("<think>\n\n</think>\n\n");
     }
     s
+}
+
+/// Qwen2.5's template (checked against HF `apply_chat_template`): ChatML,
+/// its default system message when the conversation starts without one;
+/// with tools, the system turn carries them after the system text.
+/// Calls and results are written as Qwen3's ([`hermes_call`]), an
+/// assistant message with calls dropping an empty text.
+pub fn qwen25_messages(messages: &[Message], tools: &[Tool], default_system: &str) -> String {
+    let first_system = messages.first().filter(|m| m.role == Role::System);
+    let system = first_system.map_or(default_system, |m| m.content.as_str());
+    let mut s = String::from("<|im_start|>system\n");
+    s.push_str(system);
+    if !tools.is_empty() {
+        s.push_str("\n\n");
+        s.push_str(&hermes_tools(tools));
+    }
+    s.push_str("<|im_end|>\n");
+    for (i, m) in messages.iter().enumerate() {
+        match m.role {
+            Role::System if i == 0 => {}
+            Role::Tool => tool_response(&mut s, messages, i, &m.content, i == 0),
+            Role::Assistant if !m.tool_calls.is_empty() => {
+                s.push_str("<|im_start|>assistant");
+                if !m.content.is_empty() {
+                    s.push('\n');
+                    s.push_str(&m.content);
+                }
+                for call in &m.tool_calls {
+                    s.push('\n');
+                    s.push_str(&hermes_call(call));
+                }
+                s.push_str("<|im_end|>\n");
+            }
+            _ => s.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", m.role.name(), m.content)),
+        }
+    }
+    s.push_str("<|im_start|>assistant\n");
+    s
+}
+
+/// The index of the last user message that is not a wrapped tool result
+/// (`<tool_response>...</tool_response>`, after `view` of its text): the
+/// Qwen templates' `last_query_index`.
+fn last_query(messages: &[Message], view: impl Fn(&str) -> &str) -> Option<usize> {
+    messages.iter().rposition(|m| {
+        let c = view(&m.content);
+        m.role == Role::User && !(c.starts_with("<tool_response>") && c.ends_with("</tool_response>"))
+    })
+}
+
+/// A tool result in the Qwen templates: consecutive results share one user
+/// turn. `open_first`: whether a result that starts the conversation opens
+/// the turn (Qwen2.5 and Qwen3; Qwen3.5 does not).
+fn tool_response(s: &mut String, messages: &[Message], i: usize, content: &str, open_first: bool) {
+    let after_other = i > 0 && messages[i - 1].role != Role::Tool;
+    if after_other || (i == 0 && open_first) {
+        s.push_str("<|im_start|>user");
+    }
+    s.push_str(&format!("\n<tool_response>\n{content}\n</tool_response>"));
+    if messages.get(i + 1).is_none_or(|n| n.role != Role::Tool) {
+        s.push_str("<|im_end|>\n");
+    }
+}
+
+/// The tools block of Qwen2.5 and Qwen3 (Hermes' form): each tool as given,
+/// `tojson`, then how to call one.
+fn hermes_tools(tools: &[Tool]) -> String {
+    let mut s = String::from(
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+         You are provided with function signatures within <tools></tools> XML tags:\n<tools>",
+    );
+    for t in tools {
+        s.push('\n');
+        s.push_str(&t.as_given().to_python_compact());
+    }
+    s.push_str(
+        "\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n\
+         <tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
+    );
+    s
+}
+
+/// One call in Hermes' form: `<tool_call>\n{"name": ..., "arguments": ...}\n</tool_call>`.
+fn hermes_call(call: &ToolCall) -> String {
+    format!("<tool_call>\n{{\"name\": \"{}\", \"arguments\": {}}}\n</tool_call>", call.name, call.arguments())
 }
 
 /// Qwen3.5's template (text only; checked against HF
@@ -241,34 +637,91 @@ pub fn qwen3_messages(messages: &[Message], thinking: bool) -> String {
 /// empty `<think>\n\n</think>\n\n` block with it off (the default). HF
 /// refuses a system message after the first, or a conversation without a
 /// user message; these render them as ChatML turns as they are.
-pub fn qwen35_messages(messages: &[Message], thinking: bool) -> String {
+pub fn qwen35_messages(messages: &[Message], tools: &[Tool], thinking: bool) -> String {
     let mut s = String::new();
-    let last_user = messages.iter().rposition(|m| m.role == Role::User);
-    for (i, m) in messages.iter().enumerate() {
-        let content = m.content.trim();
-        s.push_str(&format!("<|im_start|>{}\n", m.role.name()));
-        if m.role == Role::Assistant {
-            let (reasoning, answer) = match content.split_once("</think>") {
-                Some((before, _)) => {
-                    let reasoning = before.trim_end_matches('\n');
-                    let reasoning = reasoning.rsplit_once("<think>").map_or(reasoning, |(_, r)| r).trim_start_matches('\n');
-                    let after = content.rsplit_once("</think>").map_or("", |(_, a)| a);
-                    (reasoning.trim(), after.trim_start_matches('\n'))
-                }
-                None => ("", content),
-            };
-            if last_user.is_some_and(|u| i > u) {
-                s.push_str(&format!("<think>\n{reasoning}\n</think>\n\n"));
+    // With tools, the system turn is the tools block, then the first system
+    // message's text (trimmed) if it has any.
+    let mut skip_first = false;
+    if !tools.is_empty() {
+        s.push_str("<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>");
+        for t in tools {
+            s.push('\n');
+            s.push_str(&t.as_given().to_python_compact());
+        }
+        s.push_str("\n</tools>");
+        s.push_str(QWEN35_CALL_FORMAT);
+        if let Some(first) = messages.first().filter(|m| m.role == Role::System) {
+            let c = first.content.trim();
+            if !c.is_empty() {
+                s.push_str("\n\n");
+                s.push_str(c);
             }
-            s.push_str(answer);
-        } else {
-            s.push_str(content);
+            skip_first = true;
         }
         s.push_str("<|im_end|>\n");
+    }
+    let last_user = last_query(messages, str::trim);
+    for (i, m) in messages.iter().enumerate() {
+        let content = m.content.trim();
+        match m.role {
+            Role::System if i == 0 && skip_first => {}
+            Role::Tool => tool_response(&mut s, messages, i, content, false),
+            Role::Assistant => {
+                s.push_str("<|im_start|>assistant\n");
+                let (reasoning, answer) = match content.split_once("</think>") {
+                    Some((before, _)) => {
+                        let reasoning = before.trim_end_matches('\n');
+                        let reasoning = reasoning.rsplit_once("<think>").map_or(reasoning, |(_, r)| r).trim_start_matches('\n');
+                        let after = content.rsplit_once("</think>").map_or("", |(_, a)| a);
+                        (reasoning.trim(), after.trim_start_matches('\n'))
+                    }
+                    None => ("", content),
+                };
+                if last_user.is_some_and(|u| i > u) {
+                    s.push_str(&format!("<think>\n{reasoning}\n</think>\n\n"));
+                }
+                s.push_str(answer);
+                for (k, call) in m.tool_calls.iter().enumerate() {
+                    if k > 0 {
+                        s.push('\n');
+                    } else if !answer.trim().is_empty() {
+                        s.push_str("\n\n");
+                    }
+                    s.push_str(&format!("<tool_call>\n<function={}>\n", call.name));
+                    for (name, v) in call.arguments.as_object().unwrap_or_default() {
+                        s.push_str(&format!("<parameter={name}>\n{}\n</parameter>\n", python_str(v)));
+                    }
+                    s.push_str("</function>\n</tool_call>");
+                }
+                s.push_str("<|im_end|>\n");
+            }
+            Role::System | Role::User => s.push_str(&format!("<|im_start|>{}\n{content}<|im_end|>\n", m.role.name())),
+        }
     }
     s.push_str("<|im_start|>assistant\n");
     s.push_str(if thinking { "<think>\n" } else { "<think>\n\n</think>\n\n" });
     s
+}
+
+/// What Qwen3.5's tools block says after the list.
+const QWEN35_CALL_FORMAT: &str = "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n\
+<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n\
+<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n\
+<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n\
+- Required parameters MUST be specified\n\
+- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n\
+- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
+
+/// Qwen3.5's argument value: an object or array as `tojson`, anything else
+/// as Python's `str` (`True`, `None`, a string as it is).
+fn python_str(v: &Json) -> String {
+    match v {
+        Json::Str(s) => s.clone(),
+        Json::Bool(true) => "True".into(),
+        Json::Bool(false) => "False".into(),
+        Json::Null => "None".into(),
+        v => v.to_python_compact(),
+    }
 }
 
 /// One image in LFM3-VL's template, before the processor expands it.
@@ -282,48 +735,107 @@ pub const LFM3_IMAGE: &str = "<|vision_start|><|image|><|vision_end|>";
 /// in front if it has none). The open assistant turn starts with `<think>`
 /// with thinking on (the model's default), with `<think></think>` with it
 /// off.
-pub fn lfm3_messages(messages: &[Message], thinking: bool) -> String {
+pub fn lfm3_messages(messages: &[Message], tools: &[Tool], thinking: bool) -> String {
     let mut s = String::from("<|startoftext|>");
     let mut rest = messages;
+    let mut system = String::new();
     if let Some((first, after)) = messages.split_first()
         && first.role == Role::System
     {
-        if !first.content.is_empty() {
-            s.push_str(&format!("<|im_start|>system\n{}<|im_end|>\n", first.content));
-        }
+        system.push_str(&first.content);
         rest = after;
     }
+    // The tools (but those loaded later), one `tojson` line each, after the
+    // system message.
+    let lines: Vec<String> = tools.iter().filter(|t| !t.deferred()).map(|t| lfm3_tool_json(&t.function)).collect();
+    if !lines.is_empty() {
+        if !system.is_empty() {
+            system.push_str("\n\n");
+        }
+        system.push_str(&format!("<tools>\n{}\n</tools>", lines.join("\n")));
+    }
+    if !system.is_empty() {
+        s.push_str(&format!("<|im_start|>system\n{system}<|im_end|>\n"));
+    }
     let last_user = rest.iter().rposition(|m| m.role == Role::User);
+    // Results for one call in consecutive messages go in one turn.
+    let mut pending: Vec<&str> = Vec::new();
     for (i, m) in rest.iter().enumerate() {
+        let same_call =
+            |n: &Message| n.role == Role::Tool && m.tool_call_id.as_deref().is_some_and(|id| !id.is_empty() && n.tool_call_id.as_deref() == Some(id));
+        if m.role == Role::Tool && rest.get(i + 1).is_some_and(same_call) {
+            if !m.content.is_empty() {
+                pending.push(&m.content);
+            }
+            continue;
+        }
         s.push_str(&format!("<|im_start|>{}\n", m.role.name()));
-        if m.role == Role::Assistant {
-            let keep_thinking = last_user.is_none_or(|u| i > u);
-            if keep_thinking {
-                if !m.content.contains("</think>") {
+        match m.role {
+            Role::Assistant => {
+                let keep_thinking = last_user.is_none_or(|u| i > u);
+                if keep_thinking {
+                    if !m.content.contains("</think>") {
+                        s.push_str("<think></think>");
+                    }
+                    s.push_str(&m.content);
+                } else {
+                    let answer = match m.content.rsplit_once("</think>") {
+                        Some((_, after)) => after.trim(),
+                        None => &m.content,
+                    };
                     s.push_str("<think></think>");
+                    s.push_str(answer);
+                }
+                for (k, call) in m.tool_calls.iter().enumerate() {
+                    if k > 0 {
+                        s.push_str("\n\n");
+                    }
+                    s.push_str(&format!("<tool_call>\n<function={}>\n", call.name));
+                    for (name, v) in call.arguments.as_object().unwrap_or_default() {
+                        s.push_str(&format!("<parameter={name}>\n{}\n</parameter>\n", lfm3_value(v)));
+                    }
+                    s.push_str("</function>\n</tool_call>");
+                }
+            }
+            Role::Tool if !pending.is_empty() => {
+                if !m.content.is_empty() {
+                    pending.push(&m.content);
+                }
+                s.push_str(&format!("<tool_response>\n{}\n</tool_response>", pending.join("\n")));
+                pending.clear();
+            }
+            Role::Tool if m.content.contains("<tool_response>") => s.push_str(&m.content),
+            Role::Tool => s.push_str(&format!("<tool_response>\n{}\n</tool_response>", m.content)),
+            Role::User | Role::System => {
+                // LFM3-VL's template writes an image part as one placeholder;
+                // the processor then repeats `<|image|>` once per image token.
+                for _ in &m.images {
+                    s.push_str(LFM3_IMAGE);
                 }
                 s.push_str(&m.content);
-            } else {
-                let answer = match m.content.rsplit_once("</think>") {
-                    Some((_, after)) => after.trim(),
-                    None => &m.content,
-                };
-                s.push_str("<think></think>");
-                s.push_str(answer);
             }
-        } else {
-            // LFM3-VL's template writes an image part as one placeholder;
-            // the processor then repeats `<|image|>` once per image token.
-            for _ in &m.images {
-                s.push_str(LFM3_IMAGE);
-            }
-            s.push_str(&m.content);
         }
         s.push_str("<|im_end|>\n");
     }
     s.push_str("<|im_start|>assistant\n");
     s.push_str(if thinking { "<think>" } else { "<think></think>" });
     s
+}
+
+/// LFM3's `tool_to_json`: the function's keys but `defer_loading`, each
+/// `tojson`.
+fn lfm3_tool_json(f: &Json) -> String {
+    let pairs: Vec<(String, Json)> = f.as_object().unwrap_or_default().iter().filter(|(k, _)| k != "defer_loading").cloned().collect();
+    Json::Obj(pairs).to_python_compact()
+}
+
+/// LFM3's `render_value`: a string as it is, true / false / null, an
+/// object or array as `tojson`, a number as Python prints it.
+fn lfm3_value(v: &Json) -> String {
+    match v {
+        Json::Str(s) => s.clone(),
+        v => v.to_python_compact(),
+    }
 }
 
 /// One audio clip in LFM3-Audio's template, before the processor repeats
@@ -369,7 +881,7 @@ pub fn lfm3_audio_messages(messages: &[Message], prefill: &str) -> String {
 /// model's default) the assistant turn starts with `<think>`; with it off it
 /// starts with an empty `<think></think>` block.
 pub fn lfm3(system: Option<&str>, user: &str, thinking: bool) -> String {
-    lfm3_messages(&one_turn(system, user), thinking)
+    lfm3_messages(&one_turn(system, user), &[], thinking)
 }
 
 /// The date Llama 3.2's template writes when no clock is given (its own
@@ -377,14 +889,25 @@ pub fn lfm3(system: Option<&str>, user: &str, thinking: bool) -> String {
 /// was trained with, and the engine has no clock of its own to read.
 pub const LLAMA3_DATE: &str = "26 Jul 2024";
 
-/// Llama 3's template (text only; checked against HF `apply_chat_template`
-/// with [`LLAMA3_DATE`]): the BOS, an always-present system turn (the
+/// Llama 3's template (checked against HF `apply_chat_template` with
+/// [`LLAMA3_DATE`]): the BOS, an always-present system turn (the
 /// template's "Cutting Knowledge Date" header, then the conversation's
 /// system message if its first message is one), then
 /// `<|start_header_id|>{role}<|end_header_id|>\n\n{content}<|eot_id|>` per
 /// message with the content trimmed, and an open assistant turn.
-pub fn llama3_messages(messages: &[Message]) -> String {
+///
+/// With tools (`tools_in_user_message`, the template's default): the
+/// system turn starts with `Environment: ipython`, and the first message
+/// after the system one becomes a user turn that lists the tools (each as
+/// given, `tojson(indent=4)`) before its text. An assistant message with a
+/// call is the call alone, `{"name": .., "parameters": ..}` (its text is
+/// dropped; one call a message, [`ChatTemplate::check_tools`]); a result is
+/// an `ipython` turn holding its text as a JSON string.
+pub fn llama3_messages(messages: &[Message], tools: &[Tool]) -> String {
     let mut s = String::from("<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n");
+    if !tools.is_empty() {
+        s.push_str("Environment: ipython\n");
+    }
     s.push_str("Cutting Knowledge Date: December 2023\nToday Date: ");
     s.push_str(LLAMA3_DATE);
     s.push_str("\n\n");
@@ -396,8 +919,36 @@ pub fn llama3_messages(messages: &[Message]) -> String {
         rest = after;
     }
     s.push_str("<|eot_id|>");
+    if !tools.is_empty()
+        && let Some((first, after)) = rest.split_first()
+    {
+        s.push_str("<|start_header_id|>user<|end_header_id|>\n\n");
+        s.push_str(
+            "Given the following functions, please respond with a JSON for a function call with its proper arguments that best answers the given prompt.\n\n",
+        );
+        s.push_str("Respond in the format {\"name\": function name, \"parameters\": dictionary of argument name and its value}.Do not use variables.\n\n");
+        for t in tools {
+            s.push_str(&t.as_given().to_python(4));
+            s.push_str("\n\n");
+        }
+        s.push_str(first.content.trim());
+        s.push_str("<|eot_id|>");
+        rest = after;
+    }
     for m in rest {
-        s.push_str(&format!("<|start_header_id|>{}<|end_header_id|>\n\n{}<|eot_id|>", m.role.name(), m.content.trim()));
+        if let Some(call) = m.tool_calls.first() {
+            s.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n{\"name\": \"");
+            s.push_str(&call.name);
+            s.push_str("\", \"parameters\": ");
+            s.push_str(&call.arguments());
+            s.push_str("}<|eot_id|>");
+        } else if m.role == Role::Tool {
+            s.push_str("<|start_header_id|>ipython<|end_header_id|>\n\n");
+            s.push_str(&Json::Str(m.content.clone()).to_python_compact());
+            s.push_str("<|eot_id|>");
+        } else {
+            s.push_str(&format!("<|start_header_id|>{}<|end_header_id|>\n\n{}<|eot_id|>", m.role.name(), m.content.trim()));
+        }
     }
     s.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
     s
@@ -435,18 +986,34 @@ pub fn gemma3(system: Option<&str>, user: &str, thinking: bool) -> String {
 }
 
 /// Gemma 4's template (in the GGUF; checked against HF
-/// `apply_chat_template`), text only: a system turn when thinking is on or
-/// the conversation starts with a system message (`<|think|>` at its top
-/// switches thinking on), then `<|turn>{role}\n{content}<turn|>\n` per
-/// message with the assistant called `model`, and an open model turn.
-/// Contents are trimmed; a model message loses its `<|channel>...<channel|>`
-/// reasoning spans, and consecutive model messages run on in one turn. The
-/// BOS is not part of the text: the tokenizer adds it.
-pub fn gemma4_messages(messages: &[Message], thinking: bool) -> String {
+/// `apply_chat_template`): a system turn when thinking is on, tools are
+/// given or the conversation starts with a system message (`<|think|>` at
+/// its top switches thinking on; the tools' declarations after the system
+/// text), then `<|turn>{role}\n{content}<turn|>\n` per message with the
+/// assistant called `model`, and an open model turn. Contents are trimmed;
+/// a model message loses its `<|channel>...<channel|>` reasoning spans, and
+/// consecutive model messages run on in one turn. The BOS is not part of
+/// the text: the tokenizer adds it.
+///
+/// Calls and results stay in the model's turn: its calls
+/// (`<|tool_call>call:NAME{k:v}<tool_call|>`) come first, then the results
+/// of the `tool` messages that follow it (`<|tool_response>response:NAME{value:..}<tool_response|>`,
+/// NAME the call whose id the result names), then its text. After results
+/// the turn is left open for the model to go on (with thinking on, in a
+/// fresh reasoning span); after calls with no results yet, the prompt ends
+/// with `<|tool_response>`.
+pub fn gemma4_messages(messages: &[Message], tools: &[Tool], thinking: bool) -> String {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Last {
+        Other,
+        Call,
+        Response,
+    }
     let mut s = String::new();
+    let mut last = Last::Other;
     let mut rest = messages;
     let system = messages.first().filter(|m| m.role == Role::System);
-    if thinking || system.is_some() {
+    if thinking || !tools.is_empty() || system.is_some() {
         s.push_str("<|turn>system\n");
         if thinking {
             s.push_str("<|think|>\n");
@@ -455,26 +1022,206 @@ pub fn gemma4_messages(messages: &[Message], thinking: bool) -> String {
             s.push_str(m.content.trim());
             rest = &messages[1..];
         }
+        for t in tools {
+            s.push_str("<|tool>");
+            s.push_str(&gemma4_declaration(&t.function));
+            s.push_str("<tool|>");
+        }
         s.push_str("<turn|>\n");
     }
+    let mut prev_role = None;
     for (i, m) in rest.iter().enumerate() {
+        if m.role == Role::Tool {
+            continue;
+        }
+        last = Last::Other;
         let model = m.role == Role::Assistant;
-        let prev_model = i > 0 && rest[i - 1].role == Role::Assistant;
-        if !(model && prev_model) {
+        if !(model && prev_role == Some(Role::Assistant)) {
             s.push_str(&format!("<|turn>{}\n", if model { "model" } else { m.role.name() }));
         }
-        if model {
-            s.push_str(&strip_thinking(&m.content));
-        } else {
-            s.push_str(m.content.trim());
+        for c in &m.tool_calls {
+            s.push_str("<|tool_call>call:");
+            s.push_str(&c.name);
+            s.push('{');
+            let args = c.arguments.as_object().unwrap_or_default();
+            s.push_str(&sorted_keys(args).iter().map(|(k, v)| format!("{k}:{}", gemma4_arg(v, false))).collect::<Vec<_>>().join(","));
+            s.push_str("}<tool_call|>");
+            last = Last::Call;
         }
-        let next_model = rest.get(i + 1).is_some_and(|n| n.role == Role::Assistant);
-        if !(model && next_model) {
+        let mut responded = false;
+        if !m.tool_calls.is_empty() {
+            for r in rest[i + 1..].iter().take_while(|r| r.role == Role::Tool) {
+                // The last call with the result's id (both missing match).
+                let name = m.tool_calls.iter().rfind(|c| c.id == r.tool_call_id).map_or("unknown", |c| c.name.as_str());
+                s.push_str(&format!("<|tool_response>response:{name}{{value:{}}}<tool_response|>", gemma4_arg(&Json::Str(r.content.clone()), false)));
+                responded = true;
+                last = Last::Response;
+            }
+        }
+        let content = if model { strip_thinking(&m.content) } else { m.content.trim().to_string() };
+        s.push_str(&content);
+        let next = rest[i + 1..].iter().find(|n| n.role != Role::Tool).map(|n| n.role);
+        let continues = model && next == Some(Role::Assistant) && (m.tool_calls.is_empty() || responded);
+        if last == Last::Call && !responded {
+            s.push_str("<|tool_response>");
+        } else if !continues && !(responded && content.trim().is_empty() && next.is_none()) {
             s.push_str("<turn|>\n");
         }
+        prev_role = Some(m.role);
     }
-    s.push_str("<|turn>model\n");
+    match last {
+        Last::Other => s.push_str("<|turn>model\n"),
+        Last::Response if thinking => s.push_str("<|channel>thought\n"),
+        _ => {}
+    }
     s
+}
+
+/// Gemma 4's string quote (a special token).
+const GEMMA4_QUOTE: &str = "<|\"|>";
+
+/// An object's pairs sorted as Jinja's `dictsort` sorts them (by key,
+/// ignoring case; equal keys keep their order).
+fn sorted_keys(pairs: &[(String, Json)]) -> Vec<&(String, Json)> {
+    let mut v: Vec<_> = pairs.iter().collect();
+    v.sort_by_key(|(k, _)| k.to_lowercase());
+    v
+}
+
+/// A value as Jinja prints it (`{{ v }}`): a string as it is, the rest as
+/// JSON.
+fn jinja_str(v: Option<&Json>) -> String {
+    match v {
+        None => String::new(),
+        Some(Json::Str(s)) => s.clone(),
+        Some(v) => v.to_python_compact(),
+    }
+}
+
+/// A schema `type` upper-cased (`| upper`), empty when missing.
+fn upper_type(v: Option<&Json>) -> String {
+    v.and_then(Json::as_str).unwrap_or_default().to_uppercase()
+}
+
+/// Gemma 4's `format_argument`: strings between quote tokens, objects with
+/// sorted keys (quoted unless `escape_keys` is off), no spaces.
+fn gemma4_arg(v: &Json, escape_keys: bool) -> String {
+    let q = GEMMA4_QUOTE;
+    match v {
+        Json::Null => "null".into(),
+        Json::Str(s) => format!("{q}{s}{q}"),
+        Json::Bool(b) => b.to_string(),
+        Json::Obj(pairs) => {
+            let items: Vec<String> = sorted_keys(pairs)
+                .iter()
+                .map(|(k, v)| if escape_keys { format!("{q}{k}{q}:{}", gemma4_arg(v, true)) } else { format!("{k}:{}", gemma4_arg(v, false)) })
+                .collect();
+            format!("{{{}}}", items.join(","))
+        }
+        Json::Arr(items) => format!("[{}]", items.iter().map(|v| gemma4_arg(v, escape_keys)).collect::<Vec<_>>().join(",")),
+        // Numbers as Python's `str` writes them (`tojson`'s form).
+        v => v.to_python_compact(),
+    }
+}
+
+/// `required:[..]`'s items, each between quote tokens.
+fn gemma4_names(v: &Json) -> String {
+    let q = GEMMA4_QUOTE;
+    v.as_array().unwrap_or_default().iter().map(|n| format!("{q}{}{q}", jinja_str(Some(n)))).collect::<Vec<_>>().join(",")
+}
+
+/// Gemma 4's `format_function_declaration` of a function object.
+fn gemma4_declaration(f: &Json) -> String {
+    let q = GEMMA4_QUOTE;
+    let mut s = format!("declaration:{}{{description:{q}{}{q}", jinja_str(f.get("name")), jinja_str(f.get("description")));
+    if let Some(params) = f.get("parameters").filter(|p| truthy(p)) {
+        s.push_str(",parameters:{");
+        if let Some(props) = params.get("properties").filter(|p| truthy(p)) {
+            s.push_str("properties:{");
+            s.push_str(&gemma4_params(props, false));
+            s.push_str("},");
+        }
+        if let Some(req) = params.get("required").filter(|r| truthy(r)) {
+            s.push_str(&format!("required:[{}],", gemma4_names(req)));
+        }
+        if params.get("type").is_some_and(truthy) {
+            s.push_str(&format!("type:{q}{}{q}}}", upper_type(params.get("type"))));
+        }
+    }
+    if let Some(r) = f.get("response") {
+        s.push_str(",response:{");
+        if r.get("description").is_some_and(truthy) {
+            s.push_str(&format!("description:{q}{}{q},", jinja_str(r.get("description"))));
+        }
+        if upper_type(r.get("type")) == "OBJECT" {
+            s.push_str(&format!("type:{q}OBJECT{q}}}"));
+        }
+    }
+    s.push('}');
+    s.trim().to_string()
+}
+
+/// Gemma 4's `format_parameters`: each property as
+/// `name:{description:..,enum:..|items:..,nullable:true,properties:..,required:..,type:..}`,
+/// sorted by name; with `filter_keys`, the schema's own keywords are not
+/// properties.
+fn gemma4_params(props: &Json, filter_keys: bool) -> String {
+    const STANDARD: [&str; 5] = ["description", "type", "properties", "required", "nullable"];
+    let q = GEMMA4_QUOTE;
+    let mut out = Vec::new();
+    for (key, value) in sorted_keys(props.as_object().unwrap_or_default()) {
+        if filter_keys && STANDARD.contains(&key.as_str()) {
+            continue;
+        }
+        let mut parts = Vec::new();
+        let ty = upper_type(value.get("type"));
+        if value.get("description").is_some_and(truthy) {
+            parts.push(format!("description:{q}{}{q}", jinja_str(value.get("description"))));
+        }
+        if ty == "STRING" {
+            if let Some(e) = value.get("enum").filter(|e| truthy(e)) {
+                parts.push(format!("enum:{}", gemma4_arg(e, true)));
+            }
+        } else if ty == "ARRAY"
+            && let Some(items) = value.get("items").and_then(Json::as_object).filter(|o| !o.is_empty())
+        {
+            let mut inner = Vec::new();
+            for (ik, iv) in sorted_keys(items) {
+                if iv.is_null() {
+                    continue;
+                }
+                inner.push(match ik.as_str() {
+                    "properties" => format!("properties:{{{}}}", if iv.as_object().is_some() { gemma4_params(iv, false) } else { String::new() }),
+                    "required" => format!("required:[{}]", gemma4_names(iv)),
+                    "type" => match iv {
+                        Json::Str(t) => format!("type:{}", gemma4_arg(&Json::Str(t.to_uppercase()), true)),
+                        Json::Arr(ts) => {
+                            format!("type:{}", gemma4_arg(&Json::Arr(ts.iter().map(|t| Json::Str(jinja_str(Some(t)).to_uppercase())).collect()), true))
+                        }
+                        other => format!("type:{}", gemma4_arg(other, true)),
+                    },
+                    _ => format!("{ik}:{}", gemma4_arg(iv, true)),
+                });
+            }
+            parts.push(format!("items:{{{}}}", inner.join(",")));
+        }
+        if value.get("nullable").is_some_and(truthy) {
+            parts.push("nullable:true".into());
+        }
+        if ty == "OBJECT" {
+            match value.get("properties") {
+                Some(p) if p.as_object().is_some() => parts.push(format!("properties:{{{}}}", gemma4_params(p, false))),
+                _ if value.as_object().is_some() => parts.push(format!("properties:{{{}}}", gemma4_params(value, true))),
+                _ => {}
+            }
+            if let Some(req) = value.get("required").filter(|r| truthy(r)) {
+                parts.push(format!("required:[{}]", gemma4_names(req)));
+            }
+        }
+        parts.push(format!("type:{q}{ty}{q}"));
+        out.push(format!("{key}:{{{}}}", parts.join(",")));
+    }
+    out.join(",")
 }
 
 /// A model message without its `<|channel>...<channel|>` spans, trimmed.
@@ -488,7 +1235,7 @@ fn strip_thinking(text: &str) -> String {
 
 /// Gemma 4's prompt for one question (see [`gemma4_messages`]).
 pub fn gemma4(system: Option<&str>, user: &str, thinking: bool) -> String {
-    gemma4_messages(&one_turn(system, user), thinking)
+    gemma4_messages(&one_turn(system, user), &[], thinking)
 }
 
 /// An optional system message (left out when empty) and a user message.
@@ -579,10 +1326,92 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::testutil::golden;
     use crate::tokenizer::bytelevel::Tokenizer;
+
+    /// A golden case's conversation and tools (tools/tool_chat_golden.py's
+    /// form) as the engine's types.
+    pub(crate) fn tool_case(c: &Json) -> (Vec<Message>, Vec<Tool>) {
+        let text = |v: Option<&Json>| v.and_then(Json::as_str).unwrap_or_default().to_string();
+        let messages = c
+            .get("messages")
+            .and_then(Json::as_array)
+            .unwrap()
+            .iter()
+            .map(|m| {
+                let role = match m.get("role").and_then(Json::as_str).unwrap() {
+                    "system" => Role::System,
+                    "user" => Role::User,
+                    "assistant" => Role::Assistant,
+                    _ => Role::Tool,
+                };
+                let calls = m.get("tool_calls").and_then(Json::as_array).unwrap_or_default();
+                let calls = calls
+                    .iter()
+                    .map(|k| {
+                        let id = k.get("id").and_then(Json::as_str).map(str::to_string);
+                        ToolCall::new(id, text(k.get("name")), &k.get("arguments").unwrap().to_python_compact()).unwrap()
+                    })
+                    .collect();
+                Message {
+                    tool_calls: calls,
+                    tool_call_id: m.get("tool_call_id").and_then(Json::as_str).map(str::to_string),
+                    ..Message::new(role, text(m.get("content")))
+                }
+            })
+            .collect();
+        let tools = c.get("tools").and_then(Json::as_array).unwrap().iter().map(|t| Tool::from_json(&t.to_python_compact()).unwrap()).collect();
+        (messages, tools)
+    }
+
+    /// T1, T4 and T5 (plans/tool-calling.md): tools, calls and results in
+    /// LFM3, Qwen2.5, Qwen3, Qwen3.5, Llama 3.2 and Gemma 4 against
+    /// transformers' `apply_chat_template` with each model's own template,
+    /// byte for byte (tools/tool_chat_golden.py: a call and its result, two
+    /// calls, one call's results in two messages, odd argument values,
+    /// nested parameter schemas, an earlier reasoning turn, a deferred tool,
+    /// a pre-wrapped result, ids missing). Where the template refuses a case
+    /// (Llama 3.2's one call a message), [`ChatTemplate::check_tools`] must
+    /// refuse it; Gemma 4's bare function objects are compared with the
+    /// template's render of them wrapped (the golden's `wrapped`).
+    #[test]
+    fn tools_match_transformers() {
+        let qwen25 = ChatTemplate::Qwen25 { default_system: QWEN_DEFAULT_SYSTEM.into() };
+        // `None`: Gemma 4 (its own tokenizer's template, not a `ChatTemplate`).
+        let templates = [
+            ("lfm3/tool_chat.json", Some(ChatTemplate::Lfm3)),
+            ("qwen2.5-0.5b/tool_chat.json", Some(qwen25)),
+            ("qwen3-0.6b/tool_chat.json", Some(ChatTemplate::Qwen3)),
+            ("qwen35/tool_chat.json", Some(ChatTemplate::Qwen35)),
+            ("llama3.2-1b/tool_chat.json", Some(ChatTemplate::Llama3)),
+            ("gemma4/tool_chat.json", None),
+        ];
+        for (gold, template) in templates {
+            let Some(path) = golden(gold) else { continue };
+            let cases = Json::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
+            let cases = cases.as_array().unwrap();
+            for c in cases {
+                let (messages, tools) = tool_case(c);
+                let name = c.get("name").and_then(Json::as_str).unwrap();
+                let check = template.as_ref().map_or(Ok(()), |t| t.check_tools(&messages, &tools));
+                if c.get("error").is_some() {
+                    assert!(check.is_err(), "{gold}: {name}: the template refuses it, the engine does not");
+                    continue;
+                }
+                assert_eq!(check, Ok(()), "{gold}: {name}");
+                let thinking = c.get("thinking").and_then(Json::as_bool).unwrap();
+                let want = c.get("text").and_then(Json::as_str).unwrap();
+                let got = match &template {
+                    Some(t) => t.render(&messages, &tools, thinking).unwrap(),
+                    None => format!("<bos>{}", gemma4_messages(&messages, &tools, thinking)),
+                };
+                assert_eq!(got, want, "{gold}: {name}");
+            }
+            assert!(cases.len() >= 11);
+        }
+    }
 
     /// The four prompts HF `apply_chat_template` (transformers 5.20.2,
     /// `google/gemma-4-E2B-it`, `add_generation_prompt=True`) renders, less
@@ -661,7 +1490,7 @@ mod tests {
                 let want_text = case.get("text").and_then(Json::as_str).unwrap();
                 let Some(ids) = case.get("ids").and_then(Json::as_array) else { panic!("{line}") };
                 let want_ids: Vec<usize> = ids.iter().map(|i| i.as_usize().unwrap()).collect();
-                let got = text.render_chat(&messages, thinking).unwrap();
+                let got = text.render_chat(&messages, &[], thinking).unwrap();
                 // Gemma 4's BOS comes from the tokenizer, not the template.
                 assert_eq!(got, want_text.strip_prefix("<bos>").unwrap_or(want_text), "{}: {line}", cases.display());
                 assert_eq!(text.encode(&got), want_ids, "{}: {line}", cases.display());
@@ -678,6 +1507,8 @@ mod tests {
         let qwen = "{%- else %}{{- '<|im_start|>system\\n' + messages[0]['content'] + '<|im_end|>\\n' }}{%- else %}\
                     {{- '<|im_start|>system\\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\\n' }}";
         assert_eq!(ChatTemplate::detect(Some(qwen), false), ChatTemplate::ChatMl { default_system: Some(QWEN_DEFAULT_SYSTEM.into()) });
+        let qwen_tools = format!("{qwen}{{{{- '<tools>' }}}}{{{{- '<tool_call>' }}}}");
+        assert_eq!(ChatTemplate::detect(Some(&qwen_tools), false), ChatTemplate::Qwen25 { default_system: QWEN_DEFAULT_SYSTEM.into() });
         let smol = "{% if loop.first and messages[0]['role'] != 'system' %}{{ '<|im_start|>system\nYou are a helpful AI assistant named SmolLM, \
                     trained by Hugging Face<|im_end|>\n' }}{% endif %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n'}}";
         let want = "You are a helpful AI assistant named SmolLM, trained by Hugging Face";
@@ -692,7 +1523,7 @@ mod tests {
         let llama3 = "{{- '<|start_header_id|>' + message['role'] + '<|end_header_id|>\\n\\n' + message['content'] | trim + '<|eot_id|>' }}";
         assert_eq!(ChatTemplate::detect(Some(llama3), false), ChatTemplate::Llama3);
         assert_eq!(ChatTemplate::detect(Some(llama3), true), ChatTemplate::Lfm3);
-        assert_eq!(ChatTemplate::Unsupported.render(&[Message::user("hi")], false), None);
+        assert_eq!(ChatTemplate::Unsupported.render(&[Message::user("hi")], &[], false), None);
         assert!(!ChatTemplate::Qwen35.thinks_by_default() && ChatTemplate::Qwen3.thinks_by_default() && ChatTemplate::Lfm3.thinks_by_default());
     }
 
@@ -704,13 +1535,16 @@ mod tests {
         let header =
             format!("<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: {LLAMA3_DATE}\n\n");
         let open = "<|start_header_id|>assistant<|end_header_id|>\n\n";
-        assert_eq!(llama3_messages(&[Message::user("Hello")]), format!("{header}<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHello<|eot_id|>{open}"));
         assert_eq!(
-            llama3_messages(&[Message::system("You are terse."), Message::user("Hello")]),
+            llama3_messages(&[Message::user("Hello")], &[]),
+            format!("{header}<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHello<|eot_id|>{open}")
+        );
+        assert_eq!(
+            llama3_messages(&[Message::system("You are terse."), Message::user("Hello")], &[]),
             format!("{header}You are terse.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHello<|eot_id|>{open}")
         );
         assert_eq!(
-            llama3_messages(&[Message::user("Hello"), Message::assistant(" Hi there "), Message::user("More")]),
+            llama3_messages(&[Message::user("Hello"), Message::assistant(" Hi there "), Message::user("More")], &[]),
             format!(
                 "{header}<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHello<|eot_id|>\
                  <|start_header_id|>assistant<|end_header_id|>\n\nHi there<|eot_id|>\
@@ -724,7 +1558,7 @@ mod tests {
     #[test]
     fn gguf_templates_are_detected() {
         let cases = [
-            ("gguf/qwen2.5-0.5b-q4_0.gguf", ChatTemplate::ChatMl { default_system: Some(QWEN_DEFAULT_SYSTEM.into()) }),
+            ("gguf/qwen2.5-0.5b-q4_0.gguf", ChatTemplate::Qwen25 { default_system: QWEN_DEFAULT_SYSTEM.into() }),
             (
                 "gguf/smollm2-360m-instruct-q8_0.gguf",
                 ChatTemplate::ChatMl { default_system: Some("You are a helpful AI assistant named SmolLM, trained by Hugging Face".into()) },

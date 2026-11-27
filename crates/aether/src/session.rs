@@ -58,6 +58,14 @@ impl Text {
             let tok = spm_bpe::Tokenizer::from_gguf(g)?;
             let mut stops: Vec<usize> = id("tokenizer.ggml.eos_token_id").into_iter().collect();
             stops.extend(tok.token_id(turn));
+            // Gemma 4's generation config ends a reply at `<eos>` and
+            // `<|tool_response>` too (eos_token_id [1, 106, 50]): after a
+            // call the model waits for the result, or ends.
+            if family == SpmFamily::Gemma4 {
+                stops.extend(tok.token_id("<eos>"));
+                stops.extend(tok.token_id("<|tool_response>"));
+            }
+            stops.dedup();
             let bos = id("tokenizer.ggml.bos_token_id").ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no BOS token"))?;
             return Ok(Text::Spm { tok: Box::new(tok), bos, stops, family });
         }
@@ -65,6 +73,9 @@ impl Text {
         let mut stops: Vec<usize> = id("tokenizer.ggml.eos_token_id").into_iter().collect();
         stops.extend(tok.token_id("<|im_end|>"));
         stops.extend(tok.token_id("<|eot_id|>"));
+        // Llama 3's end of a message that called a tool (128008, in its
+        // generation config's eos_token_id).
+        stops.extend(tok.token_id("<|eom_id|>"));
         stops.extend(tok.token_id("<|endoftext|>"));
         stops.extend(tok.token_id("<|end_of_text|>"));
         let start = id("tokenizer.ggml.bos_token_id").or(stops.first().copied()).unwrap_or(0);
@@ -204,13 +215,46 @@ impl Text {
 
     /// A conversation in this model's chat template, ready for the
     /// assistant's next message; `None` for llama2.c, which has none, and
-    /// for a template the engine does not render.
-    pub fn render_chat(&self, messages: &[crate::chat::Message], thinking: bool) -> Option<String> {
+    /// for a template the engine does not render. `tools` only where
+    /// [`Text::has_tools`].
+    pub fn render_chat(&self, messages: &[crate::chat::Message], tools: &[crate::chat::Tool], thinking: bool) -> Option<String> {
         match self {
             Text::Llama2c(_) => None,
-            Text::Hf { chat, .. } => chat.render(messages, thinking),
+            Text::Hf { chat, .. } => chat.render(messages, tools, thinking),
             Text::Spm { family: SpmFamily::Gemma3, .. } => Some(crate::chat::gemma3_messages(messages, thinking)),
-            Text::Spm { family: SpmFamily::Gemma4, .. } => Some(crate::chat::gemma4_messages(messages, thinking)),
+            Text::Spm { family: SpmFamily::Gemma4, .. } => Some(crate::chat::gemma4_messages(messages, tools, thinking)),
+        }
+    }
+
+    /// Whether the engine renders this model's tools, calls and results.
+    pub fn has_tools(&self) -> bool {
+        matches!(self, Text::Hf { chat, .. } if chat.has_tools()) || matches!(self, Text::Spm { family: SpmFamily::Gemma4, .. })
+    }
+
+    /// The texts a call starts with in a reply.
+    pub(crate) fn tool_call_open(&self) -> &'static [&'static str] {
+        match self {
+            Text::Hf { chat, .. } => chat.call_open(),
+            _ => &[crate::toolcall::GEMMA4_CALL_OPEN],
+        }
+    }
+
+    /// What the model's template refuses to render with tools
+    /// ([`crate::chat::ChatTemplate::check_tools`]).
+    pub fn check_tools(&self, messages: &[crate::chat::Message], tools: &[crate::chat::Tool]) -> Result<(), String> {
+        match self {
+            Text::Hf { chat, .. } => chat.check_tools(messages, tools),
+            _ => Ok(()),
+        }
+    }
+
+    /// The calls in a reply's text from its first call on
+    /// ([`crate::chat::ChatTemplate::parse_tool_calls`]; Gemma 4's own).
+    pub(crate) fn parse_tool_calls(&self, text: &str, tools: &[crate::chat::Tool]) -> Option<Vec<crate::chat::ToolCall>> {
+        match self {
+            Text::Hf { chat, .. } => chat.parse_tool_calls(text, tools),
+            Text::Spm { family: SpmFamily::Gemma4, .. } => crate::toolcall::parse_gemma4(text),
+            _ => None,
         }
     }
 
@@ -227,7 +271,7 @@ impl Text {
     pub fn chat_prompt(&self, system: Option<&str>, user: &str, thinking: bool) -> String {
         let system = system.filter(|s| !s.is_empty()).map(crate::chat::Message::system);
         let messages: Vec<_> = system.into_iter().chain([crate::chat::Message::user(user)]).collect();
-        self.render_chat(&messages, thinking).unwrap_or_else(|| user.to_string())
+        self.render_chat(&messages, &[], thinking).unwrap_or_else(|| user.to_string())
     }
 }
 
@@ -625,13 +669,34 @@ impl Drafter {
     }
 }
 
+/// The parts of `embeds` (`(first position, rows [n, dim])`) that fall in
+/// positions `a .. b`, for one batch of a longer prompt.
+#[cfg(any(feature = "vulkan", feature = "hexagon"))]
+pub(crate) fn embeds_within<'a>(embeds: &[(usize, &'a [f32])], a: usize, b: usize, dim: usize) -> Vec<(usize, &'a [f32])> {
+    embeds
+        .iter()
+        .filter_map(|&(first, e)| {
+            let (lo, hi) = (first.max(a), (first + e.len() / dim).min(b));
+            (lo < hi).then(|| (lo, &e[(lo - first) * dim..(hi - first) * dim]))
+        })
+        .collect()
+}
+
 /// A model decoding on the GPU (`--features vulkan`, a Q4_0 or Q4_K_M
 /// GGUF; see `model::gpu`), the prompt batched on the GPU or on a CPU
 /// copy of the model; sampling runs on the CPU.
 #[cfg(feature = "vulkan")]
 pub struct GpuSession {
-    // Declared before `gpu`: its buffers must be freed while the device lives.
+    // Declared before `gpu` (as `vision`): its buffers must be freed while
+    // the device lives.
     pub model: crate::model::gpu::GpuNet,
+    /// LFM3-VL's vision encoder on this GPU (before `gpu`, as `model`), made at the first image
+    /// ([`GpuSession::encode_image`]); `Err` once it could not be (the
+    /// images then go through the CPU's encoder).
+    pub(crate) vision: Option<Result<crate::model::vision_lfm3::gpu::VisionGpu, String>>,
+    /// LFM3-Audio's audio encoder on this GPU, likewise
+    /// ([`GpuSession::encode_audio`]).
+    pub(crate) audio: Option<Result<crate::model::lfm3_audio::gpu::AudioGpu, String>>,
     pub gpu: crate::kernels::vulkan::Gpu,
     pub text: Arc<Text>,
     /// With [`GpuSession::open_hybrid`]: the CPU model that runs the
@@ -667,7 +732,7 @@ impl GpuSession {
         let text = Text::from_gguf(&g)?;
         let gpu = crate::kernels::vulkan::Gpu::new().map_err(io::Error::other)?;
         let model = crate::model::gpu::GpuNet::with(&gpu, config, weights, opt).map_err(io::Error::other)?;
-        Ok(GpuSession { model, gpu, text: Arc::new(text), cpu: None, decode: None, decode_cores: Vec::new(), lookup_fixed: false })
+        Ok(GpuSession { model, gpu, text: Arc::new(text), cpu: None, decode: None, decode_cores: Vec::new(), lookup_fixed: false, vision: None, audio: None })
     }
 
     /// [`GpuSession::open`] plus a CPU copy of the model on `cores` for the
@@ -737,7 +802,17 @@ impl GpuSession {
         let (config, weights, _) = gguf::load(path, max_seq)?;
         let mut cpu = Transformer::new(config, weights);
         cpu.set_pool(ThreadPool::new(cores)?);
-        Ok(GpuSession { model, gpu, text: Arc::new(text), cpu: None, decode: Some(cpu), decode_cores: cores.to_vec(), lookup_fixed: false })
+        Ok(GpuSession {
+            model,
+            gpu,
+            text: Arc::new(text),
+            cpu: None,
+            decode: Some(cpu),
+            decode_cores: cores.to_vec(),
+            lookup_fixed: false,
+            vision: None,
+            audio: None,
+        })
     }
 
     /// Runs `tokens` from position `start` (the KV cache holds 0..start)
@@ -749,26 +824,34 @@ impl GpuSession {
     /// then); [`GpuSession::hybrid`] tells callers to restart at 0 for
     /// long ones.
     pub fn prefill(&mut self, tokens: &[usize], start: usize) -> Result<Vec<f32>, String> {
+        self.prefill_with(tokens, start, &[])
+    }
+
+    /// [`GpuSession::prefill`] where the tokens in `embeds` take the given
+    /// rows (`(first position, rows [n, dim])`, positions within `start ..
+    /// start + tokens.len()`): an image's or a clip's encoder rows, on
+    /// whichever engine runs this prompt.
+    pub fn prefill_with(&mut self, tokens: &[usize], start: usize, embeds: &[(usize, &[f32])]) -> Result<Vec<f32>, String> {
+        let dim = self.model.config().dim;
         if let Some(cpu) = &mut self.decode {
             if start == 0 {
-                let b = self.model.batch();
-                let mut logits = Vec::new();
-                for (i, part) in tokens.chunks(b).enumerate() {
-                    logits = self.model.forward_batch(&self.gpu, part, i * b)?.to_vec();
-                }
-                self.model.download_cache(cpu, tokens.len())?;
+                let logits = self.gpu_batches(tokens, 0, embeds, dim)?;
+                self.model.download_cache(self.decode.as_mut().unwrap(), tokens.len())?;
                 return Ok(logits);
             }
             // The CPU's cache is the live one from the handover on; later
             // turns prompt on it (P6a: no upload back to the GPU).
-            return Ok(cpu.forward_batch(tokens, start).to_vec());
+            return Ok(cpu.forward_batch_with(tokens, start, embeds).to_vec());
         }
         if let Some(cpu) = &mut self.cpu {
             if start == 0 {
-                let logits = cpu.forward_batch(tokens, 0).to_vec();
+                let logits = cpu.forward_batch_with(tokens, 0, embeds).to_vec();
                 let (k, v) = cpu.kv_cache();
                 self.model.load_kv(k, v, cpu.config.seq_len, tokens.len())?;
                 return Ok(logits);
+            }
+            if !embeds.is_empty() {
+                return self.gpu_batches(tokens, start, embeds, dim);
             }
             let mut logits = Vec::new();
             for (i, &t) in tokens.iter().enumerate() {
@@ -776,10 +859,58 @@ impl GpuSession {
             }
             return Ok(logits);
         }
+        self.gpu_batches(tokens, start, embeds, dim)
+    }
+
+    /// The LM rows of image `p` from `v`'s encoder on this GPU (LFM3-VL; the
+    /// patch embedding on `pool`), or `None` where the GPU cannot run it
+    /// (another encoder, no int8 dot products), for the CPU's encoder.
+    pub(crate) fn encode_image(
+        &mut self,
+        v: &crate::model::vision::Vision,
+        p: &crate::image::Patches,
+        pool: Option<&ThreadPool>,
+    ) -> Option<Result<Vec<f32>, String>> {
+        if self.vision.is_none() {
+            let t = std::time::Instant::now();
+            self.vision = Some(crate::model::vision_lfm3::gpu::VisionGpu::new(&self.gpu, v));
+            if std::env::var_os("AETHER_GPU_PROFILE").is_some() {
+                eprintln!("vision encoder made on the GPU in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        match self.vision.as_mut() {
+            Some(Ok(vg)) => Some(vg.encode(&self.gpu, v, p, pool)),
+            _ => None,
+        }
+    }
+
+    /// The LM rows of one clip's features from `enc` on this GPU (the
+    /// downsampler on `pool`), or `None` where the GPU cannot run it, for
+    /// the CPU's encoder.
+    pub(crate) fn encode_audio(
+        &mut self,
+        enc: &crate::model::lfm3_audio::AudioEncoder,
+        features: &[f32],
+        pool: Option<&ThreadPool>,
+    ) -> Option<Result<Vec<f32>, String>> {
+        if self.audio.is_none() {
+            self.audio = Some(crate::model::lfm3_audio::gpu::AudioGpu::new(&self.gpu, enc));
+        }
+        match self.audio.as_mut() {
+            Some(Ok(ag)) => Some(ag.encode(&self.gpu, enc, features, pool)),
+            _ => None,
+        }
+    }
+
+    /// `tokens` at `start ..` through the GPU's batched pass, a batch at a
+    /// time, each batch with its part of `embeds`.
+    fn gpu_batches(&mut self, tokens: &[usize], start: usize, embeds: &[(usize, &[f32])], dim: usize) -> Result<Vec<f32>, String> {
         let b = self.model.batch();
         let mut logits = Vec::new();
         for (i, part) in tokens.chunks(b).enumerate() {
-            logits = self.model.forward_batch(&self.gpu, part, start + i * b)?.to_vec();
+            let at = start + i * b;
+            let mine = embeds_within(embeds, at, at + part.len(), dim);
+            logits = self.model.forward_batch_with(&self.gpu, part, at, &mine)?.to_vec();
         }
         Ok(logits)
     }
@@ -926,10 +1057,20 @@ pub struct DspSession {
     // Declared before `dsp`: its shared buffers must be freed while the
     // DSP session lives.
     pub model: crate::model::dsp::DspModel,
+    /// LFM3-VL's vision encoder with its products on HMX (before `dsp`,
+    /// as `model`), made at the first image; `Err` once it could not be
+    /// (the CPU's encoder then).
+    pub(crate) vision: Option<Result<crate::model::vision_lfm3::dsp::VisionDsp, String>>,
     pub dsp: crate::kernels::hexagon::Dsp,
     pub text: Arc<Text>,
     /// As [`Session::lookup_fixed`].
     pub lookup_fixed: bool,
+    /// With [`DspSession::open_prompt_dsp`]: the CPU model that decodes,
+    /// after the DSP prompt's KV cache (and LFM3's conv states) are copied
+    /// into it.
+    pub decode: Option<Transformer>,
+    /// The cores [`DspSession::decode`]'s pool runs on (for the summary).
+    pub decode_cores: Vec<usize>,
 }
 
 // SAFETY: a DspSession owns its FastRPC handle and its shared buffers (ION /
@@ -951,13 +1092,52 @@ impl DspSession {
     /// from (see [`crate::kernels::hexagon::Dsp::open`]); `threads`: DSP
     /// threads (6 is the fastest measured).
     pub fn open(path: &Path, max_seq: usize, dir: &Path, threads: u32) -> io::Result<DspSession> {
+        let t = std::time::Instant::now();
+        let prof = std::env::var_os("AETHER_DSP_PROFILE").is_some();
         let (config, weights, g) = gguf::load(path, max_seq)?;
         let text = Text::from_gguf(&g)?;
+        if prof {
+            eprintln!("dsp load: gguf and tokenizer {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+        }
+        let t = std::time::Instant::now();
         let dsp = crate::kernels::hexagon::Dsp::open(dir).map_err(io::Error::other)?;
+        if prof {
+            eprintln!("dsp load: Dsp::open {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+        }
         // The per-layer path caps by what HMX fits (LFM3: 192, Gemma: 128).
         let batch = if config.uniform() { Self::BATCH } else { 192 }.min(config.seq_len);
         let model = crate::model::dsp::DspModel::new(&dsp, config, weights, threads, batch, false).map_err(io::Error::other)?;
-        Ok(DspSession { model, dsp, text: Arc::new(text), lookup_fixed: false })
+        Ok(DspSession { model, vision: None, dsp, text: Arc::new(text), lookup_fixed: false, decode: None, decode_cores: Vec::new() })
+    }
+
+    /// [`DspSession::open`] for the DSP prompt and the CPU decode: the
+    /// prompt runs on HMX, then its KV cache (and LFM3's conv states) is
+    /// copied into a CPU copy of the model on `cores`, which decodes. For
+    /// Gemma's DSP path (LFM3, Gemma 4), whose prompt is the DSP's
+    /// strength and whose decode step is slower than the CPU's (LFM3: about
+    /// 26 tok/s against 45–48 on the phone). Costs a second copy of the
+    /// weights in memory (the CPU's, beside the DSP's repacked one).
+    pub fn open_prompt_dsp(path: &Path, max_seq: usize, dir: &Path, threads: u32, cores: &[usize]) -> io::Result<DspSession> {
+        let (config, _, _) = gguf::load(path, max_seq)?;
+        if config.uniform() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the DSP-prompt/CPU-decode backend is for Gemma's DSP path (LFM3, Gemma 4); for a uniform model (Qwen, SmolLM2, Llama) use the CPU or the DSP",
+            ));
+        }
+        let mut s = DspSession::open(path, max_seq, dir, threads)?;
+        let (config, weights, _) = gguf::load(path, max_seq)?;
+        let mut cpu = Transformer::new(config, weights);
+        cpu.set_pool(ThreadPool::new(cores)?);
+        s.decode = Some(cpu);
+        s.decode_cores = cores.to_vec();
+        Ok(s)
+    }
+
+    /// Whether the prompt runs on the DSP and decode on a CPU copy of the
+    /// model ([`DspSession::open_prompt_dsp`]).
+    pub fn decode_on_cpu(&self) -> bool {
+        self.decode.is_some()
     }
 
     /// As [`Session::generate`] without echoing the prompt.
@@ -1003,18 +1183,42 @@ impl DspSession {
     /// no HMX dequantizer, in few-token passes of 8; returns the last
     /// token's logits.
     pub fn prefill(&mut self, tokens: &[usize], start: usize) -> Result<Vec<f32>, String> {
-        let (b, vocab) = (self.model.batch, self.model.config.vocab_size);
+        self.prefill_with(tokens, start, &[])
+    }
+
+    /// [`DspSession::prefill`] where the tokens in `embeds` take the given
+    /// rows (`(first position, rows [n, dim])`), as the GPU session's
+    /// `prefill_with`.
+    pub fn prefill_with(&mut self, tokens: &[usize], start: usize, embeds: &[(usize, &[f32])]) -> Result<Vec<f32>, String> {
+        if self.decode.is_some() {
+            if start == 0 {
+                let logits = self.dsp_passes(tokens, 0, embeds)?;
+                self.model.download_cache(&self.dsp, self.decode.as_mut().unwrap(), tokens.len())?;
+                return Ok(logits);
+            }
+            // The CPU's cache is the live one from the hand-off on; later
+            // turns prompt on it (no upload back to the DSP).
+            return Ok(self.decode.as_mut().unwrap().forward_batch_with(tokens, start, embeds).to_vec());
+        }
+        self.dsp_passes(tokens, start, embeds)
+    }
+
+    /// `tokens` at `start ..` through the DSP's passes.
+    fn dsp_passes(&mut self, tokens: &[usize], start: usize, embeds: &[(usize, &[f32])]) -> Result<Vec<f32>, String> {
+        let (b, vocab, dim) = (self.model.batch, self.model.config.vocab_size, self.model.config.dim);
         let mut logits = Vec::new();
         if !self.model.hmx_prefill {
             let f = crate::kernels::hexagon::MAX_FEW;
             for (i, part) in tokens.chunks(f).enumerate() {
-                let rows = self.model.few(&self.dsp, part, start + i * f)?;
+                let at = start + i * f;
+                let rows = self.model.few_with(&self.dsp, part, at, &embeds_within(embeds, at, at + part.len(), dim))?;
                 logits = rows[rows.len() - vocab..].to_vec();
             }
             return Ok(logits);
         }
         for (i, part) in tokens.chunks(b).enumerate() {
-            logits = self.model.prefill(&self.dsp, part, start + i * b)?.to_vec();
+            let at = start + i * b;
+            logits = self.model.prefill_with(&self.dsp, part, at, &embeds_within(embeds, at, at + part.len(), dim))?.to_vec();
         }
         Ok(logits)
     }
@@ -1092,6 +1296,36 @@ impl DspSession {
         stats.decode_tokens = pos - np;
         Ok((stats, look))
     }
+
+    /// The LM rows of one image from LFM3-VL's encoder with its products
+    /// on HMX (`pool` for the rest), or `None` where the DSP cannot run it
+    /// (another tower, an mmproj in a format HMX does not take), for the
+    /// CPU's encoder. Made at the first image.
+    pub(crate) fn encode_image(
+        &mut self,
+        v: &crate::model::vision::Vision,
+        p: &crate::image::Patches,
+        pool: Option<&ThreadPool>,
+    ) -> Option<Result<Vec<f32>, String>> {
+        if self.vision.is_none() {
+            let t = std::time::Instant::now();
+            self.vision = Some(crate::model::vision_lfm3::dsp::VisionDsp::new(&self.dsp, v));
+            if std::env::var_os("AETHER_DSP_PROFILE").is_some() {
+                eprintln!("vision encoder made on the DSP in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        match self.vision.as_mut() {
+            Some(Ok(vd)) => {
+                let t = std::time::Instant::now();
+                let rows = vd.encode(&self.dsp, v, p, pool);
+                if std::env::var_os("AETHER_DSP_PROFILE").is_some() {
+                    eprintln!("image encoded on the DSP in {:.0} ms ({} patches)", t.elapsed().as_secs_f64() * 1e3, p.pos.len());
+                }
+                Some(rows)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1107,7 +1341,7 @@ mod tests {
         let Some(p) = crate::testutil::optional_golden("gguf/Llama-3.2-1B-Instruct-Q8_0.gguf") else { return };
         let text = Text::from_gguf(&crate::format::gguf::Gguf::open(p).unwrap()).unwrap();
         assert_eq!(text.encode("Hello")[0], 128000);
-        let chat = text.render_chat(&[crate::chat::Message::user("Hello")], false).unwrap();
+        let chat = text.render_chat(&[crate::chat::Message::user("Hello")], &[], false).unwrap();
         let ids = text.encode(&chat);
         assert_eq!((ids[0], ids.iter().filter(|&&id| id == 128000).count()), (128000, 1));
     }

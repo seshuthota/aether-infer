@@ -1,0 +1,129 @@
+#version 450
+// The encoders' attention over a batch of n rows (LFM3-VL's patches,
+// Whisper's 1500 frames, LFM3-Audio's rows): bidirectional, or with
+// `window` > 0 causal over a window (query i sees keys i − window + 1 ..
+// i), grouped-query.
+//
+// Workgroup (b, h): queries 16b .. 16b + 15 of head h (K/V head h /
+// (heads / kv_heads)). Four threads share a query, each holding a quarter
+// of its HS values and of its output in registers; a score is four partial
+// dot products added with two subgroup shuffles (attention_flash.comp's
+// layout, with U queries per group of four; U = 2 spilled on the PC's
+// Intel GPU: 3.5 s against 0.9 s for U = 1 on Whisper base). Keys and
+// values go through shared memory SUB positions at a time as f16 (half the
+// bytes per read). The softmax is online, rescaled once per SUB positions
+// (the tile's scores are kept, then its max rescales the running sum).
+// Whisper base's encoder attention on the Intel GPU: 1.45 s with the
+// earlier thread-per-query shader, 0.43 s with this (SUB 4 and 8 alike,
+// 16: 0.67, 32: 1.3).
+//
+// A row of `qkv` is `stride` floats; q of head h at h · HS, k of K/V head g
+// at koff + g · HS, v at voff + g · HS. The output row is `ostride` floats,
+// head h at h · HS. HS is a multiple of 16 (64 and 96 here).
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Qkv { float qkv[]; };
+layout(std430, binding = 1) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uint n; uint heads; uint kv_heads; uint stride; uint koff; uint voff; uint ostride; uint window; };
+layout(constant_id = 0) const uint HS = 64;
+
+const uint U = 1, TQ = 16 * U, SUB = 8;
+// vec4s a thread holds of a row (a quarter), and of a whole row.
+const uint VP = HS / 16, W4 = HS / 4;
+shared uvec2 ks[SUB * W4];
+shared uvec2 vs[SUB * W4];
+
+uvec2 pack4(vec4 v) { return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw)); }
+vec4 unpack4(uvec2 p) { return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y)); }
+vec4 load4(uint at) { return vec4(qkv[at], qkv[at + 1], qkv[at + 2], qkv[at + 3]); }
+
+void main() {
+    uint b = gl_WorkGroupID.x, h = gl_WorkGroupID.y, id = gl_LocalInvocationID.x;
+    uint g = h / (heads / kv_heads);
+    uint q0 = b * TQ;
+    // Thread (t, part): values part · HS/4 .. of query q0 + t (and + 16 · u).
+    uint t = id / 4, part = id % 4;
+    float scale = inversesqrt(float(HS));
+    uint qi[U];
+    bool live[U];
+    vec4 qv[U][VP], acc[U][VP];
+    float m[U], l[U];
+    [[unroll]] for (uint u = 0; u < U; u++) {
+        qi[u] = q0 + t + 16 * u;
+        live[u] = qi[u] < n;
+        [[unroll]] for (uint i = 0; i < VP; i++) {
+            qv[u][i] = live[u] ? load4(qi[u] * stride + h * HS + 4 * (part * VP + i)) * scale : vec4(0.0);
+            acc[u][i] = vec4(0.0);
+        }
+        m[u] = -1.0 / 0.0;
+        l[u] = 0.0;
+    }
+    uint lo = 0, hi = n;
+    if (window > 0) {
+        lo = (q0 + 1 > window ? q0 + 1 - window : 0) / SUB * SUB;
+        hi = min(n, q0 + TQ);
+    }
+    for (uint j0 = lo; j0 < hi; j0 += SUB) {
+        uint cnt = min(SUB, hi - j0);
+        for (uint k = id; k < SUB * W4; k += 64) {
+            uint j = k / W4, d = 4 * (k % W4);
+            bool in_ = j < cnt;
+            ks[k] = pack4(in_ ? load4((j0 + j) * stride + koff + g * HS + d) : vec4(0.0));
+            vs[k] = pack4(in_ ? load4((j0 + j) * stride + voff + g * HS + d) : vec4(0.0));
+        }
+        barrier();
+        float s[U][SUB];
+        // Every thread runs every j (the shuffles need the whole group).
+        [[unroll]] for (uint j = 0; j < SUB; j++) {
+            uint base = j * W4 + part * VP, kj = j0 + j;
+            float p[U];
+            [[unroll]] for (uint u = 0; u < U; u++) p[u] = 0.0;
+            [[unroll]] for (uint i = 0; i < VP; i++) {
+                vec4 kk = unpack4(ks[base + i]);
+                [[unroll]] for (uint u = 0; u < U; u++) p[u] += dot(qv[u][i], kk);
+            }
+            [[unroll]] for (uint u = 0; u < U; u++) {
+                float x = p[u];
+                x += subgroupShuffleXor(x, 1);
+                x += subgroupShuffleXor(x, 2);
+                bool ok = live[u] && j < cnt && (window == 0 || (kj <= qi[u] && kj + window > qi[u]));
+                s[u][j] = ok ? x : -1.0 / 0.0;
+            }
+        }
+        [[unroll]] for (uint u = 0; u < U; u++) {
+            float tm = m[u];
+            [[unroll]] for (uint j = 0; j < SUB; j++) tm = max(tm, s[u][j]);
+            if (tm == -1.0 / 0.0) continue; // nothing seen yet
+            float r = exp(m[u] - tm);
+            l[u] *= r;
+            [[unroll]] for (uint i = 0; i < VP; i++) acc[u][i] *= r;
+            m[u] = tm;
+        }
+        [[unroll]] for (uint j = 0; j < SUB; j++) {
+            uint base = j * W4 + part * VP;
+            float e[U];
+            [[unroll]] for (uint u = 0; u < U; u++) {
+                e[u] = s[u][j] == -1.0 / 0.0 ? 0.0 : exp(s[u][j] - m[u]);
+                l[u] += e[u];
+            }
+            [[unroll]] for (uint i = 0; i < VP; i++) {
+                vec4 vv = unpack4(vs[base + i]);
+                [[unroll]] for (uint u = 0; u < U; u++) acc[u][i] += e[u] * vv;
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint u = 0; u < U; u++) {
+        if (!live[u]) continue;
+        float inv = 1.0 / l[u];
+        [[unroll]] for (uint i = 0; i < VP; i++) {
+            uint at = qi[u] * ostride + h * HS + 4 * (part * VP + i);
+            vec4 v = acc[u][i] * inv;
+            o[at] = v.x;
+            o[at + 1] = v.y;
+            o[at + 2] = v.z;
+            o[at + 3] = v.w;
+        }
+    }
+}

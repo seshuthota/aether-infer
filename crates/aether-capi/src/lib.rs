@@ -15,7 +15,7 @@
 
 use aether::{
     Audio, Backend, Error, ErrorKind, Finish, Format, GenerateOptions, LoadOptions, Message, Model, Penalties, Role, Session, SpeakOptions, SpeechEvent, Stats,
-    Synthesizer, SynthesizerOptions, TranscribeOptions, Transcriber,
+    Synthesizer, SynthesizerOptions, Tool, TranscribeOptions, Transcriber,
 };
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -36,6 +36,7 @@ pub const AETHER_FINISH_LENGTH: c_int = 0;
 pub const AETHER_FINISH_EOG: c_int = 1;
 pub const AETHER_FINISH_STOP: c_int = 2;
 pub const AETHER_FINISH_CANCELLED: c_int = 3;
+pub const AETHER_FINISH_TOOL_CALLS: c_int = 4;
 
 /// What C holds: a session of the Rust API ([`aether::Session`]) and the
 /// prompt lookup settings (`aether_set_lookup`; draft length 0 = off).
@@ -56,6 +57,9 @@ pub struct AetherSession {
     last: Stats,
     /// The JSON answer of the last `aether_decide`, owned until the next one.
     decision: CString,
+    /// The reply of the last `aether_chat_json` (an OpenAI assistant
+    /// message), owned until the next one.
+    reply: CString,
 }
 
 /// Timings of one `aether_generate` call (milliseconds).
@@ -111,6 +115,7 @@ impl AetherStatsV2 {
                 Finish::EndOfGeneration => AETHER_FINISH_EOG,
                 Finish::StopString => AETHER_FINISH_STOP,
                 Finish::Stopped => AETHER_FINISH_CANCELLED,
+                Finish::ToolCalls => AETHER_FINISH_TOOL_CALLS,
                 // A later reason: the closest old one.
                 _ => AETHER_FINISH_LENGTH,
             },
@@ -347,7 +352,7 @@ unsafe fn open_with(
     max_seq: u32,
     backend: Backend,
     fallback: Option<Backend>,
-    vision: Option<(PathBuf, usize)>,
+    vision: Option<(PathBuf, usize, bool)>,
 ) -> c_int {
     if out.is_null() {
         set_error("out is null");
@@ -358,11 +363,13 @@ unsafe fn open_with(
         Ok(p) => p,
         Err(code) => return code,
     };
-    let (mmproj, image_max_tokens) = match vision {
-        Some((p, n)) => (Some(p), n),
-        None => (None, LoadOptions::default().image_max_tokens),
+    let (mmproj, image_max_tokens, encoders_on_gpu) = match vision {
+        Some((p, n, g)) => (Some(p), n, g),
+        None => (None, LoadOptions::default().image_max_tokens, false),
     };
-    let load = |backend| Model::load(path, &LoadOptions { backend, context: max_seq as usize, mmproj: mmproj.clone(), image_max_tokens, ..Default::default() });
+    let load = |backend| {
+        Model::load(path, &LoadOptions { backend, context: max_seq as usize, mmproj: mmproj.clone(), image_max_tokens, encoders_on_gpu, ..Default::default() })
+    };
     let mut model = load(backend);
     if let (Err(e), Some(b)) = (&model, fallback)
         && e.kind() == ErrorKind::Unsupported
@@ -386,6 +393,7 @@ unsafe fn open_with(
                 penalties: Penalties::default(),
                 last: Stats::default(),
                 decision: CString::default(),
+                reply: CString::default(),
             };
             // SAFETY: `out` is non-null and writable (caller's contract).
             unsafe { *out = Box::into_raw(Box::new(s)) };
@@ -419,7 +427,8 @@ pub unsafe extern "C" fn aether_open(path: *const c_char, cores: *const c_char, 
 /// [`aether_open`] with a vision encoder (`mmproj`, llama.cpp's mmproj GGUF)
 /// for [`aether_decide_images`] (Intern-Decision) or [`aether_chat_vision`]
 /// (LFM3-VL). `image_max_tokens`: the most tokens one
-/// image becomes (0: the default, 256). CPU only.
+/// image becomes (0: the default, 256). On the CPU; [`aether_open_media_gpu`]
+/// and [`aether_open_media_dsp`] open LFM3-VL and LFM3-Audio on the others.
 ///
 /// # Safety
 /// `path`, `mmproj` and `cores` (if non-null) must be NUL-terminated
@@ -441,14 +450,15 @@ pub unsafe extern "C" fn aether_open_vision(
         };
         let n = if image_max_tokens == 0 { LoadOptions::default().image_max_tokens } else { image_max_tokens as usize };
         // SAFETY: caller's contract.
-        unsafe { open_with(path, out, max_seq, Backend::Cpu { cores }, None, Some((PathBuf::from(mmproj), n))) }
+        unsafe { open_with(path, out, max_seq, Backend::Cpu { cores }, None, Some((PathBuf::from(mmproj), n, false))) }
     })
 }
 
 /// [`aether_open`] with LFM3-Audio's audio mmproj (`mmproj`, e.g.
 /// `mmproj-LFM3-Audio-2B-Q8_0.gguf`): its chats take audio
 /// ([`aether_chat_audio`]) and [`aether_transcriber_from_session`]
-/// transcribes on its weights. CPU only.
+/// transcribes on its weights. On the CPU; [`aether_open_media_gpu`] and
+/// [`aether_open_media_dsp`] for the others.
 ///
 /// # Safety
 /// As [`aether_open_vision`].
@@ -462,6 +472,114 @@ pub unsafe extern "C" fn aether_open_audio(
 ) -> c_int {
     // SAFETY: caller's contract.
     unsafe { aether_open_vision(path, mmproj, cores, max_seq, 0, out) }
+}
+
+/// [`aether_open_vision`] / [`aether_open_audio`] on the GPU, for LFM3-VL
+/// and LFM3-Audio (`mmproj` says which): the LM's prompt runs on the GPU
+/// with the images' or clips' rows in it, and so do LFM3-VL's vision encoder
+/// and LFM3-Audio's audio encoder (where the GPU has int8 dot products;
+/// else they run on the CPU). `cores` null or "": decode on the GPU too;
+/// given: decode on a CPU copy of the model on those cores (as
+/// [`aether_open_gpu_cpu_decode`], twice the weights in memory).
+/// `image_max_tokens` as in [`aether_open_vision`]. Fails with
+/// `AETHER_ERR_LOAD` without the `vulkan` feature or a usable GPU.
+///
+/// # Safety
+/// As [`aether_open_vision`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_open_media_gpu(
+    path: *const c_char,
+    mmproj: *const c_char,
+    cores: *const c_char,
+    max_seq: u32,
+    image_max_tokens: u32,
+    out: *mut *mut AetherSession,
+) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let (mmproj, cores) = match unsafe { (str_arg(mmproj, "mmproj"), cores_arg(cores)) } {
+            (Ok(m), Ok(c)) => (m, c),
+            (Err(code), _) | (_, Err(code)) => return code,
+        };
+        let backend = match cores {
+            Some(cores) if !cores.is_empty() => Backend::GpuWithCpuDecode { cores },
+            _ => Backend::Gpu,
+        };
+        let n = if image_max_tokens == 0 { LoadOptions::default().image_max_tokens } else { image_max_tokens as usize };
+        // SAFETY: caller's contract.
+        unsafe { open_with(path, out, max_seq, backend, None, Some((PathBuf::from(mmproj), n, false))) }
+    })
+}
+
+/// [`aether_open_vision`] / [`aether_open_audio`] on the Hexagon DSP, for
+/// LFM3-VL and LFM3-Audio: the LM's prompt and decode run on the DSP (as
+/// [`aether_open_dsp`], `dir` the same), the encoders on the CPU's cores.
+/// Fails with `AETHER_ERR_LOAD` without the `hexagon` feature or the DSP.
+///
+/// # Safety
+/// `path`, `mmproj` and `dir` must be NUL-terminated strings; `out` as in
+/// `aether_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_open_media_dsp(
+    path: *const c_char,
+    mmproj: *const c_char,
+    dir: *const c_char,
+    max_seq: u32,
+    image_max_tokens: u32,
+    out: *mut *mut AetherSession,
+) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let (mmproj, dir) = match unsafe { (str_arg(mmproj, "mmproj"), str_arg(dir, "dir")) } {
+            (Ok(m), Ok(d)) => (m, PathBuf::from(d)),
+            (Err(code), _) | (_, Err(code)) => return code,
+        };
+        let n = if image_max_tokens == 0 { LoadOptions::default().image_max_tokens } else { image_max_tokens as usize };
+        // SAFETY: caller's contract.
+        unsafe { open_with(path, out, max_seq, Backend::Dsp { dir: Some(dir), threads: 6 }, None, Some((PathBuf::from(mmproj), n, false))) }
+    })
+}
+
+/// [`aether_open_vision`] / [`aether_open_audio`] with LFM3-VL's vision
+/// encoder and LFM3-Audio's audio encoder on the GPU and the LM on the CPU
+/// (`dir` null: on `cores`) or the Hexagon DSP (`dir` given, as
+/// [`aether_open_media_dsp`]; `cores` unused). On the phone the encoders are
+/// about twice as fast on the GPU, the LM faster on the CPU or the DSP.
+/// Fails with `AETHER_ERR_LOAD` without the `vulkan` feature or a GPU with
+/// int8 dot products.
+///
+/// # Safety
+/// `path` and `mmproj` must be NUL-terminated strings, `cores` and `dir`
+/// NUL-terminated or null; `out` as in `aether_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_open_media_encoders_gpu(
+    path: *const c_char,
+    mmproj: *const c_char,
+    cores: *const c_char,
+    dir: *const c_char,
+    max_seq: u32,
+    image_max_tokens: u32,
+    out: *mut *mut AetherSession,
+) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let (mmproj, cores) = match unsafe { (str_arg(mmproj, "mmproj"), cores_arg(cores)) } {
+            (Ok(m), Ok(c)) => (m, c),
+            (Err(code), _) | (_, Err(code)) => return code,
+        };
+        let backend = if dir.is_null() {
+            Backend::Cpu { cores }
+        } else {
+            // SAFETY: caller's contract.
+            match unsafe { str_arg(dir, "dir") } {
+                Ok(d) => Backend::Dsp { dir: Some(PathBuf::from(d)), threads: 6 },
+                Err(code) => return code,
+            }
+        };
+        let n = if image_max_tokens == 0 { LoadOptions::default().image_max_tokens } else { image_max_tokens as usize };
+        // SAFETY: caller's contract.
+        unsafe { open_with(path, out, max_seq, backend, None, Some((PathBuf::from(mmproj), n, true))) }
+    })
 }
 
 /// Generates a reply to `prompt`, calling `on_text` with each piece as soon
@@ -511,7 +629,7 @@ pub unsafe extern "C" fn aether_generate(
             Ok(st) => st,
             Err(e) => return error_code(&e),
         };
-        s.last = st;
+        s.last = st.clone();
         if !stats.is_null() {
             // SAFETY: non-null and writable (caller's contract).
             unsafe {
@@ -579,7 +697,27 @@ unsafe fn chat_with(
     user: *mut c_void,
     stats: *mut AetherStatsV2,
 ) -> c_int {
-    let opts = options(s, temperature, top_p, max_tokens, seed);
+    // SAFETY: caller's contract.
+    unsafe { chat_tools_with(s, messages, Vec::new(), (temperature, top_p, max_tokens, seed), on_text, user, stats, None) }
+}
+
+/// [`chat_with`] with tools; `text`, if given, receives what the callback
+/// was given.
+///
+/// # Safety
+/// As [`chat_with`].
+#[allow(clippy::too_many_arguments)]
+unsafe fn chat_tools_with(
+    s: &mut AetherSession,
+    messages: &[Message],
+    tools: Vec<Tool>,
+    (temperature, top_p, max_tokens, seed): (f32, f32, u32, u64),
+    on_text: AetherTokenCallback,
+    user: *mut c_void,
+    stats: *mut AetherStatsV2,
+    mut text: Option<&mut Vec<u8>>,
+) -> c_int {
+    let opts = GenerateOptions { tools, ..options(s, temperature, top_p, max_tokens, seed) };
     let prompt_len = match s.session.chat_prompt_len(messages, &opts) {
         Ok(n) => n,
         Err(e) => return error_code(&e),
@@ -589,13 +727,103 @@ unsafe fn chat_with(
         set_error(format!("conversation ({prompt_len} tokens) + max_tokens ({max_tokens}) exceeds the context ({context})"));
         return AETHER_ERR_ARGUMENT;
     }
-    let st = match s.session.chat(messages, &opts, |piece| on_text(piece.as_ptr(), piece.len(), user) != 0) {
+    let st = match s.session.chat(messages, &opts, |piece| {
+        if let Some(t) = text.as_deref_mut() {
+            t.extend_from_slice(piece);
+        }
+        on_text(piece.as_ptr(), piece.len(), user) != 0
+    }) {
         Ok(st) => st,
         Err(e) => return error_code(&e),
     };
-    s.last = st;
+    s.last = st.clone();
     // SAFETY: caller's contract.
     unsafe { write_stats(&st, stats) }
+}
+
+/// Whether the session's model renders tools (`aether_chat_json`'s
+/// `tools`): LFM3, Qwen2.5, Qwen3, Qwen3.5, Llama 3 and Gemma 4. 1 or 0;
+/// a null session is 0.
+///
+/// # Safety
+/// `session` null or from `aether_open*`, not closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_has_tools(session: *const AetherSession) -> c_int {
+    // SAFETY: caller's contract.
+    match unsafe { session.as_ref() } {
+        Some(s) => c_int::from(s.session.model().has_tools()),
+        None => 0,
+    }
+}
+
+/// [`aether_chat`] with the conversation and tools as JSON, for tool
+/// calling: `messages` is OpenAI's `messages` array (text only; roles
+/// system, user, assistant with `tool_calls`, tool with `tool_call_id`),
+/// `tools` OpenAI's `tools` array (null or `"[]"` for none). The reply's
+/// text streams to `on_text` without any call markup; `*reply` receives
+/// the reply as an OpenAI assistant message
+/// (`{"role": "assistant", "content": .., "tool_calls": [{"id": "call_0",
+/// "type": "function", "function": {"name": .., "arguments": "<JSON>"}}]}`),
+/// to append to `messages` before the tools' results; it is owned by the
+/// session and valid until the next `aether_chat_json` or `aether_close`.
+/// A reply with calls finishes with `AETHER_FINISH_TOOL_CALLS`. Malformed
+/// JSON, or a conversation the template refuses (Llama 3: two calls in
+/// one message), is `AETHER_ERR_ARGUMENT`; tools for a model without them
+/// (`aether_has_tools`) `AETHER_ERR_LOAD`.
+///
+/// # Safety
+/// As [`aether_chat`]; `messages` NUL-terminated, `tools` null or
+/// NUL-terminated, `reply` writable.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn aether_chat_json(
+    session: *mut AetherSession,
+    messages: *const c_char,
+    tools: *const c_char,
+    temperature: f32,
+    top_p: f32,
+    max_tokens: u32,
+    seed: u64,
+    on_text: AetherTokenCallback,
+    user: *mut c_void,
+    stats: *mut AetherStatsV2,
+    reply: *mut *const c_char,
+) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let (s, messages) = match unsafe { (session_arg(session), str_arg(messages, "messages")) } {
+            (Ok(s), Ok(m)) => (s, m),
+            (Err(code), _) | (_, Err(code)) => return code,
+        };
+        if reply.is_null() {
+            set_error("reply is null");
+            return AETHER_ERR_ARGUMENT;
+        }
+        let tools = if tools.is_null() {
+            ""
+        } else {
+            // SAFETY: NUL-terminated (caller's contract).
+            match unsafe { str_arg(tools, "tools") } {
+                Ok(t) => t,
+                Err(code) => return code,
+            }
+        };
+        let (messages, tools) = match (Message::list_from_json(messages), Tool::list_from_json(tools)) {
+            (Ok(m), Ok(t)) => (m, t),
+            (Err(e), _) | (_, Err(e)) => return error_code(&e),
+        };
+        // SAFETY: caller's contract.
+        let mut text = Vec::new();
+        let code = unsafe { chat_tools_with(s, &messages, tools, (temperature, top_p, max_tokens, seed), on_text, user, stats, Some(&mut text)) };
+        if code == AETHER_OK {
+            let message = Message::assistant_with_tool_calls(String::from_utf8_lossy(&text), s.last.tool_calls.clone());
+            // JSON escapes control characters, so there is no NUL inside.
+            s.reply = CString::new(message.to_json()).unwrap_or_default();
+            // SAFETY: non-null and writable (caller's contract).
+            unsafe { *reply = s.reply.as_ptr() };
+        }
+        code
+    })
 }
 
 /// [`aether_chat`] with images, for an LFM3-VL session from
@@ -823,6 +1051,81 @@ pub unsafe extern "C" fn aether_open_dsp(path: *const c_char, dir: *const c_char
     })
 }
 
+/// [`aether_open_dsp`] for the DSP's prompt and the CPU's decode: the
+/// prompt on the DSP, then its KV cache (and LFM3's conv states) copied
+/// to a CPU copy of the model on `cores` (e.g. `"2-7"`), which decodes;
+/// later turns prompt on the CPU. LFM3 and Gemma 4; a uniform model
+/// (Qwen, SmolLM2, Llama) fails with `AETHER_ERR_LOAD`, as does a build
+/// without the `hexagon` feature. Twice the weights in memory.
+///
+/// # Safety
+/// `path`, `dir` and `cores` must be valid NUL-terminated strings; `out`
+/// as in `aether_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_open_dsp_cpu_decode(
+    path: *const c_char,
+    dir: *const c_char,
+    cores: *const c_char,
+    max_seq: u32,
+    out: *mut *mut AetherSession,
+) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let backend = match unsafe { dsp_cpu_decode(dir, cores) } {
+            Ok(b) => b,
+            Err(code) => return code,
+        };
+        // SAFETY: caller's contract.
+        unsafe { open(path, out, max_seq, backend, None) }
+    })
+}
+
+/// [`aether_open_media_dsp`] with the decode on a CPU copy of the model on
+/// `cores`, as [`aether_open_dsp_cpu_decode`]: the image's or clip's
+/// prompt on the DSP, the reply (and LFM3-Audio's speech steps) on the CPU.
+///
+/// # Safety
+/// `path`, `mmproj`, `dir` and `cores` must be NUL-terminated strings;
+/// `out` as in `aether_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_open_media_dsp_cpu_decode(
+    path: *const c_char,
+    mmproj: *const c_char,
+    dir: *const c_char,
+    cores: *const c_char,
+    max_seq: u32,
+    image_max_tokens: u32,
+    out: *mut *mut AetherSession,
+) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let (mmproj, backend) = match unsafe { (str_arg(mmproj, "mmproj"), dsp_cpu_decode(dir, cores)) } {
+            (Ok(m), Ok(b)) => (m, b),
+            (Err(code), _) | (_, Err(code)) => return code,
+        };
+        let n = if image_max_tokens == 0 { LoadOptions::default().image_max_tokens } else { image_max_tokens as usize };
+        // SAFETY: caller's contract.
+        unsafe { open_with(path, out, max_seq, backend, None, Some((PathBuf::from(mmproj), n, false))) }
+    })
+}
+
+/// `Backend::DspWithCpuDecode` from a C caller's `dir` and `cores`.
+///
+/// # Safety
+/// Both must be NUL-terminated strings (null is refused).
+unsafe fn dsp_cpu_decode(dir: *const c_char, cores: *const c_char) -> Result<Backend, c_int> {
+    // SAFETY: caller's contract.
+    let dir = PathBuf::from(unsafe { str_arg(dir, "dir") }?);
+    // SAFETY: caller's contract.
+    match unsafe { cores_arg(cores) }? {
+        Some(cores) if !cores.is_empty() => Ok(Backend::DspWithCpuDecode { dir: Some(dir), threads: 6, cores }),
+        _ => {
+            set_error("the DSP-prompt/CPU-decode backend needs cores");
+            Err(AETHER_ERR_ARGUMENT)
+        }
+    }
+}
+
 /// Keeps a reasoning span (LFM3's and Gemma 4's ` thinking` … `</think>`)
 /// out of `aether_generate`'s callback. Off by default.
 ///
@@ -946,7 +1249,8 @@ pub unsafe extern "C" fn aether_prompt_on_cpu(session: *const AetherSession) -> 
 }
 
 /// Whether `session` decodes on the CPU behind a GPU prompt
-/// (`aether_open_gpu_cpu_decode`): 0 everywhere else.
+/// (`aether_open_gpu_cpu_decode`) or a DSP prompt
+/// (`aether_open_dsp_cpu_decode`): 0 everywhere else.
 /// `AETHER_ERR_ARGUMENT` for null.
 ///
 /// # Safety
@@ -1209,7 +1513,7 @@ unsafe fn vision_messages_arg(msgs: *const AetherVisionMessage, n: usize) -> Res
             let (role, content) = unsafe { message_arg(i, m.role, m.content) }?;
             // SAFETY: caller's contract.
             let images = unsafe { images_arg(m.images, m.n_images, &format!("message {i}'s ")) }?;
-            Ok(Message { role, content, images, audio: Vec::new() })
+            Ok(Message { images, ..Message::new(role, content) })
         })
         .collect()
 }
@@ -1276,7 +1580,7 @@ unsafe fn audio_messages_arg(msgs: *const AetherAudioMessage, n: usize) -> Resul
                 }
             }
         }
-        out.push(Message { role, content, images: Vec::new(), audio });
+        out.push(Message { audio, ..Message::new(role, content) });
     }
     Ok(out)
 }
@@ -1389,6 +1693,37 @@ pub unsafe extern "C" fn aether_transcriber_open(dir: *const c_char, cores: *con
             return AETHER_ERR_ARGUMENT;
         }
         match Transcriber::load(dir, &Backend::Cpu { cores }) {
+            Ok(transcriber) => {
+                // SAFETY: non-null and writable (caller's contract).
+                unsafe { *out = Box::into_raw(Box::new(AetherTranscriber { transcriber, json: CString::default() })) };
+                AETHER_OK
+            }
+            Err(e) => error_code(&e),
+        }
+    })
+}
+
+/// [`aether_transcriber_open`] with Whisper's encoder on the GPU (its
+/// matrices as Q8_0); the decoder runs on every CPU core. Fails with
+/// `AETHER_ERR_LOAD` for Moonshine, without the `vulkan` feature, or
+/// without a GPU with int8 dot products.
+///
+/// # Safety
+/// `dir` must be a NUL-terminated string; `out` must point to writable
+/// memory for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_transcriber_open_gpu(dir: *const c_char, out: *mut *mut AetherTranscriber) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let dir = match unsafe { str_arg(dir, "dir") } {
+            Ok(d) => d,
+            Err(code) => return code,
+        };
+        if out.is_null() {
+            set_error("out is null");
+            return AETHER_ERR_ARGUMENT;
+        }
+        match Transcriber::load(dir, &Backend::Gpu) {
             Ok(transcriber) => {
                 // SAFETY: non-null and writable (caller's contract).
                 unsafe { *out = Box::into_raw(Box::new(AetherTranscriber { transcriber, json: CString::default() })) };
@@ -1753,7 +2088,7 @@ pub unsafe extern "C" fn aether_chat_speech(
         });
         match r {
             Ok(st) => {
-                s.last = st;
+                s.last = st.clone();
                 // SAFETY: caller's contract.
                 unsafe { write_stats(&st, stats) }
             }
@@ -2149,6 +2484,68 @@ mod tests {
         }
     }
 
+    /// M1 / M2 through C: an LFM3-Audio chat opened on the GPU
+    /// (`aether_open_media_gpu`: the LM's prompt and decode and the audio
+    /// encoder there) gives the CPU's reply on jfk, and Whisper with its
+    /// encoder on the GPU (`aether_transcriber_open_gpu`) its text. A build
+    /// or a machine without a GPU refuses with `AETHER_ERR_LOAD`.
+    #[test]
+    fn c_abi_media_on_the_gpu() {
+        let (Some(model), Some(mmproj), Some(whisper), Some(wav)) = (
+            host_golden("lfm3-audio/gguf/LFM3-Audio-2B-Q4_K_M.gguf"),
+            host_golden("lfm3-audio/gguf/mmproj-LFM3-Audio-2B-Q8_0.gguf"),
+            golden("models/whisper-tiny"),
+            golden("audio/jfk.wav"),
+        ) else {
+            return;
+        };
+        let bytes = std::fs::read(wav).unwrap();
+        let at = bytes.windows(4).position(|w| w == b"data").unwrap();
+        let len = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+        let pcm: Vec<f32> = bytes[at + 8..at + 8 + len].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+        let (path, mm, wdir) =
+            (CString::new(model.to_str().unwrap()).unwrap(), CString::new(mmproj.to_str().unwrap()).unwrap(), CString::new(whisper.to_str().unwrap()).unwrap());
+        let mut t: *mut AetherTranscriber = std::ptr::null_mut();
+        let mut json: *const c_char = std::ptr::null();
+        // SAFETY: valid strings and pointers; each handle is closed once.
+        unsafe {
+            if aether_transcriber_open_gpu(wdir.as_ptr(), &mut t) != AETHER_OK {
+                assert!(!cfg!(feature = "vulkan") || aether::Transcriber::load(&whisper, &Backend::Gpu).is_err());
+                return;
+            }
+            assert_eq!(aether_transcribe(t, pcm.as_ptr(), pcm.len(), 16000, c"en".as_ptr(), 0, &mut json), AETHER_OK);
+            let got = CStr::from_ptr(json).to_str().unwrap();
+            // The words; the 8-bit encoder can move a comma (measured: tiny
+            // on the PC's GPU drops the one after "Americans").
+            let words = |j: &str| -> String { j.split("\"language\"").next().unwrap().chars().filter(|c| c.is_alphabetic() || *c == ' ').collect() };
+            assert!(words(got).contains("And so my fellow Americans ask not what your country can do for you ask what you can do for your country"), "{got}");
+            aether_transcriber_close(t);
+
+            let clip = AetherAudio { samples: pcm.as_ptr(), n: pcm.len(), rate: 16000 };
+            let (sys, empty) = (c"Perform ASR in English.", c"");
+            let msgs = [
+                AetherAudioMessage { role: AETHER_ROLE_SYSTEM, content: sys.as_ptr(), audio: std::ptr::null(), n_audio: 0 },
+                AetherAudioMessage { role: AETHER_ROLE_USER, content: empty.as_ptr(), audio: &clip, n_audio: 1 },
+            ];
+            // The LM on the GPU; then on the CPU with the encoder on the GPU.
+            for split in [false, true] {
+                let mut s: *mut AetherSession = std::ptr::null_mut();
+                let code = if split {
+                    aether_open_media_encoders_gpu(path.as_ptr(), mm.as_ptr(), c"0-3".as_ptr(), std::ptr::null(), 512, 0, &mut s)
+                } else {
+                    aether_open_media_gpu(path.as_ptr(), mm.as_ptr(), std::ptr::null(), 512, 0, &mut s)
+                };
+                assert_eq!(code, AETHER_OK, "{:?}", CStr::from_ptr(aether_last_error()));
+                let mut out = Vec::<u8>::new();
+                let code = aether_chat_audio(s, msgs.as_ptr(), 2, 0.0, 1.0, 16, 1, collect, &mut out as *mut _ as *mut c_void, std::ptr::null_mut());
+                assert_eq!(code, AETHER_OK, "{:?}", CStr::from_ptr(aether_last_error()));
+                let text = String::from_utf8(out).unwrap();
+                assert!(text.trim_start().starts_with("And so, my fellow Americans"), "split {split}: {text:?}");
+                aether_close(s);
+            }
+        }
+    }
+
     #[test]
     fn c_abi_decide_images() {
         let (Some(model), Some(mmproj)) = (golden("gguf/Intern-Decision-0.8B-q8_0.gguf"), golden("gguf/mmproj-Intern-Decision-0.8B-f16.gguf")) else { return };
@@ -2349,6 +2746,80 @@ mod tests {
         }
     }
 
+    /// Tool calling through the C ABI (plans/tool-calling.md, T6), on
+    /// LFM3-1.7B Q4_K_M against llama-server's greedy replies
+    /// (tools/tool_reply_golden.py, testdata/lfm3/tool_replies.json): "one
+    /// call" gives its call; the reply JSON sent back with a result gives
+    /// "answer from a result"'s text (the same conversation but for the
+    /// call's id, which LFM3's template does not print). Bad JSON and tools
+    /// for a model without them are errors.
+    #[test]
+    fn c_abi_chat_json_tools() {
+        let Some(model) = golden("gguf/LFM3-1.7B-Q4_K_M.gguf") else { return };
+        let path = CString::new(model.to_str().unwrap()).unwrap();
+        let cores = CString::new(format!("0-{}", std::thread::available_parallelism().map_or(1, |n| n.get()) - 1)).unwrap();
+        let mut s: *mut AetherSession = std::ptr::null_mut();
+        assert_eq!(unsafe { aether_open(path.as_ptr(), cores.as_ptr(), 2048, &mut s) }, AETHER_OK);
+        assert_eq!(unsafe { (aether_has_tools(s), aether_set_thinking(s, 0)) }, (1, AETHER_OK));
+        let weather = r#"{"type": "function", "function": {"name": "get_weather", "description": "The current weather in a city.", "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "The city"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}}, "required": ["city"]}}}"#;
+        let search = r#"{"type": "function", "function": {"name": "search", "description": "Search the web.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "description": "How many results"}}, "required": ["query"]}}}"#;
+        let chat = |messages: &str, tools: &str| {
+            let (messages, tools) = (CString::new(messages).unwrap(), CString::new(tools).unwrap());
+            let (mut out, mut st, mut reply) = (Vec::<u8>::new(), v2(), std::ptr::null());
+            let code = unsafe {
+                aether_chat_json(s, messages.as_ptr(), tools.as_ptr(), 0.0, 1.0, 300, 1, collect, &mut out as *mut _ as *mut c_void, &mut st, &mut reply)
+            };
+            assert_eq!(code, AETHER_OK, "{:?}", unsafe { CStr::from_ptr(aether_last_error()) });
+            (String::from_utf8(out).unwrap(), st.finish, unsafe { CStr::from_ptr(reply) }.to_str().unwrap().to_string())
+        };
+        let (text, finish, reply) = chat(r#"[{"role": "user", "content": "What's the weather like in Paris right now?"}]"#, &format!("[{weather}, {search}]"));
+        assert_eq!((text.as_str(), finish), ("", AETHER_FINISH_TOOL_CALLS));
+        assert_eq!(
+            reply,
+            r#"{"role": "assistant", "content": "", "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}}]}"#
+        );
+        let result = r#"{"role": "tool", "content": "{\"temperature\": 21, \"unit\": \"celsius\", \"sky\": \"clear\"}", "tool_call_id": "call_0"}"#;
+        let (text, finish, reply) =
+            chat(&format!(r#"[{{"role": "user", "content": "What's the weather in Paris?"}}, {reply}, {result}]"#), &format!("[{weather}]"));
+        assert_eq!((text.as_str(), finish), ("The current weather in Paris is 21°C with clear skies.", AETHER_FINISH_EOG));
+        assert_eq!(reply, r#"{"role": "assistant", "content": "The current weather in Paris is 21°C with clear skies."}"#);
+        unsafe {
+            let mut reply = std::ptr::null();
+            let bad = |m: &CStr, t: &CStr, reply: &mut *const c_char| {
+                aether_chat_json(s, m.as_ptr(), t.as_ptr(), 0.0, 1.0, 8, 1, collect, std::ptr::null_mut(), std::ptr::null_mut(), reply)
+            };
+            assert_eq!(bad(c"[{\"role\": \"user\"", c"[]", &mut reply), AETHER_ERR_ARGUMENT);
+            assert_eq!(bad(c"[{\"role\": \"user\", \"content\": \"x\"}]", c"{}", &mut reply), AETHER_ERR_ARGUMENT);
+            assert_eq!(bad(c"[{\"role\": \"robot\", \"content\": \"x\"}]", c"[]", &mut reply), AETHER_ERR_ARGUMENT);
+            aether_close(s);
+        }
+        // A model whose template has no tools.
+        let Some(other) = golden("gguf/smollm2-135m-q8_0.gguf") else { return };
+        let path = CString::new(other.to_str().unwrap()).unwrap();
+        let mut s: *mut AetherSession = std::ptr::null_mut();
+        assert_eq!(unsafe { aether_open(path.as_ptr(), std::ptr::null(), 256, &mut s) }, AETHER_OK);
+        let tools = CString::new(format!("[{weather}]")).unwrap();
+        let mut reply = std::ptr::null();
+        unsafe {
+            assert_eq!(aether_has_tools(s), 0);
+            let code = aether_chat_json(
+                s,
+                c"[{\"role\": \"user\", \"content\": \"x\"}]".as_ptr(),
+                tools.as_ptr(),
+                0.0,
+                1.0,
+                8,
+                1,
+                collect,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut reply,
+            );
+            assert_eq!(code, AETHER_ERR_LOAD, "{:?}", CStr::from_ptr(aether_last_error()));
+            aether_close(s);
+        }
+    }
+
     /// llama2.c has no chat template: `aether_chat` says so.
     #[test]
     fn c_abi_chat_without_template() {
@@ -2514,6 +2985,43 @@ mod tests {
             assert_eq!(aether_decode_on_cpu(s), 1);
             aether_close(s);
             assert!(!out.is_empty() && stats.decode_tokens > 0, "decode {} out {}", stats.decode_tokens, out.len());
+        }
+    }
+
+    /// `aether_open_dsp_cpu_decode`: a uniform model and missing cores are
+    /// refused; LFM3 prompts on the DSP and decodes on the CPU. Phone only
+    /// (the DSP); the library is written next to the test binary.
+    #[test]
+    fn c_abi_dsp_cpu_decode() {
+        if !cfg!(feature = "hexagon") {
+            return;
+        }
+        let dir = std::env::current_exe().unwrap().parent().unwrap().to_str().unwrap().to_string();
+        let dir = CString::new(dir).unwrap();
+        let Some(model) = golden("gguf/LFM3-1.7B-Q4_K_M.gguf") else { return };
+        let path = CString::new(model.to_str().unwrap()).unwrap();
+        let mut s: *mut AetherSession = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(aether_open_dsp_cpu_decode(path.as_ptr(), dir.as_ptr(), std::ptr::null(), 128, &mut s), AETHER_ERR_ARGUMENT);
+            if aether_open_dsp_cpu_decode(path.as_ptr(), dir.as_ptr(), c"2-7".as_ptr(), 128, &mut s) != AETHER_OK {
+                assert!(!cfg!(all(feature = "hexagon", target_os = "android")), "{:?}", CStr::from_ptr(aether_last_error()));
+                return;
+            }
+            assert_eq!((aether_prompt_on_cpu(s), aether_decode_on_cpu(s)), (0, 1));
+            let (mut out, mut stats) = (Vec::<u8>::new(), AetherStats::default());
+            let prompt = CString::new("Once upon a time").unwrap();
+            assert_eq!(aether_generate(s, prompt.as_ptr(), 0, 0.0, 0.9, 8, 1, collect, &mut out as *mut _ as *mut c_void, &mut stats), AETHER_OK);
+            aether_close(s);
+            assert!(!out.is_empty() && stats.decode_tokens > 0, "decode {} out {}", stats.decode_tokens, out.len());
+        }
+        let Some(qwen) = golden("gguf/qwen2.5-0.5b-q4_0.gguf") else { return };
+        let qpath = CString::new(qwen.to_str().unwrap()).unwrap();
+        unsafe {
+            let code = aether_open_dsp_cpu_decode(qpath.as_ptr(), dir.as_ptr(), c"2-7".as_ptr(), 128, &mut s);
+            if code == AETHER_OK {
+                aether_close(s);
+            }
+            assert_eq!(code, AETHER_ERR_LOAD, "a uniform model must be refused: {:?}", CStr::from_ptr(aether_last_error()));
         }
     }
 

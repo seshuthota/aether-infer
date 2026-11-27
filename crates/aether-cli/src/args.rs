@@ -96,9 +96,12 @@ pub struct Device {
     pub cores: Option<Vec<usize>>,
     /// With the GPU: run the prompt on the CPU (`Backend::GpuWithCpuPrompt`).
     pub cpu_prompt: bool,
-    /// With the GPU: run the prompt on the GPU and decode on the CPU
-    /// (`Backend::GpuWithCpuDecode`).
+    /// With the GPU or the DSP: run the prompt there and decode on the CPU
+    /// (`Backend::GpuWithCpuDecode`, `Backend::DspWithCpuDecode`).
     pub cpu_decode: bool,
+    /// The mmproj's encoders on the GPU whatever runs the LM
+    /// (`LoadOptions::encoders_on_gpu`).
+    pub mmproj_gpu: bool,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
@@ -178,6 +181,7 @@ impl Device {
             }
             "--cpu-prompt" => self.cpu_prompt = true,
             "--cpu-decode" => self.cpu_decode = true,
+            "--mmproj-gpu" => self.mmproj_gpu = true,
             _ => return false,
         }
         true
@@ -208,6 +212,7 @@ impl Device {
             Kind::Gpu if self.cpu_decode => Backend::GpuWithCpuDecode { cores: self.cpu_cores() },
             Kind::Gpu => Backend::Gpu,
             // Six DSP threads are the fastest measured; -t is the CPU's.
+            Kind::Dsp if self.cpu_decode => Backend::DspWithCpuDecode { dir: None, threads: 6, cores: self.cpu_cores() },
             Kind::Dsp => Backend::Dsp { dir: None, threads: 6 },
         }
     }

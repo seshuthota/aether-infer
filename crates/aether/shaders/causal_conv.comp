@@ -1,0 +1,29 @@
+#version 450
+// LFM3-Audio's encoder conv operator after in_proj, over a whole clip: a
+// row of `bcx` is B, C, x (dim each); u = B · x goes through a causal
+// depthwise convolution of `width` taps (zero before the first row), then
+// the gate C:
+//
+//   y[i][ch] = C[i][ch] · Σ_j w[ch · width + j] · u[i − (width − 1 − j)][ch].
+//
+// One thread per (row, channel); the rows are independent (`short_conv`
+// runs the LM's tokens in order, carrying a state, instead).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Bcx { float bcx[]; };
+layout(std430, binding = 1) writeonly buffer Y { float y[]; };
+layout(std430, binding = 2) readonly buffer W { float w[]; };
+layout(push_constant) uniform P { uint n; uint dim; uint width; };
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= n * dim) return;
+    uint i = id / dim, ch = id % dim;
+    float s = 0.0;
+    for (uint j = 0; j < width; j++) {
+        uint back = width - 1 - j;
+        if (back > i) continue;
+        uint r = (i - back) * 3 * dim;
+        s += w[ch * width + j] * bcx[r + ch] * bcx[r + 2 * dim + ch];
+    }
+    y[i * dim + ch] = s * bcx[i * 3 * dim + dim + ch];
+}

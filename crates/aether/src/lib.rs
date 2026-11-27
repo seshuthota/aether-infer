@@ -124,6 +124,7 @@ pub mod tokenizer;
 #[cfg(not(feature = "internals"))]
 #[allow(dead_code, unused_imports)]
 pub(crate) mod tokenizer;
+mod toolcall;
 #[cfg(feature = "internals")]
 #[doc(hidden)]
 pub mod weight;
@@ -134,7 +135,8 @@ pub(crate) mod weight;
 // The public entry points: `use aether::Model`.
 pub use api::{
     Answer, Audio, Backend, Decision, Error, ErrorKind, Finish, GenerateOptions, Image, LoadOptions, Message, Model, Penalties, QuestionKind, Role, Sampler,
-    Session, SpeakOptions, Speculative, SpeechEvent, Stats, Synthesizer, SynthesizerOptions, TranscribeOptions, Transcriber, Transcript, TranscriptSegment,
+    Session, SpeakOptions, Speculative, SpeechEvent, Stats, Synthesizer, SynthesizerOptions, Tool, ToolCall, TranscribeOptions, Transcriber, Transcript,
+    TranscriptSegment,
 };
 pub use sys::affinity::parse_cpu_list;
 pub use weight::Format;

@@ -29,7 +29,7 @@
 use crate::args::{Args, Device, Kind};
 use aether::{
     Audio, Backend, Error, ErrorKind, Finish, Format, GenerateOptions, LoadOptions, Message, Model, Role, SpeakOptions, Stats, Synthesizer, SynthesizerOptions,
-    TranscribeOptions, Transcriber, Transcript,
+    Tool, ToolCall, TranscribeOptions, Transcriber, Transcript,
 };
 use serde_json::{Map, Value, json};
 use std::io::{Read, Write};
@@ -86,7 +86,8 @@ Aether's own:
   --tts-imatrix FILE        quantize --tts-format with this importance matrix (aether imatrix -m TTS_DIR)
   --cores LIST              the cores as a list (2-7)
   --cpu-prompt              with the GPU: the prompt on the CPU, decode on the GPU
-  --cpu-decode              with the GPU: the prompt on the GPU, decode on the CPU (Gemma 4, LFM3)
+  --cpu-decode              with the GPU or the DSP: the prompt there, decode on the CPU (Gemma 4, LFM3)
+  --mmproj-gpu              the mmproj's encoders (images, audio) on the GPU, the LM on -dev
   --queue N                 requests that may wait for a slot (default 64; more get 503)
 
 Accepted and ignored (with a warning): -cb, --cont-batching, -kvu, --kv-unified, --no-webui,
@@ -223,7 +224,14 @@ pub fn main(items: Vec<String>) {
     let groups: Vec<Option<Vec<usize>>> =
         (0..parallel).map(|i| (dev.kind == Kind::Cpu).then(|| cores.iter().skip(i).step_by(parallel).copied().collect())).collect();
 
-    let load = LoadOptions { backend: dev.backend(), context: if ctx == 0 { usize::MAX } else { ctx }, mmproj, image_max_tokens, ..Default::default() };
+    let load = LoadOptions {
+        backend: dev.backend(),
+        context: if ctx == 0 { usize::MAX } else { ctx },
+        mmproj,
+        image_max_tokens,
+        encoders_on_gpu: dev.mmproj_gpu,
+        ..Default::default()
+    };
     let model = Model::load(&model_path, &load).unwrap_or_else(|e| crate::die(e));
     eprintln!("{}", model.summary());
     let slots = Slots::start(&model, groups, queue).unwrap_or_else(|e| crate::die(e));
@@ -990,8 +998,28 @@ fn parse(app: &App, b: &Map<String, Value>, chat: bool) -> Result<Ask, ApiError>
     if int("best_of")?.is_some_and(|n| n != 1) {
         return Err(ApiError::bad("\"best_of\" is not supported"));
     }
-    if b.get("tools").and_then(Value::as_array).is_some_and(|t| !t.is_empty()) || b.get("functions").is_some_and(|f| !f.is_null()) {
-        return Err(ApiError::bad("\"tools\" (function calling) is not supported yet"));
+    if b.get("functions").is_some_and(|f| !f.is_null()) || b.get("function_call").is_some_and(|f| !f.is_null()) {
+        return Err(ApiError::bad("\"functions\" (the legacy form) is not supported; send \"tools\""));
+    }
+    let tools = match b.get("tools") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .enumerate()
+            .map(|(i, t)| Tool::from_json(&t.to_string()).map_err(|e| ApiError::bad(format!("tools[{i}]: {e}"))))
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err(ApiError::bad("\"tools\" must be an array")),
+    };
+    // `auto` (the default) lets the model choose; `none` keeps the tools
+    // out of the prompt. Forcing a call needs constrained decoding.
+    let tools = match b.get("tool_choice") {
+        None | Some(Value::Null) => tools,
+        Some(Value::String(c)) if c == "auto" => tools,
+        Some(Value::String(c)) if c == "none" => Vec::new(),
+        Some(_) => return Err(ApiError::bad("\"tool_choice\": only \"auto\" and \"none\" are supported (forcing a call is not yet)")),
+    };
+    if !tools.is_empty() && !chat {
+        return Err(ApiError::bad("\"tools\" are for /v1/chat/completions"));
     }
     if b.get("response_format").is_some_and(|rf| !rf.is_null() && rf.get("type").and_then(Value::as_str) != Some("text")) {
         return Err(ApiError::bad("\"response_format\" other than text (JSON mode) is not supported yet"));
@@ -1007,6 +1035,7 @@ fn parse(app: &App, b: &Map<String, Value>, chat: bool) -> Result<Ask, ApiError>
     }
 
     let mut opts = app.defaults.clone();
+    opts.tools = tools;
     if let Some(t) = num("temperature")? {
         opts.temperature = Some(t as f32);
     }
@@ -1063,7 +1092,7 @@ fn parse(app: &App, b: &Map<String, Value>, chat: bool) -> Result<Ask, ApiError>
 
     let (prompt, rendered) = if chat {
         let messages = messages(b.get("messages"))?;
-        let rendered = app.model.render_chat(&messages, opts.thinking)?;
+        let rendered = app.model.render_chat_with_tools(&messages, &opts.tools, opts.thinking)?;
         (Prompt::Chat(messages), rendered)
     } else {
         let prompt = match b.get("prompt") {
@@ -1097,7 +1126,8 @@ fn messages(v: Option<&Value>) -> Result<Vec<Message>, ApiError> {
                 Some("system" | "developer") => Role::System,
                 Some("user") => Role::User,
                 Some("assistant") => Role::Assistant,
-                Some(r) => return Err(ApiError::bad(format!("messages[{i}]: the role {r:?} is not supported (system, user, assistant)"))),
+                Some("tool") => Role::Tool,
+                Some(r) => return Err(ApiError::bad(format!("messages[{i}]: the role {r:?} is not supported (system, user, assistant, tool)"))),
                 None => return Err(ApiError::bad(format!("messages[{i}] has no \"role\""))),
             };
             let (mut images, mut audio) = (Vec::new(), Vec::new());
@@ -1150,12 +1180,54 @@ fn messages(v: Option<&Value>) -> Result<Vec<Message>, ApiError> {
                 }
                 Some(_) => return Err(ApiError::bad(format!("messages[{i}]: \"content\" must be a string or an array of text parts"))),
             };
-            if m.get("tool_calls").and_then(Value::as_array).is_some_and(|t| !t.is_empty()) {
-                return Err(ApiError::bad(format!("messages[{i}]: tool calls are not supported yet")));
-            }
-            Ok(Message { role, content, images, audio })
+            let tool_calls = match m.get("tool_calls") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(calls)) => calls
+                    .iter()
+                    .enumerate()
+                    .map(|(k, c)| tool_call(c).map_err(|e| ApiError::bad(format!("messages[{i}].tool_calls[{k}]: {e}"))))
+                    .collect::<Result<_, _>>()?,
+                Some(_) => return Err(ApiError::bad(format!("messages[{i}]: \"tool_calls\" must be an array"))),
+            };
+            let tool_call_id = m.get("tool_call_id").and_then(Value::as_str).map(str::to_string);
+            Ok(Message { images, audio, tool_calls, tool_call_id, ..Message::new(role, content) })
         })
         .collect()
+}
+
+/// An assistant message's call: `{"id", "type": "function", "function":
+/// {"name", "arguments"}}`, the arguments a JSON string (OpenAI's) or an
+/// object.
+fn tool_call(c: &Value) -> Result<ToolCall, String> {
+    let f = c.get("function").ok_or("no \"function\"")?;
+    let name = f.get("name").and_then(Value::as_str).ok_or("no function \"name\"")?;
+    let args = match f.get("arguments") {
+        None | Some(Value::Null) => "{}".to_string(),
+        Some(Value::String(s)) if s.trim().is_empty() => "{}".to_string(),
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => v.to_string(),
+    };
+    let id = c.get("id").and_then(Value::as_str).map(str::to_string);
+    ToolCall::new(id, name, &args).map_err(|e| e.to_string())
+}
+
+/// A reply's calls as OpenAI's `tool_calls`, with ids of our own
+/// (`call_` and 24 hex digits); `index` for a stream's delta.
+fn tool_calls_json(calls: &[ToolCall], with_index: bool) -> Value {
+    Value::Array(
+        calls
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let id = new_id(false).replacen("cmpl", "call", 1).replacen('-', "_", 1);
+                let mut v = json!({"id": id, "type": "function", "function": {"name": c.name, "arguments": c.arguments()}});
+                if with_index {
+                    v["index"] = json!(i);
+                }
+                v
+            })
+            .collect(),
+    )
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -1170,6 +1242,7 @@ fn new_id(chat: bool) -> String {
 fn finish_reason(f: Finish) -> &'static str {
     match f {
         Finish::Length => "length",
+        Finish::ToolCalls => "tool_calls",
         _ => "stop",
     }
 }
@@ -1279,7 +1352,11 @@ fn completion(app: &App, mut request: Request, chat: bool) {
     };
     let reason = finish_reason(stats.finish);
     let choice = if chat {
-        json!({"finish_reason": reason, "index": 0, "message": {"role": "assistant", "content": text}})
+        let mut message = json!({"role": "assistant", "content": text});
+        if !stats.tool_calls.is_empty() {
+            message["tool_calls"] = tool_calls_json(&stats.tool_calls, false);
+        }
+        json!({"finish_reason": reason, "index": 0, "message": message})
     } else {
         json!({"text": text, "index": 0, "logprobs": null, "finish_reason": reason})
     };
@@ -1334,6 +1411,14 @@ fn stream(request: Request, head: &Head, first: Event, rx: mpsc::Receiver<Event>
                 }
             }
             Event::Done(stats) => {
+                // The calls, whole, in one delta before the end.
+                if head.chat && !stats.tool_calls.is_empty() {
+                    let calls =
+                        head.wrap(json!([{"finish_reason": null, "index": 0, "delta": {"tool_calls": tool_calls_json(&stats.tool_calls, true)}}]), true);
+                    if !send(&mut w, &event(calls)) {
+                        return;
+                    }
+                }
                 let mut last = head.chunk(None, Some(finish_reason(stats.finish)));
                 if !head.chat {
                     last.insert("usage".into(), usage(&stats));
@@ -1388,7 +1473,12 @@ mod tests {
         ]);
         let m = messages(Some(&v)).ok().unwrap();
         assert_eq!(m, vec![Message::system("Be brief."), Message::user("Hi there"), Message::assistant("")]);
-        assert!(messages(Some(&json!([{"role": "tool", "content": "x"}]))).is_err());
+        let m = messages(Some(&json!([{"role": "tool", "content": "x", "tool_call_id": "c1"}]))).ok().unwrap();
+        assert_eq!((m[0].role, m[0].tool_call_id.as_deref()), (Role::Tool, Some("c1")));
+        let m = messages(Some(&json!([{"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{\"a\": 1}"}}]}]))).ok().unwrap();
+        assert_eq!((m[0].tool_calls[0].name.as_str(), m[0].tool_calls[0].arguments()), ("f", r#"{"a": 1}"#.to_string()));
+        assert!(messages(Some(&json!([{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "[1]"}}]}]))).is_err());
+        assert!(messages(Some(&json!([{"role": "robot", "content": "x"}]))).is_err());
         assert!(messages(Some(&json!([{"role": "user", "content": [{"type": "image_url"}]}]))).is_err());
         assert!(messages(Some(&json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}]))).is_err());
         assert!(messages(Some(&json!([{"role": "user", "content": [{"type": "input_audio"}]}]))).is_err());

@@ -21,8 +21,10 @@ interface aether_dsp : remote_handle64 {
     long read_bw(in long fd, in uint32 bytes, in uint32 threads, in uint32 reps, in uint32 prefetch, rout uint64 us, rout uint32 check);
     // How many HVX contexts the DSP has (qurt_hvx_get_units).
     long hvx_units(rout uint32 n);
-    // Drops the DSP's cached lines of a shared buffer the CPU rewrote
-    // (after uploading weights, before the DSP reads them).
+    // Writes back and drops the DSP's cached lines of a shared buffer's
+    // first `bytes`: before the DSP reads what the CPU rewrote (uploaded
+    // weights), or before the CPU reads what the DSP wrote (a KV cache
+    // handed to the CPU).
     long refresh(in long fd, in uint32 bytes);
     // out = W x on `threads` DSP threads: W Q4_0 in our layout of 32-row
     // groups (`Dsp::q4_0_matrix`), x Q8_0 (quantized by the CPU: the int8
@@ -70,4 +72,8 @@ interface aether_dsp : remote_handle64 {
     // last token's and its argmax in `next`; bit 2 long contexts' attention
     // by blocks in VTCM. `dma` as model_decode's (one token on HVX).
     long gemma_pass(in uint32 pos, in uint32 n, in uint32 threads, in uint32 flags, in uint32 dma, rout uint32 next, rout uint64 us);
+    // out = X Wᵀ on HMX for any number of tokens, in shared buffers at
+    // byte offsets: a = {w_fd, w_off, fmt, rows, nb, x_fd, x_off, out_fd,
+    // out_off, tokens, threads}.
+    long hmx_product(in sequence<uint32> a, rout uint64 us);
 };

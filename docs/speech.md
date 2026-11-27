@@ -4,7 +4,24 @@ Aether transcribes speech with **Whisper** (OpenAI, MIT), the multilingual
 tiny, base and small checkpoints, from their Hugging Face directories, with
 **Moonshine Streaming**, and with **LFM3-Audio-2B** (LiquidAI, LFM Open
 License v1.0), a chat model that also hears and speaks ([below](#lfm3-audio-a-chat-model-that-hears)).
-The CPU runs them; the GPU and the DSP refuse them (`Unsupported`) for now.
+The CPU runs them. On the GPU (`Backend::Gpu`, the `vulkan` feature):
+Whisper's encoder (its matrices as Q8_0; the decoder stays on the CPU), and
+LFM3-Audio's LM with its audio encoder; LFM3-Audio's LM also runs on the
+DSP (its encoder then on the CPU, or on the GPU with
+`LoadOptions::encoders_on_gpu`, `--mmproj-gpu`). Moonshine refuses the other backends
+(`Unsupported`) for now.
+
+| Whisper's encoder, one 30 s window, PC (x86 CPU f32 / Intel GPU Q8_0) | CPU | GPU |
+| --- | --- | --- |
+| tiny | 0.20 s | 0.31 s |
+| base | 0.44 s | 0.63 s |
+| small | 1.6 s | 2.0 s |
+
+(On the PC the x86 CPU's f32 path is the faster one; the phone's numbers
+are owed. On the GPU the transcripts match the reference's on 5 of 5
+speech clips for base and small, 4 of 5 for tiny, whose clip 2 differs
+from token 11; the encoder's output is within 3–6 % RMS of
+transformers'.)
 
 ```
 tools/fetch_models.sh whisper      # whisper-tiny and -base in testdata/models/, -small's weights in hostdata/,

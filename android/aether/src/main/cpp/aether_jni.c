@@ -101,6 +101,42 @@ Java_dev_aether_Aether_nativeOpenDsp(JNIEnv *env, jclass cls, jbyteArray path, j
     return (jlong)(intptr_t)s;
 }
 
+JNIEXPORT jlong JNICALL
+Java_dev_aether_Aether_nativeOpenDspCpuDecode(JNIEnv *env, jclass cls, jbyteArray path, jbyteArray dir, jbyteArray cores, jint max_seq) {
+    (void)cls;
+    char *p = cstr(env, path), *d = cstr(env, dir), *c = cstr(env, cores);
+    AetherSession *s = NULL;
+    int code = aether_open_dsp_cpu_decode(p, d, c, (uint32_t)max_seq, &s);
+    free(p);
+    free(d);
+    free(c);
+    if (code != AETHER_OK) {
+        throw_error(env);
+        return 0;
+    }
+    return (jlong)(intptr_t)s;
+}
+
+/* cores "" (an empty array): the decode on the DSP; else on a CPU copy. */
+JNIEXPORT jlong JNICALL
+Java_dev_aether_Aether_nativeOpenMediaDsp(JNIEnv *env, jclass cls, jbyteArray path, jbyteArray mmproj, jbyteArray dir, jbyteArray cores,
+                                          jint max_seq, jint image_max_tokens) {
+    (void)cls;
+    char *p = cstr(env, path), *m = cstr(env, mmproj), *d = cstr(env, dir), *c = cstr(env, cores);
+    AetherSession *s = NULL;
+    int code = c[0] ? aether_open_media_dsp_cpu_decode(p, m, d, c, (uint32_t)max_seq, (uint32_t)image_max_tokens, &s)
+                    : aether_open_media_dsp(p, m, d, (uint32_t)max_seq, (uint32_t)image_max_tokens, &s);
+    free(p);
+    free(m);
+    free(d);
+    free(c);
+    if (code != AETHER_OK) {
+        throw_error(env);
+        return 0;
+    }
+    return (jlong)(intptr_t)s;
+}
+
 /* What on_text needs to call back into Kotlin. The engine calls on_text on
  * the thread that called aether_generate, so `env` stays valid. */
 struct callback {
@@ -199,6 +235,40 @@ Java_dev_aether_Aether_nativeChat(JNIEnv *env, jclass cls, jlong handle, jintArr
         throw_error(env);
         return NULL;
     }
+    return stats_array(env, s);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_dev_aether_Aether_nativeHasTools(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    return aether_has_tools((AetherSession *)(intptr_t)handle) ? JNI_TRUE : JNI_FALSE;
+}
+
+/* aether_chat_json; the reply's JSON goes to reply[0] as UTF-8, the stats
+ * are returned as stats_array does. */
+JNIEXPORT jdoubleArray JNICALL
+Java_dev_aether_Aether_nativeChatJson(JNIEnv *env, jclass cls, jlong handle, jbyteArray messages, jbyteArray tools,
+                                      jfloat temperature, jfloat top_p, jint max_tokens, jlong seed, jobject target,
+                                      jobjectArray reply) {
+    (void)cls;
+    jclass tc = (*env)->GetObjectClass(env, target);
+    struct callback cb = {env, target, (*env)->GetMethodID(env, tc, "onText", "([B)Z")};
+    char *m = cstr(env, messages), *t = cstr(env, tools);
+    AetherSession *s = (AetherSession *)(intptr_t)handle;
+    const char *json = NULL;
+    int code = aether_chat_json(s, m, t, temperature, top_p, (uint32_t)max_tokens, (uint64_t)seed, on_text, &cb, NULL, &json);
+    free(m);
+    free(t);
+    if ((*env)->ExceptionCheck(env)) return NULL;
+    if (code != AETHER_OK) {
+        throw_error(env);
+        return NULL;
+    }
+    jsize n = (jsize)strlen(json);
+    jbyteArray out = (*env)->NewByteArray(env, n);
+    (*env)->SetByteArrayRegion(env, out, 0, n, (const jbyte *)json);
+    (*env)->SetObjectArrayElement(env, reply, 0, out);
     return stats_array(env, s);
 }
 

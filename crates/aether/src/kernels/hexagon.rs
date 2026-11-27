@@ -67,6 +67,7 @@ const MODEL_PREFILL: u32 = 13;
 const MODEL_FEW: u32 = 14;
 const GEMMA_LOAD: u32 = 15;
 const GEMMA_PASS: u32 = 16;
+const HMX_PRODUCT: u32 = 17;
 
 /// Held by the tests that load a model on the DSP: the DSP keeps one model
 /// (dsp/model.c's static), which tests running at once would overwrite.
@@ -248,6 +249,14 @@ impl Dsp {
         Ok(DspMatQ4_0 { buf, rows, nb })
     }
 
+    /// Writes back and drops the DSP's cached lines of `buf`'s first
+    /// `bytes`, so the CPU reads what the DSP wrote (and the DSP, later,
+    /// what the CPU writes).
+    pub fn sync(&self, buf: &Shared, bytes: usize) -> Result<()> {
+        assert!(bytes <= buf.len, "{bytes} bytes of a {}-byte buffer", buf.len);
+        self.call(REFRESH, &[&words(&[buf.fd as u32, bytes as u32])], &mut [])
+    }
+
     /// Room for an activation of `nb` Q8_0 blocks ([`Dsp::q4_0_gemv`]).
     pub fn q8_0_vector(&self, nb: usize) -> Result<Shared> {
         self.shared(40 * nb)
@@ -348,6 +357,61 @@ impl Dsp {
         Ok(u64::from_le_bytes(t))
     }
 
+    /// out = X Wᵀ on HMX (dsp/hmx.c's `hmx_product`) for `tokens` rows of
+    /// X, any number of them: W is `rows` rows of `nb` blocks in format
+    /// `fmt` ([`repack_qx`]'s layout, one HMX takes) at byte `w_off` of `w`; X is `tokens`
+    /// rows of `nb` · 32 f32 at byte `x_off` of `x`; out gets `tokens` rows
+    /// of `rows` rounded up to 32 f32 at byte `out_off` of `out` (offsets
+    /// 128-byte aligned). X and W are rounded to fp16 for the products.
+    /// Returns the DSP's own time in microseconds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hmx_product(
+        &self,
+        w: &Shared,
+        w_off: usize,
+        fmt: DspFormat,
+        rows: usize,
+        nb: usize,
+        x: &Shared,
+        x_off: usize,
+        out: &Shared,
+        out_off: usize,
+        tokens: usize,
+        threads: u32,
+    ) -> Result<u64> {
+        self.hmx_product_with(w, w_off, fmt, rows, nb, x, x_off, out, out_off, tokens, threads, false)
+    }
+
+    /// [`Dsp::hmx_product`] with weights the CPU has just written (an
+    /// attention's K and Vᵀ): the DSP drops its cached copy of them first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hmx_product_with(
+        &self,
+        w: &Shared,
+        w_off: usize,
+        fmt: DspFormat,
+        rows: usize,
+        nb: usize,
+        x: &Shared,
+        x_off: usize,
+        out: &Shared,
+        out_off: usize,
+        tokens: usize,
+        threads: u32,
+        fresh: bool,
+    ) -> Result<u64> {
+        let stride = rows.div_ceil(32) * 32;
+        let w_bytes = fmt.bytes(rows, nb);
+        assert!(w_off + w_bytes <= w.len, "the weights beyond their buffer");
+        assert!(x_off + tokens * nb * 128 <= x.len && out_off + tokens * stride * 4 <= out.len, "the activations beyond their buffers");
+        let a =
+            [w.fd as u32, w_off as u32, fmt as u32, rows as u32, nb as u32, x.fd as u32, x_off as u32, out.fd as u32, out_off as u32, tokens as u32, threads];
+        let a: &[u32] = &if fresh { [&a[..], &[w_bytes as u32]].concat() } else { a.to_vec() };
+        let mut t = [0u8; 8];
+        self.call(HMX_PRODUCT, &[&(a.len() as u32).to_le_bytes(), &words(a)], &mut [&mut t])?;
+        Ok(u64::from_le_bytes(t))
+    }
+
     /// The number of 128-byte HVX contexts on the DSP.
     pub fn hvx_units(&self) -> Result<u32> {
         let mut out = [0u8; 4];
@@ -360,23 +424,11 @@ impl Dsp {
 /// ([`Dsp::q4_0_matrix`]) into `out` (at least [`q4_0_bytes`] long).
 pub fn repack_q4_0(blocks: &[BlockQ4_0], rows: usize, out: &mut [u8]) {
     let nb = blocks.len() / rows;
-    for g in 0..rows.div_ceil(32) {
-        for b in 0..nb {
-            let at = (g * nb + b) * 640;
-            for j in 0..32.min(rows - 32 * g) {
-                let blk = &blocks[(32 * g + j) * nb + b];
-                for k in 0..4 {
-                    out[at + 128 * k + 4 * j..][..4].copy_from_slice(&blk.qs[4 * k..4 * k + 4]);
-                }
-                out[at + 512 + 4 * j..][..4].copy_from_slice(&f16_to_f32(blk.d).to_le_bytes());
-            }
-            for j in 32.min(rows - 32 * g)..32 {
-                for k in 0..5 {
-                    out[at + 128 * k + 4 * j..][..4].fill(0);
-                }
-            }
-        }
-    }
+    repack_pieces::<5>(rows, nb, out, |r, b| {
+        let blk = &blocks[r * nb + b];
+        let w = |k: usize| -> [u8; 4] { blk.qs[4 * k..4 * k + 4].try_into().unwrap() };
+        [w(0), w(1), w(2), w(3), f16_to_f32(blk.d).to_le_bytes()]
+    });
 }
 
 /// Q8_0 blocks in the layout the DSP's Q4_0 products read (40 bytes a
@@ -445,18 +497,36 @@ impl DspFormat {
 /// DSP's layout of 32-row groups (dsp/qx_hvx.h): `piece(row, b)` gives
 /// row's 4-byte word in each of the V vectors of piece b. Rows past the
 /// last of a group are zeros.
-fn repack_pieces<const V: usize>(rows: usize, nb: usize, out: &mut [u8], piece: impl Fn(usize, usize) -> [[u8; 4]; V]) {
-    for g in 0..rows.div_ceil(32) {
-        for b in 0..nb {
-            let at = (g * nb + b) * V * 128;
-            for j in 0..32 {
-                let words = if 32 * g + j < rows { piece(32 * g + j, b) } else { [[0; 4]; V] };
-                for (v, w) in words.iter().enumerate() {
-                    out[at + 128 * v + 4 * j..][..4].copy_from_slice(w);
+fn repack_pieces<const V: usize>(rows: usize, nb: usize, out: &mut [u8], piece: impl Fn(usize, usize) -> [[u8; 4]; V] + Sync) {
+    // Each group of 32 rows is one contiguous run of `nb` tiles: the
+    // groups go to the cores in turn (a 1.4 GB model took 20 s on one
+    // phone core), each tile built in a local buffer and written once.
+    let group = nb * V * 128;
+    let groups = rows.div_ceil(32);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(groups).max(1);
+    let chunks = std::sync::Mutex::new(out[..groups * group].chunks_mut(group).enumerate());
+    let work = || {
+        let mut tile = vec![0u8; V * 128];
+        loop {
+            let next = chunks.lock().unwrap().next();
+            let Some((g, out)) = next else { break };
+            for b in 0..nb {
+                for j in 0..32 {
+                    let words = if 32 * g + j < rows { piece(32 * g + j, b) } else { [[0; 4]; V] };
+                    for (v, w) in words.iter().enumerate() {
+                        tile[128 * v + 4 * j..][..4].copy_from_slice(w);
+                    }
                 }
+                out[b * V * 128..][..V * 128].copy_from_slice(&tile);
             }
         }
-    }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..threads {
+            s.spawn(work);
+        }
+        work();
+    });
 }
 
 /// Writes `rows` rows of weight `w` (Q4_0, Q5_0, Q8_0, Q4_K or Q6_K) in
@@ -498,9 +568,11 @@ pub fn repack_qx(w: &Weight, rows: usize, out: &mut [u8]) {
             repack_pieces::<6>(rows, nb, out, |r, b| {
                 let blk = &blocks[(r * nb + b) / 8];
                 let j = b % 8;
-                let q = &crate::quant::q4_k_values(blk)[32 * j..][..32];
+                // Values 32j .. 32j + 32 (crate::quant::q4_k_values's
+                // order), without decoding the rest of the block.
+                let q = |i: usize| (blk.qs[32 * (j / 2) + i] >> (4 * (j % 2))) & 0x0F;
                 // Byte i: value i in the low nibble, value i + 16 in the high.
-                let nib: [u8; 16] = std::array::from_fn(|i| q[i] | q[i + 16] << 4);
+                let nib: [u8; 16] = std::array::from_fn(|i| q(i) | q(i + 16) << 4);
                 let (sc, m) = crate::quant::q4_k_scale_min(&blk.scales, j);
                 [word(&nib, 0), word(&nib, 1), word(&nib, 2), word(&nib, 3), f32w(f16_to_f32(blk.d) * sc as f32), f32w(f16_to_f32(blk.dmin) * m as f32)]
             });
@@ -510,8 +582,14 @@ pub fn repack_qx(w: &Weight, rows: usize, out: &mut [u8]) {
             repack_pieces::<10>(rows, nb, out, |r, b| {
                 let blk = &blocks[(r * nb + b) / 8];
                 let j = b % 8;
-                let all = crate::quant::q6_k_values(blk);
-                let q: [u8; 32] = std::array::from_fn(|i| all[32 * j + i] as u8);
+                // Values 32j .. 32j + 32 (crate::quant::q6_k_values's
+                // order), without decoding the rest of the block.
+                let (n, k) = (j / 4, j % 4);
+                let q: [u8; 32] = std::array::from_fn(|l| {
+                    let lo = (blk.ql[64 * n + l + 32 * (k % 2)] >> (4 * (k / 2))) & 0x0F;
+                    let hi = (blk.qh[32 * n + l] >> (2 * k)) & 3;
+                    ((lo | (hi << 4)) as i8 - 32) as u8
+                });
                 let d = f16_to_f32(blk.d);
                 std::array::from_fn(|v| match v {
                     0..8 => word(&q, v),
@@ -1302,6 +1380,77 @@ mod tests {
         let silu = |i: usize| g[i] as f64 / (1.0 + (-g[i] as f64).exp()) * u[i] as f64;
         let (err, i) = worst(&y, &silu);
         assert!(err < 2e-6 || silu(i).abs() < 1e-30, "silu({}) * {}: {} against {} (relative error {err:.2e})", g[i], u[i], y[i], silu(i));
+    }
+
+    /// [`Dsp::hmx_product`] in every HMX format against numpy's dequant(W)
+    /// @ X (the goldens' `out_<fmt>_a`): the weights, X and out at
+    /// offsets into their buffers, and X's rows repeated to 1000 tokens,
+    /// past one run of what fits VTCM at the widest inputs (768 tokens at
+    /// nb 64), so the runs are checked to join.
+    ///
+    /// The bound is fp16's per output: X and W are rounded to 11-bit
+    /// mantissas, so an output's error scales with Σ|x·w| (from the
+    /// goldens' weights: `w.npy`, or `deq_<fmt>.npy` for the K-quants),
+    /// not with the output, which can cancel to a few hundredths of that
+    /// sum (quant_k_1x256_t1's Q4_K: 0.187 against 49).
+    #[test]
+    fn dsp_hmx_product_matches_reference() {
+        use crate::weight::Store;
+        let (Some(root), Some(root_k)) = (crate::testutil::golden("quant_batch"), crate::testutil::golden("quant_k")) else { return };
+        let Some(d) = dsp() else { return };
+        let dirs = |r: &Path| std::fs::read_dir(r).unwrap().map(|e| e.unwrap().path()).collect::<Vec<_>>();
+        let mut cases = 0;
+        let mut check = |dir: &Path, name: &str, w: Weight, rows: usize, want_file: &str, scale_file: &str| {
+            let (xs, xv) = crate::testutil::read_npy(&dir.join("x.npy"));
+            let (_, want) = crate::testutil::read_npy(&dir.join(want_file));
+            let (_, wf) = crate::testutil::read_npy(&dir.join(scale_file));
+            let (t0, cols) = (xs[0], xs[1]);
+            let (nb, fmt) = (cols / QK, DspFormat::of(&w).unwrap());
+            let mut wb = d.shared(128 + fmt.bytes(rows, nb)).unwrap();
+            repack_qx(&w, rows, &mut wb.as_mut_slice::<u8>()[128..]);
+            let tokens = 1000;
+            let mut x = d.shared(256 + tokens * cols * 4).unwrap();
+            for t in 0..tokens {
+                x.as_mut_slice::<f32>()[64 + t * cols..][..cols].copy_from_slice(&xv[(t % t0) * cols..][..cols]);
+            }
+            let stride = rows.div_ceil(32) * 32;
+            let mut out = d.shared(128 + tokens * stride * 4).unwrap();
+            out.as_mut_slice::<f32>().fill(f32::NAN);
+            d.hmx_product(&wb, 128, fmt, rows, nb, &x, 256, &out, 128, tokens, 6).unwrap_or_else(|e| panic!("{} {name}: {e}", dir.display()));
+            let got: Vec<f32> = (0..tokens).flat_map(|t| out.as_slice::<f32>()[32 + t * stride..][..rows].to_vec()).collect();
+            let want: Vec<f32> = (0..tokens).flat_map(|t| want[(t % t0) * rows..][..rows].to_vec()).collect();
+            // Σ|x·w| per (token, row) of the golden's t0 tokens.
+            let sums: Vec<f32> = (0..t0 * rows)
+                .map(|i| {
+                    let (t, r) = (i / rows, i % rows);
+                    xv[t * cols..][..cols].iter().zip(&wf[r * cols..][..cols]).map(|(a, b)| (a * b).abs()).sum()
+                })
+                .collect();
+            let mut worst = (0.0f32, 0usize);
+            for (i, (g, r)) in got.iter().zip(&want).enumerate() {
+                let e = if g.is_nan() { f32::INFINITY } else { (g - r).abs() / sums[i % (t0 * rows)] };
+                if e > worst.0 {
+                    worst = (e, i);
+                }
+            }
+            let (e, i) = worst;
+            assert!(e < 3.0 * 2f32.powi(-11), "{} {name}: output {i}: {} against {}, {e:.2e} of sum |x·w|", dir.display(), got[i], want[i]);
+            cases += 1;
+        };
+        for dir in dirs(&root) {
+            let (ws, _) = crate::testutil::read_npy(&dir.join("w.npy"));
+            let bytes = |n: &str| std::fs::read(dir.join(format!("w_{n}.bin"))).unwrap();
+            check(&dir, "q4_0", Weight::Q4_0(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q4_0")))), ws[0], "out_q4_0_a.npy", "w.npy");
+            check(&dir, "q5_0", Weight::Q5_0(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q5_0")))), ws[0], "out_q5_0_a.npy", "w.npy");
+            check(&dir, "q8_0", Weight::Q8_0(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q8_0")))), ws[0], "out_q8_0_a.npy", "w.npy");
+        }
+        for dir in dirs(&root_k) {
+            let bytes = |n: &str| std::fs::read(dir.join(format!("w_{n}.bin"))).unwrap();
+            let (ds, _) = crate::testutil::read_npy(&dir.join("deq_q4_k.npy"));
+            check(&dir, "q4_k", Weight::Q4_K(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q4_k")))), ds[0], "out_q4_k_a.npy", "deq_q4_k.npy");
+            check(&dir, "q6_k", Weight::Q6_K(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q6_k")))), ds[0], "out_q6_k_a.npy", "deq_q6_k.npy");
+        }
+        assert!(cases >= 40, "only {cases} golden cases");
     }
 
     /// The matrix unit's product on llama.cpp's Q4_0 bytes against

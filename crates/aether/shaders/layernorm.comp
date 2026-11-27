@@ -1,0 +1,37 @@
+#version 450
+// o = (x − mean) / sqrt(var + eps) · w + b per row of n, one workgroup per
+// row (the vision merger's LayerNorm). Mean and variance in two passes.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer W { float w[]; };
+layout(std430, binding = 2) readonly buffer B { float bias[]; };
+layout(std430, binding = 3) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uint n; float eps; };
+
+shared float part[256];
+
+float total(float s) {
+    uint id = gl_LocalInvocationID.x;
+    barrier();
+    part[id] = s;
+    barrier();
+    for (uint m = 128; m > 0; m >>= 1) {
+        if (id < m) part[id] += part[id + m];
+        barrier();
+    }
+    return part[0];
+}
+
+void main() {
+    uint id = gl_LocalInvocationID.x, row = gl_WorkGroupID.x * n;
+    float s = 0.0;
+    for (uint i = id; i < n; i += 256) s += x[row + i];
+    float mean = total(s) / float(n);
+    s = 0.0;
+    for (uint i = id; i < n; i += 256) {
+        float d = x[row + i] - mean;
+        s += d * d;
+    }
+    float inv = inversesqrt(total(s) / float(n) + eps);
+    for (uint i = id; i < n; i += 256) o[row + i] = (x[row + i] - mean) * inv * w[i] + bias[i];
+}

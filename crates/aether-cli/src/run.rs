@@ -50,7 +50,8 @@ llama.cpp's flags (llama-completion / llama-cli -no-cnv):
 Aether's own:
   --cores LIST              the cores as a list (2-7)
   --cpu-prompt              with the GPU: the prompt on the CPU, decode on the GPU
-  --cpu-decode              with the GPU: the prompt on the GPU, decode on the CPU (Gemma 4, LFM3)
+  --cpu-decode              with the GPU or the DSP: the prompt there, decode on the CPU (Gemma 4, LFM3)
+  --mmproj-gpu              the mmproj's encoders (images, audio) on the GPU, the LM on -dev
   --hide-reasoning          keep a <think> span out of the output
   --lookup K                prompt-lookup decoding with up to K draft tokens
 
@@ -154,6 +155,7 @@ pub fn main(items: Vec<String>) {
         draft,
         mmproj,
         image_max_tokens,
+        encoders_on_gpu: dev.mmproj_gpu,
         ..Default::default()
     };
     let model = Model::load(&model_path, &load).unwrap_or_else(|e| crate::die(e));

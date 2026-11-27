@@ -41,7 +41,7 @@
 
 pub use crate::audio::Audio;
 use crate::chat::ThinkFilter;
-pub use crate::chat::{Message, Role};
+pub use crate::chat::{Message, Role, Tool, ToolCall};
 pub use crate::decision::{Answer, Decision, QuestionKind};
 use crate::format::gguf::Gguf;
 use crate::format::imatrix::Collector;
@@ -73,7 +73,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// What one [`Session::generate`] call did, and how long it took.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Stats {
     /// Prompt tokens processed in the batched prefill.
     pub prefill_tokens: usize,
@@ -92,6 +92,9 @@ pub struct Stats {
     pub reply_tokens: usize,
     /// Why the generation ended.
     pub finish: Finish,
+    /// The reply's calls to [`GenerateOptions::tools`], in order (with
+    /// [`Finish::ToolCalls`]); their markup is not in the emitted text.
+    pub tool_calls: Vec<ToolCall>,
 }
 
 /// Counts of a speculative run (prompt lookup or a draft model).
@@ -216,6 +219,12 @@ pub enum Backend {
     /// loaded from (default: next to the executable); `threads` is the
     /// number of DSP threads (6 is the fastest measured).
     Dsp { dir: Option<PathBuf>, threads: u32 },
+    /// The prompt on the DSP (as [`Backend::Dsp`]), whose KV cache (and
+    /// LFM3's conv states) is then copied to a CPU copy of the model over
+    /// `cores`, which decodes. For Gemma's DSP path (LFM3, Gemma 4): the
+    /// DSP's prompt is faster than the CPU's, its decode slower. Costs a
+    /// second copy of the weights in memory. Later turns prompt on the CPU.
+    DspWithCpuDecode { dir: Option<PathBuf>, threads: u32, cores: Vec<usize> },
 }
 
 impl Default for Backend {
@@ -253,6 +262,15 @@ pub struct LoadOptions {
     /// larger image is scaled down to fit. The checkpoint's own processor
     /// allows 16 M pixels (16 384 tokens), far too many for a phone.
     pub image_max_tokens: usize,
+    /// Runs the mmproj's encoders (LFM3-VL's vision encoder, LFM3-Audio's
+    /// audio encoder) on the GPU whatever the backend runs the LM on: on
+    /// the phone (Adreno 830) they are about twice as fast there as on the
+    /// CPU, while the LM is faster on the CPU or the DSP. Made at load (the
+    /// GPU's pipelines and matrices, about 0.7 s for LFM3-VL's). Needs the
+    /// `vulkan` feature and a GPU with int8 dot products
+    /// ([`ErrorKind::Unsupported`] otherwise). With [`Backend::Gpu`] and
+    /// [`Backend::GpuWithCpuDecode`] the encoders run on the GPU anyway.
+    pub encoders_on_gpu: bool,
 }
 
 impl Default for LoadOptions {
@@ -266,6 +284,7 @@ impl Default for LoadOptions {
             draft: None,
             mmproj: None,
             image_max_tokens: 256,
+            encoders_on_gpu: false,
         }
     }
 }
@@ -298,10 +317,30 @@ struct Shared {
     /// Tokens a text reply never samples: LFM3-Audio's speech placeholders
     /// and its switches to speech (`suppress_audio_out`, `suppress_mixed`).
     suppress: Vec<usize>,
+    /// With a GPU or DSP model and an mmproj: the CPU threads the encoders
+    /// run on (made at the first image or clip), on `media_cores`.
+    media_pool: Mutex<Option<ThreadPool>>,
+    media_cores: Vec<usize>,
+    /// With [`LoadOptions::encoders_on_gpu`] on a CPU or DSP model: the
+    /// encoders on the GPU.
+    #[cfg(feature = "vulkan")]
+    media_gpu: Option<Mutex<MediaGpu>>,
     /// The engine loaded with the model, or one a dropped session left,
     /// ready for the next session. The GPU and the DSP have only the one;
     /// on the CPU it saves allocating a KV cache again.
     idle: Mutex<Option<Idle>>,
+}
+
+impl Shared {
+    /// The encoders' threads for a GPU or DSP model ([`Shared::media_pool`]
+    /// field), made on first use.
+    fn media_pool(&self) -> Result<std::sync::MutexGuard<'_, Option<ThreadPool>>, Error> {
+        let mut g = self.media_pool.lock().unwrap_or_else(|p| p.into_inner());
+        if g.is_none() && self.media_cores.len() > 1 {
+            *g = Some(ThreadPool::new(&self.media_cores).map_err(|e| Error::backend(e.to_string()))?);
+        }
+        Ok(g)
+    }
 }
 
 struct CpuParts {
@@ -396,6 +435,17 @@ impl Model {
             }
             _ => None,
         };
+        let on_gpu_anyway = matches!(opts.backend, Backend::Gpu | Backend::GpuWithCpuDecode { .. });
+        if opts.encoders_on_gpu && !cfg!(feature = "vulkan") {
+            return Err(Error::unsupported("encoders_on_gpu needs the vulkan feature"));
+        }
+        #[cfg(feature = "vulkan")]
+        let media_gpu = if opts.encoders_on_gpu && !on_gpu_anyway && (vision.is_some() || audio.is_some()) {
+            Some(Mutex::new(MediaGpu::new(vision.as_deref(), audio.as_deref())?))
+        } else {
+            None
+        };
+        let _ = on_gpu_anyway;
         let shared = Shared {
             text: Arc::clone(engine.text_arc()),
             summary: summary(&engine, draft.as_ref()),
@@ -405,6 +455,14 @@ impl Model {
             vision,
             audio,
             suppress,
+            media_pool: Mutex::new(None),
+            media_cores: match &opts.backend {
+                Backend::Cpu { cores: Some(c) } => c.clone(),
+                Backend::GpuWithCpuDecode { cores } | Backend::GpuWithCpuPrompt { cores } | Backend::DspWithCpuDecode { cores, .. } => cores.clone(),
+                _ => (0..std::thread::available_parallelism().map_or(1, |n| n.get())).collect(),
+            },
+            #[cfg(feature = "vulkan")]
+            media_gpu,
             idle: Mutex::new(Some(Idle { engine, draft })),
         };
         Ok(Model { shared: Arc::new(shared) })
@@ -450,7 +508,19 @@ impl Model {
     /// ([`ErrorKind::Unsupported`]); no messages is
     /// [`ErrorKind::InvalidInput`].
     pub fn render_chat(&self, messages: &[Message], thinking: Option<bool>) -> Result<String, Error> {
-        render_chat(&self.shared.text, self.shared.audio.is_some(), messages, thinking)
+        render_chat(&self.shared.text, self.shared.audio.is_some(), messages, &[], thinking)
+    }
+
+    /// [`Model::render_chat`] with `tools` the model may call (and messages
+    /// that may carry calls and results): [`ErrorKind::Unsupported`] for a
+    /// template whose tools the engine does not render.
+    pub fn render_chat_with_tools(&self, messages: &[Message], tools: &[Tool], thinking: Option<bool>) -> Result<String, Error> {
+        render_chat(&self.shared.text, self.shared.audio.is_some(), messages, tools, thinking)
+    }
+
+    /// Whether the engine renders this model's tools ([`GenerateOptions::tools`]).
+    pub fn has_tools(&self) -> bool {
+        self.shared.audio.is_none() && self.shared.text.has_tools()
     }
 
     /// Whether `token` ends a generation: the family's end-of-text and
@@ -1137,16 +1207,134 @@ struct TranscriberInner {
     speech: Speech,
     /// One transcription at a time runs on the pool (it has one job slot).
     pool: Mutex<Option<ThreadPool>>,
+    /// With [`Backend::Gpu`]: Whisper's encoder on the GPU (the decoder
+    /// stays on the pool).
+    #[cfg(feature = "vulkan")]
+    gpu: Option<Mutex<WhisperOnGpu>>,
 }
+
+/// The encoders on the GPU for a CPU or DSP model
+/// ([`LoadOptions::encoders_on_gpu`]); the encoders' buffers before the
+/// device, which is dropped last.
+#[cfg(feature = "vulkan")]
+struct MediaGpu {
+    vision: Option<crate::model::vision_lfm3::gpu::VisionGpu>,
+    audio: Option<crate::model::lfm3_audio::gpu::AudioGpu>,
+    gpu: crate::kernels::vulkan::Gpu,
+}
+
+// SAFETY: as `WhisperOnGpu`'s: it owns every Vulkan object it uses, and the
+// Mutex around it keeps two threads from using it at once.
+#[cfg(feature = "vulkan")]
+unsafe impl Send for MediaGpu {}
+
+#[cfg(feature = "vulkan")]
+impl MediaGpu {
+    fn new(vision: Option<&Vision>, audio: Option<&Lfm3Audio>) -> Result<MediaGpu, Error> {
+        let gpu = crate::kernels::vulkan::Gpu::new().map_err(|e| Error::unsupported(format!("encoders_on_gpu: {e}")))?;
+        let unsupported = |e: String| Error::unsupported(format!("encoders_on_gpu: {e}"));
+        let vision = match vision {
+            Some(v) => Some(crate::model::vision_lfm3::gpu::VisionGpu::new(&gpu, v).map_err(unsupported)?),
+            None => None,
+        };
+        let audio = match audio {
+            Some(a) => Some(crate::model::lfm3_audio::gpu::AudioGpu::new(&gpu, &a.encoder).map_err(unsupported)?),
+            None => None,
+        };
+        Ok(MediaGpu { vision, audio, gpu })
+    }
+}
+
+/// A GPU session's LM for LFM3-Audio's speech replies: decode steps on the
+/// GPU, the depth decoder and the codec on `pool` (the model's media pool).
+#[cfg(feature = "vulkan")]
+struct GpuLm<'a> {
+    s: &'a mut GpuSession,
+    pool: Option<&'a ThreadPool>,
+}
+
+#[cfg(feature = "vulkan")]
+impl crate::model::lfm3_audio::SpeechLm for GpuLm<'_> {
+    fn step(&mut self, token: usize, pos: usize) -> Result<&[f32], String> {
+        let s = &mut *self.s;
+        s.model.forward(&s.gpu, token, pos)
+    }
+
+    fn step_embed(&mut self, row: &[f32], pos: usize) -> Result<&[f32], String> {
+        let s = &mut *self.s;
+        s.model.forward_embed(&s.gpu, row, pos)
+    }
+
+    fn hidden(&self) -> &[f32] {
+        self.s.model.hidden().expect("checked when the reply began: the per-layer path")
+    }
+
+    fn pool(&self) -> Option<&ThreadPool> {
+        self.pool
+    }
+}
+
+/// A DSP session's LM for LFM3-Audio's speech replies
+/// ([`crate::model::lfm3_audio::SpeechLm`]): steps on the DSP, the depth
+/// decoder and the codec on the CPU's `pool`.
+#[cfg(feature = "hexagon")]
+struct DspLm<'a> {
+    s: &'a mut crate::session::DspSession,
+    pool: Option<&'a ThreadPool>,
+}
+
+#[cfg(feature = "hexagon")]
+impl crate::model::lfm3_audio::SpeechLm for DspLm<'_> {
+    fn step(&mut self, token: usize, pos: usize) -> Result<&[f32], String> {
+        let s = &mut *self.s;
+        s.model.forward(&s.dsp, token, pos)
+    }
+
+    fn step_embed(&mut self, row: &[f32], pos: usize) -> Result<&[f32], String> {
+        let s = &mut *self.s;
+        s.model.forward_embed(&s.dsp, row, pos)
+    }
+
+    fn hidden(&self) -> &[f32] {
+        self.s.model.hidden().expect("checked when the reply began: Gemma's DSP path")
+    }
+
+    fn pool(&self) -> Option<&ThreadPool> {
+        self.pool
+    }
+}
+
+/// Whisper's GPU encoder and its device (the encoder's buffers first: they
+/// are dropped before the device).
+#[cfg(feature = "vulkan")]
+struct WhisperOnGpu {
+    encoder: crate::model::whisper::gpu::WhisperGpu,
+    gpu: crate::kernels::vulkan::Gpu,
+}
+
+// SAFETY: as `GpuSession`'s: a WhisperOnGpu owns every Vulkan object it
+// uses (the device, its queue and command pool, the encoder's buffers and
+// their CPU mappings) and shares none, so moving it to another thread moves
+// all of them; the Mutex around it keeps two threads from using it at once.
+#[cfg(feature = "vulkan")]
+unsafe impl Send for WhisperOnGpu {}
 
 impl Transcriber {
     /// Loads a speech checkpoint directory (Whisper or Moonshine Streaming;
-    /// `config.json`'s `model_type` selects it). The CPU runs it (the GPU and
-    /// the DSP are [`ErrorKind::Unsupported`] for now); `cores` as for a
-    /// [`Model`], every core when `None`.
+    /// `config.json`'s `model_type` selects it). The CPU runs it, `cores`
+    /// as for a [`Model`] (every core when `None`). Whisper also takes
+    /// [`Backend::Gpu`] (with the `vulkan` feature and int8 dot products):
+    /// its encoder then runs on the GPU, its matrices as Q8_0, and the
+    /// decoder on every core. The other backends are
+    /// [`ErrorKind::Unsupported`] for now.
     pub fn load(path: impl AsRef<Path>, backend: &Backend) -> Result<Transcriber, Error> {
         let path = path.as_ref();
-        let Backend::Cpu { cores } = backend else { return Err(Error::unsupported("speech recognition runs on the cpu backend for now")) };
+        let (cores, on_gpu) = match backend {
+            Backend::Cpu { cores } => (cores, false),
+            #[cfg(feature = "vulkan")]
+            Backend::Gpu => (&None, true),
+            _ => return Err(Error::unsupported("speech recognition runs on the cpu backend (and Whisper's encoder on the gpu) for now")),
+        };
         let config = std::fs::read_to_string(path.join("config.json")).map_err(|e| Error::load(path, e))?;
         let config = crate::format::json::Json::parse(&config)
             .map_err(|e| Error::load(path, io::Error::new(io::ErrorKind::InvalidData, format!("config.json: {e}"))))?;
@@ -1174,7 +1362,26 @@ impl Transcriber {
             None => (0..std::thread::available_parallelism().map_or(1, |n| n.get())).collect(),
         };
         let pool = if cores.len() > 1 { Some(ThreadPool::new(&cores).map_err(|e| Error::load(path, e))?) } else { None };
-        Ok(Transcriber { inner: Arc::new(TranscriberInner { speech, pool: Mutex::new(pool) }) })
+        #[cfg(feature = "vulkan")]
+        let gpu = match (&speech, on_gpu) {
+            (Speech::Whisper(w, _), true) => {
+                let gpu = crate::kernels::vulkan::Gpu::new().map_err(Error::backend)?;
+                let encoder = crate::model::whisper::gpu::WhisperGpu::new(&gpu, w).map_err(Error::backend)?;
+                Some(Mutex::new(WhisperOnGpu { encoder, gpu }))
+            }
+            (_, true) => return Err(Error::unsupported("only Whisper's encoder runs on the gpu for now")),
+            _ => None,
+        };
+        #[cfg(not(feature = "vulkan"))]
+        let _ = on_gpu;
+        Ok(Transcriber {
+            inner: Arc::new(TranscriberInner {
+                speech,
+                pool: Mutex::new(pool),
+                #[cfg(feature = "vulkan")]
+                gpu,
+            }),
+        })
     }
 
     /// A transcriber on a loaded chat model that hears audio: LFM3-Audio
@@ -1189,7 +1396,14 @@ impl Transcriber {
         if !model.has_audio() {
             return Err(Error::unsupported("this model hears no audio (an LFM3-Audio model loaded with its audio mmproj)"));
         }
-        Ok(Transcriber { inner: Arc::new(TranscriberInner { speech: Speech::Chat(model.clone()), pool: Mutex::new(None) }) })
+        Ok(Transcriber {
+            inner: Arc::new(TranscriberInner {
+                speech: Speech::Chat(model.clone()),
+                pool: Mutex::new(None),
+                #[cfg(feature = "vulkan")]
+                gpu: None,
+            }),
+        })
     }
 
     /// The language codes [`TranscribeOptions::language`] takes.
@@ -1268,6 +1482,16 @@ impl Transcriber {
         let task = if opts.translate { Task::Translate } else { Task::Transcribe };
         let start = Instant::now();
         let pool = self.inner.pool.lock().unwrap_or_else(|p| p.into_inner());
+        #[cfg(feature = "vulkan")]
+        let t = match &self.inner.gpu {
+            Some(g) => {
+                let mut g = g.lock().unwrap_or_else(|p| p.into_inner());
+                let WhisperOnGpu { encoder, gpu } = &mut *g;
+                w.transcribe_with(&audio.samples, language, task, pool.as_ref(), &mut |f| encoder.encode(gpu, w, f, pool.as_ref())).map_err(Error::backend)?
+            }
+            None => w.transcribe(&audio.samples, language, task, pool.as_ref()),
+        };
+        #[cfg(not(feature = "vulkan"))]
         let t = w.transcribe(&audio.samples, language, task, pool.as_ref());
         drop(pool);
         let eot = w.tokens.eot;
@@ -1443,6 +1667,65 @@ enum Media {
     Audio(Vec<f32>),
 }
 
+/// The LM rows of one image or clip of a prompt. With a GPU model, LFM3-VL
+/// images and LFM3-Audio clips go through the GPU's encoders
+/// (`GpuSession::encode_image`, `encode_audio`); the rest run on the CPU:
+/// on a CPU session's own threads, else on the model's media pool.
+fn encode_media(engine: &mut Engine, shared: &Shared, media: &Media) -> Result<Vec<f32>, Error> {
+    let vision = || shared.vision.as_ref().expect("images need the vision encoder");
+    let audio = || shared.audio.as_ref().expect("audio needs the audio encoder");
+    #[cfg(feature = "vulkan")]
+    if let Some(m) = &shared.media_gpu {
+        let mut m = m.lock().unwrap_or_else(|p| p.into_inner());
+        let MediaGpu { vision: vg, audio: ag, gpu } = &mut *m;
+        let pool = shared.media_pool()?;
+        let rows = match (media, vg, ag) {
+            (Media::Image(p), Some(vg), _) => Some(vg.encode(gpu, vision(), p, pool.as_ref())),
+            (Media::Audio(x), _, Some(ag)) => {
+                let a = audio();
+                let feats = a.mel.features_clip(x, pool.as_ref());
+                Some(ag.encode(gpu, &a.encoder, &feats, pool.as_ref()))
+            }
+            _ => None,
+        };
+        if let Some(rows) = rows {
+            return rows.map_err(Error::backend);
+        }
+    }
+    #[allow(irrefutable_let_patterns)]
+    if let Engine::Cpu(s) = engine {
+        return Ok(match media {
+            Media::Image(p) => vision().encode(p, s.model.pool()),
+            Media::Audio(x) => audio().encode(x, s.model.pool()),
+        });
+    }
+    let pool = shared.media_pool()?;
+    #[cfg(feature = "vulkan")]
+    if let (Engine::Gpu(s), Media::Image(p)) = (&mut *engine, media)
+        && let Some(rows) = s.encode_image(vision(), p, pool.as_ref())
+    {
+        return rows.map_err(Error::backend);
+    }
+    #[cfg(feature = "hexagon")]
+    if let (Engine::Dsp(s), Media::Image(p)) = (&mut *engine, media)
+        && let Some(rows) = s.encode_image(vision(), p, pool.as_ref())
+    {
+        return rows.map_err(Error::backend);
+    }
+    #[cfg(feature = "vulkan")]
+    if let (Engine::Gpu(s), Media::Audio(x)) = (&mut *engine, media) {
+        let a = audio();
+        let feats = a.mel.features_clip(x, pool.as_ref());
+        if let Some(rows) = s.encode_audio(&a.encoder, &feats, pool.as_ref()) {
+            return rows.map_err(Error::backend);
+        }
+    }
+    Ok(match media {
+        Media::Image(p) => vision().encode(p, pool.as_ref()),
+        Media::Audio(x) => audio().encode(x, pool.as_ref()),
+    })
+}
+
 fn audio_key(a: &Audio) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1540,8 +1823,9 @@ impl Session {
         }
     }
 
-    /// Whether decode runs on the CPU behind a GPU prompt
-    /// ([`Backend::GpuWithCpuDecode`]): false everywhere else.
+    /// Whether decode runs on the CPU behind a GPU or DSP prompt
+    /// ([`Backend::GpuWithCpuDecode`], [`Backend::DspWithCpuDecode`]):
+    /// false everywhere else.
     pub fn decode_on_cpu(&self) -> bool {
         self.engine.decode_on_cpu()
     }
@@ -1559,7 +1843,7 @@ impl Session {
     /// when to drop old ones. Errors as [`Model::render_chat`].
     pub fn chat_prompt_len(&self, messages: &[Message], opts: &GenerateOptions) -> Result<usize, Error> {
         let text = self.engine.text();
-        let n = text.encode(&render_chat(text, self.shared.audio.is_some(), messages, opts.thinking)?).len();
+        let n = text.encode(&render_chat(text, self.shared.audio.is_some(), messages, &opts.tools, opts.thinking)?).len();
         if let Some(a) = self.chat_audio_model(messages)? {
             // Each clip's one placeholder becomes a row per 80 ms.
             return Ok(n + messages.iter().flat_map(|m| &m.audio).map(|c| a.tokens(c.samples.len()) - 1).sum::<usize>());
@@ -1666,6 +1950,17 @@ impl Session {
                 }
             }
             #[cfg(feature = "hexagon")]
+            (Engine::Dsp(s), _) if s.decode.is_some() => {
+                // As the GPU's: a pass from 0 is the DSP prompt (then the
+                // hand-off); later positions run on the CPU copy.
+                if pos == 0 {
+                    s.prefill(&ids, 0).map_err(Error::backend)?
+                } else {
+                    let cpu = s.decode.as_mut().unwrap();
+                    if let &[t] = &ids[..] { cpu.forward(t, pos).to_vec() } else { cpu.forward_batch(&ids, pos).to_vec() }
+                }
+            }
+            #[cfg(feature = "hexagon")]
             (Engine::Dsp(s), &[t]) => s.model.forward(&s.dsp, t, pos).map_err(Error::backend)?.to_vec(),
             #[cfg(feature = "hexagon")]
             (Engine::Dsp(s), _) => s.model.prefill(&s.dsp, &ids, pos).map_err(Error::backend)?.to_vec(),
@@ -1697,6 +1992,9 @@ impl Session {
     /// prompt that continues the cache exactly, and restart at 0 otherwise.
     pub fn generate(&mut self, prompt: &str, opts: &GenerateOptions, emit: impl FnMut(&[u8]) -> bool) -> Result<Stats, Error> {
         validate(opts)?;
+        if !opts.tools.is_empty() {
+            return Err(Error::invalid("tools are given to a chat (Session::chat), not to a plain prompt"));
+        }
         let text = Arc::clone(&self.shared.text);
         let rendered = render(&text, prompt, opts);
         self.run(&text.encode(&rendered), &[], opts, emit)
@@ -1718,7 +2016,7 @@ impl Session {
     pub fn chat(&mut self, messages: &[Message], opts: &GenerateOptions, emit: impl FnMut(&[u8]) -> bool) -> Result<Stats, Error> {
         validate(opts)?;
         let text = Arc::clone(&self.shared.text);
-        let rendered = render_chat(&text, self.shared.audio.is_some(), messages, opts.thinking)?;
+        let rendered = render_chat(&text, self.shared.audio.is_some(), messages, &opts.tools, opts.thinking)?;
         let ids = text.encode(&rendered);
         if let Some(a) = self.chat_audio_model(messages)? {
             return self.chat_audio(&a, messages, &ids, opts, emit);
@@ -1878,7 +2176,7 @@ impl Session {
         chunk: usize,
         on: &mut dyn FnMut(SpeechEvent) -> bool,
     ) -> Result<Stats, Error> {
-        use crate::model::lfm3_audio::{Mode, Slot, generate, random_order};
+        use crate::model::lfm3_audio::{Mode, Slot, SpeechLm, generate, random_order};
         let a = self
             .chat_audio_model(messages)?
             .ok_or_else(|| Error::unsupported("this model does not speak (an LFM3-Audio model loaded with its audio mmproj)"))?;
@@ -1897,14 +2195,69 @@ impl Session {
         let mode = if prefill == "<|audio_start|>" { Mode::Audio } else { Mode::Interleaved };
         self.history.clear();
         self.images.clear();
-        // Only the CPU without the GPU and DSP features.
-        #[allow(irrefutable_let_patterns)]
-        let Engine::Cpu(cpu) = &mut *self.engine else { return Err(Error::unsupported("speech runs on the cpu backend only, for now")) };
-        let lm = &mut cpu.model;
         let t0 = Instant::now();
-        let rows: Vec<Vec<f32>> = clips.iter().map(|c| a.encode(&c.samples, lm.pool())).collect();
+        // The clips' rows (on a GPU model, through the GPU's encoder).
+        let rows: Vec<Vec<f32>> =
+            clips.iter().map(|c| encode_media(&mut self.engine, &self.shared, &Media::Audio(c.samples.clone()))).collect::<Result<_, _>>()?;
         let embeds: Vec<(usize, &[f32])> = firsts.iter().zip(&rows).map(|(&f, r)| (f, r.as_slice())).collect();
-        let logits = lm.forward_batch_with(&prompt, 0, &embeds).to_vec();
+        #[cfg(any(feature = "vulkan", feature = "hexagon"))]
+        let n = prompt.len();
+        // The LM: the CPU's, or the GPU's (its decode on the GPU, or on its
+        // CPU copy). A device runs the prompt but its last token, then a
+        // decode step for that one, which leaves the hidden state the depth
+        // decoder reads.
+        #[cfg(any(feature = "vulkan", feature = "hexagon"))]
+        let media_pool;
+        #[cfg(feature = "vulkan")]
+        let mut on_gpu;
+        #[cfg(feature = "hexagon")]
+        let mut on_dsp;
+        let (lm, logits): (&mut dyn SpeechLm, Vec<f32>) = match &mut *self.engine {
+            Engine::Cpu(cpu) => {
+                let l = cpu.model.forward_batch_with(&prompt, 0, &embeds).to_vec();
+                (&mut cpu.model, l)
+            }
+            #[cfg(feature = "vulkan")]
+            Engine::Gpu(s) => {
+                let s = &mut **s;
+                if s.model.hidden().is_none() && s.decode.is_none() {
+                    return Err(Error::unsupported("speech on the gpu runs on the per-layer path (LFM3)"));
+                }
+                s.prefill_with(&prompt[..n - 1], 0, &embeds).map_err(Error::backend)?;
+                match &mut s.decode {
+                    Some(cpu) => {
+                        let l = cpu.forward(prompt[n - 1], n - 1).to_vec();
+                        (cpu, l)
+                    }
+                    None => {
+                        media_pool = self.shared.media_pool()?;
+                        on_gpu = GpuLm { s, pool: media_pool.as_ref() };
+                        let l = on_gpu.step(prompt[n - 1], n - 1).map_err(Error::backend)?.to_vec();
+                        (&mut on_gpu, l)
+                    }
+                }
+            }
+            #[cfg(feature = "hexagon")]
+            Engine::Dsp(s) => {
+                let s = &mut **s;
+                if s.model.hidden().is_none() {
+                    return Err(Error::unsupported("speech on the dsp runs on its per-layer path (LFM3)"));
+                }
+                s.prefill_with(&prompt[..n - 1], 0, &embeds).map_err(Error::backend)?;
+                match &mut s.decode {
+                    Some(cpu) => {
+                        let l = cpu.forward(prompt[n - 1], n - 1).to_vec();
+                        (cpu, l)
+                    }
+                    None => {
+                        media_pool = self.shared.media_pool()?;
+                        on_dsp = DspLm { s, pool: media_pool.as_ref() };
+                        let l = on_dsp.step(prompt[n - 1], n - 1).map_err(Error::backend)?.to_vec();
+                        (&mut on_dsp, l)
+                    }
+                }
+            }
+        };
         let prefill_time = t0.elapsed();
         let nc = depth.codebooks;
         let mut audio: Vec<Sampler> = (0..nc)
@@ -1920,7 +2273,7 @@ impl Session {
         let max_slots = max_slots.min(seq_len - prompt.len());
         let t1 = Instant::now();
         generate(
-            lm,
+            &mut *lm,
             depth,
             &ids,
             logits,
@@ -1966,9 +2319,10 @@ impl Session {
                     frames_only.is_none_or(|m| frames < m)
                 }
             },
-        );
+        )
+        .map_err(Error::backend)?;
         if !stopped {
-            let mut w = codec.decode_next(&mut stream, &pending, cpu.model.pool());
+            let mut w = codec.decode_next(&mut stream, &pending, lm.pool());
             w.extend(codec.finish(&mut stream));
             if !w.is_empty() {
                 on(SpeechEvent::Audio(&w));
@@ -2017,9 +2371,6 @@ impl Session {
                 return Err(Error::invalid(format!("clip {}: no samples", k + 1)));
             }
         }
-        if messages.iter().any(|m| !m.audio.is_empty()) && !matches!(*self.engine, Engine::Cpu(_)) {
-            return Err(Error::unsupported("chat with audio runs on the cpu backend only, for now"));
-        }
         Ok(Some(Arc::clone(a)))
     }
 
@@ -2032,9 +2383,6 @@ impl Session {
         let v = self.shared.vision.as_ref().ok_or_else(|| Error::unsupported("this model was loaded without a vision encoder (LoadOptions::mmproj)"))?;
         if v.kind != VisionKind::Lfm3Vl {
             return Err(Error::unsupported("chat with images needs an LFM3-VL model; Qwen3.5's vision encoder answers decide_images"));
-        }
-        if !matches!(*self.engine, Engine::Cpu(_)) {
-            return Err(Error::unsupported("chat with images runs on the cpu backend only, for now"));
         }
         Ok(v)
     }
@@ -2186,7 +2534,8 @@ impl Session {
         // (LFM3 ends the assistant turn with `<think>`), so the filter has
         // to see it. With `echo`, what it lets through is emitted first.
         let ids32: Vec<u32> = prompt_ids.iter().map(|&t| t as u32).collect();
-        let echoed = filter.prompt(&detokenize(&text, &ids32)?);
+        let prompt_text = detokenize(&text, &ids32)?;
+        let echoed = filter.prompt(&prompt_text);
         if opts.echo && !echoed.is_empty() && !emit(&echoed) {
             return Ok(Stats { finish: Finish::Stopped, ..Stats::default() });
         }
@@ -2194,11 +2543,28 @@ impl Session {
         // is matched on the model's own text (a reasoning span included) and
         // is not emitted.
         let mut stops = StopMatcher::new(&opts.stop);
+        // With tools, a call's markup is taken out after the stop strings
+        // and before the think filter (the capture follows the reasoning
+        // span itself: a call inside it is text).
+        let mut capture = (!opts.tools.is_empty()).then(|| {
+            // The prompt leaves the span open when its last opening tag
+            // comes after its last closing one (LFM3 with thinking on).
+            let last = |tag: &[u8]| if tag.is_empty() { None } else { prompt_text.windows(tag.len()).rposition(|w| w == tag) };
+            let in_think = match (last(open), last(close)) {
+                (Some(o), Some(c)) => o > c,
+                (o, _) => o.is_some(),
+            };
+            crate::toolcall::ToolCapture::new(text.tool_call_open(), (open, close), in_think)
+        });
         let mut finish = None;
         let mut replied = 0;
         let mut write = |piece: &[u8]| {
             replied += 1;
             let (out, hit) = stops.feed(piece);
+            let out = match &mut capture {
+                Some(c) => c.feed(&out),
+                None => out,
+            };
             let more = emit(&filter.feed(&out));
             if hit {
                 finish = Some(Finish::StopString);
@@ -2223,6 +2589,23 @@ impl Session {
         };
         drop(write);
         let mut tail = stops.finish();
+        let mut calls = Vec::new();
+        if let Some(c) = &mut capture {
+            if finish != Some(Finish::StopString) {
+                let more = c.feed(&tail);
+                tail = more;
+            }
+            let (held, captured) = c.finish();
+            tail.extend(held);
+            if let Some(captured) = captured {
+                let parsed = std::str::from_utf8(&captured).ok().and_then(|t| text.parse_tool_calls(t, &opts.tools));
+                match parsed {
+                    Some(p) => calls = p,
+                    // Not a well-formed call (cut short, or not one): text.
+                    None => tail.extend(captured),
+                }
+            }
+        }
         if finish != Some(Finish::StopString) {
             tail = filter.feed(&tail);
         }
@@ -2232,6 +2615,10 @@ impl Session {
         }
         stats.reply_tokens = replied;
         stats.finish = finish.unwrap_or(if replied >= opts.max_tokens || n_prompt + replied > limit { Finish::Length } else { Finish::EndOfGeneration });
+        if !calls.is_empty() && stats.finish != Finish::Stopped {
+            stats.finish = Finish::ToolCalls;
+            stats.tool_calls = calls;
+        }
         Ok(stats)
     }
 
@@ -2260,20 +2647,12 @@ impl Session {
         let mut logits = if fresh.is_empty() {
             self.engine.prefill(&prompt[start..], start)?
         } else {
-            let (vision, audio) = (self.shared.vision.clone(), self.shared.audio.clone());
-            #[allow(irrefutable_let_patterns)]
-            let Engine::Cpu(s) = &mut *self.engine else {
-                return Err(Error::unsupported("chat with images or audio runs on the cpu backend only, for now"));
-            };
-            let rows: Vec<Vec<f32>> = fresh
-                .iter()
-                .map(|i| match &i.media {
-                    Media::Image(p) => vision.as_ref().expect("images need the vision encoder").encode(p, s.model.pool()),
-                    Media::Audio(x) => audio.as_ref().expect("audio needs the audio encoder").encode(x, s.model.pool()),
-                })
-                .collect();
+            let mut rows = Vec::with_capacity(fresh.len());
+            for i in &fresh {
+                rows.push(encode_media(&mut self.engine, &self.shared, &i.media)?);
+            }
             let embeds: Vec<(usize, &[f32])> = fresh.iter().zip(&rows).map(|(i, r)| (i.span.first, r.as_slice())).collect();
-            s.model.forward_batch_with(&prompt[start..], start, &embeds).to_vec()
+            self.engine.prefill_with(&prompt[start..], start, &embeds)?
         };
         self.history.extend(prompt[start..].iter().map(|&t| t as u32));
         self.images.extend(fresh.iter().map(|i| i.span));
@@ -2354,7 +2733,7 @@ impl Session {
     ) -> Result<Stats, Error> {
         if self.engine.decode_on_cpu() {
             return Err(Error::unsupported(
-                "lookup/draft decoding needs the GPU's decode loop; this backend decodes on the CPU (LFM3's conv rollback and the GPU's speculative pass are not part of it)",
+                "lookup/draft decoding needs the device's decode loop; this backend decodes on the CPU (LFM3's conv rollback and the device's speculative pass are not part of it)",
             ));
         }
         Ok(match &mut *self.engine {
@@ -2400,6 +2779,9 @@ pub enum Finish {
     StopString,
     /// `emit` returned `false`.
     Stopped,
+    /// The model called tools ([`Stats::tool_calls`]; OpenAI's
+    /// `"tool_calls"`).
+    ToolCalls,
 }
 
 /// Holds back the end of the reply while it could still be the start of a
@@ -2454,6 +2836,10 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 pub struct GenerateOptions {
     /// Wrap the prompt in the family's chat template.
     pub chat: bool,
+    /// Functions the model may call in a chat ([`Session::chat`]); its
+    /// calls end the reply ([`Finish::ToolCalls`], [`Stats::tool_calls`]).
+    /// Only for a model that [`Model::has_tools`].
+    pub tools: Vec<Tool>,
     /// The system message for `chat` (default: the family's own).
     pub system: Option<String>,
     /// The template's reasoning switch (default: the family's).
@@ -2500,6 +2886,7 @@ impl Default for GenerateOptions {
     fn default() -> GenerateOptions {
         GenerateOptions {
             chat: false,
+            tools: Vec::new(),
             system: None,
             thinking: None,
             temperature: None,
@@ -2580,6 +2967,8 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Engine::Gpu(s) => s.model.batch(),
             #[cfg(feature = "hexagon")]
+            Engine::Dsp(s) if s.decode.is_some() => usize::MAX,
+            #[cfg(feature = "hexagon")]
             Engine::Dsp(s) => s.model.batch,
         }
     }
@@ -2590,6 +2979,18 @@ impl Engine {
 
     /// Runs `ids` from position `start` in as many batched passes as the
     /// backend's batch needs; the last token's logits.
+    /// [`Engine::prefill`] where the tokens in `embeds` take the given rows
+    /// (`(first position, rows [n, dim])`): images' and clips' encoder rows.
+    fn prefill_with(&mut self, ids: &[usize], start: usize, embeds: &[(usize, &[f32])]) -> Result<Vec<f32>, Error> {
+        Ok(match self {
+            Engine::Cpu(s) => s.model.forward_batch_with(ids, start, embeds).to_vec(),
+            #[cfg(feature = "vulkan")]
+            Engine::Gpu(s) => s.prefill_with(ids, start, embeds).map_err(Error::backend)?,
+            #[cfg(feature = "hexagon")]
+            Engine::Dsp(s) => s.prefill_with(ids, start, embeds).map_err(Error::backend)?,
+        })
+    }
+
     fn prefill(&mut self, ids: &[usize], start: usize) -> Result<Vec<f32>, Error> {
         Ok(match self {
             Engine::Cpu(s) => s.model.forward_batch(ids, start).to_vec(),
@@ -2620,6 +3021,10 @@ impl Engine {
             }
             #[cfg(feature = "hexagon")]
             Engine::Dsp(s) => {
+                if let Some(cpu) = &mut s.decode {
+                    logits.copy_from_slice(cpu.forward(token, pos));
+                    return Ok(None);
+                }
                 let l = s.model.forward(&s.dsp, token, pos).map_err(Error::backend)?;
                 if device_argmax {
                     return Ok(Some(s.model.greedy()));
@@ -2637,16 +3042,18 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Engine::Gpu(s) => s.decode.is_none(),
             #[cfg(feature = "hexagon")]
-            Engine::Dsp(_) => true,
+            Engine::Dsp(s) => s.decode.is_none(),
         }
     }
 
-    /// Whether decode runs on a CPU copy behind a GPU prompt
-    /// ([`Backend::GpuWithCpuDecode`]).
+    /// Whether decode runs on a CPU copy behind a GPU or DSP prompt
+    /// ([`Backend::GpuWithCpuDecode`], [`Backend::DspWithCpuDecode`]).
     fn decode_on_cpu(&self) -> bool {
         match self {
             #[cfg(feature = "vulkan")]
             Engine::Gpu(s) => s.decode.is_some(),
+            #[cfg(feature = "hexagon")]
+            Engine::Dsp(s) => s.decode.is_some(),
             _ => false,
         }
     }
@@ -2698,7 +3105,14 @@ fn load_engine(path: &Path, opts: &LoadOptions) -> Result<Engine, Error> {
             if *threads == 0 {
                 return Err(Error::invalid("the dsp backend needs at least one thread"));
             }
-            dsp(path, opts, dir.as_deref(), *threads)
+            dsp(path, opts, dir.as_deref(), *threads, None)
+        }
+        Backend::DspWithCpuDecode { dir, threads, cores } => {
+            if *threads == 0 {
+                return Err(Error::invalid("the dsp backend needs at least one thread"));
+            }
+            validate_cores(cores)?;
+            dsp(path, opts, dir.as_deref(), *threads, Some(cores))
         }
     }
 }
@@ -2720,7 +3134,7 @@ fn gpu(_: &Path, _: &LoadOptions, _: Option<&[usize]>, _: Option<&[usize]>) -> R
 }
 
 #[cfg(feature = "hexagon")]
-fn dsp(path: &Path, opts: &LoadOptions, dir: Option<&Path>, threads: u32) -> Result<Engine, Error> {
+fn dsp(path: &Path, opts: &LoadOptions, dir: Option<&Path>, threads: u32, cpu_decode: Option<&[usize]>) -> Result<Engine, Error> {
     let default_dir;
     let dir = match dir {
         Some(d) => d,
@@ -2729,12 +3143,16 @@ fn dsp(path: &Path, opts: &LoadOptions, dir: Option<&Path>, threads: u32) -> Res
             &default_dir
         }
     };
-    let s = DspSession::open(path, opts.context, dir, threads).map_err(|e| Error::load(path, e))?;
+    let s = match cpu_decode {
+        Some(cores) => DspSession::open_prompt_dsp(path, opts.context, dir, threads, cores),
+        None => DspSession::open(path, opts.context, dir, threads),
+    }
+    .map_err(|e| Error::load(path, e))?;
     Ok(Engine::Dsp(Box::new(s)))
 }
 
 #[cfg(not(feature = "hexagon"))]
-fn dsp(_: &Path, _: &LoadOptions, _: Option<&Path>, _: u32) -> Result<Engine, Error> {
+fn dsp(_: &Path, _: &LoadOptions, _: Option<&Path>, _: u32, _: Option<&[usize]>) -> Result<Engine, Error> {
     Err(Error::unsupported("the dsp backend needs a build with the `hexagon` feature"))
 }
 
@@ -2807,9 +3225,17 @@ fn sampler(text: &Text, opts: &GenerateOptions) -> Result<Sampler, Error> {
 
 /// `audio`: an LFM3-Audio model (loaded with its mmproj), whose template
 /// is its own: no think block, the clips as `<|audio|>`.
-fn render_chat(text: &Text, audio: bool, messages: &[Message], thinking: Option<bool>) -> Result<String, Error> {
+fn render_chat(text: &Text, audio: bool, messages: &[Message], tools: &[Tool], thinking: Option<bool>) -> Result<String, Error> {
     if messages.is_empty() {
         return Err(Error::invalid("a chat needs at least one message"));
+    }
+    let with_tools = !tools.is_empty() || messages.iter().any(|m| m.role == Role::Tool || !m.tool_calls.is_empty());
+    if with_tools && (audio || !text.has_tools()) {
+        return Err(Error::unsupported("tools: the engine renders tool calls for LFM3, Qwen2.5, Qwen3, Qwen3.5, Llama 3 and Gemma 4 only"));
+    }
+    text.check_tools(messages, tools).map_err(Error::invalid)?;
+    if let Some(m) = messages.iter().find(|m| !m.tool_calls.is_empty() && m.role != Role::Assistant) {
+        return Err(Error::invalid(format!("tool calls in a {:?} message (only the assistant's make them)", m.role)));
     }
     if audio {
         // The model card: `<think>` to reason first, `<think></think>` to
@@ -2821,7 +3247,7 @@ fn render_chat(text: &Text, audio: bool, messages: &[Message], thinking: Option<
         };
         return Ok(crate::chat::lfm3_audio_messages(messages, prefill));
     }
-    text.render_chat(messages, thinking.unwrap_or(text.thinks_by_default())).ok_or_else(|| match text.chat_template() {
+    text.render_chat(messages, tools, thinking.unwrap_or(text.thinks_by_default())).ok_or_else(|| match text.chat_template() {
         Some(_) => Error::unsupported("this model's chat template is not one the engine renders (ChatML, Qwen3.5, LFM3, Gemma 3, Gemma 4)"),
         None => Error::unsupported("this model has no chat template"),
     })
@@ -2850,6 +3276,12 @@ fn summary(engine: &Engine, draft: Option<&Drafter>) -> String {
     }
     #[cfg(feature = "vulkan")]
     if let Engine::Gpu(s) = engine
+        && s.decode.is_some()
+    {
+        lines.push(format!("CPU decode: {} cores {:?}", s.decode_cores.len(), s.decode_cores));
+    }
+    #[cfg(feature = "hexagon")]
+    if let Engine::Dsp(s) = engine
         && s.decode.is_some()
     {
         lines.push(format!("CPU decode: {} cores {:?}", s.decode_cores.len(), s.decode_cores));
@@ -2924,7 +3356,8 @@ mod tests {
         let bad = TranscribeOptions { language: Some("xx".into()), ..Default::default() };
         assert_eq!(w.transcribe(&audio, &bad).unwrap_err().kind(), ErrorKind::InvalidInput);
         assert_eq!(w.transcribe(&Audio::new(16000, Vec::new()).unwrap(), &en).unwrap_err().kind(), ErrorKind::InvalidInput);
-        assert_eq!(Transcriber::load(&dir, &Backend::Gpu).err().map(|e| e.kind()), Some(ErrorKind::Unsupported));
+        let dsp = Backend::Dsp { dir: None, threads: 6 };
+        assert_eq!(Transcriber::load(&dir, &dsp).err().map(|e| e.kind()), Some(ErrorKind::Unsupported));
         // The JSON form parses back to the same fields.
         let t = Transcript {
             text: " Say \"hi\"\n".into(),
@@ -2940,6 +3373,52 @@ mod tests {
             (Some(0.0), Some(1.5))
         );
         assert_eq!(j.get("elapsed_ms").and_then(crate::format::json::Json::as_f64), Some(250.0));
+    }
+
+    /// M2: Whisper with its encoder on the GPU (`Backend::Gpu`; Q8_0
+    /// matrices, 8-bit activations) against the reference's timestamped
+    /// transcripts, as `transcriber_matches_the_reference` does on the CPU:
+    /// all but at most one each. (Clip 4 is Spanish forced to English: the
+    /// reference's own text there is nonsense, "kymetic birds", and any
+    /// change of the encoder's numbers moves it; measured, base's differs,
+    /// tiny's does not.)
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn transcriber_runs_whisper_on_the_gpu() {
+        if crate::kernels::vulkan::Gpu::new().is_err() {
+            return;
+        }
+        for model in ["tiny", "base"] {
+            let (Some(dir), Some(refp), Some(tj)) = (
+                golden(&format!("models/whisper-{model}")),
+                golden(&format!("whisper-{model}/ref.safetensors")),
+                golden(&format!("whisper-{model}/transcripts.json")),
+            ) else {
+                continue;
+            };
+            let w = Transcriber::load(&dir, &Backend::Gpu).unwrap();
+            let Speech::Whisper(whisper, tokenizer) = &w.inner.speech else { panic!("not a Whisper model") };
+            let st = crate::format::safetensors::SafeTensors::open(refp).unwrap();
+            let clips = crate::format::json::Json::parse(&std::fs::read_to_string(tj).unwrap()).unwrap();
+            let en = TranscribeOptions { language: Some("en".into()), ..Default::default() };
+            let (mut n, mut differ) = (0, 0);
+            for (i, clip) in clips.as_array().unwrap().iter().enumerate() {
+                let Some(ids) = clip.get("timestamp_ids").and_then(crate::format::json::Json::as_array) else { continue };
+                let ids: Vec<usize> = ids.iter().filter_map(crate::format::json::Json::as_usize).filter(|&id| id < whisper.tokens.eot).collect();
+                let want = tokenizer.decode(&ids);
+                let v = st.get(&format!("clip{i}.samples")).unwrap();
+                let mut samples = vec![0f32; v.numel()];
+                v.to_f32(&mut samples);
+                let t = w.transcribe(&Audio::new(16000, samples).unwrap(), &en).unwrap();
+                if t.text != want {
+                    println!("whisper-{model} on the GPU, clip {i}: {:?}, the reference {want:?}", t.text);
+                    differ += 1;
+                }
+                n += 1;
+            }
+            println!("whisper-{model} on the GPU: {} of {n} transcripts as the reference's", n - differ);
+            assert!(n >= 5 && differ <= 1, "whisper-{model}: {differ} of {n} transcripts differ");
+        }
     }
 
     /// F6: the API on a Moonshine Streaming model, and its streaming handle
@@ -3803,7 +4282,7 @@ mod tests {
         let stats = s.chat(&talk, &opts, |_| true).unwrap();
         assert_eq!(stats.reused_tokens, 0, "LFM3 cannot step back, so a changed image restarts at 0: {stats:?}");
         // Refusals.
-        let user_only = [Message::user("hi"), Message { role: Role::Assistant, content: "look".into(), images: vec![images[3].clone()], audio: Vec::new() }];
+        let user_only = [Message::user("hi"), Message { images: vec![images[3].clone()], ..Message::assistant("look") }];
         assert_eq!(s.chat(&user_only, &opts, |_| true).unwrap_err().kind(), ErrorKind::InvalidInput);
         let lookup = GenerateOptions { lookup: 4, ..opts.clone() };
         assert_eq!(s.chat(&ask(&images[3]), &lookup, |_| true).unwrap_err().kind(), ErrorKind::Unsupported);
@@ -3884,7 +4363,7 @@ mod tests {
         // Refusals: another rate, audio from the assistant, an image.
         let loud = Audio::new(44100, vec![0.0; 44100]).unwrap();
         assert_eq!(s.chat(&ask("English", &loud), &opts, |_| true).unwrap_err().kind(), ErrorKind::InvalidInput);
-        let from_assistant = [Message { role: Role::Assistant, content: String::new(), images: Vec::new(), audio: vec![clips[3].clone()] }];
+        let from_assistant = [Message { audio: vec![clips[3].clone()], ..Message::assistant("") }];
         assert_eq!(s.chat(&from_assistant, &opts, |_| true).unwrap_err().kind(), ErrorKind::InvalidInput);
         let img = Image::new(2, 2, vec![0; 12]).unwrap();
         assert_eq!(s.chat(&[Message::user_with_images("what is it", vec![img])], &opts, |_| true).unwrap_err().kind(), ErrorKind::Unsupported);
@@ -4002,6 +4481,71 @@ mod tests {
         assert!(heard.text.to_lowercase().contains("paris"), "{:?}", heard.text);
         let bad = SpeakOptions { voice: Some("female".into()), ..Default::default() };
         assert_eq!(s.chat_speech(&[Message::user("hi")], &opts, &bad, &mut |_| true).unwrap_err().kind(), ErrorKind::InvalidInput);
+    }
+
+    /// M3: LFM3-Audio's voice chat with its LM on the GPU (`Backend::Gpu`:
+    /// decode steps there too; `GpuWithCpuDecode`), the depth decoder and the
+    /// codec on the CPU: a typed question gets the CPU's greedy text and
+    /// speech Whisper hears saying it; a spoken question (jfk, "what did he
+    /// say?") goes through the GPU's audio encoder.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn voice_chat_runs_its_lm_on_the_gpu() {
+        let (Some(lm), Some(mm), Some(whisper), Some(aref)) = (
+            host_golden("lfm3-audio/gguf/LFM3-Audio-2B-Q4_K_M.gguf"),
+            host_golden("lfm3-audio/gguf/mmproj-LFM3-Audio-2B-Q8_0.gguf"),
+            golden("models/whisper-base"),
+            golden("lfm3-audio/asr.safetensors"),
+        ) else {
+            return;
+        };
+        if crate::kernels::vulkan::Gpu::new().is_err() {
+            return;
+        }
+        let whisper = Transcriber::load(&whisper, &Backend::Cpu { cores: None }).unwrap();
+        let st = crate::format::safetensors::SafeTensors::open(aref).unwrap();
+        let v = st.get("clip0.samples").unwrap();
+        let mut samples = vec![0f32; v.numel()];
+        v.to_f32(&mut samples);
+        let clip = Audio::new(16000, samples).unwrap();
+        let cores: Vec<usize> = crate::sys::affinity::online_cpus().unwrap().into_iter().take(4).collect();
+        let opts = GenerateOptions { temperature: Some(0.0), max_tokens: 400, ..Default::default() };
+        let load = |backend| LoadOptions { backend, context: 1024, mmproj: Some(mm.clone()), ..Default::default() };
+        for backend in [Backend::Gpu, Backend::GpuWithCpuDecode { cores: cores.clone() }] {
+            let name = format!("{backend:?}");
+            let model = Model::load(&lm, &load(backend)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let mut s = model.session().unwrap();
+            let questions = [vec![Message::user("What is the capital of France?")], vec![Message::user_with_audio("What did he say?", vec![clip.clone()])]];
+            for (q, messages) in questions.iter().enumerate() {
+                let (mut text, mut speech) = (Vec::new(), Vec::new());
+                let t0 = std::time::Instant::now();
+                let stats = s
+                    .chat_speech(messages, &opts, &SpeakOptions { seed: 5, ..Default::default() }, &mut |e| {
+                        match e {
+                            SpeechEvent::Text(b) => text.extend_from_slice(b),
+                            SpeechEvent::Audio(a) => speech.extend_from_slice(a),
+                        }
+                        true
+                    })
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                let text = String::from_utf8(text).unwrap();
+                let secs = speech.len() as f64 / 24000.0;
+                let n = speech.len() * 2 / 3;
+                let pcm: Vec<f32> = (0..n).map(|i| speech[(i as f64 * 1.5) as usize]).collect();
+                let heard = whisper.transcribe(&Audio::new(16000, pcm).unwrap(), &TranscribeOptions { language: Some("en".into()), translate: false }).unwrap();
+                println!(
+                    "{name}, question {q}: {text:?}, {secs:.2} s of speech in {:.1} s ({} slots), Whisper heard {:?}",
+                    t0.elapsed().as_secs_f64(),
+                    stats.decode_tokens,
+                    heard.text
+                );
+                assert_eq!(stats.finish, Finish::EndOfGeneration, "{name}");
+                assert!(secs > 1.0, "{name}: {secs:.2} s of speech");
+                let key = if q == 0 { "paris" } else { "country" };
+                assert!(text.to_lowercase().contains(key), "{name}: {text:?}");
+                assert!(heard.text.to_lowercase().contains(key), "{name}: Whisper heard {:?}", heard.text);
+            }
+        }
     }
 
     /// H5: `Transcriber::from_model` on LFM3-Audio gives the H4 transcripts
@@ -4128,5 +4672,327 @@ mod tests {
         let lookup = GenerateOptions { lookup: 1, ..opts };
         let err = s.generate("Name a colour.", &lookup, |_| true).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Unsupported, "{err}");
+    }
+
+    /// [`Backend::DspWithCpuDecode`]: the prompt on the DSP (HMX), its f16
+    /// cache and LFM3's conv states handed to the CPU copy, decode there.
+    /// Its logits follow a CPU session's (a misplaced cache row or conv
+    /// state is >= 0.5 of the max), later positions run on the CPU, a
+    /// second chat turn hands off again, the summary says where decode
+    /// runs, lookup is refused, and a uniform model is refused. Phone only
+    /// (the DSP).
+    #[cfg(feature = "hexagon")]
+    #[test]
+    fn dsp_prompt_cpu_decode_matches_the_cpu() {
+        let Some(path) = optional_golden("gguf/LFM3-1.7B-Q4_K_M.gguf") else { return };
+        let cores: Vec<usize> = crate::sys::affinity::online_cpus().unwrap().into_iter().rev().take(6).collect();
+        let load = |backend| LoadOptions { backend, context: 256, ..Default::default() };
+        let dsp = Backend::DspWithCpuDecode { dir: None, threads: 6, cores: cores.clone() };
+        let dm = match Model::load(&path, &load(dsp)) {
+            Ok(m) => m,
+            Err(e) => {
+                assert!(!cfg!(target_os = "android"), "{e}");
+                return;
+            }
+        };
+        let cm = Model::load(&path, &load(Backend::Cpu { cores: Some(cores.clone()) })).unwrap();
+        assert!(dm.summary().contains("CPU decode"), "{}", dm.summary());
+        let mut ds = dm.session().unwrap();
+        let mut cs = cm.session().unwrap();
+        assert!(!ds.prompt_on_cpu() && ds.decode_on_cpu());
+        assert_eq!(ds.batch(), usize::MAX);
+        let ids = ds.tokenize("The ocean covers most of the Earth, and its deepest point is");
+        let (mut ld, mut lc) = (ds.eval(&ids, 0).unwrap(), cs.eval(&ids, 0).unwrap());
+        let (_, mut worst) = max_errors(&ld, &lc);
+        for k in 0..8 {
+            let (a, b) = (crate::kernels::argmax(&ld), crate::kernels::argmax(&lc));
+            if a != b {
+                let scale = lc.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+                assert!((lc[a] - lc[b]).abs() / scale < 2e-2, "step {k}: {a} vs {b}, gap {:.2e}", (lc[a] - lc[b]).abs() / scale);
+            }
+            // The same token through both, so a fork cannot hide a bad row.
+            ld = ds.eval(&[b as u32], ids.len() + k).unwrap();
+            lc = cs.eval(&[b as u32], ids.len() + k).unwrap();
+            worst = worst.max(max_errors(&ld, &lc).1);
+        }
+        println!("DSP prompt -> CPU decode through eval: {worst:.2e} of max over 8 steps");
+        // The DSP prompt's fp16 products and f16 cache against the CPU's
+        // 8-bit activations, as the GPU route's bound.
+        assert!(worst < 1.5e-1, "the handed-over cache's logits drift: {worst:.2e}");
+        drop(ds);
+        let opts = GenerateOptions { temperature: Some(0.0), max_tokens: 6, ..Default::default() };
+        let mut s = dm.session().unwrap();
+        let reply = |s: &mut Session, chat: &[Message]| {
+            let mut out = Vec::new();
+            let stats = s
+                .chat(chat, &opts, |b| {
+                    out.extend_from_slice(b);
+                    true
+                })
+                .unwrap();
+            (String::from_utf8(out).unwrap(), stats)
+        };
+        let mut chat = vec![Message::user("Name a colour.")];
+        let (first, stats) = reply(&mut s, &chat);
+        assert!(!first.is_empty() && stats.decode_tokens > 0, "{stats:?}");
+        chat.push(Message::assistant(first));
+        chat.push(Message::user("Another one."));
+        // LFM3's template drops the cut reasoning from the history and its
+        // conv state cannot roll back, so this turn prompts from 0 again:
+        // a second DSP prompt and hand-off over the CPU's used cache.
+        let (second, stats) = reply(&mut s, &chat);
+        assert!(!second.is_empty() && stats.decode_tokens > 0, "{second:?} {stats:?}");
+        let lookup = GenerateOptions { lookup: 1, ..opts };
+        let err = s.generate("Name a colour.", &lookup, |_| true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported, "{err}");
+        drop(s);
+        let Some(qwen) = optional_golden("gguf/qwen2.5-0.5b-q4_0.gguf") else { return };
+        let Err(err) = Model::load(&qwen, &load(Backend::DspWithCpuDecode { dir: None, threads: 6, cores })) else {
+            panic!("a uniform model loaded on the DSP-prompt/CPU-decode backend")
+        };
+        assert_eq!(err.kind(), ErrorKind::Unsupported, "{err}");
+    }
+
+    /// M1 (plans/multimodal-devices.md): LFM3-VL and LFM3-Audio prompts with
+    /// an image or a clip run their LM on the GPU, on both of LFM3's GPU
+    /// routes (the whole prompt on the GPU, and the GPU prompt then CPU
+    /// decode). The encoder rows are the CPU's; the GPU's
+    /// last logits follow the CPU's (Q4_K_M; the GPU's 8-bit activations
+    /// against the CPU's), and a greedy chat through the API answers.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn media_chat_runs_its_lm_on_the_gpu() {
+        let (Some(vl), Some(vmm), Some(au), Some(amm), Some(vref), Some(aref)) = (
+            host_golden("lfm3-vl/gguf/LFM3-VL-2B-Q4_K_M.gguf"),
+            host_golden("lfm3-vl/gguf/mmproj-LFM3-VL-2B-Q8_0.gguf"),
+            host_golden("lfm3-audio/gguf/LFM3-Audio-2B-Q4_K_M.gguf"),
+            host_golden("lfm3-audio/gguf/mmproj-LFM3-Audio-2B-Q8_0.gguf"),
+            golden("lfm3-vl/ref.safetensors"),
+            golden("lfm3-audio/asr.safetensors"),
+        ) else {
+            return;
+        };
+        let get = |st: &crate::format::safetensors::SafeTensors, name: &str| {
+            let v = st.get(name).unwrap();
+            let mut out = vec![0f32; v.numel()];
+            v.to_f32(&mut out);
+            (v.shape.to_vec(), out)
+        };
+        let vst = crate::format::safetensors::SafeTensors::open(vref).unwrap();
+        let ast = crate::format::safetensors::SafeTensors::open(aref).unwrap();
+        let (shape, rgb) = get(&vst, "img0.rgb");
+        let image = Image::new(shape[1], shape[0], rgb.iter().map(|&x| x as u8).collect()).unwrap();
+        let clip = Audio::new(16000, get(&ast, "clip0.samples").1).unwrap();
+        let cores: Vec<usize> = crate::sys::affinity::online_cpus().unwrap().into_iter().take(4).collect();
+        let cases: [(&PathBuf, &PathBuf, Vec<Message>); 2] = [
+            (&vl, &vmm, vec![Message::user_with_images("Describe the image in one sentence.", vec![image])]),
+            (&au, &amm, vec![Message::system("Perform ASR."), Message::user_with_audio("", vec![clip])]),
+        ];
+        for (lm, mm, messages) in cases {
+            let load = |backend| LoadOptions { backend, context: 1024, mmproj: Some(mm.clone()), ..Default::default() };
+            let cm = Model::load(lm, &load(Backend::Cpu { cores: Some(cores.clone()) })).unwrap();
+            let mut cs = cm.session().unwrap();
+            // The prompt as chat builds it: placeholders expanded, the rows encoded once.
+            let text = Arc::clone(&cs.shared.text);
+            let ids = text.encode(&render_chat(&text, cm.shared.audio.is_some(), &messages, &[], Some(false)).unwrap());
+            let (placeholder, counts, rows): (usize, Vec<usize>, Vec<Vec<f32>>) = match (&cm.shared.vision, &cm.shared.audio) {
+                (Some(v), _) => {
+                    let p = crate::image::patches(&messages[0].images[0], &v.geometry).unwrap();
+                    (text.token_id("<|image|>").unwrap(), vec![v.tokens(&p)], vec![v.encode(&p, None)])
+                }
+                (_, Some(a)) => {
+                    let x = &messages[1].audio[0].samples;
+                    (text.token_id(crate::chat::LFM3_AUDIO).unwrap(), vec![a.tokens(x.len())], vec![a.encode(x, None)])
+                }
+                _ => unreachable!(),
+            };
+            let (ids, firsts) = crate::model::vision::expand_image_tokens(&ids, placeholder, &counts).unwrap();
+            let embeds: Vec<(usize, &[f32])> = firsts.iter().zip(&rows).map(|(&f, r)| (f, r.as_slice())).collect();
+            let lc = cs.engine.prefill_with(&ids, 0, &embeds).unwrap();
+            drop(cs);
+            // (GpuWithCpuPrompt is the uniform path's; LFM3 refuses it.)
+            let routes = [Backend::Gpu, Backend::GpuWithCpuDecode { cores: cores.clone() }];
+            for backend in routes {
+                let name = format!("{} on {backend:?}", lm.file_name().unwrap().to_string_lossy());
+                let gm = Model::load(lm, &load(backend)).unwrap_or_else(|e| panic!("{name}: {e}"));
+                let mut gs = gm.session().unwrap();
+                let lg = gs.engine.prefill_with(&ids, 0, &embeds).unwrap();
+                let (_, rel) = max_errors(&lg, &lc);
+                let (a, b) = (crate::kernels::argmax(&lg), crate::kernels::argmax(&lc));
+                let scale = lc.iter().fold(0f32, |m, &x| m.max(x.abs()));
+                println!("{name}: {} prompt tokens, last logits {rel:.2e} of max, argmax {a} / CPU {b}", ids.len());
+                assert!(rel < 1.5e-1, "{name}: logits off the CPU's by {rel:.2e}");
+                assert!(a == b || (lc[b] - lc[a]) / scale < 2e-2, "{name}: argmax {a} against the CPU's {b}");
+                drop(gs);
+                let mut s = gm.session().unwrap();
+                let mut reply = Vec::new();
+                let opts = GenerateOptions { thinking: Some(false), temperature: Some(0.0), max_tokens: 16, ..Default::default() };
+                s.chat(&messages, &opts, |t| {
+                    reply.extend_from_slice(t);
+                    true
+                })
+                .unwrap();
+                let reply = String::from_utf8_lossy(&reply).to_string();
+                println!("{name}: {reply:?}");
+                assert!(!reply.trim().is_empty(), "{name}: no reply");
+            }
+        }
+    }
+
+    /// [`LoadOptions::encoders_on_gpu`]: a CPU model's image and audio rows
+    /// come from the GPU encoders (their rows close to the CPU encoders',
+    /// Q8_0 mmproj and 8-bit activations), a greedy chat answers, and a GPU
+    /// model makes no second set of encoders.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn encoders_on_gpu_beside_a_cpu_lm() {
+        let (Some(vl), Some(vmm), Some(au), Some(amm), Some(vref), Some(aref)) = (
+            host_golden("lfm3-vl/gguf/LFM3-VL-2B-Q4_K_M.gguf"),
+            host_golden("lfm3-vl/gguf/mmproj-LFM3-VL-2B-Q8_0.gguf"),
+            host_golden("lfm3-audio/gguf/LFM3-Audio-2B-Q4_K_M.gguf"),
+            host_golden("lfm3-audio/gguf/mmproj-LFM3-Audio-2B-Q8_0.gguf"),
+            golden("lfm3-vl/ref.safetensors"),
+            golden("lfm3-audio/asr.safetensors"),
+        ) else {
+            return;
+        };
+        let get = |st: &crate::format::safetensors::SafeTensors, name: &str| {
+            let v = st.get(name).unwrap();
+            let mut out = vec![0f32; v.numel()];
+            v.to_f32(&mut out);
+            (v.shape.to_vec(), out)
+        };
+        let vst = crate::format::safetensors::SafeTensors::open(vref).unwrap();
+        let ast = crate::format::safetensors::SafeTensors::open(aref).unwrap();
+        let (shape, rgb) = get(&vst, "img0.rgb");
+        let image = Image::new(shape[1], shape[0], rgb.iter().map(|&x| x as u8).collect()).unwrap();
+        let clip = Audio::new(16000, get(&ast, "clip0.samples").1).unwrap();
+        let cores: Vec<usize> = crate::sys::affinity::online_cpus().unwrap().into_iter().take(4).collect();
+        let cases: [(&PathBuf, &PathBuf, Vec<Message>); 2] = [
+            (&vl, &vmm, vec![Message::user_with_images("Describe the image in one sentence.", vec![image.clone()])]),
+            (&au, &amm, vec![Message::system("Perform ASR."), Message::user_with_audio("", vec![clip.clone()])]),
+        ];
+        for (lm, mm, messages) in cases {
+            let name = lm.file_name().unwrap().to_string_lossy().to_string();
+            let load = |backend, encoders_on_gpu| LoadOptions { backend, context: 1024, mmproj: Some(mm.clone()), encoders_on_gpu, ..Default::default() };
+            let m = Model::load(lm, &load(Backend::Cpu { cores: Some(cores.clone()) }, true)).unwrap();
+            assert!(m.shared.media_gpu.is_some(), "{name}: no GPU encoders");
+            let mut s = m.session().unwrap();
+            let media = match (&m.shared.vision, &m.shared.audio) {
+                (Some(v), _) => Media::Image(crate::image::patches(&image, &v.geometry).unwrap()),
+                _ => Media::Audio(clip.samples.clone()),
+            };
+            let want = match &media {
+                Media::Image(p) => m.shared.vision.as_ref().unwrap().encode(p, None),
+                Media::Audio(x) => m.shared.audio.as_ref().unwrap().encode(x, None),
+            };
+            let got = encode_media(&mut s.engine, &s.shared, &media).unwrap();
+            let rel = crate::testutil::rms_rel(&got, &want);
+            println!("{name}: GPU encoder rows {rel:.2e} RMS of the CPU's");
+            assert!(rel < 0.1, "{name}: GPU encoder rows off the CPU's by {rel:.2e} RMS");
+            let mut reply = Vec::new();
+            let opts = GenerateOptions { thinking: Some(false), temperature: Some(0.0), max_tokens: 16, ..Default::default() };
+            s.chat(&messages, &opts, |t| {
+                reply.extend_from_slice(t);
+                true
+            })
+            .unwrap();
+            let reply = String::from_utf8_lossy(&reply).to_string();
+            println!("{name}: {reply:?}");
+            assert!(!reply.trim().is_empty(), "{name}: no reply");
+            drop(s);
+            drop(m);
+            let g = Model::load(lm, &load(Backend::Gpu, true)).unwrap();
+            assert!(g.shared.media_gpu.is_none(), "{name}: a GPU model made a second set of encoders");
+        }
+    }
+
+    /// T2, T4 and T5 (plans/tool-calling.md): a model's greedy replies with
+    /// tools through [`Session::chat`] against llama.cpp's server on the same
+    /// file (tools/tool_reply_golden.py): the same finish, the same calls
+    /// (names, and arguments as JSON values), the same text (or
+    /// transformers', where it and llama.cpp's differ); the call markup never
+    /// reaches the emitted text. A case the server could not parse
+    /// (`server_error`) has no reference and is skipped.
+    fn tool_replies_match_llama_server(gguf: &str, gold: &str) {
+        use crate::format::json::Json;
+        let (Some(path), Some(gold)) = (optional_golden(gguf), golden(gold)) else { return };
+        let cores = (0..std::thread::available_parallelism().map_or(1, |n| n.get())).collect();
+        let model = Model::load(&path, &LoadOptions { backend: Backend::Cpu { cores: Some(cores) }, context: 2048, ..Default::default() }).unwrap();
+        assert!(model.has_tools());
+        let cases = Json::parse(&std::fs::read_to_string(gold).unwrap()).unwrap();
+        for c in cases.as_array().unwrap() {
+            let name = format!("{gguf}: {}", c.get("name").and_then(Json::as_str).unwrap());
+            if c.get("server_error").is_some() {
+                println!("{name}: skipped (llama-server could not parse the model's reply)");
+                continue;
+            }
+            let (messages, tools) = crate::chat::tests::tool_case(c);
+            let opts = GenerateOptions {
+                tools,
+                thinking: c.get("thinking").and_then(Json::as_bool),
+                hide_think: true,
+                temperature: Some(0.0),
+                max_tokens: 400,
+                ..Default::default()
+            };
+            let mut s = model.session().unwrap();
+            let mut text = Vec::new();
+            let stats = s
+                .chat(&messages, &opts, |b| {
+                    text.extend_from_slice(b);
+                    true
+                })
+                .unwrap();
+            let text = String::from_utf8(text).unwrap();
+            let want_calls = c.get("tool_calls").and_then(Json::as_array).unwrap();
+            let got: Vec<(String, Json)> = stats.tool_calls.iter().map(|k| (k.name.clone(), Json::parse(&k.arguments()).unwrap())).collect();
+            let want: Vec<(String, Json)> =
+                want_calls.iter().map(|k| (k.get("name").and_then(Json::as_str).unwrap().to_string(), k.get("arguments").unwrap().clone())).collect();
+            println!("{name}: {:?}, {got:?}, {text:?}", stats.finish);
+            assert_eq!(got, want, "{name}: calls");
+            let finish = if want.is_empty() { Finish::EndOfGeneration } else { Finish::ToolCalls };
+            assert_eq!(stats.finish, finish, "{name}");
+            // Where transformers' greedy text (F32) differs from
+            // llama.cpp's (the same quantized file), a near choice the
+            // two references make apart, the engine's is one of them.
+            let refs: Vec<&str> = ["content", "hf_content"].iter().filter_map(|k| c.get(k).and_then(Json::as_str)).map(str::trim).collect();
+            assert!(refs.contains(&text.trim()), "{name}: text {text:?}, the references' {refs:?}");
+            assert!(
+                !["<tool_call>", "<function=", "{\"name\"", "<|tool_call>", "<|python_tag|>"].iter().any(|m| text.contains(m)),
+                "{name}: markup in the text"
+            );
+        }
+    }
+
+    /// T2: LFM3-1.7B Q4_K_M.
+    #[test]
+    fn lfm3_tool_calls_match_llama_server() {
+        tool_replies_match_llama_server("gguf/LFM3-1.7B-Q4_K_M.gguf", "lfm3/tool_replies.json");
+    }
+
+    /// T4: Qwen3-1.7B Q8_0.
+    #[test]
+    fn qwen3_tool_calls_match_llama_server() {
+        tool_replies_match_llama_server("gguf/Qwen3-1.7B-Q8_0.gguf", "qwen3-1.7b/tool_replies.json");
+    }
+
+    /// T4: Qwen3.5-2B Q8_0.
+    #[test]
+    fn qwen35_tool_calls_match_llama_server() {
+        tool_replies_match_llama_server("gguf/Qwen3.5-2B-q8_0.gguf", "qwen35-2b/tool_replies.json");
+    }
+
+    /// T5: Llama 3.2-3B Q8_0 (the 1B writes calls llama-server cannot read:
+    /// `{"type": "function", "function": "get_weather", ...}`).
+    #[test]
+    fn llama32_tool_calls_match_llama_server() {
+        tool_replies_match_llama_server("gguf/Llama-3.2-3B-Instruct-Q8_0.gguf", "llama3.2-3b/tool_replies.json");
+    }
+
+    /// T5: Gemma 4 E2B Q4_K_M.
+    #[test]
+    fn gemma4_tool_calls_match_llama_server() {
+        tool_replies_match_llama_server("gguf/gemma-4-E2B-it-Q4_K_M.gguf", "gemma4/tool_replies.json");
     }
 }

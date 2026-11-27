@@ -9,6 +9,7 @@ One `Model::load` call, the backend as an option (`aether::Backend`):
 | `GpuWithCpuPrompt { cores }` | `--features vulkan` | prompt batched on the CPU, its KV cache copied to the GPU, decode on the GPU | as `Gpu`; not Gemma 4 or LFM3 (`Unsupported`) |
 | `GpuWithCpuDecode { cores }` | `--features vulkan` | prompt batched on the GPU, its KV cache (and LFM3's conv states) copied to a CPU copy of the model, decode on the CPU; later turns prompt on the CPU | Gemma 4 and LFM3 (the per-layer GPU path); uniform models (Qwen, SmolLM2, Llama) are `Unsupported` |
 | `Dsp { dir, threads }` | `--features hexagon` | Hexagon v79 cDSP (Snapdragon 8 Elite) through FastRPC | `--pure` Q4_0 GGUF, or Q4_K_M; including LFM3 |
+| `DspWithCpuDecode { dir, threads, cores }` | `--features hexagon` | prompt on the DSP, its KV cache (and LFM3's conv states) copied to a CPU copy of the model, decode on the CPU; later turns prompt on the CPU | LFM3 and Gemma 4 (the DSP's per-layer path); uniform models are `Unsupported` |
 
 A build without a backend's feature loads to an `ErrorKind::Unsupported`
 error; so does a model the backend has no path for.
@@ -77,6 +78,20 @@ error; so does a model the backend has no path for.
 - **What runs there.** The prompt in batches on HMX (the matrix unit) for
   Q4_0, in 8-token passes on HVX for Q4_K_M, then one DSP call per decode
   step. `threads` is the DSP threads (6 was fastest).
+- **DSP prompt, CPU decode.** `DspWithCpuDecode` (CLI: `-dev dsp
+  --cpu-decode`) runs the prompt on HMX, then copies the DSP's f16 KV
+  cache (widened to f32) and LFM3's conv states into a CPU copy of the
+  model, which decodes. The DSP's prompt is faster than the CPU's and its
+  decode slower (LFM3: 25–27 against 48–51 tok/s), so this route takes
+  the better of each. On the phone (2026-11-27, charging): LFM3-VL image
+  chat (275-token prompt, 63 tokens) 2.85–2.96 s against the CPU's
+  3.95–4.0 and the DSP's 4.0–4.15; LFM3-Audio voice chat with an 11 s clip:
+  first audio after 0.86 s against the CPU's 1.60, at the CPU's 1.65–1.86x
+  real time (the DSP alone: 1.04–1.16x). It costs a second copy of the
+  weights (peak RSS 2.5 GB against 1.4–1.5 for LFM3-VL). For a short
+  prompt the CPU alone is as fast. Gemma 4 works too; its first CPU steps
+  page in the CPU copy's weights (29 tok/s over 63 tokens), and over 200
+  tokens decode is a CPU session's (33.6–35.1 against 34.2–34.8 tok/s).
 - **Simulator.** The DSP kernels are tested on the PC with the SDK's
   `hexagon-sim` (HVX v79), without a phone.
 

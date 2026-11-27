@@ -112,6 +112,45 @@ impl Json {
         out
     }
 
+    /// The text Python's `json.dumps(value, ensure_ascii=False)` writes
+    /// (no indent): `", "` between items, `": "` after keys, otherwise as
+    /// [`Json::to_python`]. What a chat template's `tojson` filter gives
+    /// (transformers' `tojson` is `json.dumps` with those defaults).
+    pub fn to_python_compact(&self) -> String {
+        let mut out = String::new();
+        self.compact_into(&mut out);
+        out
+    }
+
+    fn compact_into(&self, out: &mut String) {
+        match self {
+            Json::Arr(items) => {
+                out.push('[');
+                for (i, v) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    v.compact_into(out);
+                }
+                out.push(']');
+            }
+            Json::Obj(pairs) => {
+                out.push('{');
+                for (i, (k, v)) in pairs.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    python_string(out, k);
+                    out.push_str(": ");
+                    v.compact_into(out);
+                }
+                out.push('}');
+            }
+            // Scalars as the indented form writes them.
+            v => v.python_into(out, 0, 0),
+        }
+    }
+
     fn python_into(&self, out: &mut String, indent: usize, level: usize) {
         let newline = |out: &mut String, level: usize| {
             out.push('\n');

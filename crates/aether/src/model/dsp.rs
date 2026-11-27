@@ -165,6 +165,9 @@ pub struct DspModel {
     /// `PASS_STREAM`), else every layer reads its cache from DDR. On by
     /// default; off is the reference the phone checks the stream against.
     pub stream: bool,
+    /// Gemma's path: which row of the final norm's rows is the last pass's
+    /// last token ([`DspModel::hidden`]).
+    hidden_row: usize,
 }
 
 impl DspModel {
@@ -309,6 +312,7 @@ impl DspModel {
             last_us: 0,
             gemma: None,
             stream: true,
+            hidden_row: 0,
         })
     }
 
@@ -316,14 +320,25 @@ impl DspModel {
     /// (as on the GPU), then [`gemma::plan`]'s layout uploaded. `batch` is
     /// capped by what HMX takes (128 tokens at Gemma's widest FFN).
     fn new_gemma(dsp: &Dsp, config: Config, mut weights: Weights, threads: u32, batch: usize, all_logits: bool) -> Result<DspModel> {
+        let prof = std::env::var_os("AETHER_DSP_PROFILE").is_some();
+        let t = std::time::Instant::now();
+        let lap = |what: &str| {
+            if prof {
+                eprintln!("dsp load: {what} at {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+            }
+        };
         weights.ple_to_q8_0(&config);
+        lap("ple to q8_0");
         let (mut desc, w, state, b, hmx, rows) = {
             let p = gemma::plan(&config, &weights, batch, all_logits)?;
+            lap("plan");
             let mut w = dsp.shared(p.w_bytes)?;
+            lap(&format!("shared weights buffer, {} MB", p.w_bytes >> 20));
             let out = w.as_mut_slice::<u8>();
             for &(at, m, rows) in &p.mats {
                 repack_qx(m, rows, &mut out[at..]);
             }
+            lap("repack");
             for &(at, v) in &p.vecs {
                 for (i, x) in v.iter().enumerate() {
                     out[at + 4 * i..][..4].copy_from_slice(&x.to_le_bytes());
@@ -339,7 +354,9 @@ impl DspModel {
         };
         desc[gemma::g::W_FD] = w.fd();
         desc[gemma::g::S_FD] = state.fd();
+        lap("vectors and the state buffer");
         dsp.gemma_load(&desc)?;
+        lap("gemma_load on the DSP");
         Ok(DspModel {
             config,
             weights,
@@ -358,6 +375,7 @@ impl DspModel {
             last_us: 0,
             gemma: Some(rows),
             stream: true,
+            hidden_row: 0,
         })
     }
 
@@ -374,7 +392,68 @@ impl DspModel {
         let (next, us) = dsp.gemma_pass(pos as u32, n as u32, self.threads, flags, dma)?;
         self.next = next as usize;
         self.last_us = us;
+        self.hidden_row = if flags & gemma::PASS_ALL != 0 { n - 1 } else { 0 };
         Ok(())
+    }
+
+    /// The last pass's last token's hidden state after the final norm (what
+    /// the classifier read), as [`crate::model::Transformer::hidden`]; on
+    /// Gemma's path (Gemma 4, LFM3) only.
+    pub fn hidden(&self) -> Option<&[f32]> {
+        let g = self.gemma.as_ref()?;
+        let dim = self.config.dim;
+        Some(&self.state.as_slice::<f32>()[g.xb_at / 4 + self.hidden_row * dim..][..dim])
+    }
+
+    /// Copies the KV cache of positions `0..n` (f16 on the DSP, keys
+    /// transposed) and LFM3's conv states into `cpu`, through the CPU
+    /// cache's rings: after this the CPU decodes from position `n`. Gemma's
+    /// path only; `n` is the positions the passes so far have fed.
+    pub fn download_cache(&self, dsp: &Dsp, cpu: &mut crate::model::transformer::Transformer, n: usize) -> Result<()> {
+        let g = self.gemma.as_ref().ok_or("the cache hand-off runs on Gemma's DSP path (Gemma 4, LFM3) only")?;
+        assert!(n > 0 && n <= self.config.seq_len, "{n} positions, seq_len {}", self.config.seq_len);
+        // The DSP's last writes may still be in its cache.
+        dsp.sync(&self.state, self.state.as_slice::<u8>().len())?;
+        let half = self.state.as_slice::<u16>();
+        let f16 = crate::format::safetensors::f16_to_f32;
+        let (mut k, mut v) = (Vec::new(), Vec::new());
+        for l in 0..self.config.n_layers {
+            if let Some((kc, vc)) = g.cache[l] {
+                let Some((_, rows, kv)) = cpu.cache_place(l) else {
+                    return Err(format!("layer {l}: the CPU's KV cache has no rows"));
+                };
+                // The CPU keeps `min(n, rows)` positions (a sliding ring);
+                // the DSP keeps all n. Feed the tail.
+                let first = n - rows.min(n);
+                let (kc, vc, s) = (kc / 2, vc / 2, g.kv_stride);
+                k.clear();
+                v.clear();
+                for p in first..n {
+                    k.extend((0..kv).map(|e| f16(half[kc + e * s + p])));
+                    v.extend(half[vc + p * kv..][..kv].iter().map(|&h| f16(h)));
+                }
+                cpu.put_kv_range(l, n, &k, &v);
+            }
+            if let Some(at) = g.conv[l] {
+                cpu.put_conv_state(l, &self.state.as_slice::<f32>()[at..at + 6 * self.config.dim]);
+            }
+        }
+        Ok(())
+    }
+
+    /// [`DspModel::forward`] of a given input row at `pos` instead of a
+    /// token's embedding (LFM3-Audio's frame rows); Gemma's path only, and
+    /// not with per-layer embeddings.
+    pub fn forward_embed(&mut self, dsp: &Dsp, row: &[f32], pos: usize) -> Result<&[f32]> {
+        assert!(pos < self.config.seq_len && row.len() == self.config.dim);
+        if self.gemma.is_none() {
+            return Err("given rows in decode run on Gemma's DSP path (Gemma 4, LFM3) only".into());
+        }
+        // The RoPE table of `pos` (and a token's row, overwritten).
+        self.put_row(0, 0, pos);
+        self.put_embeds(pos, 1, &[(pos, row)])?;
+        self.gemma_pass(dsp, pos, 1, 0, self.dma)?;
+        Ok(&self.state.as_slice::<f32>()[self.logits_at / 4..][..self.config.vocab_size])
     }
 
     /// Runs `token` at position `pos` and returns the logits for the next
@@ -439,6 +518,13 @@ impl DspModel {
     /// row of `vocab_size` each, if the model was made with `all_logits`,
     /// else the last token's. Positions must follow those already run.
     pub fn prefill(&mut self, dsp: &Dsp, tokens: &[usize], pos: usize) -> Result<&[f32]> {
+        self.prefill_with(dsp, tokens, pos, &[])
+    }
+
+    /// [`DspModel::prefill`] where the tokens in `embeds` take the given
+    /// rows instead of their own embeddings (`(first position, rows [n,
+    /// dim])`, used as they are; LFM3-VL's and LFM3-Audio's encoder rows).
+    pub fn prefill_with(&mut self, dsp: &Dsp, tokens: &[usize], pos: usize, embeds: &[(usize, &[f32])]) -> Result<&[f32]> {
         let c = &self.config;
         let n = tokens.len();
         assert!(n >= 1 && n <= self.batch && pos + n <= c.seq_len);
@@ -449,6 +535,7 @@ impl DspModel {
         for (i, &t) in tokens.iter().enumerate() {
             self.put_row(i, t, pos + i);
         }
+        self.put_embeds(pos, n, embeds)?;
         if self.gemma.is_some() {
             // The classifier of the last token alone by DMA, as model.c's
             // prefill (its DMA_DEFAULT).
@@ -463,12 +550,37 @@ impl DspModel {
         Ok(&self.state.as_slice::<f32>()[self.logits_at / 4..][..rows * self.config.vocab_size])
     }
 
+    /// Overwrites the input rows of the tokens at positions `pos .. pos +
+    /// n` that `embeds` covers (after [`DspModel::put_row`] wrote their
+    /// token embeddings).
+    fn put_embeds(&mut self, pos: usize, n: usize, embeds: &[(usize, &[f32])]) -> Result<()> {
+        if embeds.is_empty() {
+            return Ok(());
+        }
+        if self.config.ple_dim > 0 {
+            return Err("per-layer embeddings (Gemma 4) need the tokens; given rows are not supported".into());
+        }
+        let dim = self.config.dim;
+        let s = self.state.as_mut_slice::<f32>();
+        for &(first, e) in embeds {
+            assert!(e.len().is_multiple_of(dim) && first >= pos && first + e.len() / dim <= pos + n, "embeddings beyond the tokens");
+            s[self.x_at / 4 + (first - pos) * dim..][..e.len()].copy_from_slice(e);
+        }
+        Ok(())
+    }
+
     /// Runs `tokens` (at most [`MAX_FEW`]) at positions `pos`.. in one
     /// call with every token's logits (one row of `vocab_size` each):
     /// speculative decoding's check of a certain token and its drafts.
     /// Positions must follow those already run. [`DspModel::greedy`] is
     /// the last row's argmax (found on the CPU).
     pub fn few(&mut self, dsp: &Dsp, tokens: &[usize], pos: usize) -> Result<&[f32]> {
+        self.few_with(dsp, tokens, pos, &[])
+    }
+
+    /// [`DspModel::few`] with given rows for some tokens, as
+    /// [`DspModel::prefill_with`].
+    pub fn few_with(&mut self, dsp: &Dsp, tokens: &[usize], pos: usize, embeds: &[(usize, &[f32])]) -> Result<&[f32]> {
         let c = &self.config;
         let n = tokens.len();
         assert!((1..=MAX_FEW).contains(&n) && pos + n <= c.seq_len);
@@ -481,6 +593,7 @@ impl DspModel {
         for (i, &t) in tokens.iter().enumerate() {
             self.put_row(i, t, pos + i);
         }
+        self.put_embeds(pos, n, embeds)?;
         if self.gemma.is_some() {
             self.gemma_pass(dsp, pos, n, gemma::PASS_ALL, self.dma)?;
         } else {

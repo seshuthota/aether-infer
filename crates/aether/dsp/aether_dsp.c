@@ -240,7 +240,7 @@ AEEResult aether_dsp_refresh(remote_handle64 h, int fd, uint32 bytes) {
     (void) h;
     void *p = mapped(fd);
     if (!p) return AEE_EBADPARM;
-    cpu_wrote(p, bytes);
+    cpu_will_write(p, bytes);
     release(fd);
     return AEE_SUCCESS;
 }

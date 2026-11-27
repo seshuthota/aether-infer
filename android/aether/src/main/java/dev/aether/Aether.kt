@@ -44,6 +44,8 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         STOP,
         /** [OnText] returned false. */
         CANCELLED,
+        /** The model called tools ([chatJson]). */
+        TOOL_CALLS,
     }
 
     /**
@@ -89,6 +91,31 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         }
         val p = Pixels(messages)
         return stats(nativeChatVision(handle, roles, contents, p.counts, p.widths, p.heights, p.rgb, temperature, topP, maxTokens, seed, onText))
+    }
+
+    /** Whether the model renders tools for [chatJson] (LFM3, Qwen2.5, Qwen3, Qwen3.5, Llama 3, Gemma 4). */
+    fun hasTools(): Boolean {
+        check(handle != 0L) { "session is closed" }
+        return nativeHasTools(handle)
+    }
+
+    /** A [chatJson] reply: its [stats], and the reply as an OpenAI assistant message in JSON ([message]). */
+    class JsonReply(val stats: Stats, val message: String)
+
+    /**
+     * [chat] with the conversation and tools as JSON, for tool calling (docs/tools.md):
+     * [messages] is OpenAI's `messages` array (text only: system, user, assistant with
+     * `tool_calls`, tool with `tool_call_id`), [tools] OpenAI's `tools` array or null.
+     * [onText] gets the reply's text without the call markup. A reply that calls tools has
+     * [Finish.TOOL_CALLS], and its [JsonReply.message] carries `tool_calls` (ids `call_0`, …,
+     * `arguments` a JSON string): append it to the messages, then a `tool` message per result,
+     * and chat again.
+     */
+    fun chatJson(messages: String, tools: String?, temperature: Float, topP: Float, maxTokens: Int, seed: Long, onText: OnText): JsonReply {
+        check(handle != 0L) { "session is closed" }
+        val reply = arrayOfNulls<ByteArray>(1)
+        val st = stats(nativeChatJson(handle, messages.toByteArray(), tools?.toByteArray(), temperature, topP, maxTokens, seed, onText, reply))
+        return JsonReply(st, String(reply[0] ?: ByteArray(0)))
     }
 
     /**
@@ -202,8 +229,8 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         }
 
     /**
-     * Whether decode runs on the CPU behind a GPU prompt ([openGpuCpuDecode]): false
-     * everywhere else. [promptOnCpu] stays false there.
+     * Whether decode runs on the CPU behind a GPU or DSP prompt ([openGpuCpuDecode],
+     * [openDspCpuDecode]): false everywhere else. [promptOnCpu] stays false there.
      */
     val decodeOnCpu: Boolean
         get() {
@@ -291,6 +318,16 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
             Aether(nativeOpenAudio(path.toByteArray(), mmproj.toByteArray(), cores.toByteArray(), maxSeq))
 
         /**
+         * [openVision] / [openAudio] (LFM3-VL or LFM3-Audio, [mmproj] says which) with the LM's
+         * prompt on the Hexagon DSP, the images' or clips' rows in it; LFM3-VL's vision encoder
+         * runs on the DSP's matrix unit too. [dir] as in [openDsp]. With [cores] (like "2-7")
+         * decode runs on a CPU copy of the model on those cores ([openDspCpuDecode]; on the
+         * phone the fastest image chat, twice the memory); with "" on the DSP.
+         */
+        fun openMediaDsp(path: String, mmproj: String, dir: String, cores: String, maxSeq: Int, imageMaxTokens: Int = 0) =
+            Aether(nativeOpenMediaDsp(path.toByteArray(), mmproj.toByteArray(), dir.toByteArray(), cores.toByteArray(), maxSeq, imageMaxTokens))
+
+        /**
          * Loads a Q4_0 or Q4_K_M .gguf to decode on the GPU (Vulkan). With [cores] (like "2-7"),
          * a CPU copy of the model runs each prompt in one batch; with "" the GPU runs the
          * prompt, batched as well. Gemma 4 runs its prompt on the GPU either way
@@ -313,6 +350,14 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
          * and loaded from (the app's files directory).
          */
         fun openDsp(path: String, dir: String, maxSeq: Int) = Aether(nativeOpenDsp(path.toByteArray(), dir.toByteArray(), maxSeq))
+
+        /**
+         * [openDsp] for the DSP's prompt and the CPU's decode: the prompt on the DSP, its KV
+         * cache (and LFM3's conv states) copied into a CPU copy of the model on [cores], which
+         * then decodes. LFM3 and Gemma 4 only. Twice the memory of [openDsp].
+         */
+        fun openDspCpuDecode(path: String, dir: String, cores: String, maxSeq: Int) =
+            Aether(nativeOpenDspCpuDecode(path.toByteArray(), dir.toByteArray(), cores.toByteArray(), maxSeq))
 
         @JvmStatic private external fun nativeOpen(path: ByteArray, cores: ByteArray, maxSeq: Int): Long
 
@@ -340,6 +385,12 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
 
         @JvmStatic private external fun nativeOpenDsp(path: ByteArray, dir: ByteArray, maxSeq: Int): Long
 
+        @JvmStatic private external fun nativeOpenDspCpuDecode(path: ByteArray, dir: ByteArray, cores: ByteArray, maxSeq: Int): Long
+
+        @JvmStatic private external fun nativeOpenMediaDsp(
+            path: ByteArray, mmproj: ByteArray, dir: ByteArray, cores: ByteArray, maxSeq: Int, imageMaxTokens: Int,
+        ): Long
+
         @JvmStatic private external fun nativeGenerate(
             handle: Long, prompt: ByteArray, chat: Boolean, temperature: Float, topP: Float,
             maxTokens: Int, seed: Long, onText: OnText,
@@ -351,6 +402,13 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         ): DoubleArray
 
         @JvmStatic private external fun nativeChatPromptLen(handle: Long, roles: IntArray, contents: Array<ByteArray>): Int
+
+        @JvmStatic private external fun nativeHasTools(handle: Long): Boolean
+
+        @JvmStatic private external fun nativeChatJson(
+            handle: Long, messages: ByteArray, tools: ByteArray?, temperature: Float, topP: Float,
+            maxTokens: Int, seed: Long, onText: OnText, reply: Array<ByteArray?>,
+        ): DoubleArray
 
         @JvmStatic private external fun nativeChatVision(
             handle: Long, roles: IntArray, contents: Array<ByteArray>, counts: IntArray, widths: IntArray, heights: IntArray, rgb: ByteArray,

@@ -1,0 +1,36 @@
+#version 450
+// LFM3-VL's vision conv operator after in_proj: a patch's row of `bcx` is
+// B, C, x (dim each); u = B · x is convolved 3 × 3 per channel over the
+// patch grid (zero padded), then gated by C:
+//
+//   y[i][ch] = C[i][ch] · Σ_{kr,kc} w[ch · 9 + kr · 3 + kc] · u[j][ch],
+//
+// j the patch at grid (r + kr − 1, c + kc − 1) for patch i at (r, c):
+// pos[i] = (r, c), at[r · gw + c] = the patch there (patches are stored in
+// merge-block order, not raster order). One thread per (patch, channel).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Bcx { float bcx[]; };
+layout(std430, binding = 1) writeonly buffer Y { float y[]; };
+layout(std430, binding = 2) readonly buffer W { float w[]; };
+layout(std430, binding = 3) readonly buffer At { uint at[]; };
+layout(std430, binding = 4) readonly buffer Pos { uvec2 pos[]; };
+layout(push_constant) uniform P { uint n; uint dim; uint gh; uint gw; };
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= n * dim) return;
+    uint i = id / dim, ch = id % dim;
+    uvec2 rc = pos[i];
+    float s = 0.0;
+    for (uint kr = 0; kr < 3; kr++) {
+        uint rr = rc.x + kr;
+        if (rr == 0 || rr > gh) continue;
+        for (uint kc = 0; kc < 3; kc++) {
+            uint cc = rc.y + kc;
+            if (cc == 0 || cc > gw) continue;
+            uint j = at[(rr - 1) * gw + cc - 1];
+            s += w[ch * 9 + kr * 3 + kc] * bcx[j * 3 * dim + ch] * bcx[j * 3 * dim + 2 * dim + ch];
+        }
+    }
+    y[i * dim + ch] = s * bcx[i * 3 * dim + dim + ch];
+}

@@ -33,6 +33,7 @@ extern "C" {
 #define AETHER_FINISH_EOG       1  /* the model's end-of-turn / end-of-text token */
 #define AETHER_FINISH_STOP      2  /* a stop string */
 #define AETHER_FINISH_CANCELLED 3  /* the callback returned 0 */
+#define AETHER_FINISH_TOOL_CALLS 4 /* the model called tools (aether_chat_json) */
 
 /* The library's version, e.g. "0.1.0" (a static string). */
 const char *aether_version(void);
@@ -83,7 +84,8 @@ int aether_open(const char *path, const char *cores, uint32_t max_seq, AetherSes
  * mmproj-Intern-Decision-0.8B-f16.gguf) or aether_chat_vision (LFM3-VL,
  * mmproj-LFM3-VL-2B-F16.gguf or -Q8_0). image_max_tokens: the most tokens
  * one image becomes, each 32 x 32 pixels (larger images are scaled down);
- * 0 means the default, 256. CPU only. */
+ * 0 means the default, 256. On the CPU; aether_open_media_gpu and
+ * aether_open_media_dsp open LFM3-VL and LFM3-Audio on the others. */
 int aether_open_vision(const char *path, const char *mmproj, const char *cores, uint32_t max_seq, uint32_t image_max_tokens,
                        AetherSession **out);
 
@@ -119,6 +121,14 @@ int aether_open_gpu_cpu_decode(const char *path, const char *cores, uint32_t max
  * (Q4_0, Q5_0, Q8_0, Q4_K and Q6_K work). */
 int aether_open_dsp(const char *path, const char *dir, uint32_t max_seq, AetherSession **out);
 
+/* aether_open_dsp for the DSP's prompt and the CPU's decode: the prompt on
+ * the DSP, its KV cache (and LFM3's conv states) copied to a CPU copy of
+ * the model on cores (e.g. "2-7"), which decodes; later turns prompt on the
+ * CPU. LFM3 and Gemma 4; a uniform model (Qwen, SmolLM2, Llama) fails with
+ * AETHER_ERR_LOAD, as does a build without hexagon. Twice the weights in
+ * memory. */
+int aether_open_dsp_cpu_decode(const char *path, const char *dir, const char *cores, uint32_t max_seq, AetherSession **out);
+
 /* Generates a reply. chat != 0 uses the loaded model's chat template;
  * temperature 0 = greedy; seed 0 is taken as 1. A negative temperature or
  * top_p takes the model family's own (a negative top_p its top-k too;
@@ -146,6 +156,28 @@ int aether_chat(AetherSession *session, const AetherMessage *msgs, size_t n,
  * them now: check *len + max_tokens against aether_n_ctx before a turn, and
  * drop old turns when it does not fit. */
 int aether_chat_prompt_len(AetherSession *session, const AetherMessage *msgs, size_t n, size_t *len);
+
+/* Whether the session's model renders tools for aether_chat_json (LFM3,
+ * Qwen2.5, Qwen3, Qwen3.5, Llama 3, Gemma 4): 1 or 0. docs/tools.md. */
+int aether_has_tools(const AetherSession *session);
+
+/* aether_chat with the conversation and tools as JSON, for tool calling.
+ * messages is OpenAI's "messages" array (text only: system, user,
+ * assistant with "tool_calls", tool with "tool_call_id"); tools is OpenAI's
+ * "tools" array, or NULL for none. The reply's text streams to on_text
+ * without the call markup; *reply receives the reply as an OpenAI assistant
+ * message, {"role": "assistant", "content": ..., "tool_calls": [{"id":
+ * "call_0", "type": "function", "function": {"name": ..., "arguments":
+ * "<JSON>"}}]}, to append to messages before the tools' results (role
+ * "tool", "tool_call_id" the call's id). *reply is owned by the session,
+ * valid until the next aether_chat_json or aether_close. A reply with calls
+ * finishes with AETHER_FINISH_TOOL_CALLS. Malformed JSON, or a conversation
+ * the template refuses (Llama 3: two calls in one message), is
+ * AETHER_ERR_ARGUMENT; tools for a model without them AETHER_ERR_LOAD. */
+int aether_chat_json(AetherSession *session, const char *messages, const char *tools,
+                     float temperature, float top_p, uint32_t max_tokens, uint64_t seed,
+                     AetherTokenCallback on_text, void *user, AetherStatsV2 *stats,
+                     const char **reply);
 
 /* The full stats of the session's last aether_generate or aether_chat (zeros
  * before the first). stats->size must be set. */
@@ -182,8 +214,9 @@ int aether_set_lookup(AetherSession *session, uint32_t k, uint32_t ngram);
  * DSP, AETHER_ERR_ARGUMENT for NULL. */
 int aether_prompt_on_cpu(const AetherSession *session);
 
-/* 1 if the session decodes on the CPU behind a GPU prompt
- * (aether_open_gpu_cpu_decode), 0 otherwise, AETHER_ERR_ARGUMENT for NULL. */
+/* 1 if the session decodes on the CPU behind a GPU or DSP prompt
+ * (aether_open_gpu_cpu_decode, aether_open_dsp_cpu_decode), 0 otherwise,
+ * AETHER_ERR_ARGUMENT for NULL. */
 int aether_decode_on_cpu(const AetherSession *session);
 
 /* Tokens in the vocabulary: the floats aether_eval writes (0 for NULL). */
@@ -259,8 +292,42 @@ int aether_chat_vision_prompt_len(AetherSession *session, const AetherVisionMess
 /* aether_open with LFM3-Audio's audio mmproj (e.g.
  * mmproj-LFM3-Audio-2B-Q8_0.gguf): its chats take audio
  * (aether_chat_audio), and aether_transcriber_from_session transcribes on
- * its weights. CPU only. */
+ * its weights. On the CPU; aether_open_media_gpu and aether_open_media_dsp
+ * for the others. */
 int aether_open_audio(const char *path, const char *mmproj, const char *cores, uint32_t max_seq, AetherSession **out);
+
+/* aether_open_vision / aether_open_audio on the GPU, for LFM3-VL and
+ * LFM3-Audio (mmproj says which): the LM's prompt runs on the GPU with the
+ * images' or clips' rows in it, and so do LFM3-VL's vision encoder and
+ * LFM3-Audio's audio encoder (where the GPU has int8 dot products; else
+ * they run on the CPU). cores NULL or "": decode on the GPU too; given:
+ * decode on a CPU copy of the model on those cores (as
+ * aether_open_gpu_cpu_decode, twice the weights in memory).
+ * image_max_tokens as in aether_open_vision. Fails with AETHER_ERR_LOAD
+ * without the vulkan feature or a usable GPU. */
+int aether_open_media_gpu(const char *path, const char *mmproj, const char *cores, uint32_t max_seq, uint32_t image_max_tokens,
+                          AetherSession **out);
+
+/* The same on the Hexagon DSP: the LM's prompt and decode on the DSP (as
+ * aether_open_dsp, dir the same), the encoders on the CPU's cores. Fails
+ * with AETHER_ERR_LOAD without the hexagon feature or the DSP. */
+int aether_open_media_dsp(const char *path, const char *mmproj, const char *dir, uint32_t max_seq, uint32_t image_max_tokens,
+                          AetherSession **out);
+
+/* aether_open_media_dsp with the decode on a CPU copy of the model on
+ * cores, as aether_open_dsp_cpu_decode: the image's or clip's prompt on the
+ * DSP, the reply (and LFM3-Audio's speech steps) on the CPU. */
+int aether_open_media_dsp_cpu_decode(const char *path, const char *mmproj, const char *dir, const char *cores, uint32_t max_seq,
+                                     uint32_t image_max_tokens, AetherSession **out);
+
+/* aether_open_vision / aether_open_audio with LFM3-VL's vision encoder and
+ * LFM3-Audio's audio encoder on the GPU and the LM on the CPU (dir NULL: on
+ * cores) or the Hexagon DSP (dir given, as aether_open_media_dsp; cores
+ * unused). On the phone the encoders are about twice as fast on the GPU,
+ * the LM faster on the CPU or the DSP. Fails with AETHER_ERR_LOAD without
+ * the vulkan feature or a GPU with int8 dot products. */
+int aether_open_media_encoders_gpu(const char *path, const char *mmproj, const char *cores, const char *dir, uint32_t max_seq,
+                                   uint32_t image_max_tokens, AetherSession **out);
 
 /* One clip of mono PCM: n samples in [-1, 1] at rate Hz. */
 typedef struct {
@@ -303,6 +370,12 @@ typedef struct AetherTranscriber AetherTranscriber;
  * model.safetensors, tokenizer.json) on the CPU. cores as for aether_open
  * (NULL or "" for every core). */
 int aether_transcriber_open(const char *dir, const char *cores, AetherTranscriber **out);
+
+/* aether_transcriber_open with Whisper's encoder on the GPU (its matrices
+ * as Q8_0); the decoder runs on every CPU core. Fails with AETHER_ERR_LOAD
+ * for Moonshine, without the vulkan feature, or without a GPU with int8 dot
+ * products. */
+int aether_transcriber_open_gpu(const char *dir, AetherTranscriber **out);
 
 /* A transcriber on the weights of an LFM3-Audio session (from
  * aether_open_audio), shared: it may outlive the session, and each

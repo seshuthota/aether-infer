@@ -65,6 +65,18 @@ pub fn host_golden(rel: &str) -> Option<PathBuf> {
     }
 }
 
+/// RMS of `ours − want` over the RMS of `want`: steadier than the
+/// largest error, which the 8-bit drift makes depend on the order of each
+/// sum (f32 keys and values in the GPU's attention moved LFM3-VL image 1's
+/// from 8.4e-2 to 1.4e-1).
+#[cfg(any(feature = "vulkan", feature = "hexagon"))]
+pub fn rms_rel(ours: &[f32], want: &[f32]) -> f32 {
+    assert_eq!(ours.len(), want.len());
+    let e: f64 = ours.iter().zip(want).map(|(&a, &b)| ((a - b) as f64).powi(2)).sum();
+    let w: f64 = want.iter().map(|&b| (b as f64).powi(2)).sum();
+    (e / w).sqrt() as f32
+}
+
 /// Key of one activation record: (name, layer or -1, position).
 pub type Key = (String, i32, usize);
 

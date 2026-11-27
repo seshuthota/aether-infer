@@ -37,7 +37,7 @@ llama.cpp's flags (llama-bench; lists are comma-separated, flags may repeat):
 Aether's own:
   --cores LIST              the cores as a list (2-7)
   --cpu-prompt              with the GPU: the prompt on the CPU, decode on the GPU
-  --cpu-decode              with the GPU: the prompt on the GPU, decode on the CPU (Gemma 4, LFM3)
+  --cpu-decode              with the GPU or the DSP: the prompt there, decode on the CPU (Gemma 4, LFM3)
 
 Accepted and ignored (with a warning): -fa, -b, -ub, --mlock, --no-mmap, --prio, --poll, --delay";
 

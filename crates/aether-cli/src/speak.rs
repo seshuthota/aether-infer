@@ -48,6 +48,9 @@ top-k 128, repetition penalty 1.1).
   -t, --threads N         CPU threads, one per core
   -C, --cpu-mask M        the cores, as a hex mask
   --cores LIST            the cores as a list (2-7)
+  -dev, --device DEV      cpu, gpu or dsp (LFM3-Audio's LM, with --mmproj)
+  --mmproj-gpu            LFM3-Audio's audio encoder on the GPU, the LM on -dev
+  --cpu-decode            with -dev gpu or dsp: the prompt there, the LM's steps on the CPU
 
 The CPU runs this command.";
 
@@ -96,8 +99,10 @@ pub fn main(items: Vec<String>) {
             _ => args.unknown(&flag),
         }
     }
-    if dev.kind != Kind::Cpu {
-        args.fail("the CPU runs speech synthesis for now");
+    // LFM3-Audio's LM runs on the GPU (the depth decoder and the codec on
+    // the CPU); Qwen3-TTS on the CPU only, for now.
+    if dev.kind != Kind::Cpu && mmproj.is_none() {
+        args.fail("off the CPU, speech runs LFM3-Audio's LM on the GPU or the DSP (-m with --mmproj) only, for now");
     }
     let model = model.unwrap_or_else(|| args.fail("-m MODEL is required"));
     let start = Instant::now();
@@ -109,7 +114,8 @@ pub fn main(items: Vec<String>) {
             args.fail("-q and --imatrix are Qwen3-TTS's; LFM3-Audio's GGUF is already quantized");
         }
         // The context holds the prompt and the frames (12.5 a second).
-        Model::load(&model, &LoadOptions { backend: dev.backend(), context: 4096, mmproj: Some(mm), ..Default::default() }).unwrap_or_else(|e| crate::die(e))
+        Model::load(&model, &LoadOptions { backend: dev.backend(), context: 4096, mmproj: Some(mm), encoders_on_gpu: dev.mmproj_gpu, ..Default::default() })
+            .unwrap_or_else(|e| crate::die(e))
     });
     if chat {
         let text = text.unwrap_or_default();
