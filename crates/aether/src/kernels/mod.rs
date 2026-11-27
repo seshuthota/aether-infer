@@ -817,6 +817,25 @@ unsafe fn quant_rows(
     }
 }
 
+/// The smallest decode block worth splitting a product into, in bytes of
+/// weights. Supra2.5 at 6 threads on the iQOO 13 (Q4_0 / Q8_0 tok/s):
+/// 16-row blocks 1060 / 691, 32 KB 1119 / 710, 64 KB 1179 / 734, 128 KB
+/// 1102-1191 / 724 (plans/supra.md, S6).
+const DECODE_BLOCK_BYTES: usize = 64 * 1024;
+
+/// Rows per block of a product of `len` rows and `bytes` of weights split
+/// across `threads`. Prefill (`t > 1`): [`crate::pool::block_size`]'s eight
+/// blocks a thread. Decode: as many blocks a thread (1 to 8) as keep each
+/// block at least [`DECODE_BLOCK_BYTES`], aligned to the four-row groups. A
+/// short block restarts the hardware prefetcher (Supra2.5's 640-wide
+/// matrices in 16-row blocks are about 6 KB); many blocks balance cores of
+/// different speed on big matrices (LFM3-1.7B lost 12 % at 6 threads with
+/// one block a thread).
+fn rows_block(len: usize, bytes: usize, threads: usize, t: usize) -> usize {
+    let k = (bytes / (threads * DECODE_BLOCK_BYTES)).clamp(1, 8);
+    if t > 1 || k == 8 { crate::pool::block_size(len, threads, ROW_BLOCK) } else { len.div_ceil(threads * k).div_ceil(4).max(1) * 4 }
+}
+
 /// Decode's activation broadcast for the Q4_0 / Q5_0 four-row kernels
 /// ([`neon_quant::broadcast_q8_0`]), made once per product on the calling
 /// thread; empty when no matrix uses it.
@@ -868,7 +887,7 @@ pub fn linear_batch_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w:
         let xb = decode_broadcast(&[w], &xq, t);
         match pool.filter(|p| p.threads() > 1) {
             // SAFETY: each thread writes only its own rows of `out`.
-            Some(p) => p.for_blocks(d, crate::pool::block_size(d, p.threads(), ROW_BLOCK), &|r| unsafe {
+            Some(p) => p.for_blocks(d, rows_block(d, w.bytes(), p.threads(), t), &|r| unsafe {
                 quant_rows(o, d, r, w, n, &xq, &xd, xk.as_deref(), xsum.as_deref(), &xb, t)
             }),
             // SAFETY: single thread, all rows.
@@ -919,7 +938,7 @@ pub fn linear_many_batch_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], 
     #[cfg(not(target_arch = "aarch64"))]
     let xk = ws.iter().any(|w| wants_q8_k(w, n)).then(|| quantize_q8_k_activations(pool, x, t));
     let total: usize = outs.iter().map(|o| o.len() / t).sum();
-    let block = crate::pool::block_size(total, p.threads(), ROW_BLOCK);
+    let block = rows_block(total, ws.iter().map(|w| w.bytes()).sum(), p.threads(), t);
     // (matrix, rows) pieces, each at most `block` rows, aligned within its
     // own matrix.
     let pieces: Vec<(usize, std::ops::Range<usize>)> = outs
