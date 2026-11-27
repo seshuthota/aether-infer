@@ -1691,6 +1691,61 @@ unsafe fn gemv4<const F: i32>(x: &[BlockQ8_0], xd: &[f32], load: impl Fn(usize) 
     out
 }
 
+/// [`gemv4`] with the token's blocks already broadcast by
+/// [`broadcast_q8_0`] (`a`: 64 bytes a block, its four 8-byte chunks each
+/// in both halves of 16 bytes), so the broadcast is made once per product
+/// rather than once per group of rows. The same arithmetic as [`gemv4`], in
+/// the same order.
+///
+/// # Safety
+/// The CPU must have `dotprod`; `load` must be valid for `0..xd.len()`, and
+/// `a` must hold `64 · xd.len()` bytes.
+#[target_feature(enable = "dotprod")]
+unsafe fn gemv4_pre<const F: i32>(a: &[i8], xd: &[f32], load: impl Fn(usize) -> Rows4) -> [f32; 4] {
+    let (mut acc, z) = ([vdupq_n_f32(0.0); 2], vdupq_n_s32(0));
+    let ap = a.as_ptr();
+    let block = |b: usize, acc: &mut float32x4_t| {
+        let (w, d) = load(b);
+        // SAFETY: b < xd.len(), and a holds 64 bytes per block.
+        unsafe {
+            let p = ap.add(64 * b);
+            let a = [vld1q_s8(p), vld1q_s8(p.add(16)), vld1q_s8(p.add(32)), vld1q_s8(p.add(48))];
+            let r = w.map(|w| vdotq_s32(vdotq_s32(vdotq_s32(vdotq_s32(z, w[0], a[0]), w[1], a[1]), w[2], a[2]), w[3], a[3]));
+            let s = vpaddq_s32(r[0], r[1]);
+            let scales = vmulq_n_f32(f16x4_to_f32(d), *xd.get_unchecked(b));
+            *acc = vfmaq_f32(*acc, to_f32::<F>(s), scales);
+        }
+    };
+    let mut b = 0;
+    while b + 2 <= xd.len() {
+        let [a0, a1] = &mut acc;
+        block(b, a0);
+        block(b + 1, a1);
+        b += 2;
+    }
+    if b < xd.len() {
+        block(b, &mut acc[0]);
+    }
+    let mut out = [0.0; 4];
+    // SAFETY: `out` holds 4 floats.
+    unsafe { vst1q_f32(out.as_mut_ptr(), vaddq_f32(acc[0], acc[1])) };
+    out
+}
+
+/// The broadcast [`gemv4`] makes of each block of a Q8_0 token, for
+/// [`gemv_rows_q4_0x4`] / [`gemv_rows_q5_0x4`]: per block 64 bytes, its four
+/// 8-byte chunks each written twice.
+pub fn broadcast_q8_0(x: &[BlockQ8_0]) -> Vec<i8> {
+    let mut out = Vec::with_capacity(64 * x.len());
+    for xb in x {
+        for c in xb.qs.chunks_exact(8) {
+            out.extend_from_slice(c);
+            out.extend_from_slice(c);
+        }
+    }
+    out
+}
+
 /// One repacked group of four Q8_0 rows · one Q8_0 token; see [`gemv4`].
 ///
 /// # Safety
@@ -1718,13 +1773,13 @@ pub unsafe fn gemv4_q4_0x4(group: &[BlockQ4_0x4], x: &[BlockQ8_0], xd: &[f32]) -
 /// Each group's arithmetic is [`gemv4`]'s, so the result is the same.
 ///
 /// # Safety
-/// The CPU must have `dotprod`; `groups.len() == out.len() / 4 * nb`, and
-/// `x`, `xd` hold `nb` blocks.
+/// The CPU must have `dotprod`; `groups.len() == out.len() / 4 * nb`, `xd`
+/// holds `nb` blocks and `a` their [`broadcast_q8_0`] (64 · `nb` bytes).
 #[target_feature(enable = "dotprod")]
-pub unsafe fn gemv_rows_q4_0x4(groups: &[BlockQ4_0x4], nb: usize, x: &[BlockQ8_0], xd: &[f32], out: &mut [f32]) {
+pub unsafe fn gemv_rows_q4_0x4(groups: &[BlockQ4_0x4], nb: usize, a: &[i8], xd: &[f32], out: &mut [f32]) {
     for (g, o) in groups.chunks_exact(nb).zip(out.chunks_exact_mut(4)) {
         // SAFETY: forwarded from the caller; each group has nb blocks.
-        o.copy_from_slice(&unsafe { gemv4::<4>(x, xd, |b| load_q4_0x4(g.get_unchecked(b))) });
+        o.copy_from_slice(&unsafe { gemv4_pre::<4>(a, xd, |b| load_q4_0x4(g.get_unchecked(b))) });
     }
 }
 
@@ -1734,8 +1789,11 @@ pub unsafe fn gemv_rows_q4_0x4(groups: &[BlockQ4_0x4], nb: usize, x: &[BlockQ8_0
 /// As for [`gemv_rows_q4_0x4`].
 #[target_feature(enable = "dotprod")]
 pub unsafe fn gemv_rows_q8_0x4(groups: &[BlockQ8_0x4], nb: usize, x: &[BlockQ8_0], xd: &[f32], out: &mut [f32]) {
+    // Not pre-broadcast: Q8_0's eight weight loads a block already keep the
+    // load pipes busy, and the broadcast copies are four more (3 % slower
+    // on the iQOO 13 at Supra2.5's shapes; Q4_0 16 % faster).
     for (g, o) in groups.chunks_exact(nb).zip(out.chunks_exact_mut(4)) {
-        // SAFETY: as in gemv_rows_q4_0x4.
+        // SAFETY: forwarded from the caller; each group has nb blocks.
         o.copy_from_slice(&unsafe { gemv4::<0>(x, xd, |b| load_q8_0x4(g.get_unchecked(b))) });
     }
 }
@@ -1745,10 +1803,10 @@ pub unsafe fn gemv_rows_q8_0x4(groups: &[BlockQ8_0x4], nb: usize, x: &[BlockQ8_0
 /// # Safety
 /// As for [`gemv_rows_q4_0x4`].
 #[target_feature(enable = "dotprod")]
-pub unsafe fn gemv_rows_q5_0x4(groups: &[BlockQ5_0x4], nb: usize, x: &[BlockQ8_0], xd: &[f32], out: &mut [f32]) {
+pub unsafe fn gemv_rows_q5_0x4(groups: &[BlockQ5_0x4], nb: usize, a: &[i8], xd: &[f32], out: &mut [f32]) {
     for (g, o) in groups.chunks_exact(nb).zip(out.chunks_exact_mut(4)) {
-        // SAFETY: as in gemv_rows_q4_0x4.
-        o.copy_from_slice(&unsafe { gemv4::<3>(x, xd, |b| load_q5_0x4(g.get_unchecked(b))) });
+        // SAFETY: forwarded from the caller; each group has nb blocks.
+        o.copy_from_slice(&unsafe { gemv4_pre::<3>(a, xd, |b| load_q5_0x4(g.get_unchecked(b))) });
     }
 }
 

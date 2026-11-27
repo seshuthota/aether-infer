@@ -767,10 +767,14 @@ unsafe fn quant_rows(
     xd: &[f32],
     xk: Option<&[BlockQ8_K]>,
     xsum: Option<&[i32]>,
+    xb: &[i8],
     t: usize,
 ) {
     let nb = n / QK;
     let nbk = n / QK_K;
+    // Only the AArch64 decode kernels read the broadcast.
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = xb;
     // Decode over the four-row repacked formats: the whole range in one
     // kernel call (`gemv_rows_*`), the same arithmetic as `dot4` per group.
     #[cfg(target_arch = "aarch64")]
@@ -781,9 +785,9 @@ unsafe fn quant_rows(
         unsafe {
             let o = std::slice::from_raw_parts_mut(out.ptr().add(r.start), r.len());
             match w {
-                Weight::Q4_0x4(b) => neon_quant::gemv_rows_q4_0x4(&b[g], nb, x, s, o),
+                Weight::Q4_0x4(b) => neon_quant::gemv_rows_q4_0x4(&b[g], nb, &xb[..64 * nb], s, o),
                 Weight::Q8_0x4(b) => neon_quant::gemv_rows_q8_0x4(&b[g], nb, x, s, o),
-                Weight::Q5_0x4(b) => neon_quant::gemv_rows_q5_0x4(&b[g], nb, x, s, o),
+                Weight::Q5_0x4(b) => neon_quant::gemv_rows_q5_0x4(&b[g], nb, &xb[..64 * nb], s, o),
                 _ => unreachable!(),
             }
         }
@@ -811,6 +815,18 @@ unsafe fn quant_rows(
         }
         i += step;
     }
+}
+
+/// Decode's activation broadcast for the Q4_0 / Q5_0 four-row kernels
+/// ([`neon_quant::broadcast_q8_0`]), made once per product on the calling
+/// thread; empty when no matrix uses it.
+fn decode_broadcast(ws: &[&Weight], xq: &[BlockQ8_0], t: usize) -> Vec<i8> {
+    #[cfg(target_arch = "aarch64")]
+    if t == 1 && has_dot4() && ws.iter().any(|w| matches!(w, Weight::Q4_0x4(_) | Weight::Q5_0x4(_))) {
+        return neon_quant::broadcast_q8_0(xq);
+    }
+    let _ = (ws, xq, t);
+    Vec::new()
 }
 
 /// `out[t] = W · x[t]` for `t` tokens and any storage format of W, split by
@@ -849,13 +865,14 @@ pub fn linear_batch_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w:
             return;
         }
         let xk = wants_q8_k(w, n).then(|| quantize_q8_k_activations(pool, x, t));
+        let xb = decode_broadcast(&[w], &xq, t);
         match pool.filter(|p| p.threads() > 1) {
             // SAFETY: each thread writes only its own rows of `out`.
             Some(p) => p.for_blocks(d, crate::pool::block_size(d, p.threads(), ROW_BLOCK), &|r| unsafe {
-                quant_rows(o, d, r, w, n, &xq, &xd, xk.as_deref(), xsum.as_deref(), t)
+                quant_rows(o, d, r, w, n, &xq, &xd, xk.as_deref(), xsum.as_deref(), &xb, t)
             }),
             // SAFETY: single thread, all rows.
-            None => unsafe { quant_rows(o, d, 0..d, w, n, &xq, &xd, xk.as_deref(), xsum.as_deref(), t) },
+            None => unsafe { quant_rows(o, d, 0..d, w, n, &xq, &xd, xk.as_deref(), xsum.as_deref(), &xb, t) },
         }
         return;
     };
@@ -898,6 +915,7 @@ pub fn linear_many_batch_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], 
     let xp = mmla.then(|| neon_quant::interleave_pairs(pool, &xq, &xd, t));
     #[cfg(target_arch = "aarch64")]
     let xk = (!mmla && ws.iter().any(|w| wants_q8_k(w, n))).then(|| quantize_q8_k_activations(pool, x, t));
+    let xb = if mmla { Vec::new() } else { decode_broadcast(ws, &xq, t) };
     #[cfg(not(target_arch = "aarch64"))]
     let xk = ws.iter().any(|w| wants_q8_k(w, n)).then(|| quantize_q8_k_activations(pool, x, t));
     let total: usize = outs.iter().map(|o| o.len() / t).sum();
@@ -924,7 +942,7 @@ pub fn linear_many_batch_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], 
                 continue;
             }
             // SAFETY: as above.
-            unsafe { quant_rows(o, d, rows, ws[k], n, &xq, &xd, xk.as_deref(), xsum.as_deref(), t) }
+            unsafe { quant_rows(o, d, rows, ws[k], n, &xq, &xd, xk.as_deref(), xsum.as_deref(), &xb, t) }
         }
     });
 }
