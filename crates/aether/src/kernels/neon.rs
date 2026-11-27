@@ -464,12 +464,28 @@ pub fn attention_group_part<R: KvRow>(
 /// with M the largest of their maxima, `out = Σ e^(m_i − M)·acc_i /
 /// Σ e^(m_i − M)·s_i`, which is the softmax-weighted sum over all of them.
 pub fn merge_parts(out: &mut [f32], parts: &[(&[f32], f32, f32)]) {
-    let big = parts.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
-    let w: Vec<f32> = parts.iter().map(|p| (p.1 - big).exp()).collect();
-    let sum: f32 = parts.iter().zip(&w).map(|(p, w)| p.2 * w).sum();
+    merge_parts_with(out, parts.len(), |i| parts[i]);
+}
+
+/// [`merge_parts`] with part `i` given by `part(i)`, so a caller merges
+/// straight from its buffer of parts with no list to allocate (decode does
+/// this for every head of every layer). Each weight e^(m_i − M) is
+/// computed where it is used, the same value both times, so the result is
+/// [`merge_parts`]'s bit for bit.
+#[inline(always)]
+pub fn merge_parts_with<'a>(out: &mut [f32], n: usize, part: impl Fn(usize) -> (&'a [f32], f32, f32)) {
+    let big = (0..n).map(|i| part(i).1).fold(f32::NEG_INFINITY, f32::max);
+    let sum: f32 = (0..n)
+        .map(|i| {
+            let (_, m, s) = part(i);
+            s * (m - big).exp()
+        })
+        .sum();
     out.fill(0.0);
-    for (p, &w) in parts.iter().zip(&w) {
-        for (o, &a) in out.iter_mut().zip(p.0) {
+    for i in 0..n {
+        let (a, m, _) = part(i);
+        let w = (m - big).exp();
+        for (o, &a) in out.iter_mut().zip(a) {
             *o += w * a;
         }
     }

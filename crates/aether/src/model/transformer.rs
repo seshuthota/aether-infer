@@ -460,36 +460,40 @@ fn attention_chunked<S: KvRows>(pool: Option<&ThreadPool>, c: &Config, layer: us
     let items = c.n_kv_heads * nc;
     // Per item: g·hs of unnormalised output, then 2g of (max, sum).
     let per = gh + 2 * g;
-    let mut parts = vec![0.0f32; items * per];
-    let item = |i: usize, part: &mut [f32]| {
-        let (kvh, ch) = (i / nc, i % nc);
-        let (t0, len) = (ch * ATTN_CHUNK, ATTN_CHUNK.min(n - ch * ATTN_CHUNK));
-        let off = kvh * hs;
-        let keys = |t: usize| kc.row((t0 + t) * kv_dim + off, hs);
-        let values = |t: usize| vc.row((t0 + t) * kv_dim + off, hs);
-        let mut scores = [0.0f32; 8 * ATTN_CHUNK];
-        let mut big;
-        let scores: &mut [f32] = if g * ATTN_CHUNK <= scores.len() {
-            &mut scores[..]
-        } else {
-            big = vec![0.0f32; g * ATTN_CHUNK];
-            &mut big[..]
+    // The parts buffer is the calling thread's, kept between calls: decode
+    // runs this for every layer of every token.
+    thread_local!(static PARTS: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) });
+    PARTS.with_borrow_mut(|parts| {
+        parts.clear();
+        parts.resize(items * per, 0.0);
+        let item = |i: usize, part: &mut [f32]| {
+            let (kvh, ch) = (i / nc, i % nc);
+            let (t0, len) = (ch * ATTN_CHUNK, ATTN_CHUNK.min(n - ch * ATTN_CHUNK));
+            let off = kvh * hs;
+            let keys = |t: usize| kc.row((t0 + t) * kv_dim + off, hs);
+            let values = |t: usize| vc.row((t0 + t) * kv_dim + off, hs);
+            let mut scores = [0.0f32; 8 * ATTN_CHUNK];
+            let mut big;
+            let scores: &mut [f32] = if g * ATTN_CHUNK <= scores.len() {
+                &mut scores[..]
+            } else {
+                big = vec![0.0f32; g * ATTN_CHUNK];
+                &mut big[..]
+            };
+            k::neon::attention_group_part(part, &q[kvh * gh..(kvh + 1) * gh], hs, keys, values, len, scores);
         };
-        k::neon::attention_group_part(part, &q[kvh * gh..(kvh + 1) * gh], hs, keys, values, len, scores);
-    };
-    par_chunks_mut(pool, &mut parts, per, &item);
-    for kvh in 0..c.n_kv_heads {
-        for h in 0..g {
-            let ps: Vec<(&[f32], f32, f32)> = (0..nc)
-                .map(|ch| {
+        par_chunks_mut(pool, parts, per, &item);
+        let parts = &parts[..];
+        for kvh in 0..c.n_kv_heads {
+            for h in 0..g {
+                let o = (kvh * g + h) * hs;
+                k::neon::merge_parts_with(&mut out[o..o + hs], nc, |ch| {
                     let p = &parts[(kvh * nc + ch) * per..(kvh * nc + ch + 1) * per];
                     (&p[h * hs..(h + 1) * hs], p[gh + 2 * h], p[gh + 2 * h + 1])
-                })
-                .collect();
-            let o = (kvh * g + h) * hs;
-            k::neon::merge_parts(&mut out[o..o + hs], &ps);
+                });
+            }
         }
-    }
+    });
 }
 
 /// [`attention`] for `t` tokens at positions `start..start + t` (prefill):
