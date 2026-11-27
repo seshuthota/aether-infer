@@ -12,7 +12,7 @@ Fetch: `tools/fetch_models.sh supra`. Results: `../Aether/results/supra/`.
 | S3 | Chat: the template against `apply_chat_template`, stopping | done |
 | S4 | The phone: end to end (CLI, AAR) | done |
 | S5 | The phone: speed against llama.cpp, cooled | done |
-| S6 | One- and two-thread decode: half llama.cpp's | open |
+| S6 | Decode past 1000 tok/s; one- and two-thread decode | done |
 
 ## The model
 
@@ -123,15 +123,45 @@ before each run, `bench/compare.sh`, 6 threads on cores 2-7, llama-bench
 About 1000 tok/s decode on Q4_0, even with llama.cpp at depth 0, 1.3-1.6×
 ahead at depth 256; the Q5_0 mix's prompt is 3.7× llama.cpp's.
 
-## S6: one- and two-thread decode (open)
+## S6: decode past 1000 tok/s
 
-The thread sweep: on 1 thread aether decodes Q4_0 at 224 tok/s and
-llama.cpp at 478 (Q8_0: 273 against 444), on 2 at 401 against 805. At 6
-both reach DRAM speed and meet. simpleperf (1 thread): `gemv4_q4_0x4` 63 %,
-reading the layers at about 10.5 GB/s against llama.cpp's about 20 GB/s a
-core; `quant_rows` 20 % (the tied Q8_0 classifier from the mapped table);
-attention 9.5 %. A tiny model on few cores (an app sharing the CPU, or
-saving power) is where this shows; bigger models hide it behind DRAM at 6
-threads. Next: the per-core GEMV's read rate (prefetch, more rows in
-flight), measured on Supra at 1-2 threads and on LFM3 / Qwen2.5 at 6 so
-nothing regresses.
+Raw output and every A/B: `../Aether/results/supra/s6/`.
+
+The starting point: on 1 thread aether decoded Q4_0 at 224 tok/s and
+llama.cpp at 478 (Q8_0: 273 against 444), on 2 at 401 against 805, at 6
+both about 980. simpleperf (1 thread): `gemv4_q4_0x4` 63 %, `quant_rows`
+20 % (the tied Q8_0 classifier), attention 9.5 %. The phone reads a
+40 MB working set at about 95 GB/s on 6 threads and 43 GB/s on one core
+(`bench/examples/mem_read.rs`), so Supra's 36 MB of Q4_0 is far from the
+memory's limit: the decode products were the cost.
+
+| Step | Commit | Q4_0, 6 threads, d0 (tok/s) |
+| --- | --- | ---: |
+| before | `ecb9d5c` | about 970 |
+| 1. a thread's whole row range in one kernel call | `d20a0df` | 1041-1065 |
+| 2. the Q4_0 / Q5_0 token broadcast once per product | `4d40a82` | even at 6; 1 thread 284 → 325 |
+| 3. decode blocks of at least 64 KB of weights | `f3eda52` | 1232-1235 |
+| f16 KV cache (PR #9 merged) | `9a932b3` | even at d0; d256 800 → 940 |
+
+- Step 3 is a rule, not a constant: as many blocks a thread (1-8) as
+  keep each at least 64 KB, so the hardware prefetcher streams; one block
+  a thread for every product hurt LFM3-1.7B by 12 %. LFM3 at 6 threads is
+  even with step 2.
+- The f16 KV cache (`plans/kv-cache.md`, parked for the bigger models on
+  2026-11-14) pays on Supra: its 10 K/V heads of 64 make the cache large
+  next to 36 MB of weights (31 MB f32 at 512 positions, 16 MB f16). Q4_0,
+  6 threads, depth 256: 795-802 → 935-943 (+17 %); Q8_0 +13 %; 1 thread,
+  depth 256, 2-6 % slower; depth 0 even. Quality: F16 PPL 26.2073 → 26.2076
+  (llama.cpp's own, f16 cache: 26.2076), Q4_0 KLD 0.1555 → 0.1557. f32
+  stays the engine's default; for Supra, `-ctk f16 -ctv f16` (or
+  `LoadOptions::kv_cache`) is the faster choice from a few hundred tokens of
+  context on.
+- What is left: serial main-thread work (about 13 % of the main thread's
+  time) and attention (about 12 %).
+
+Found on the way, older than all of this: on the phone, Gemma 3 270M
+Q8_0's decode and batch logits part from the PC's once attention spans
+2-3 keys (`kvcache::tests::f16_cache_decode_matches_batch` fails there with
+the f32 cache, on `kv-f16` alone too); the matrices agree, so a NEON
+attention path at head size 256 is the suspect. Open; details in
+`../Aether/results/supra/s6/README.md`.

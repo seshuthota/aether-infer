@@ -872,7 +872,7 @@ Update this table as tasks finish.
 | --- | --- |
 | T1 | V0–V7 done (merged, PR #8) |
 | T2 | H0–H9 done (PR #10); H10 (streaming input) and llama.cpp's mtmd as a second reference not done |
-| T3 | C0–C4 done on `kv-f16` (PR #9), parked 2026-11-14 (f16 slower on the phone for the models then), merged into `supra` 2026-11-27: Supra2.5's 10 K/V heads make its cache big next to its weights, and f16 is +10 % decode at 6 threads and depth 256 there (`plans/supra.md`, S6). f32 stays the default; C4b and C5 not started |
+| T3 | C0–C4 done on `kv-f16` (PR #9), parked 2026-11-14 (f16 slower on the phone for the models then), merged into `supra` 2026-11-27: Supra2.5's 10 K/V heads make its cache big next to its weights, and f16 is +17 % decode at 6 threads and depth 256 there (`plans/supra.md`, S6), at no measurable quality cost. f32 stays the default; C4b and C5 not started |
 | T4 | not started |
 | T5 | done on `gpu-decode`: P0–P3 and P5 (P4 read, not built). GPU decode +6–30 % (Gemma 4 at depth 512: 8.5 → 17–19 tok/s), still 0.45–0.78× the CPU; why: `../Aether/results/next-six/t5/p5.md` |
 | T6 | done (Open WebUI STT needs MP3, open) |
