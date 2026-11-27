@@ -3,6 +3,12 @@
 
     tools/.venv/bin/python -I tools/hf_dump_qwen3.py \
         hostdata/Qwen3-0.6B testdata/qwen3-0.6b
+    tools/.venv/bin/python -I tools/hf_dump_qwen3.py \
+        hostdata/Supra2.5-Pro-Instruct testdata/supra2.5 512
+
+The optional third argument shortens the long prompt for a model with a
+short context (Supra2.5: 512 positions); only the positions below it are
+saved.
 
 Runs transformers' `qwen3` in float32 on the CPU (bf16 weights widened
 exactly, as the engine does) with memory-efficient attention. Every layer's
@@ -41,6 +47,8 @@ from gen_tokenizer_corpus import CASES, PIECES  # noqa: E402
 
 def main() -> None:
     model_dir, out = Path(sys.argv[1]), Path(sys.argv[2])
+    long_len = int(sys.argv[3]) if len(sys.argv) > 3 else LONG
+    positions_at = [p for p in POSITIONS if p < long_len - 1] + [long_len - 1]
     out.mkdir(parents=True, exist_ok=True)
     tok = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
     model = AutoModelForCausalLM.from_pretrained(model_dir, dtype=torch.float32, attn_implementation="sdpa").eval()
@@ -48,8 +56,8 @@ def main() -> None:
     short_text = "The capital of France is Paris. The capital of Japan is Tokyo. Once upon a time, in a small village by the sea, there lived"
     short_ids = tok.encode(short_text, add_special_tokens=False).ids
     long_text = Path("testdata/wikitext/wikitext-2-raw/wiki.test.raw").read_text(encoding="utf-8")
-    long_ids = tok.encode(long_text, add_special_tokens=False).ids[:LONG]
-    assert len(long_ids) == LONG, len(long_ids)
+    long_ids = tok.encode(long_text, add_special_tokens=False).ids[:long_len]
+    assert len(long_ids) == long_len, len(long_ids)
 
     with torch.no_grad():
         greedy = model.generate(
@@ -74,7 +82,7 @@ def main() -> None:
         h.remove()
 
     with torch.no_grad():
-        positions = np.array(POSITIONS, dtype=np.int64)
+        positions = np.array(positions_at, dtype=np.int64)
         long_logits = model(input_ids=torch.tensor([long_ids]), use_cache=False).logits[0, positions].float().numpy()
 
     acts["short_ids"] = np.array(short_ids, dtype=np.float32)

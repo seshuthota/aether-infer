@@ -3,7 +3,7 @@
 # GGUF files with llama.cpp's own tools (so both engines read the same bytes).
 # Files that already exist are skipped, so it is safe to re-run.
 #
-#   tools/fetch_models.sh [stories15m|smollm2-135m|smollm2-360m|smollm2-instruct|qwen2.5|lfm3|decision|llama32|qwen3|qwen35chat|gemma3|whisper|moonshine|qwen3tts|gguf|wikitext|all]
+#   tools/fetch_models.sh [stories15m|smollm2-135m|smollm2-360m|smollm2-instruct|qwen2.5|lfm3|decision|llama32|qwen3|supra|qwen35chat|gemma3|whisper|moonshine|qwen3tts|gguf|wikitext|all]
 #
 # Fetch only what the phase being worked on needs: the full set is ~14 GB.
 #
@@ -63,6 +63,12 @@
 #                  testdata/models/Qwen3-TTS-12Hz-0.6B-CustomVoice/, the whole
 #                  checkpoint with the 12 Hz speech tokenizer (codec) host-only
 #                  in hostdata/ (~2.5 GB)
+#   supra          Supra2.5-Pro-Instruct (plans/supra.md), a 65M Qwen3,
+#                  Apache 2.0: the f32 checkpoint (~270 MB, host-only), its
+#                  tokenizer and config in testdata/models/, the published
+#                  F16 / Q8_0 / Q4_K_M GGUFs and our re-labelled copies
+#                  (`-fixed`, tools/supra_gguf.py; ~0.5 GB in all), and a
+#                  llama-quantize --pure Q4_0 of the fixed F16
 #   imatrix        hostdata/imatrix/ (host-only, ~1.3 GB; needs gguf and
 #                  wikitext): llama-imatrix importance matrices on the second
 #                  half of wiki.test.raw (perplexity scores the first chunks),
@@ -194,6 +200,28 @@ qwen3() {
     fetch "$HF/Qwen/Qwen3-1.7B/resolve/$QWEN3_17_REV/$f" "hostdata/Qwen3-1.7B/$f"
   done
   fetch "$HF/Qwen/Qwen3-1.7B-GGUF/resolve/$QWEN3_17_GGUF_REV/Qwen3-1.7B-Q8_0.gguf" testdata/gguf/Qwen3-1.7B-Q8_0.gguf
+}
+
+# Supra2.5-Pro-Instruct (plans/supra.md). Revision pinned 2026-11-27. The
+# published GGUFs name their pre-tokenizer `default` (llama.cpp's converter
+# does not know it and now refuses it); supra_gguf.py names it `qwen35` and
+# embeds the tokenizer.json, which Aether reads in place of the name.
+SUPRA_REV=78901d93df038d77d4253c48bdaffe8276e38879
+supra() {
+  local repo="$HF/SupraLabs/Supra2.5-Pro-Instruct/resolve/$SUPRA_REV"
+  for f in config.json generation_config.json tokenizer.json tokenizer_config.json chat_template.jinja; do
+    fetch "$repo/$f" "testdata/models/Supra2.5-Pro-Instruct/$f"
+    [ -f hostdata/Supra2.5-Pro-Instruct/$f ] || { mkdir -p hostdata/Supra2.5-Pro-Instruct; cp "testdata/models/Supra2.5-Pro-Instruct/$f" "hostdata/Supra2.5-Pro-Instruct/$f"; }
+  done
+  fetch "$repo/model.safetensors" hostdata/Supra2.5-Pro-Instruct/model.safetensors
+  for q in F16 Q8_0 Q4_K_M; do
+    fetch "$repo/Supra2.5-65M.$q.gguf" "testdata/gguf/Supra2.5-65M.$q.gguf"
+    local fixed="testdata/gguf/Supra2.5-65M-fixed.$q.gguf"
+    [ -f "$fixed" ] || PYTHONPATH="$LLAMA_CPP/gguf-py" tools/.venv/bin/python -I tools/supra_gguf.py \
+      testdata/models/Supra2.5-Pro-Instruct/tokenizer.json "testdata/gguf/Supra2.5-65M.$q.gguf" "$fixed"
+  done
+  local q4=testdata/gguf/Supra2.5-65M-fixed.Q4_0.gguf
+  [ -f "$q4" ] || "$LLAMA_BIN/llama-quantize" --pure testdata/gguf/Supra2.5-65M-fixed.F16.gguf "$q4" Q4_0
 }
 
 # Whisper tiny, base and small (plans/architectures-and-audio.md, F0): the
@@ -446,6 +474,7 @@ case "${1:-all}" in
   wikitext) wikitext ;;
   llama32) llama32 ;;
   qwen3) qwen3 ;;
+  supra) supra ;;
   qwen35chat) qwen35chat ;;
   gemma3) gemma3 ;;
   whisper) whisper ;;

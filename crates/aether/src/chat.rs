@@ -1465,6 +1465,7 @@ pub(crate) mod tests {
             ("gguf/LFM3-1.7B-Q4_K_M.gguf", "lfm3/chat_multiturn.jsonl", 8),
             ("gguf/gemma-4-E2B-it-Q4_K_M.gguf", "gemma4/chat_multiturn.jsonl", 8),
             ("gguf/Llama-3.2-1B-Instruct-Q8_0.gguf", "llama3.2-1b/chat_multiturn.jsonl", 8),
+            ("gguf/Supra2.5-65M-fixed.Q8_0.gguf", "supra2.5/chat_multiturn.jsonl", 8),
             // Gemma 3's template refuses two assistant messages in a row.
             ("gguf/Gemma-3-270M-it-Q8_0.gguf", "gemma3/chat_multiturn.jsonl", 7),
         ] {
