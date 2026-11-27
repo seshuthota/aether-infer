@@ -11,7 +11,8 @@ Fetch: `tools/fetch_models.sh supra`. Results: `../Aether/results/supra/`.
 | S2 | The GGUFs against llama.cpp (PPL, KL), the quantizations | done |
 | S3 | Chat: the template against `apply_chat_template`, stopping | done |
 | S4 | The phone: end to end (CLI, AAR) | done |
-| S5 | The phone: speed against llama.cpp, cooled | owed |
+| S5 | The phone: speed against llama.cpp, cooled | done |
+| S6 | One- and two-thread decode: half llama.cpp's | open |
 
 ## The model
 
@@ -107,10 +108,30 @@ caps 2.00 / 2.25 GHz (hot: not benchmark conditions). `../Aether/results/supra/p
 - The AAR: `SupraChatTest` (a two-turn chat: the turn ends at `<|im_end|>`,
   the second reuses the first's cache) passes in 0.5 s, model load included.
 
-## S5: the phone's speed (owed)
+## S5: the phone's speed
 
-CPU only: Qwen3 runs on the CPU (the GPU and DSP paths are LFM3, Gemma 4,
-Qwen2.5, SmolLM2 and Llama), and at 65M a token is a few MB of weights, so
-the CPU is the right device. To measure: `aether bench -p 128 -n 128 -d
-0,256 --cores 2-7` for Q8_0, the Q5_0 mix and Q4_0, and a chat turn through
-the AAR. The context is 512, so depth stops there.
+`../Aether/results/supra/phone-compare.md`: on battery, cooled below 40 °C
+before each run, `bench/compare.sh`, 6 threads on cores 2-7, llama-bench
+`d02b4c0d6`.
+
+| File | decode d0 llama.cpp | decode d0 aether | decode d256 llama.cpp | decode d256 aether | pp256 llama.cpp | pp256 aether |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q4_0 | 984 | 970 | 426 | 681 | 3925 | 4216 |
+| Q5_0 mix ("Q4_K_M") | 614 | 783 | 428 | 575 | 1059 | 3945 |
+| Q8_0 | 633 | 661 | 354 | 493 | 4054 | 4142 |
+
+About 1000 tok/s decode on Q4_0, even with llama.cpp at depth 0, 1.3-1.6×
+ahead at depth 256; the Q5_0 mix's prompt is 3.7× llama.cpp's.
+
+## S6: one- and two-thread decode (open)
+
+The thread sweep: on 1 thread aether decodes Q4_0 at 224 tok/s and
+llama.cpp at 478 (Q8_0: 273 against 444), on 2 at 401 against 805. At 6
+both reach DRAM speed and meet. simpleperf (1 thread): `gemv4_q4_0x4` 63 %,
+reading the layers at about 10.5 GB/s against llama.cpp's about 20 GB/s a
+core; `quant_rows` 20 % (the tied Q8_0 classifier from the mapped table);
+attention 9.5 %. A tiny model on few cores (an app sharing the CPU, or
+saving power) is where this shows; bigger models hide it behind DRAM at 6
+threads. Next: the per-core GEMV's read rate (prefetch, more rows in
+flight), measured on Supra at 1-2 threads and on LFM3 / Qwen2.5 at 6 so
+nothing regresses.
