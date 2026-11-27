@@ -10,7 +10,8 @@ Fetch: `tools/fetch_models.sh supra`. Results: `../Aether/results/supra/`.
 | S1 | The tokenizer: the published GGUFs' mislabel, the fixed files | done |
 | S2 | The GGUFs against llama.cpp (PPL, KL), the quantizations | done |
 | S3 | Chat: the template against `apply_chat_template`, stopping | done |
-| S4 | The phone: speed on Q8_0 / Q5_0 mix / Q4_0, the AAR | owed (phone not connected) |
+| S4 | The phone: end to end (CLI, AAR) | done |
+| S5 | The phone: speed against llama.cpp, cooled | owed |
 
 ## The model
 
@@ -94,7 +95,19 @@ conversations matches `apply_chat_template` in text and ids
 (`supra2.5/chat_multiturn.jsonl`, `multi_turn_matches_hf_apply_chat_template`).
 On the PC (`aether run -cnv`, Q8_0): 287 tok/s decode, 117 MB peak RSS.
 
-## S4: the phone (owed)
+## S4: the phone, end to end
+
+2026-11-27, iQOO 13 over wireless adb, **charging**, zone0 48-49 °C, clock
+caps 2.00 / 2.25 GHz (hot: not benchmark conditions). `../Aether/results/supra/phone-e2e.md`.
+
+- `aether run -cnv` (greedy, `--cores 2-7`) on each fixed file: all three
+  answer the test question correctly, and the Q8_0 reply is the PC's word for word.
+  One short run each (45 tokens): Q8_0 466 tok/s decode, the Q5_0 mix 518,
+  Q4_0 630; prompt about 1400 tok/s on 16 tokens; peak RSS 88-121 MB.
+- The AAR: `SupraChatTest` (a two-turn chat: the turn ends at `<|im_end|>`,
+  the second reuses the first's cache) passes in 0.5 s, model load included.
+
+## S5: the phone's speed (owed)
 
 CPU only: Qwen3 runs on the CPU (the GPU and DSP paths are LFM3, Gemma 4,
 Qwen2.5, SmolLM2 and Llama), and at 65M a token is a few MB of weights, so
