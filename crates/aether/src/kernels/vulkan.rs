@@ -1019,6 +1019,18 @@ impl Gpu {
         Kernel::with_spec(self, crate::spirv!("attention_flash_gemma"), 5, 32, &[sub])
     }
 
+    /// `attention_gqa.comp` (decode attention, one workgroup per K/V head
+    /// and chunk for the whole query group) for groups of `g` query heads.
+    pub fn attention_gqa_kernel(&self, g: u32) -> Result<Kernel> {
+        Kernel::with_spec(self, crate::spirv!("attention_gqa"), 5, 28, &[g])
+    }
+
+    /// Whether `attention_gqa.comp` takes this shape: head size a multiple
+    /// of 32, at most 8 query heads a K/V head, the group's queries in 16 KB.
+    pub fn attention_gqa_fits(n_heads: usize, n_kv: usize, hs: usize) -> bool {
+        n_kv > 0 && n_heads.is_multiple_of(n_kv) && hs.is_multiple_of(32) && n_heads / n_kv <= 8 && n_heads / n_kv * hs <= 4096
+    }
+
     /// The prompt's attention as plain products (a prototype beside
     /// [`Gpu::attention_flash_gemma_kernel`]): the f16 operands' gather
     /// (`shaders/attn_stage.comp`, two bindings, nine words pushed:
@@ -1166,10 +1178,23 @@ impl Gpu {
     }
 
     /// The decode product for a Q4_0 matrix in [`MatQ4_0T`]'s layout
-    /// (`shaders/q4_0_gemv_t.comp`): `out = W x` with x in f32, 64 threads
-    /// (64 rows) a workgroup, rows, nb and an unused word pushed.
-    pub fn q4_0_gemv_t_kernel(&self) -> Result<Kernel> {
-        Kernel::new(self, crate::spirv!("q4_0_gemv_t"), 4, 12)
+    /// (`shaders/q4_0_gemv_t.comp`): `out = W x` with x in f32, 64 rows a
+    /// workgroup, each split `ks` ways along the blocks (64 · ks threads);
+    /// rows, nb and an unused word pushed.
+    pub fn q4_0_gemv_t_kernel(&self, ks: u32) -> Result<Kernel> {
+        Kernel::with_spec(self, crate::spirv!("q4_0_gemv_t"), 4, 12, &[ks])
+    }
+
+    /// The split [`Gpu::q4_0_gemv_t_kernel`] takes for a matrix of `rows`:
+    /// enough threads for a matrix with few rows to keep the GPU's memory
+    /// busy (Adreno 830, plans/next-six.md T5).
+    pub fn q4_0_gemv_t_split(rows: usize) -> u32 {
+        match rows {
+            0..1024 => 8,
+            1024..4096 => 4,
+            4096..8192 => 2,
+            _ => 1,
+        }
     }
 
     /// Gemma 4's per-layer inputs after the projection
@@ -1753,15 +1778,17 @@ mod tests {
             // The transposed layout's decode GEMV (`q4_0_gemv_t.comp`).
             if let Weight::Q4_0(blocks) = &w {
                 let mt = MatQ4_0T::new(&gpu, blocks, rows).unwrap();
-                let k = gpu.q4_0_gemv_t_kernel().unwrap();
                 let push: Vec<u8> = [rows as u32, (cols / 32) as u32, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
                 let groups = [rows.div_ceil(64) as u32, 1, 1];
-                for (t, x_t) in xv.chunks_exact(cols).enumerate() {
-                    x.as_mut_slice::<f32>().copy_from_slice(x_t);
-                    out.as_mut_slice::<f32>().fill(f32::NAN);
-                    gpu.run(&k, &[&mt.q, &mt.d, &x, &out], &push, groups, 1).unwrap();
-                    let (_, rel) = crate::testutil::max_errors(&out.as_slice::<f32>()[..rows], &want[t * rows..(t + 1) * rows]);
-                    assert!(rel < 1e-6 * (cols as f32).sqrt().max(4.0), "{} {name} transposed gemv token {t}: rel {rel:.2e}", dir.display());
+                for ks in [1, 2, 4, 8] {
+                    let k = gpu.q4_0_gemv_t_kernel(ks).unwrap();
+                    for (t, x_t) in xv.chunks_exact(cols).enumerate() {
+                        x.as_mut_slice::<f32>().copy_from_slice(x_t);
+                        out.as_mut_slice::<f32>().fill(f32::NAN);
+                        gpu.run(&k, &[&mt.q, &mt.d, &x, &out], &push, groups, 1).unwrap();
+                        let (_, rel) = crate::testutil::max_errors(&out.as_slice::<f32>()[..rows], &want[t * rows..(t + 1) * rows]);
+                        assert!(rel < 1e-6 * (cols as f32).sqrt().max(4.0), "{} {name} transposed gemv KS={ks} token {t}: rel {rel:.2e}", dir.display());
+                    }
                 }
             }
         };
@@ -2472,6 +2499,7 @@ mod tests {
         let mut dirs: Vec<_> = std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path()).collect();
         dirs.sort();
         let (mut worst, mut tested, mut windows) = (0.0f32, 0, 0);
+        let (mut worst_gqa, mut gqa, mut gqa_windows, mut gqa_groups) = (0.0f32, 0, 0, 0);
         for dir in &dirs {
             let name = dir.file_name().unwrap().to_str().unwrap().to_string();
             // (heads, kv heads, head size, first position, tokens, window)
@@ -2522,9 +2550,34 @@ mod tests {
             worst = worst.max(abs / vmax);
             tested += 1;
             windows += usize::from(window > 0);
+            // The grouped-query shader, where its shape limits allow.
+            let g = nh / nkv;
+            if Gpu::attention_gqa_fits(nh, nkv, hs) {
+                let gk = gpu.attention_gqa_kernel(g as u32).unwrap();
+                let parts = buf(&vec![f32::NAN; nt * nh * chunks * (hs + 2)]);
+                let out = buf(&vec![f32::NAN; nt * nh * hs]);
+                let ab = gk.bind(&gpu, &[&qb, &kb, &vb, &parts, &params]).unwrap();
+                let mb = merge.bind(&gpu, &[&parts, &out, &params]).unwrap();
+                let cmds = gpu
+                    .record(|r| {
+                        r.dispatch(&ab, &ap, [nkv as u32, chunks as u32, nt as u32]);
+                        r.barrier();
+                        r.dispatch(&mb, &mp, [nh as u32, nt as u32, 1]);
+                    })
+                    .unwrap();
+                gpu.submit(&cmds, false).unwrap();
+                let (abs, _) = crate::testutil::max_errors(out.as_slice::<f32>(), &want);
+                assert!(abs <= 4.0 * 2f32.powi(-11) * vmax, "{name} (gqa): abs {abs:.2e}, {:.2e} of max |v|", abs / vmax);
+                worst_gqa = worst_gqa.max(abs / vmax);
+                gqa += 1;
+                gqa_groups = gqa_groups.max(g);
+                gqa_windows += usize::from(window > 0);
+            }
         }
         println!("attention per token: {tested} cases ({windows} windowed) vs numpy, worst {worst:.2e} of max |v|");
+        println!("attention_gqa: {gqa} cases ({gqa_windows} windowed, groups up to {gqa_groups}), worst {worst_gqa:.2e} of max |v|");
         assert!(tested >= 100 && windows >= 16, "only {tested} cases, {windows} windowed");
+        assert!(gqa >= 20 && gqa_windows >= 4 && gqa_groups >= 2, "attention_gqa: only {gqa} cases, {gqa_windows} windowed, groups up to {gqa_groups}");
     }
 
     /// LFM3's new shaders against numpy: `short_conv.comp` on the

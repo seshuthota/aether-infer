@@ -110,3 +110,7 @@ required-features = ["vulkan"]
 [[example]]
 name = "p6_host_read"
 required-features = ["vulkan"]
+
+[[example]]
+name = "vk_gemma_decode"
+required-features = ["vulkan"]

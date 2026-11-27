@@ -18,9 +18,16 @@
 // product in f32, as q4_0_gemv.comp does for the row-major layout (x is
 // f32 here; the int8 dot is for the prompt's quantized x).
 //
-// Workgroup: 64 threads = 64 rows; dispatch ceil(rows / 64). Push: rows,
-// nb, and an unused word (the same push as qx_gemv.comp).
-layout(local_size_x = 64) in;
+// Workgroup: 64 × KS threads: 64 rows, each split KS ways along the
+// blocks (thread (r, s) takes the staged pieces bb ≡ s mod KS) and summed
+// through shared memory at the end. One thread a row leaves a matrix with
+// few rows (Gemma 4's down and wo: 1536, k and v: 256) a few dozen
+// workgroups, too few to keep the GPU's memory requests in flight; the
+// split multiplies the threads without changing which bytes a thread
+// reads next to its neighbours. Dispatch ceil(rows / 64). Push: rows, nb,
+// and an unused word (the same push as qx_gemv.comp).
+layout(constant_id = 0) const uint KS = 1;
+layout(local_size_x = 64, local_size_y_id = 0) in;
 layout(std430, binding = 0) readonly buffer Q { uint q[]; };
 layout(std430, binding = 1) readonly buffer D { uint d[]; };
 layout(std430, binding = 2) readonly buffer X { vec4 x[]; };
@@ -30,6 +37,7 @@ layout(push_constant) uniform P { uint rows; uint nb; uint unused; };
 // Pieces of x staged together (32 × 128 bytes = 4 KB).
 const uint BC = 32;
 shared vec4 sx[BC * 8];
+shared float part[64 * KS];
 
 // The nibbles of one word as values 8h+0, +2, +4, +6 and 8h+1, +3, +5, +7,
 // with Q4_0's −8.
@@ -38,18 +46,19 @@ vec4 hv(uint w) { return vec4(uvec4(w >> 4, w >> 12, w >> 20, w >> 28) & 15u) - 
 
 void main() {
     uint row = gl_GlobalInvocationID.x, rows4 = ((rows + 3) / 4) * 4;
+    uint split = gl_LocalInvocationID.y, tid = split * 64 + gl_LocalInvocationID.x;
     bool live = row < rows;
     float acc = 0.0;
     for (uint b0 = 0; b0 < nb; b0 += BC) {
         uint nc = min(BC, nb - b0);
         barrier();
-        for (uint i = gl_LocalInvocationID.x; i < nc * 8; i += 64) {
+        for (uint i = tid; i < nc * 8; i += 64 * KS) {
             uint bb = i / 8, v = i % 8;
             sx[bb * 8 + v] = x[8 * (b0 + bb) + v];
         }
         barrier();
         if (!live) continue;
-        for (uint bb = 0; bb < nc; bb++) {
+        for (uint bb = split; bb < nc; bb += KS) {
             uint b = b0 + bb;
             // The block's 32 x values as 8 vec4s, then each group of 8
             // split into its even and odd values (the nibble halves).
@@ -75,6 +84,12 @@ void main() {
             float sw = (row & 1u) == 0 ? unpackHalf2x16(sd).x : unpackHalf2x16(sd).y;
             acc += sw * sum;
         }
+    }
+    if (KS > 1) {
+        part[tid] = acc;
+        barrier();
+        if (split > 0) return;
+        for (uint k = 1; k < KS; k++) acc += part[k * 64 + gl_LocalInvocationID.x];
     }
     if (live) o[row] = acc;
 }

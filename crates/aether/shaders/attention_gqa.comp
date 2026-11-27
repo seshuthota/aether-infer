@@ -1,0 +1,121 @@
+#version 450
+// Attention of one token (decode), part 1 of 2, for grouped-query heads:
+// attention.comp's job (read that first) with workgroup (j, c) taking K/V
+// head j over the 64 positions of chunk c for all G query heads that share
+// it (heads jG .. jG + G − 1). attention.comp gives each query head its own
+// workgroup, so a group's keys and values are read G times (Gemma 4: 8),
+// and each thread walks one key row a float at a time (neighbouring
+// threads 1–2 KB apart). Here the chunk's keys, then its values, go
+// through shared memory in slices of 32 values a position, loaded as vec4s
+// whose neighbouring threads read neighbouring addresses, and every query
+// head uses each slice.
+//
+// - Scores: thread i is position 64c + i; per slice it adds the dot of its
+//   key row with each of the G queries (staged in shared memory once).
+// - Softmax per head over the chunk: max and Σ e^(s − m), G reductions at
+//   once.
+// - Values: per slice, thread i is (head i / 8, vec4 column i % 8) and sums
+//   p_t · v_t over the chunk; G ≤ 8, so 8G ≤ 64 threads have work.
+//
+// The output is attention.comp's: parts[tok][h][c] = (m, l, out[0..hs]),
+// so attention_merge.comp combines the chunks unchanged. The dispatch is
+// [n_kv, chunks, tokens], with attention.comp's push constants. Needs hs a
+// multiple of 32, G = n_heads / n_kv (the specialization constant) at most
+// 8, and G · hs ≤ 4096.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Qv { vec4 q[]; };
+layout(std430, binding = 1) readonly buffer Kc { vec4 kc[]; };
+layout(std430, binding = 2) readonly buffer Vc { vec4 vc[]; };
+layout(std430, binding = 3) writeonly buffer Pt { float parts[]; };
+layout(std430, binding = 4) readonly buffer Pm { uint pos; };
+layout(push_constant) uniform P { uint n_heads; uint n_kv; uint hs; uint chunks; uint layer_off; uint qstride; uint window; };
+
+layout(constant_id = 0) const uint G = 1;
+
+// One slice: 64 positions × 8 vec4s, each row padded by one vec4 so a
+// thread reading its own row and its neighbour reading theirs hit
+// different banks.
+const uint RS = 9;
+shared vec4 tile[64 * RS];
+shared vec4 sq[1024];
+shared float red[8 * 64];
+shared float sp[8 * 64];
+
+void main() {
+    uint j = gl_WorkGroupID.x, c = gl_WorkGroupID.y, tok = gl_WorkGroupID.z, id = gl_LocalInvocationID.x;
+    uint at = pos + tok, t0 = 64 * c;
+    if (t0 > at) return;
+    uint lo = window > 0 && at + 1 > window ? at + 1 - window : 0;
+    if (t0 + 64 <= lo) return;
+    uint n = min(64, at + 1 - t0);
+    uint hs4 = hs / 4, kv4 = n_kv * hs4, kvo4 = layer_off / 4 + j * hs4;
+    // The group's G queries, contiguous in q.
+    uint qo4 = (tok * qstride + j * G * hs) / 4;
+    for (uint i = id; i < G * hs4; i += 64) sq[i] = q[qo4 + i];
+
+    bool live = id < n && t0 + id >= lo;
+    float s[G];
+    for (uint g = 0; g < G; g++) s[g] = 0.0;
+    for (uint d4 = 0; d4 < hs4; d4 += 8) {
+        barrier();
+        for (uint i = id; i < 512; i += 64) {
+            uint r = i / 8, col = i % 8;
+            tile[r * RS + col] = r < n ? kc[kvo4 + (t0 + r) * kv4 + d4 + col] : vec4(0.0);
+        }
+        barrier();
+        for (uint col = 0; col < 8; col++) {
+            vec4 k = tile[id * RS + col];
+            for (uint g = 0; g < G; g++) s[g] += dot(k, sq[g * hs4 + d4 + col]);
+        }
+    }
+    float rs = 1.0 / sqrt(float(hs));
+    for (uint g = 0; g < G; g++) {
+        s[g] = live ? s[g] * rs : -1.0 / 0.0;
+        red[g * 64 + id] = s[g];
+    }
+    barrier();
+    for (uint m = 32; m > 0; m >>= 1) {
+        if (id < m)
+            for (uint g = 0; g < G; g++) red[g * 64 + id] = max(red[g * 64 + id], red[g * 64 + id + m]);
+        barrier();
+    }
+    float mx[G];
+    for (uint g = 0; g < G; g++) mx[g] = red[g * 64];
+    barrier();
+    for (uint g = 0; g < G; g++) {
+        float e = live ? exp(s[g] - mx[g]) : 0.0;
+        sp[g * 64 + id] = e;
+        red[g * 64 + id] = e;
+    }
+    barrier();
+    for (uint m = 32; m > 0; m >>= 1) {
+        if (id < m)
+            for (uint g = 0; g < G; g++) red[g * 64 + id] += red[g * 64 + id + m];
+        barrier();
+    }
+    uint stride = hs + 2;
+    // Head g's parts: parts[((tok · n_heads + jG + g) · chunks + c) · stride].
+    uint base0 = ((tok * n_heads + j * G) * chunks + c) * stride;
+    if (id < G) {
+        parts[base0 + id * chunks * stride] = mx[id];
+        parts[base0 + id * chunks * stride + 1] = red[id * 64];
+    }
+    uint g = id / 8, col = id % 8;
+    for (uint d4 = 0; d4 < hs4; d4 += 8) {
+        barrier();
+        for (uint i = id; i < 512; i += 64) {
+            uint r = i / 8, cc = i % 8;
+            tile[r * RS + cc] = r < n ? vc[kvo4 + (t0 + r) * kv4 + d4 + cc] : vec4(0.0);
+        }
+        barrier();
+        if (g < G) {
+            vec4 acc = vec4(0.0);
+            for (uint t = 0; t < n; t++) acc += sp[g * 64 + t] * tile[t * RS + col];
+            uint o = base0 + g * chunks * stride + 2 + 4 * (d4 + col);
+            parts[o] = acc.x;
+            parts[o + 1] = acc.y;
+            parts[o + 2] = acc.z;
+            parts[o + 3] = acc.w;
+        }
+    }
+}

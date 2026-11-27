@@ -7,6 +7,10 @@
 //!   cargo run --release --features vulkan --example vk_gemma -- \
 //!       testdata/gguf/gemma-4-E2B-it-Q4_0.gguf KLBASE [CHUNKS] [decode|batch|batch-f32]
 //!
+//! A fifth argument `old` runs the decode step as before T5
+//! (`Options::attn_per_head`, `Options::gemv_unsplit`); `dec-f32` keeps its
+//! products in f32 (`Options::decode_f32`).
+//!
 //! `batch` uses the prompt pass with the int8 products (`q4_0_gemm_q8`)
 //! where the GPU has int8 dot products; `batch-f32` keeps `qx_gemm` (the
 //! same product in f32), for the A/B. The numbers compare with `aether --ppl FILE --kl-base KLBASE` (the CPU
@@ -26,6 +30,11 @@ fn main() {
     let base_path = PathBuf::from(args.next().expect("KLBASE"));
     let chunks: usize = args.next().map_or(4, |v| v.parse().unwrap());
     let mode = args.next().unwrap_or_default();
+    // `old` (after the mode): the decode step's attention per query head and
+    // its Q4_0 products unsplit, as before T5 (the A/B of P1/P2).
+    // `dec-f32`: the decode step's products with x in f32 (`Options::decode_f32`).
+    let extra = args.next().unwrap_or_default();
+    let (old, decode_f32) = (extra == "old", extra == "dec-f32");
     let (batched, f32_gemm, attn_flash) = match mode.as_str() {
         "" | "decode" => (false, false, false),
         "batch" => (true, false, false),
@@ -40,8 +49,13 @@ fn main() {
     let (config, weights, _) = aether::model::gguf::load(&path, ctx).unwrap();
     let gpu = Gpu::new().unwrap();
     let t0 = Instant::now();
-    let mut m =
-        GemmaGpu::with(&gpu, config, weights, Options { all_logits: batched, f32_gemm, attn_flash, ..Options::default() }).unwrap_or_else(|e| panic!("{e}"));
+    let mut m = GemmaGpu::with(
+        &gpu,
+        config,
+        weights,
+        Options { all_logits: batched, f32_gemm, attn_flash, attn_per_head: old, gemv_unsplit: old, decode_f32, ..Options::default() },
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
     let vocab = m.config.vocab_size;
     println!("# {} on {} | upload + record {:.0} ms, prompt batch {}", path.display(), gpu.info.name, t0.elapsed().as_secs_f64() * 1e3, m.batch);
 
