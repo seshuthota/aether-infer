@@ -41,6 +41,56 @@ class SupraChatTest {
     }
 
     /**
+     * [Aether.chat] with [Aether.ChatOptions] and [Aether.OnPrompt]: progress in new tokens, a
+     * stop while the prompt is read that returns [Aether.Finish.CANCELLED] (not an exception),
+     * the next call reusing the chunk read and answering as a fresh session, the session's
+     * setters not applying, and [Aether.chatJson] the same way.
+     */
+    @Test
+    fun promptProgressStopsAndResumes() {
+        assumeTrue("$model missing; adb push it first", model.isFile)
+        val story = "The lighthouse keeper counted the ships that passed each night, writing their names in a worn blue book. ".repeat(14)
+        val history = listOf(Aether.Message(Aether.Role.USER, "$story\nHow many ships did the keeper count?"))
+        val opts = Aether.ChatOptions(maxTokens = 16, temperature = 0f, seed = 1)
+        val want = StringBuilder()
+        Aether.open(model.path, "2-7", 512).use { s ->
+            val n = s.promptLength(history)
+            val reports = mutableListOf<Pair<Int, Int>>()
+            val a = s.chat(history, opts, { d, t -> reports += d to t; true }) { want.append(String(it, Charsets.UTF_8)); true }
+            assertEquals(listOf(0 to n, 256 to n, n to n), reports)
+            assertTrue(want.isNotEmpty() && a.replyTokens > 0)
+        }
+        Aether.open(model.path, "2-7", 512).use { s ->
+            val n = s.promptLength(history)
+            // Would fail the call if the session's settings applied.
+            s.setSampling(minP = 0.5f)
+            s.setLookup(4)
+            val got = StringBuilder()
+            val stopped = s.chat(history, opts, { d, _ -> d == 0 }) { got.append(String(it, Charsets.UTF_8)); true }
+            assertEquals(Aether.Finish.CANCELLED, stopped.finish)
+            assertEquals(0, stopped.replyTokens)
+            assertTrue(got.isEmpty())
+            val reports = mutableListOf<Pair<Int, Int>>()
+            val b = s.chat(history, opts, { d, t -> reports += d to t; true }) { got.append(String(it, Charsets.UTF_8)); true }
+            assertEquals(256, b.reusedTokens)
+            assertEquals(listOf(0 to n - 256, n - 256 to n - 256), reports)
+            assertEquals(want.toString(), got.toString())
+            assertTrue(b.dropped.isEmpty())
+            val looked = s.chat(history, opts.copy(lookup = 4, minP = 0.05f, repeatPenalty = 1.1f), null) { true }
+            assertEquals(setOf(Aether.Dropped.MIN_P, Aether.Dropped.PENALTY), looked.dropped)
+        }
+        Aether.open(model.path, "2-7", 512).use { s ->
+            val json = org.json.JSONArray().put(org.json.JSONObject().put("role", "user").put("content", history[0].content)).toString()
+            var last = 0
+            val text = StringBuilder()
+            val r = s.chatJson(json, null, opts, { d, _ -> last = d; true }) { text.append(String(it, Charsets.UTF_8)); true }
+            assertEquals(want.toString(), text.toString())
+            assertTrue(r.message, r.message.contains("assistant"))
+            assertEquals(r.stats.prefillTokens, last)
+        }
+    }
+
+    /**
      * Errors an app can act on (AetherException's kind): a turn that does not fit the
      * 512-token context, and the GPU, which has no path for Qwen3 (it said "layer 0 has no
      * post-attention norm" before), where the CPU runs the model.

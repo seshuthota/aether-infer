@@ -103,6 +103,129 @@ pub struct AetherStatsV2 {
     pub reply_tokens: u32,
     /// Why the reply ended: one of `AETHER_FINISH_*`.
     pub finish: c_int,
+    /// Sampling the call dropped (`AETHER_DROPPED_*` bits): min-p and the
+    /// penalties with prompt lookup.
+    pub dropped: u32,
+}
+
+pub const AETHER_DROPPED_MIN_P: u32 = 1;
+pub const AETHER_DROPPED_PENALTIES: u32 = 2;
+
+/// Everything one call samples with ([`aether_chat_opts`]): nothing is kept
+/// in the session. Fields are only ever added at the end; `size` says how
+/// many bytes the caller's struct has, and the fields past it take
+/// [`aether_options_default`]'s values.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AetherOptions {
+    pub size: usize,
+    pub max_tokens: u32,
+    /// 0: from the clock.
+    pub seed: u64,
+    /// Negative: the model family's (top-p negative: its top-k too).
+    pub temperature: f32,
+    pub top_p: f32,
+    /// -1: as `top_p` says (the family's with a negative `top_p`, else off); 0 off.
+    pub top_k: c_int,
+    /// 0 off.
+    pub min_p: f32,
+    /// llama.cpp's repetition penalty over the last `repeat_last_n` tokens; 1 off.
+    pub repeat_penalty: f32,
+    pub repeat_last_n: u32,
+    /// Prompt lookup: draft tokens per step (0 off) and the n-gram matched.
+    pub lookup: u32,
+    pub lookup_ngram: u32,
+    /// The template's reasoning switch: -1 the family's default, 0 off, 1 on.
+    pub thinking: c_int,
+    /// Non-zero: a reasoning span is kept out of `on_text`.
+    pub hide_think: c_int,
+}
+
+impl Default for AetherOptions {
+    fn default() -> AetherOptions {
+        AetherOptions {
+            size: size_of::<AetherOptions>(),
+            max_tokens: 256,
+            seed: 0,
+            temperature: -1.0,
+            top_p: -1.0,
+            top_k: -1,
+            min_p: 0.0,
+            repeat_penalty: 1.0,
+            repeat_last_n: 64,
+            lookup: 0,
+            lookup_ngram: 2,
+            thinking: -1,
+            hide_think: 0,
+        }
+    }
+}
+
+/// Reports reading the prompt: `done` of `total` new tokens (the tokens
+/// the cache already held not counted). Return non-zero to continue, 0 to
+/// stop (the call then finishes with `AETHER_FINISH_CANCELLED`).
+pub type AetherProgressCallback = extern "C" fn(done: usize, total: usize, user: *mut c_void) -> c_int;
+
+/// The caller's options, its missing tail from the defaults, as the Rust
+/// API's (`Err`: an `AETHER_ERR_*`).
+///
+/// # Safety
+/// `o` null or pointing to at least `o.size` readable bytes.
+unsafe fn options_arg(o: *const AetherOptions) -> Result<GenerateOptions, c_int> {
+    if o.is_null() {
+        set_error("options is null");
+        return Err(AETHER_ERR_ARGUMENT);
+    }
+    // SAFETY: the size field is readable (caller's contract).
+    let size = unsafe { o.cast::<usize>().read_unaligned() };
+    if size < size_of::<usize>() {
+        set_error(format!("options.size is {size}; set it to sizeof(AetherOptions)"));
+        return Err(AETHER_ERR_ARGUMENT);
+    }
+    let mut v = AetherOptions::default();
+    let n = size.min(size_of::<AetherOptions>());
+    // SAFETY: `n` <= both sizes; `o` holds `size` >= `n` readable bytes.
+    unsafe { std::ptr::copy_nonoverlapping(o.cast::<u8>(), (&mut v as *mut AetherOptions).cast::<u8>(), n) };
+    if v.top_k < -1 || !(0.0..=1.0).contains(&v.min_p) || !(v.repeat_penalty.is_finite() && v.repeat_penalty > 0.0) || v.lookup_ngram == 0 {
+        set_error(format!(
+            "bad options: top_k {} (>= -1), min_p {} (0..=1), repeat_penalty {} (> 0), lookup_ngram {} (>= 1)",
+            v.top_k, v.min_p, v.repeat_penalty, v.lookup_ngram
+        ));
+        return Err(AETHER_ERR_ARGUMENT);
+    }
+    let family = |x: f32| (x >= 0.0).then_some(x);
+    Ok(GenerateOptions {
+        temperature: family(v.temperature),
+        top_p: family(v.top_p),
+        top_k: usize::try_from(v.top_k).ok().or(family(v.top_p).map(|_| 0)),
+        min_p: v.min_p,
+        penalties: Penalties { last_n: v.repeat_last_n as usize, repeat: v.repeat_penalty, ..Penalties::default() },
+        seed: v.seed,
+        max_tokens: v.max_tokens as usize,
+        lookup: v.lookup as usize,
+        ngram: v.lookup_ngram as usize,
+        hide_think: v.hide_think != 0,
+        thinking: match v.thinking {
+            -1 => None,
+            0 => Some(false),
+            _ => Some(true),
+        },
+        ..Default::default()
+    })
+}
+
+/// Fills `out` with the defaults: 256 tokens, the clock's seed, the
+/// family's sampling, no min-p, penalty or lookup (n-gram 2), the family's
+/// reasoning switch, reasoning shown.
+///
+/// # Safety
+/// `out` null or writable for `sizeof(AetherOptions)` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_options_default(out: *mut AetherOptions) {
+    if !out.is_null() {
+        // SAFETY: writable (caller's contract).
+        unsafe { out.write(AetherOptions::default()) };
+    }
 }
 
 impl AetherStatsV2 {
@@ -124,6 +247,7 @@ impl AetherStatsV2 {
                 // A later reason: the closest old one.
                 _ => AETHER_FINISH_LENGTH,
             },
+            dropped: u32::from(st.dropped.min_p) * AETHER_DROPPED_MIN_P + u32::from(st.dropped.penalties) * AETHER_DROPPED_PENALTIES,
         }
     }
 }
@@ -777,19 +901,41 @@ unsafe fn chat_tools_with(
     on_text: AetherTokenCallback,
     user: *mut c_void,
     stats: *mut AetherStatsV2,
-    mut text: Option<&mut Vec<u8>>,
+    text: Option<&mut Vec<u8>>,
 ) -> c_int {
     let opts = GenerateOptions { tools, ..options(s, temperature, top_p, max_tokens, seed) };
-    let prompt_len = match s.session.chat_prompt_len(messages, &opts) {
+    // SAFETY: caller's contract.
+    unsafe { chat_opts_with(s, messages, &opts, on_text, None, user, stats, text) }
+}
+
+/// The body of the chats: `opts` whole, `on_prompt` (if given) told of the
+/// prompt's reading.
+///
+/// # Safety
+/// As [`chat_with`].
+#[allow(clippy::too_many_arguments)]
+unsafe fn chat_opts_with(
+    s: &mut AetherSession,
+    messages: &[Message],
+    opts: &GenerateOptions,
+    on_text: AetherTokenCallback,
+    on_prompt: Option<AetherProgressCallback>,
+    user: *mut c_void,
+    stats: *mut AetherStatsV2,
+    mut text: Option<&mut Vec<u8>>,
+) -> c_int {
+    let max_tokens = opts.max_tokens;
+    let prompt_len = match s.session.chat_prompt_len(messages, opts) {
         Ok(n) => n,
         Err(e) => return error_code(&e),
     };
     let context = s.session.context();
-    if prompt_len + max_tokens as usize > context {
+    if prompt_len + max_tokens > context {
         set_error(format!("conversation ({prompt_len} tokens) + max_tokens ({max_tokens}) exceeds the context ({context})"));
         return AETHER_ERR_CONTEXT;
     }
-    let st = match s.session.chat(messages, &opts, |piece| {
+    let progress = |done: usize, total: usize| on_prompt.is_none_or(|f| f(done, total, user) != 0);
+    let st = match s.session.chat_with_progress(messages, opts, progress, |piece| {
         if let Some(t) = text.as_deref_mut() {
             t.extend_from_slice(piece);
         }
@@ -870,21 +1016,122 @@ pub unsafe extern "C" fn aether_chat_json(
                 Err(code) => return code,
             }
         };
-        let (messages, tools) = match (Message::list_from_json(messages), Tool::list_from_json(tools)) {
-            (Ok(m), Ok(t)) => (m, t),
-            (Err(e), _) | (_, Err(e)) => return error_code(&e),
+        let opts = options(s, temperature, top_p, max_tokens, seed);
+        // SAFETY: caller's contract.
+        unsafe { chat_json_with(s, messages, tools, opts, on_text, None, user, stats, reply) }
+    })
+}
+
+/// The body of [`aether_chat_json`] and [`aether_chat_json_opts`], from the
+/// JSON on.
+///
+/// # Safety
+/// As [`aether_chat_json`]; `reply` non-null.
+#[allow(clippy::too_many_arguments)]
+unsafe fn chat_json_with(
+    s: &mut AetherSession,
+    messages: &str,
+    tools: &str,
+    opts: GenerateOptions,
+    on_text: AetherTokenCallback,
+    on_prompt: Option<AetherProgressCallback>,
+    user: *mut c_void,
+    stats: *mut AetherStatsV2,
+    reply: *mut *const c_char,
+) -> c_int {
+    let (messages, tools) = match (Message::list_from_json(messages), Tool::list_from_json(tools)) {
+        (Ok(m), Ok(t)) => (m, t),
+        (Err(e), _) | (_, Err(e)) => return error_code(&e),
+    };
+    let opts = GenerateOptions { tools, ..opts };
+    let mut text = Vec::new();
+    // SAFETY: caller's contract.
+    let code = unsafe { chat_opts_with(s, &messages, &opts, on_text, on_prompt, user, stats, Some(&mut text)) };
+    if code == AETHER_OK {
+        let message = Message::assistant_with_tool_calls(String::from_utf8_lossy(&text), s.last.tool_calls.clone());
+        // JSON escapes control characters, so there is no NUL inside.
+        s.reply = CString::new(message.to_json()).unwrap_or_default();
+        // SAFETY: non-null and writable (caller's contract).
+        unsafe { *reply = s.reply.as_ptr() };
+    }
+    code
+}
+
+/// [`aether_chat`] with every setting in `opts` (nothing kept in the
+/// session: `aether_set_sampling`, `aether_set_lookup`,
+/// `aether_set_thinking` and `aether_set_hide_think` do not apply), and
+/// `on_prompt` (may be null) told of the prompt's reading, in chunks of
+/// up to 256 new tokens, before the first and after each. A stop there
+/// returns `AETHER_OK` with `AETHER_FINISH_CANCELLED` and no reply; the
+/// cache keeps the chunks read, and the next call reuses them as any
+/// earlier turn. With lookup, min-p and the penalties are dropped
+/// (`stats->dropped`), not refused. A turn past the context is
+/// `AETHER_ERR_CONTEXT`.
+///
+/// # Safety
+/// As [`aether_chat`]; `opts` points to at least `opts.size` readable bytes.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn aether_chat_opts(
+    session: *mut AetherSession,
+    msgs: *const AetherMessage,
+    n: usize,
+    opts: *const AetherOptions,
+    on_text: AetherTokenCallback,
+    on_prompt: Option<AetherProgressCallback>,
+    user: *mut c_void,
+    stats: *mut AetherStatsV2,
+) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let (s, messages, opts) = match unsafe { (session_arg(session), messages_arg(msgs, n), options_arg(opts)) } {
+            (Ok(s), Ok(m), Ok(o)) => (s, m, o),
+            (Err(code), _, _) | (_, Err(code), _) | (_, _, Err(code)) => return code,
         };
         // SAFETY: caller's contract.
-        let mut text = Vec::new();
-        let code = unsafe { chat_tools_with(s, &messages, tools, (temperature, top_p, max_tokens, seed), on_text, user, stats, Some(&mut text)) };
-        if code == AETHER_OK {
-            let message = Message::assistant_with_tool_calls(String::from_utf8_lossy(&text), s.last.tool_calls.clone());
-            // JSON escapes control characters, so there is no NUL inside.
-            s.reply = CString::new(message.to_json()).unwrap_or_default();
-            // SAFETY: non-null and writable (caller's contract).
-            unsafe { *reply = s.reply.as_ptr() };
+        unsafe { chat_opts_with(s, &messages, &opts, on_text, on_prompt, user, stats, None) }
+    })
+}
+
+/// [`aether_chat_json`] with every setting in `opts` and `on_prompt`, as
+/// [`aether_chat_opts`].
+///
+/// # Safety
+/// As [`aether_chat_json`]; `opts` as in [`aether_chat_opts`].
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn aether_chat_json_opts(
+    session: *mut AetherSession,
+    messages: *const c_char,
+    tools: *const c_char,
+    opts: *const AetherOptions,
+    on_text: AetherTokenCallback,
+    on_prompt: Option<AetherProgressCallback>,
+    user: *mut c_void,
+    stats: *mut AetherStatsV2,
+    reply: *mut *const c_char,
+) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let (s, messages, opts) = match unsafe { (session_arg(session), str_arg(messages, "messages"), options_arg(opts)) } {
+            (Ok(s), Ok(m), Ok(o)) => (s, m, o),
+            (Err(code), _, _) | (_, Err(code), _) | (_, _, Err(code)) => return code,
+        };
+        if reply.is_null() {
+            set_error("reply is null");
+            return AETHER_ERR_ARGUMENT;
         }
-        code
+        let tools = if tools.is_null() {
+            ""
+        } else {
+            // SAFETY: NUL-terminated (caller's contract).
+            match unsafe { str_arg(tools, "tools") } {
+                Ok(t) => t,
+                Err(code) => return code,
+            }
+        };
+        // SAFETY: caller's contract.
+        unsafe { chat_json_with(s, messages, tools, opts, on_text, on_prompt, user, stats, reply) }
     })
 }
 
@@ -1237,8 +1484,8 @@ pub unsafe extern "C" fn aether_set_thinking(session: *mut AetherSession, thinki
 /// calls: `top_k` (-1: as the call's top-p says, 0: off), `min_p` (0..=1, 0
 /// off) and llama.cpp's repetition penalty (`repeat_penalty` > 0, 1 off,
 /// over the last `repeat_last_n` tokens, prompt included). Small chat models
-/// loop without some penalty; their model cards give the values. Min-p and
-/// the penalty cannot be used with prompt lookup (`aether_generate` fails).
+/// loop without some penalty; their model cards give the values. With
+/// prompt lookup, min-p and the penalty are dropped (`stats.dropped`).
 ///
 /// # Safety
 /// `session` must come from `aether_open` and not be closed.
@@ -2956,8 +3203,101 @@ mod tests {
         assert!(texts[1].starts_with(" the capital of the"), "{}", texts[1]);
     }
 
+    /// What `aether_chat_opts`' callbacks see (both get the same `user`).
+    struct OptsCall {
+        text: Vec<u8>,
+        reports: Vec<(usize, usize)>,
+        /// Stop at the first report with `done` at least this.
+        stop_at: usize,
+    }
+
+    extern "C" fn opts_text(bytes: *const u8, len: usize, user: *mut c_void) -> c_int {
+        // SAFETY: the test passes an OptsCall; `bytes` holds `len` bytes.
+        let c = unsafe { &mut *user.cast::<OptsCall>() };
+        c.text.extend_from_slice(unsafe { std::slice::from_raw_parts(bytes, len) });
+        1
+    }
+
+    extern "C" fn opts_prompt(done: usize, total: usize, user: *mut c_void) -> c_int {
+        // SAFETY: the test passes an OptsCall.
+        let c = unsafe { &mut *user.cast::<OptsCall>() };
+        c.reports.push((done, total));
+        c_int::from(done < c.stop_at)
+    }
+
+    /// `aether_chat_opts` and `aether_chat_json_opts`: the options per call
+    /// (the session's setters do not apply), progress in new tokens, a stop
+    /// while the prompt is read that returns `AETHER_OK` with
+    /// `AETHER_FINISH_CANCELLED`, the chunk read reused by the next call, a
+    /// short `size` taking the defaults, and bad options refused.
+    #[test]
+    fn c_abi_chat_opts() {
+        let Some(model) = golden("gguf/Supra2.5-65M-fixed.Q4_0.gguf") else { return };
+        let path = CString::new(model.to_str().unwrap()).unwrap();
+        let mut s: *mut AetherSession = std::ptr::null_mut();
+        let story = "The lighthouse keeper counted the ships that passed each night, writing their names in a worn blue book. ".repeat(14);
+        let q = CString::new(format!("{story}\nHow many ships did the keeper count?")).unwrap();
+        let msgs = [AetherMessage { role: AETHER_ROLE_USER, content: q.as_ptr() }];
+        unsafe {
+            assert_eq!(aether_open(path.as_ptr(), std::ptr::null(), 512, &mut s), AETHER_OK);
+            // A session setting that would fail the call if it applied.
+            assert_eq!(aether_set_sampling(s, -1, 0.5, 1.0, 64), AETHER_OK);
+            let mut n = 0;
+            assert_eq!(aether_chat_prompt_len(s, msgs.as_ptr(), 1, &mut n), AETHER_OK);
+            let mut o = AetherOptions::default();
+            aether_options_default(&mut o);
+            (o.max_tokens, o.temperature, o.seed) = (16, 0.0, 1);
+            let mut c = OptsCall { text: Vec::new(), reports: Vec::new(), stop_at: 1 };
+            let mut st = AetherStatsV2 { size: size_of::<AetherStatsV2>(), ..AetherStatsV2::of(&Stats::default()) };
+            let user = &mut c as *mut OptsCall as *mut c_void;
+            let rc = aether_chat_opts(s, msgs.as_ptr(), 1, &o, opts_text, Some(opts_prompt), user, &mut st);
+            assert_eq!(rc, AETHER_OK, "{:?}", CStr::from_ptr(aether_last_error()));
+            assert_eq!((st.finish, st.reply_tokens), (AETHER_FINISH_CANCELLED, 0));
+            assert_eq!(c.reports, [(0, n), (256, n)]);
+            assert!(c.text.is_empty());
+            // Again, to the end: the chunk read is reused.
+            c.stop_at = usize::MAX;
+            c.reports.clear();
+            let rc = aether_chat_opts(s, msgs.as_ptr(), 1, &o, opts_text, Some(opts_prompt), user, &mut st);
+            assert_eq!(rc, AETHER_OK);
+            assert_eq!((st.reused_tokens as usize, st.prefill_tokens as usize), (256, n - 256));
+            assert_eq!(c.reports, [(0, n - 256), (n - 256, n - 256)]);
+            assert!(st.reply_tokens > 0 && !c.text.is_empty());
+            let reply = c.text.clone();
+
+            // The same through JSON, without a progress callback, on a fresh
+            // session; a short size takes the defaults for the rest.
+            let mut s2: *mut AetherSession = std::ptr::null_mut();
+            assert_eq!(aether_open(path.as_ptr(), std::ptr::null(), 512, &mut s2), AETHER_OK);
+            let json = CString::new(format!("[{}]", Message::user(q.to_str().unwrap()).to_json())).unwrap();
+            let mut json_reply: *const c_char = std::ptr::null();
+            c.text.clear();
+            let rc = aether_chat_json_opts(s2, json.as_ptr(), std::ptr::null(), &o, opts_text, None, user, &mut st, &mut json_reply);
+            assert_eq!(rc, AETHER_OK, "{:?}", CStr::from_ptr(aether_last_error()));
+            assert_eq!(c.text, reply);
+            assert!(CStr::from_ptr(json_reply).to_str().unwrap().contains("assistant"));
+            let mut short = o;
+            short.size = std::mem::offset_of!(AetherOptions, temperature);
+            c.text.clear();
+            let rc = aether_chat_opts(s2, msgs.as_ptr(), 1, &short, opts_text, None, user, &mut st);
+            assert_eq!(rc, AETHER_OK);
+
+            // Refused: a bad option, a turn past the context.
+            let mut bad = o;
+            bad.min_p = 2.0;
+            assert_eq!(aether_chat_opts(s, msgs.as_ptr(), 1, &bad, opts_text, None, user, &mut st), AETHER_ERR_ARGUMENT);
+            let mut long = o;
+            long.max_tokens = 512;
+            assert_eq!(aether_chat_opts(s, msgs.as_ptr(), 1, &long, opts_text, None, user, &mut st), AETHER_ERR_CONTEXT);
+            assert_eq!(aether_chat_opts(s, msgs.as_ptr(), 1, std::ptr::null(), opts_text, None, user, &mut st), AETHER_ERR_ARGUMENT);
+            aether_close(s);
+            aether_close(s2);
+        }
+    }
+
     /// `aether_set_sampling`: bad values are refused; a repetition penalty
-    /// changes greedy text that repeats; min-p with prompt lookup fails; and
+    /// changes greedy text that repeats; min-p and the penalty with prompt
+    /// lookup are dropped and said so in the stats; and
     /// SmolLM2-Instruct's chat gets its own default system message (it
     /// answers as SmolLM, not as Qwen), with reasoning hidden too.
     #[test]
@@ -2984,7 +3324,10 @@ mod tests {
             assert_eq!(rc, AETHER_OK);
             assert_ne!(plain, penalized, "the penalty changed nothing");
             assert_eq!(aether_set_lookup(s, 4, 2), AETHER_OK);
-            assert_eq!(run(s).0, AETHER_ERR_ARGUMENT);
+            assert_eq!(run(s).0, AETHER_OK);
+            let mut v2 = AetherStatsV2 { size: size_of::<AetherStatsV2>(), ..AetherStatsV2::of(&Stats::default()) };
+            assert_eq!(aether_last_stats(s, &mut v2), AETHER_OK);
+            assert_eq!(v2.dropped, AETHER_DROPPED_MIN_P | AETHER_DROPPED_PENALTIES);
             assert_eq!(aether_set_lookup(s, 0, 2), AETHER_OK);
             assert_eq!(aether_set_sampling(s, -1, 0.0, 1.0, 64), AETHER_OK);
 

@@ -7,6 +7,22 @@ change between minor versions.
 
 ## Unreleased
 
+- Prompt progress, stop while reading, options per call (`plans/app-api.md`).
+  Rust: `Session::chat_with_progress` / `generate_with_progress` call
+  `on_prompt(done, total)` before the prompt and after each chunk of
+  `PROMPT_CHUNK` (256) new tokens; returning `false` ends the call with
+  `Finish::Stopped` and keeps the chunks read in the cache for the next
+  call. C: `AetherOptions` (+ `aether_options_default`),
+  `aether_chat_opts` and `aether_chat_json_opts` with an
+  `AetherProgressCallback`; nothing is kept in the session. AAR:
+  `Aether.ChatOptions` (a data class; null = the family's default),
+  `Aether.OnPrompt`, `chat(messages, options, onPrompt, onText)` and
+  `chatJson(messages, tools, options, onPrompt, onText)`. **Changed:** with
+  prompt lookup or a draft model, min-p and the penalties are dropped and
+  reported (`Stats::dropped`, `AetherStatsV2.dropped`,
+  `Aether.Stats.dropped`) instead of failing the call (the CLI still
+  refuses the flags together).
+
 - Errors an app can act on. The C ABI adds `AETHER_ERR_UNSUPPORTED` (5:
   this build, phone or backend cannot do it; another backend may) and
   `AETHER_ERR_CONTEXT` (6: the prompt plus `max_tokens` does not fit), and

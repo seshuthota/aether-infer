@@ -96,6 +96,24 @@ pub struct Stats {
     /// The reply's calls to [`GenerateOptions::tools`], in order (with
     /// [`Finish::ToolCalls`]); their markup is not in the emitted text.
     pub tool_calls: Vec<ToolCall>,
+    /// Sampling this call did without: with prompt lookup or a draft model,
+    /// which check drafts against the plain distribution, min-p and the
+    /// penalties are dropped rather than refused ([`Dropped`]).
+    pub dropped: Dropped,
+}
+
+/// The sampling settings a call dropped ([`Stats::dropped`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Dropped {
+    pub min_p: bool,
+    /// The repetition, frequency or presence penalty.
+    pub penalties: bool,
+}
+
+impl Dropped {
+    pub fn any(&self) -> bool {
+        self.min_p || self.penalties
+    }
 }
 
 /// Counts of a speculative run (prompt lookup or a draft model).
@@ -2004,13 +2022,36 @@ impl Session {
     /// model whose whole state is the KV cache; LFM3 and Gemma 4 reuse only a
     /// prompt that continues the cache exactly, and restart at 0 otherwise.
     pub fn generate(&mut self, prompt: &str, opts: &GenerateOptions, emit: impl FnMut(&[u8]) -> bool) -> Result<Stats, Error> {
+        self.generate_with_progress(prompt, opts, |_, _| true, emit)
+    }
+
+    /// [`Session::generate`] that reports reading the prompt:
+    /// `on_prompt(done, total)` before the first token is read and after
+    /// each chunk, in new tokens (`total` leaves out the tokens the cache
+    /// already holds). Returning `false` stops: the call returns
+    /// [`Finish::Stopped`] with no reply, and the cache keeps the chunks
+    /// read, so the next call reuses them as it would a finished turn.
+    ///
+    /// The chunks are [`PROMPT_CHUNK`] tokens where the backend continues
+    /// a prompt as it would run it whole (the CPU; the GPU and the DSP on
+    /// their own); a backend whose first prompt is handed over to another
+    /// (`GpuWithCpuDecode`, `GpuWithCpuPrompt`, `DspWithCpuDecode`), a
+    /// prompt with images or clips, and lookup on the GPU or DSP read it in
+    /// one step, between a report of 0 and one of `total`.
+    pub fn generate_with_progress(
+        &mut self,
+        prompt: &str,
+        opts: &GenerateOptions,
+        mut on_prompt: impl FnMut(usize, usize) -> bool,
+        emit: impl FnMut(&[u8]) -> bool,
+    ) -> Result<Stats, Error> {
         validate(opts)?;
         if !opts.tools.is_empty() {
             return Err(Error::invalid("tools are given to a chat (Session::chat), not to a plain prompt"));
         }
         let text = Arc::clone(&self.shared.text);
         let rendered = render(&text, prompt, opts);
-        self.run(&text.encode(&rendered), &[], opts, emit)
+        self.run(&text.encode(&rendered), &[], opts, &mut on_prompt, emit)
     }
 
     /// Generates the assistant's next message of a conversation, rendered
@@ -2027,15 +2068,27 @@ impl Session {
     /// for an earlier turn the cache still holds); [`Stats::prefill`]
     /// includes the encoding.
     pub fn chat(&mut self, messages: &[Message], opts: &GenerateOptions, emit: impl FnMut(&[u8]) -> bool) -> Result<Stats, Error> {
+        self.chat_with_progress(messages, opts, |_, _| true, emit)
+    }
+
+    /// [`Session::chat`] that reports reading the prompt and can stop it,
+    /// as [`Session::generate_with_progress`].
+    pub fn chat_with_progress(
+        &mut self,
+        messages: &[Message],
+        opts: &GenerateOptions,
+        mut on_prompt: impl FnMut(usize, usize) -> bool,
+        emit: impl FnMut(&[u8]) -> bool,
+    ) -> Result<Stats, Error> {
         validate(opts)?;
         let text = Arc::clone(&self.shared.text);
         let rendered = render_chat(&text, self.shared.audio.is_some(), messages, &opts.tools, opts.thinking)?;
         let ids = text.encode(&rendered);
         if let Some(a) = self.chat_audio_model(messages)? {
-            return self.chat_audio(&a, messages, &ids, opts, emit);
+            return self.chat_audio(&a, messages, &ids, opts, &mut on_prompt, emit);
         }
         if messages.iter().all(|m| m.images.is_empty()) {
-            return self.run(&ids, &[], opts, emit);
+            return self.run(&ids, &[], opts, &mut on_prompt, emit);
         }
         let v = Arc::clone(self.chat_vision(messages)?);
         if opts.lookup > 0 || self.draft.is_some() {
@@ -2055,7 +2108,7 @@ impl Session {
             .zip(counts)
             .map(|(((key, patches), first), len)| PromptImage { span: ImageSpan { first, len, key }, media: Media::Image(patches) })
             .collect();
-        self.run(&ids, &images, opts, emit)
+        self.run(&ids, &images, opts, &mut on_prompt, emit)
     }
 
     /// [`Session::chat`] on LFM3-Audio: each clip's `<|audio|>` repeated
@@ -2066,11 +2119,12 @@ impl Session {
         messages: &[Message],
         ids: &[usize],
         opts: &GenerateOptions,
+        on_prompt: &mut dyn FnMut(usize, usize) -> bool,
         emit: impl FnMut(&[u8]) -> bool,
     ) -> Result<Stats, Error> {
         let clips: Vec<&Audio> = messages.iter().flat_map(|m| &m.audio).collect();
         if clips.is_empty() {
-            return self.run(ids, &[], opts, emit);
+            return self.run(ids, &[], opts, on_prompt, emit);
         }
         if opts.lookup > 0 || self.draft.is_some() {
             return Err(Error::unsupported("lookup and draft models do not take audio yet"));
@@ -2084,7 +2138,7 @@ impl Session {
             .zip(counts)
             .map(|((c, first), len)| PromptImage { span: ImageSpan { first, len, key: audio_key(c) }, media: Media::Audio(c.samples.clone()) })
             .collect();
-        self.run(&ids, &media, opts, emit)
+        self.run(&ids, &media, opts, on_prompt, emit)
     }
 
     /// LFM3-Audio's speech for `text` (the system prompt names the language
@@ -2518,7 +2572,14 @@ impl Session {
     }
 
     /// The generation itself, for a prompt already in tokens.
-    fn run(&mut self, prompt_ids: &[usize], images: &[PromptImage], opts: &GenerateOptions, mut emit: impl FnMut(&[u8]) -> bool) -> Result<Stats, Error> {
+    fn run(
+        &mut self,
+        prompt_ids: &[usize],
+        images: &[PromptImage],
+        opts: &GenerateOptions,
+        on_prompt: &mut dyn FnMut(usize, usize) -> bool,
+        mut emit: impl FnMut(&[u8]) -> bool,
+    ) -> Result<Stats, Error> {
         if opts.lookup > 0 && self.draft.is_some() {
             return Err(Error::invalid("lookup and a draft model cannot be used together"));
         }
@@ -2527,10 +2588,18 @@ impl Session {
             return Err(Error::unsupported("lookup and draft models need a state that rolls back; Gated DeltaNet layers (Qwen3.5) keep none"));
         }
         let text = Arc::clone(&self.shared.text);
+        // Lookup and draft models check drafts against the plain
+        // distribution: min-p and the penalties are dropped, and said so.
+        let mut dropped = Dropped::default();
+        let plain_opts;
+        let opts = if speculative {
+            dropped = Dropped { min_p: opts.min_p > 0.0, penalties: !opts.penalties.off() };
+            plain_opts = GenerateOptions { min_p: 0.0, penalties: Penalties::default(), ..opts.clone() };
+            &plain_opts
+        } else {
+            opts
+        };
         let mut sampler = sampler(&text, opts)?;
-        if speculative && sampler.shapes_logits() {
-            return Err(Error::invalid("penalties and min_p are not supported with lookup or a draft model yet"));
-        }
         let n_prompt = prompt_ids.len();
         let limit = self.engine.seq_len();
         if n_prompt == 0 {
@@ -2571,6 +2640,13 @@ impl Session {
         });
         let mut finish = None;
         let mut replied = 0;
+        // A stop while the prompt is read ends the call as a stop.
+        let cancelled = std::cell::Cell::new(false);
+        let mut on_prompt = |done: usize, total: usize| {
+            let go = on_prompt(done, total);
+            cancelled.set(cancelled.get() || !go);
+            go
+        };
         let mut write = |piece: &[u8]| {
             replied += 1;
             let (out, hit) = stops.feed(piece);
@@ -2596,11 +2672,14 @@ impl Session {
             // Their loops encode text; the ids round-trip through it.
             let prompt = String::from_utf8_lossy(&prompt).into_owned();
             self.forget_from(0);
-            self.speculative(&prompt, &mut sampler, positions, opts, &mut write)?
+            self.speculative(&prompt, &mut sampler, positions, opts, &mut on_prompt, &mut write)?
         } else {
-            self.plain(prompt_ids, images, &mut sampler, opts.max_tokens, &mut write)?
+            self.plain(prompt_ids, images, &mut sampler, opts.max_tokens, &mut on_prompt, &mut write)?
         };
         drop(write);
+        if cancelled.get() {
+            finish = Some(Finish::Stopped);
+        }
         let mut tail = stops.finish();
         let mut calls = Vec::new();
         if let Some(c) = &mut capture {
@@ -2627,6 +2706,7 @@ impl Session {
             emit(&tail);
         }
         stats.reply_tokens = replied;
+        stats.dropped = dropped;
         stats.finish = finish.unwrap_or(if replied >= opts.max_tokens || n_prompt + replied > limit { Finish::Length } else { Finish::EndOfGeneration });
         if !calls.is_empty() && stats.finish != Finish::Stopped {
             stats.finish = Finish::ToolCalls;
@@ -2643,6 +2723,7 @@ impl Session {
         images: &[PromptImage],
         sampler: &mut Sampler,
         max_tokens: usize,
+        on_prompt: &mut dyn FnMut(usize, usize) -> bool,
         write: &mut impl FnMut(&[u8]) -> bool,
     ) -> Result<Stats, Error> {
         let n = prompt.len();
@@ -2657,19 +2738,41 @@ impl Session {
         let t0 = Instant::now();
         // The images whose tokens run now: encoded, then given as rows.
         let fresh: Vec<&PromptImage> = images.iter().filter(|i| i.span.first >= start).collect();
-        let mut logits = if fresh.is_empty() {
-            self.engine.prefill(&prompt[start..], start)?
+        // The new tokens, in chunks where the backend continues a prompt as
+        // it would run it whole; each chunk joins the history when it is in
+        // the cache, so a stop keeps what was read for the next call.
+        let total = n - start;
+        let stopped = |read: usize| Ok(Stats { prefill_tokens: read, prefill: t0.elapsed(), reused_tokens: start, ..Stats::default() });
+        if !on_prompt(0, total) {
+            return stopped(0);
+        }
+        let mut logits = Vec::new();
+        if fresh.is_empty() {
+            let chunk = self.engine.prompt_chunk(start).unwrap_or(total).max(1);
+            let mut at = start;
+            while at < n {
+                let end = (at + chunk).min(n);
+                logits = self.engine.prefill(&prompt[at..end], at)?;
+                self.history.extend(prompt[at..end].iter().map(|&t| t as u32));
+                at = end;
+                if !on_prompt(at - start, total) {
+                    return stopped(at - start);
+                }
+            }
         } else {
             let mut rows = Vec::with_capacity(fresh.len());
             for i in &fresh {
                 rows.push(encode_media(&mut self.engine, &self.shared, &i.media)?);
             }
             let embeds: Vec<(usize, &[f32])> = fresh.iter().zip(&rows).map(|(i, r)| (i.span.first, r.as_slice())).collect();
-            self.engine.prefill_with(&prompt[start..], start, &embeds)?
-        };
-        self.history.extend(prompt[start..].iter().map(|&t| t as u32));
-        self.images.extend(fresh.iter().map(|i| i.span));
-        let mut stats = Stats { prefill_tokens: n - start, prefill: t0.elapsed(), reused_tokens: start, ..Stats::default() };
+            logits = self.engine.prefill_with(&prompt[start..], start, &embeds)?;
+            self.history.extend(prompt[start..].iter().map(|&t| t as u32));
+            self.images.extend(fresh.iter().map(|i| i.span));
+            if !on_prompt(total, total) {
+                return stopped(total);
+            }
+        }
+        let mut stats = Stats { prefill_tokens: total, prefill: t0.elapsed(), reused_tokens: start, ..Stats::default() };
         // Greedy decoding without penalties takes the device's own argmax
         // (GPU, DSP) instead of reading the logits back.
         let suppress = self.shared.suppress.clone();
@@ -2742,6 +2845,7 @@ impl Session {
         sampler: &mut Sampler,
         positions: usize,
         opts: &GenerateOptions,
+        on_prompt: &mut dyn FnMut(usize, usize) -> bool,
         write: &mut impl FnMut(&[u8]) -> bool,
     ) -> Result<Stats, Error> {
         if self.engine.decode_on_cpu() {
@@ -2754,23 +2858,29 @@ impl Session {
                 s.lookup_fixed = opts.lookup_fixed;
                 let k = opts.draft_k;
                 match &mut self.draft {
-                    Some(d) => Stats::speculative(s.generate_draft(d, prompt, sampler, positions, k, write)),
-                    None => Stats::speculative(s.generate_lookup(prompt, sampler, positions, opts.lookup, opts.ngram, write)),
+                    Some(d) => Stats::speculative(s.generate_draft(d, prompt, sampler, positions, k, on_prompt, write)),
+                    None => Stats::speculative(s.generate_lookup(prompt, sampler, positions, opts.lookup, opts.ngram, on_prompt, write)),
                 }
             }
             #[cfg(feature = "vulkan")]
             Engine::Gpu(s) => {
                 s.lookup_fixed = opts.lookup_fixed;
-                Stats::speculative(s.generate_lookup(prompt, sampler, positions, opts.lookup, opts.ngram, write).map_err(Error::backend)?)
+                Stats::speculative(s.generate_lookup(prompt, sampler, positions, opts.lookup, opts.ngram, on_prompt, write).map_err(Error::backend)?)
             }
             #[cfg(feature = "hexagon")]
             Engine::Dsp(s) => {
                 s.lookup_fixed = opts.lookup_fixed;
-                Stats::speculative(s.generate_lookup(prompt, sampler, positions, opts.lookup, opts.ngram, write).map_err(Error::backend)?)
+                Stats::speculative(s.generate_lookup(prompt, sampler, positions, opts.lookup, opts.ngram, on_prompt, write).map_err(Error::backend)?)
             }
         })
     }
 }
+
+/// The tokens a prompt is read in between reports to
+/// [`Session::chat_with_progress`]'s `on_prompt` (a stop takes effect at the
+/// next one). On the phone's CPU the batched pass keeps its speed at this
+/// size (plans/app-api.md).
+pub const PROMPT_CHUNK: usize = 256;
 
 /// With a CPU copy of the model for the prompt ([`Backend::GpuWithCpuPrompt`]),
 /// the most new prompt tokens a reused cache runs as GPU decode steps; more
@@ -3002,6 +3112,21 @@ impl Engine {
             #[cfg(feature = "hexagon")]
             Engine::Dsp(s) => s.prefill_with(ids, start, embeds).map_err(Error::backend)?,
         })
+    }
+
+    /// The tokens [`Session::plain`] runs a prompt from `start` in at a
+    /// time, or `None` for all at once: where the backend would not run a
+    /// continued prompt as it runs it whole (a first prompt handed from one
+    /// device to another).
+    fn prompt_chunk(&self, start: usize) -> Option<usize> {
+        let _ = start;
+        match self {
+            Engine::Cpu(_) => Some(PROMPT_CHUNK),
+            #[cfg(feature = "vulkan")]
+            Engine::Gpu(s) => s.prompt_chunk(start, PROMPT_CHUNK),
+            #[cfg(feature = "hexagon")]
+            Engine::Dsp(s) => s.prompt_chunk(start, PROMPT_CHUNK),
+        }
     }
 
     fn prefill(&mut self, ids: &[usize], start: usize) -> Result<Vec<f32>, Error> {
@@ -3335,6 +3460,141 @@ fn detokenize(text: &Text, tokens: &[u32]) -> Result<Vec<u8>, Error> {
 mod tests {
     use super::*;
     use crate::testutil::{golden, host_golden, max_errors, optional_golden};
+
+    /// A conversation of more than one prompt chunk for Supra2.5 (512 positions).
+    fn long_chat() -> Vec<Message> {
+        let story = "The lighthouse keeper counted the ships that passed each night, writing their names in a worn blue book. ".repeat(14);
+        vec![Message::user(format!("{story}\nHow many ships did the keeper count, and where did he write them?"))]
+    }
+
+    /// The prompt in chunks: reports of new tokens (0, 256, all), a stop
+    /// after the first chunk that finishes as a stop with no reply, and a
+    /// next call that reuses the chunk read and answers as a fresh session
+    /// does; the whole prompt's first greedy token as `eval` gives it in one
+    /// pass. A follow-up turn counts only its new tokens.
+    #[test]
+    fn prompt_progress_stops_and_resumes() {
+        let Some(path) = optional_golden("gguf/Supra2.5-65M-fixed.Q4_0.gguf") else { return };
+        let model = Model::load(&path, &LoadOptions { context: 512, ..Default::default() }).unwrap();
+        let opts = GenerateOptions { temperature: Some(0.0), max_tokens: 24, ..Default::default() };
+        let msgs = long_chat();
+        let n = model.session().unwrap().chat_prompt_len(&msgs, &opts).unwrap();
+        assert!(n > PROMPT_CHUNK && n + 24 <= 512, "{n}");
+
+        let mut fresh = model.session().unwrap();
+        let mut reports = Vec::new();
+        let mut want = Vec::new();
+        let st = fresh
+            .chat_with_progress(
+                &msgs,
+                &opts,
+                |d, t| {
+                    reports.push((d, t));
+                    true
+                },
+                |b| {
+                    want.extend_from_slice(b);
+                    true
+                },
+            )
+            .unwrap();
+        assert_eq!(reports, [(0, n), (PROMPT_CHUNK, n), (n, n)]);
+        assert_eq!((st.prefill_tokens, st.reused_tokens), (n, 0));
+        assert!(!want.is_empty());
+
+        // The first reply token against the whole prompt in one pass.
+        let mut one = model.session().unwrap();
+        let ids = model.tokenize(&model.render_chat(&msgs, None).unwrap());
+        assert_eq!(ids.len(), n);
+        let logits = one.eval(&ids, 0).unwrap();
+        let first = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+        let piece = one.piece(ids[n - 1], first).unwrap();
+        assert!(want.starts_with(&piece), "{:?} against {:?}", String::from_utf8_lossy(&piece), String::from_utf8_lossy(&want));
+
+        // Stopped after the first chunk: no reply, a stop, no error.
+        let mut s = model.session().unwrap();
+        let mut got = Vec::new();
+        let st = s.chat_with_progress(
+            &msgs,
+            &opts,
+            |d, _| d == 0,
+            |b| {
+                got.extend_from_slice(b);
+                true
+            },
+        );
+        let st = st.unwrap();
+        assert_eq!((st.finish, st.reply_tokens, st.prefill_tokens), (Finish::Stopped, 0, PROMPT_CHUNK));
+        assert!(got.is_empty());
+        // Sent again: the chunk read is reused, the rest read, the same reply.
+        let mut reports = Vec::new();
+        let st = s
+            .chat_with_progress(
+                &msgs,
+                &opts,
+                |d, t| {
+                    reports.push((d, t));
+                    true
+                },
+                |b| {
+                    got.extend_from_slice(b);
+                    true
+                },
+            )
+            .unwrap();
+        assert_eq!((st.reused_tokens, st.prefill_tokens), (PROMPT_CHUNK, n - PROMPT_CHUNK));
+        assert_eq!(reports, [(0, n - PROMPT_CHUNK), (n - PROMPT_CHUNK, n - PROMPT_CHUNK)]);
+        assert_eq!(got, want);
+
+        // Stopped before the first chunk: nothing read, nothing kept.
+        let mut s = model.session().unwrap();
+        let st = s.chat_with_progress(&msgs, &opts, |_, _| false, |_| true).unwrap();
+        assert_eq!((st.finish, st.prefill_tokens), (Finish::Stopped, 0));
+        let st = s.chat(&msgs, &opts, |_| true).unwrap();
+        assert_eq!(st.reused_tokens, 0);
+
+        // A follow-up turn: its total is the new tokens only.
+        let mut convo = msgs.clone();
+        convo.push(Message::assistant(String::from_utf8_lossy(&want).into_owned()));
+        convo.push(Message::user("Thanks."));
+        let mut reports = Vec::new();
+        let short = GenerateOptions { max_tokens: 4, ..opts.clone() };
+        let st = fresh
+            .chat_with_progress(
+                &convo,
+                &short,
+                |d, t| {
+                    reports.push((d, t));
+                    true
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert!(st.reused_tokens >= n, "{}", st.reused_tokens);
+        assert_eq!(reports.first(), Some(&(0, st.prefill_tokens)));
+        assert_eq!(reports.last(), Some(&(st.prefill_tokens, st.prefill_tokens)));
+    }
+
+    /// With prompt lookup, min-p and the penalties are dropped and said so,
+    /// not refused; without lookup they are kept.
+    #[test]
+    fn lookup_drops_min_p_and_penalties() {
+        let Some(path) = optional_golden("gguf/Supra2.5-65M-fixed.Q4_0.gguf") else { return };
+        let model = Model::load(&path, &LoadOptions { context: 512, ..Default::default() }).unwrap();
+        let shaped = GenerateOptions {
+            temperature: Some(0.0),
+            max_tokens: 8,
+            min_p: 0.05,
+            penalties: Penalties { repeat: 1.1, ..Penalties::default() },
+            ..Default::default()
+        };
+        let msgs = [Message::user("Say hello.")];
+        let st = model.session().unwrap().chat(&msgs, &GenerateOptions { lookup: 4, ..shaped.clone() }, |_| true).unwrap();
+        assert_eq!(st.dropped, Dropped { min_p: true, penalties: true });
+        assert!(st.speculative.is_some());
+        let st = model.session().unwrap().chat(&msgs, &shaped, |_| true).unwrap();
+        assert!(!st.dropped.any());
+    }
 
     /// F5: the API on Whisper tiny: the reference's English transcript of
     /// each speech clip, and its refusals.

@@ -58,6 +58,9 @@ cc -O2 -Icrates/aether-capi/include app.c -Ltarget/release -laether
 | `aether_decide_images(s, request, images, n, &json)` | `aether_decide` with `n` `AetherImage`s (RGB pixels) |
 | `aether_chat_vision(s, msgs, n, temperature, top_p, max_tokens, seed, cb, user, &stats_v2)` | `aether_chat` with pictures (LFM3-VL): `AetherVisionMessage`s ([vision.md](vision.md)) |
 | `aether_chat_json(s, messages_json, tools_json, temperature, top_p, max_tokens, seed, cb, user, &stats_v2, &reply)` | `aether_chat` with OpenAI-style JSON messages and tools; `reply` the assistant message with its `tool_calls`, finish `AETHER_FINISH_TOOL_CALLS` ([tools.md](tools.md)) |
+| `aether_options_default(&opts)` | an `AetherOptions` with the defaults (size set): every sampling setting of one call |
+| `aether_chat_opts(s, msgs, n, &opts, cb, on_prompt, user, &stats_v2)` | `aether_chat` with all settings per call (none kept in the session) and `on_prompt(done, total, user)` told of the prompt's reading in chunks; returning 0 there stops with `AETHER_FINISH_CANCELLED`, the chunks read kept for the next call |
+| `aether_chat_json_opts(s, messages_json, tools_json, &opts, cb, on_prompt, user, &stats_v2, &reply)` | `aether_chat_json` the same way |
 | `aether_has_tools(s)` | 1 if the model renders tools |
 | `aether_chat_vision_prompt_len(s, msgs, n, &len)` | the tokens such a conversation takes, its images included |
 | `aether_open_audio(path, mmproj, cores, max_seq, &s)` | `aether_open` with LFM3-Audio's audio mmproj, for audio in and speech out |

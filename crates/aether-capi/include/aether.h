@@ -77,7 +77,38 @@ typedef struct {
     uint32_t reused_tokens;    /* prompt tokens taken from the KV cache instead */
     uint32_t reply_tokens;     /* reply tokens, an end token not counted */
     int finish;                /* an AETHER_FINISH_* */
+    uint32_t dropped;          /* AETHER_DROPPED_* bits: sampling dropped for lookup */
 } AetherStatsV2;
+
+/* Sampling a call dropped (AetherStatsV2.dropped): prompt lookup checks
+ * drafts against the plain distribution. */
+#define AETHER_DROPPED_MIN_P     1
+#define AETHER_DROPPED_PENALTIES 2
+
+/* Everything one aether_chat_opts / aether_chat_json_opts call samples with;
+ * nothing is kept in the session. Fill it with aether_options_default, then
+ * change fields. Fields are only ever added at the end: size (set by
+ * aether_options_default) says how many bytes the caller has, the rest take
+ * the defaults. */
+typedef struct {
+    size_t size;
+    uint32_t max_tokens;       /* default 256 */
+    uint64_t seed;             /* 0 (default): from the clock */
+    float temperature;         /* negative (default): the model family's */
+    float top_p;               /* negative (default): the family's, and its top-k */
+    int top_k;                 /* -1 (default): as top_p says; 0 off */
+    float min_p;               /* 0 (default) off */
+    float repeat_penalty;      /* 1 (default) off */
+    uint32_t repeat_last_n;    /* default 64 */
+    uint32_t lookup;           /* prompt lookup's draft tokens; 0 (default) off */
+    uint32_t lookup_ngram;     /* default 2, at least 1 */
+    int thinking;              /* -1 (default) the family's, 0 off, 1 on */
+    int hide_think;            /* non-zero: a reasoning span is kept out of on_text */
+} AetherOptions;
+
+/* Reports reading a prompt: done of total new tokens (the tokens the KV cache
+ * already held are not counted). Return non-zero to continue, 0 to stop. */
+typedef int (*AetherProgressCallback)(size_t done, size_t total, void *user);
 
 /* Receives `len` bytes of UTF-8 text (a piece may end inside a multi-byte
  * character; the next piece completes it). Return non-zero to continue,
@@ -195,6 +226,27 @@ int aether_chat_json(AetherSession *session, const char *messages, const char *t
                      AetherTokenCallback on_text, void *user, AetherStatsV2 *stats,
                      const char **reply);
 
+/* The defaults of AetherOptions (size included). */
+void aether_options_default(AetherOptions *out);
+
+/* aether_chat with every setting in opts: aether_set_sampling, _lookup,
+ * _thinking and _hide_think do not apply. on_prompt (NULL: none) is told of
+ * the prompt's reading, before the first chunk and after each (256 new
+ * tokens on the CPU; a first prompt handed from the GPU or DSP to the CPU,
+ * or one with images or clips, in one step). on_prompt returning 0 stops:
+ * the call returns AETHER_OK with AETHER_FINISH_CANCELLED and no reply, and
+ * the cache keeps the chunks read for the next call to reuse. With lookup,
+ * min-p and the penalty are dropped (stats->dropped), not refused. A turn
+ * past the context is AETHER_ERR_CONTEXT. */
+int aether_chat_opts(AetherSession *session, const AetherMessage *msgs, size_t n, const AetherOptions *opts,
+                     AetherTokenCallback on_text, AetherProgressCallback on_prompt, void *user, AetherStatsV2 *stats);
+
+/* aether_chat_json with every setting in opts and on_prompt, as
+ * aether_chat_opts. */
+int aether_chat_json_opts(AetherSession *session, const char *messages, const char *tools, const AetherOptions *opts,
+                          AetherTokenCallback on_text, AetherProgressCallback on_prompt, void *user,
+                          AetherStatsV2 *stats, const char **reply);
+
 /* The full stats of the session's last aether_generate or aether_chat (zeros
  * before the first). stats->size must be set. */
 int aether_last_stats(const AetherSession *session, AetherStatsV2 *stats);
@@ -214,8 +266,8 @@ int aether_set_thinking(AetherSession *session, int thinking);
 /* Sampling beyond the calls' temperature and top_p, for later calls: top_k
  * (-1: as top_p says, 0: off), min_p (0..1, 0 off) and llama.cpp's
  * repetition penalty (repeat_penalty > 0, 1 off, over the last
- * repeat_last_n tokens, prompt included). Min-p and the penalty cannot be
- * combined with prompt lookup. */
+ * repeat_last_n tokens, prompt included). With prompt lookup, min-p and the
+ * penalty are dropped (AetherStatsV2.dropped). */
 int aether_set_sampling(AetherSession *session, int top_k, float min_p, float repeat_penalty, uint32_t repeat_last_n);
 
 /* Prompt lookup decoding for later aether_generate calls: up to k draft
