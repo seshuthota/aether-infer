@@ -12,9 +12,14 @@ cc -O2 -Icrates/aether-capi/include app.c -Ltarget/release -laether
 ## Rules
 
 - Every function returns a code: `AETHER_OK` (0), `AETHER_ERR_ARGUMENT`,
-  `AETHER_ERR_LOAD`, `AETHER_ERR_PANIC` (a bug) or `AETHER_ERR_BACKEND`
-  (the GPU or DSP failed while running). `aether_last_error()` gives the
-  message for the calling thread. Nothing aborts the caller: a Rust panic is
+  `AETHER_ERR_LOAD` (the file is missing, unreadable or malformed),
+  `AETHER_ERR_PANIC` (a bug), `AETHER_ERR_BACKEND` (the GPU or DSP failed
+  while running), `AETHER_ERR_UNSUPPORTED` (this build, phone or backend
+  cannot do it: no usable GPU or DSP, a model with no path there, a request
+  the model has no part for; another backend may) or `AETHER_ERR_CONTEXT`
+  (the prompt plus `max_tokens` does not fit). `aether_last_error()` gives
+  the message for the calling thread, `aether_last_error_code()` the code
+  (for a layer that keeps only "it failed", such as a JNI bridge). Nothing aborts the caller: a Rust panic is
   caught at the boundary and turned into `AETHER_ERR_PANIC`.
 - An `AetherSession *` is opaque; free it once with `aether_close`. Do not
   use one session from two threads at the same time.
@@ -53,6 +58,9 @@ cc -O2 -Icrates/aether-capi/include app.c -Ltarget/release -laether
 | `aether_decide_images(s, request, images, n, &json)` | `aether_decide` with `n` `AetherImage`s (RGB pixels) |
 | `aether_chat_vision(s, msgs, n, temperature, top_p, max_tokens, seed, cb, user, &stats_v2)` | `aether_chat` with pictures (LFM3-VL): `AetherVisionMessage`s ([vision.md](vision.md)) |
 | `aether_chat_json(s, messages_json, tools_json, temperature, top_p, max_tokens, seed, cb, user, &stats_v2, &reply)` | `aether_chat` with OpenAI-style JSON messages and tools; `reply` the assistant message with its `tool_calls`, finish `AETHER_FINISH_TOOL_CALLS` ([tools.md](tools.md)) |
+| `aether_options_default(&opts)` | an `AetherOptions` with the defaults (size set): every sampling setting of one call |
+| `aether_chat_opts(s, msgs, n, &opts, cb, on_prompt, user, &stats_v2)` | `aether_chat` with all settings per call (none kept in the session) and `on_prompt(done, total, user)` told of the prompt's reading in chunks; returning 0 there stops with `AETHER_FINISH_CANCELLED`, the chunks read kept for the next call |
+| `aether_chat_json_opts(s, messages_json, tools_json, &opts, cb, on_prompt, user, &stats_v2, &reply)` | `aether_chat_json` the same way |
 | `aether_has_tools(s)` | 1 if the model renders tools |
 | `aether_chat_vision_prompt_len(s, msgs, n, &len)` | the tokens such a conversation takes, its images included |
 | `aether_open_audio(path, mmproj, cores, max_seq, &s)` | `aether_open` with LFM3-Audio's audio mmproj, for audio in and speech out |
@@ -74,6 +82,7 @@ cc -O2 -Icrates/aether-capi/include app.c -Ltarget/release -laether
 | `aether_speak(s, text, voice, language, temperature, seed, on_audio, user)` | text to 24 kHz mono f32 audio, streamed through `on_audio` (returning 0 stops) |
 | `aether_synthesizer_close(s)` | free the synthesizer |
 | `aether_last_error()` | the last error's message on this thread |
+| `aether_last_error_code()` | the last failed call's code on this thread |
 | `aether_close(s)` | free the session |
 
 `aether_eval` runs positions in order: `pos` may not skip past the

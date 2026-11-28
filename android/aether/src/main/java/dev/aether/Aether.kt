@@ -55,6 +55,12 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         CANCELLED,
         /** The model called tools ([chatJson]). */
         TOOL_CALLS,
+        /**
+         * A reason this version of the Kotlin layer does not know (a newer native library);
+         * check [Stats.replyTokens] rather than assume the reply was cut off. A `when` over
+         * [Finish] should keep an `else` branch: new reasons may be added.
+         */
+        UNKNOWN,
     }
 
     /**
@@ -65,7 +71,54 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
     class Stats(
         val prefillTokens: Int, val prefillMs: Double, val decodeTokens: Int, val decodeMs: Double,
         val reusedTokens: Int = 0, val replyTokens: Int = 0, val finish: Finish = Finish.LENGTH,
+        /** Sampling the call dropped: with [ChatOptions.lookup], min-p and the penalty. */
+        val dropped: Set<Dropped> = emptySet(),
     )
+
+    /** A sampling setting a call dropped ([Stats.dropped]): lookup checks drafts against the plain distribution. */
+    enum class Dropped { MIN_P, PENALTY }
+
+    /**
+     * Everything one [chat] or [chatJson] call with options samples with; nothing is kept in the
+     * session (the setters [setLookup], [setSampling], [setThinking] and [setHideThink] do not
+     * apply to these calls). A null field takes the model family's default.
+     */
+    data class ChatOptions(
+        val maxTokens: Int = 256,
+        /** Null: from the clock. */
+        val seed: Long? = null,
+        val temperature: Float? = null,
+        /** Null: the family's top-p, and its top-k when [topK] is null too. */
+        val topP: Float? = null,
+        /** Null: as [topP] says (the family's with a null topP, else off); 0 off. */
+        val topK: Int? = null,
+        /** 0 off. Dropped with [lookup] ([Stats.dropped]). */
+        val minP: Float = 0f,
+        /** llama.cpp's repetition penalty over the last [repeatLastN] tokens; 1 off. Dropped with [lookup]. */
+        val repeatPenalty: Float = 1f,
+        val repeatLastN: Int = 64,
+        /** Prompt lookup: draft tokens per step (0 off), matched on the last [lookupNgram] tokens. */
+        val lookup: Int = 0,
+        val lookupNgram: Int = 2,
+        /** The template's reasoning switch; null: the family's default. */
+        val thinking: Boolean? = null,
+        /** Keep a reasoning span out of onText. */
+        val hideThink: Boolean = false,
+    ) {
+        internal fun floats() = floatArrayOf(temperature ?: -1f, topP ?: -1f, minP, repeatPenalty)
+        internal fun ints() = intArrayOf(
+            maxTokens, topK ?: -1, repeatLastN, lookup, lookupNgram,
+            when (thinking) { null -> -1; false -> 0; true -> 1 }, if (hideThink) 1 else 0,
+        )
+    }
+
+    /**
+     * Reading the prompt: [done] of [total] new tokens (the tokens the KV cache already holds
+     * are not counted, so a follow-up turn starts at 0). Return false to stop.
+     */
+    fun interface OnPrompt {
+        fun onPrompt(done: Int, total: Int): Boolean
+    }
 
     /**
      * Generates a reply to [prompt]; [chat] uses the model's chat template (one user turn).
@@ -100,6 +153,31 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         }
         val p = Pixels(messages)
         return stats(nativeChatVision(handle, roles, contents, p.counts, p.widths, p.heights, p.rgb, temperature, topP, maxTokens, seed, onText))
+    }
+
+    /**
+     * [chat] with every setting in [options] and [onPrompt] (may be null) told of the prompt's
+     * reading: before the first chunk and after each (256 new tokens on the CPU; on a session
+     * whose first prompt goes from the GPU or DSP to the CPU, that first prompt in one step).
+     * [onPrompt] returning false stops: the call returns [Finish.CANCELLED] with no reply (it
+     * does not throw), and the cache keeps the chunks read, so the next call reuses them. With
+     * [ChatOptions.lookup], min-p and the penalty are dropped ([Stats.dropped]). A turn past
+     * the context throws [AetherException] of kind [AetherException.Kind.CONTEXT_FULL].
+     * Text messages only for now: images and clips go through the other [chat].
+     */
+    fun chat(messages: List<Message>, options: ChatOptions, onPrompt: OnPrompt?, onText: OnText): Stats {
+        check(handle != 0L) { "session is closed" }
+        require(messages.all { it.images.isEmpty() && it.audio.isEmpty() }) { "chat with ChatOptions takes text messages; images and audio go through chat(messages, temperature, ...)" }
+        val (roles, contents) = encode(messages)
+        return stats(nativeChatOpts(handle, roles, contents, options.floats(), options.ints(), options.seed ?: 0L, onPrompt, onText))
+    }
+
+    /** [chatJson] with every setting in [options] and [onPrompt], as [chat] with options. */
+    fun chatJson(messages: String, tools: String?, options: ChatOptions, onPrompt: OnPrompt?, onText: OnText): JsonReply {
+        check(handle != 0L) { "session is closed" }
+        val reply = arrayOfNulls<ByteArray>(1)
+        val st = stats(nativeChatJsonOpts(handle, messages.toByteArray(), tools?.toByteArray(), options.floats(), options.ints(), options.seed ?: 0L, onPrompt, onText, reply))
+        return JsonReply(st, String(reply[0] ?: ByteArray(0)))
     }
 
     /** Whether the model renders tools for [chatJson] (LFM3, Qwen2.5, Qwen3, Qwen3.5, Llama 3, Gemma 4). */
@@ -191,8 +269,17 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
     private fun encode(messages: List<Message>) =
         IntArray(messages.size) { messages[it].role.ordinal } to Array(messages.size) { messages[it].content.toByteArray() }
 
-    private fun stats(s: DoubleArray) =
-        Stats(s[0].toInt(), s[1], s[2].toInt(), s[3], s[4].toInt(), s[5].toInt(), Finish.entries.getOrElse(s[6].toInt()) { Finish.LENGTH })
+    private fun stats(s: DoubleArray): Stats {
+        val dropped = s.getOrElse(7) { 0.0 }.toInt()
+        val set = buildSet {
+            if (dropped and 1 != 0) add(Dropped.MIN_P)
+            if (dropped and 2 != 0) add(Dropped.PENALTY)
+        }
+        return Stats(s[0].toInt(), s[1], s[2].toInt(), s[3], s[4].toInt(), s[5].toInt(), finishOf(s[6].toInt()), set)
+    }
+
+    /** The C ABI's `AETHER_FINISH_*` code; [Finish.UNKNOWN] for one this layer does not know. */
+    private fun finishOf(code: Int) = Finish.entries.getOrNull(code)?.takeIf { it != Finish.UNKNOWN } ?: Finish.UNKNOWN
 
     /**
      * Prompt lookup decoding for later [generate] calls: up to [k] draft
@@ -415,6 +502,15 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         ): DoubleArray
 
         @JvmStatic private external fun nativeChatPromptLen(handle: Long, roles: IntArray, contents: Array<ByteArray>): Int
+
+        @JvmStatic private external fun nativeChatOpts(
+            handle: Long, roles: IntArray, contents: Array<ByteArray>, floats: FloatArray, ints: IntArray, seed: Long, onPrompt: OnPrompt?, onText: OnText,
+        ): DoubleArray
+
+        @JvmStatic private external fun nativeChatJsonOpts(
+            handle: Long, messages: ByteArray, tools: ByteArray?, floats: FloatArray, ints: IntArray, seed: Long, onPrompt: OnPrompt?, onText: OnText,
+            reply: Array<ByteArray?>,
+        ): DoubleArray
 
         @JvmStatic private external fun nativeHasTools(handle: Long): Boolean
 

@@ -100,6 +100,7 @@ class VisionChatTest {
                 fail("a session without a vision encoder must throw")
             } catch (e: IOException) {
                 assertTrue(e.message!!, e.message!!.contains("vision encoder"))
+                assertEquals(AetherException.Kind.UNSUPPORTED, (e as AetherException).kind)
             }
         }
     }

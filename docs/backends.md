@@ -12,7 +12,11 @@ One `Model::load` call, the backend as an option (`aether::Backend`):
 | `DspWithCpuDecode { dir, threads, cores }` | `--features hexagon` | prompt on the DSP, its KV cache (and LFM3's conv states) copied to a CPU copy of the model, decode on the CPU; later turns prompt on the CPU | LFM3 and Gemma 4 (the DSP's per-layer path); uniform models are `Unsupported` |
 
 A build without a backend's feature loads to an `ErrorKind::Unsupported`
-error; so does a model the backend has no path for.
+error; so do a phone without a usable GPU or DSP, and a model or a matrix
+format the backend has no path for (Qwen3 and Qwen3.5 on the GPU and the
+DSP). The CPU may still run it; a `Load` error (a bad file) it would not.
+In the C ABI that is `AETHER_ERR_UNSUPPORTED`, in the AAR an
+`AetherException` of kind `UNSUPPORTED`.
 
 ## CPU
 
@@ -73,7 +77,7 @@ error; so does a model the backend has no path for.
   directory: an app's files directory, or next to the executable by
   default) and loaded by FastRPC from there. **Unsigned modules load only
   on some devices**: those that allow unsigned cDSP processes (the iQOO 13
-  used here does). On a locked phone the load fails with a `Load` error;
+  used here does). On a locked phone the load fails with an `Unsupported` error;
   CPU and GPU are the portable paths.
 - **What runs there.** The prompt in batches on HMX (the matrix unit) for
   Q4_0, in 8-token passes on HVX for Q4_K_M, then one DSP call per decode

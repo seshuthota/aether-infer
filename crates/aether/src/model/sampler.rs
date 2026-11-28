@@ -62,7 +62,7 @@ impl Penalties {
         Ok(())
     }
 
-    fn off(&self) -> bool {
+    pub(crate) fn off(&self) -> bool {
         self.last_n == 0 || (self.repeat == 1.0 && self.frequency == 0.0 && self.presence == 0.0)
     }
 }

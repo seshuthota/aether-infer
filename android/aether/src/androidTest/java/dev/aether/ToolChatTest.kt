@@ -70,6 +70,7 @@ class ToolChatTest {
                 fail("bad JSON must throw")
             } catch (e: IOException) {
                 assertTrue(e.message!!, e.message!!.contains("messages"))
+                assertEquals(AetherException.Kind.ARGUMENT, (e as AetherException).kind)
             }
         }
     }

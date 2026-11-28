@@ -98,9 +98,10 @@ class MainActivity : Activity() {
         status = TextView(this).apply { textSize = 12f }
         scroll = ScrollView(this).apply { addView(output) }
 
+        // The model on a row of its own: beside the other settings a phone's
+        // width left it no room for its name.
         val settings = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            addView(models, LinearLayout.LayoutParams(0, -2, 1f))
             addView(cores)
             addView(chat)
             addView(lookup)
@@ -114,6 +115,7 @@ class MainActivity : Activity() {
         }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            addView(models, LinearLayout.LayoutParams(-1, -2))
             addView(settings)
             addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
             addView(status)
@@ -204,7 +206,10 @@ class MainActivity : Activity() {
                     // Drop the oldest turns until the conversation and a whole reply fit.
                     val s = session!!
                     var dropped = 0
-                    while (conversation.size > 1 && s.promptLength(conversation) + MAX_TOKENS > s.contextLength) {
+                    // A reply of up to MAX_TOKENS, or half the context for a model whose
+                    // context is short (Supra2.5: 512): the latest message always fits.
+                    val budget = minOf(MAX_TOKENS, s.contextLength / 2)
+                    while (conversation.size > 1 && s.promptLength(conversation) + budget > s.contextLength) {
                         // A user message and its reply go together.
                         do {
                             conversation.removeAt(0)
@@ -215,7 +220,10 @@ class MainActivity : Activity() {
                     // A stopped reply stays in the conversation as far as it got; a failed
                     // turn leaves it as it was.
                     try {
-                        s.chat(conversation, 0.7f, 0.9f, MAX_TOKENS, seed, onText).also {
+                        // The reply takes what room is left, up to MAX_TOKENS.
+                        val room = minOf(MAX_TOKENS, s.contextLength - s.promptLength(conversation))
+                        if (room <= 0) throw IllegalStateException("the message (${s.promptLength(conversation)} tokens) fills the context (${s.contextLength})")
+                        s.chat(conversation, 0.7f, 0.9f, room, seed, onText).also {
                             conversation.add(Aether.Message(Aether.Role.ASSISTANT, reply.toString()))
                         }
                     } catch (e: Exception) {
@@ -223,7 +231,7 @@ class MainActivity : Activity() {
                         throw e
                     }
                 } else {
-                    session!!.generate(text, false, 0.7f, 0.9f, MAX_TOKENS, seed, onText)
+                    session!!.let { it.generate(text, false, 0.7f, 0.9f, minOf(MAX_TOKENS, it.contextLength / 2), seed, onText) }
                 }
                 ui { status.text = describe(st) }
             } catch (e: Exception) {

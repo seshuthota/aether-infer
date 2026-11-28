@@ -501,10 +501,11 @@ impl Session {
         steps: usize,
         k: usize,
         ngram: usize,
+        on_prompt: &mut dyn FnMut(usize, usize) -> bool,
         emit: impl FnMut(&[u8]) -> bool,
     ) -> (Stats, Lookup) {
         let k = k.min(crate::model::transformer::MAX_DRAFT - 1);
-        self.generate_speculative(prompt, sampler, steps, k, |_, hist, max| lookup_draft(hist, ngram, k.min(max)).to_vec(), emit)
+        self.generate_speculative(prompt, sampler, steps, k, |_, hist, max| lookup_draft(hist, ngram, k.min(max)).to_vec(), on_prompt, emit)
     }
 
     /// Speculative decoding with a small draft model of the same family
@@ -521,6 +522,7 @@ impl Session {
         sampler: &mut Sampler,
         steps: usize,
         k: usize,
+        on_prompt: &mut dyn FnMut(usize, usize) -> bool,
         emit: impl FnMut(&[u8]) -> bool,
     ) -> (Stats, Lookup) {
         let k = k.min(crate::model::transformer::MAX_DRAFT - 1);
@@ -539,7 +541,8 @@ impl Session {
             draft.fed.extend_from_slice(&tokens[..np - 1]);
         }
         let ahead = t0.elapsed();
-        let (mut stats, look) = self.generate_speculative(prompt, sampler, steps, k, |target, hist, max| draft.propose(target, hist, k.min(max)), emit);
+        let (mut stats, look) =
+            self.generate_speculative(prompt, sampler, steps, k, |target, hist, max| draft.propose(target, hist, k.min(max)), on_prompt, emit);
         stats.prefill += ahead;
         (stats, look)
     }
@@ -557,6 +560,7 @@ impl Session {
         steps: usize,
         k: usize,
         mut propose: impl FnMut(&mut Transformer, &[usize], usize) -> Vec<usize>,
+        on_prompt: &mut dyn FnMut(usize, usize) -> bool,
         mut emit: impl FnMut(&[u8]) -> bool,
     ) -> (Stats, Lookup) {
         let steps = steps.min(self.model.config.seq_len);
@@ -565,9 +569,15 @@ impl Session {
         let mut len = DraftLen::new(k);
         let np = hist.len().min(steps);
         let t0 = Instant::now();
-        let mut next = sampler.pick(&mut self.model.forward_batch(&hist[..np], 0).to_vec());
+        let model = &mut self.model;
+        let read = prompt_reported(&hist[..np], Some(crate::api::PROMPT_CHUNK), on_prompt, |part, at| Ok::<_, ()>(model.forward_batch(part, at).to_vec()));
         stats.prefill = t0.elapsed();
-        stats.prefill_tokens = np;
+        let Ok((done, Some(mut logits))) = read else {
+            stats.prefill_tokens = read.map_or(0, |(done, _)| done);
+            return (stats, look);
+        };
+        stats.prefill_tokens = done;
+        let mut next = sampler.pick(&mut logits);
         let t1 = Instant::now();
         let vocab = self.model.config.vocab_size;
         // `pos`: positions in the cache; `next` is certain but not yet in it.
@@ -730,8 +740,12 @@ impl GpuSession {
     fn open_with(path: &Path, max_seq: usize, opt: crate::model::gpu::Options) -> io::Result<GpuSession> {
         let (config, weights, g) = gguf::load(path, max_seq)?;
         let text = Text::from_gguf(&g)?;
-        let gpu = crate::kernels::vulkan::Gpu::new().map_err(io::Error::other)?;
-        let model = crate::model::gpu::GpuNet::with(&gpu, config, weights, opt).map_err(io::Error::other)?;
+        config.device_path().map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
+        // No usable Vulkan device: this phone cannot, rather than a fault.
+        let gpu = crate::kernels::vulkan::Gpu::new().map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
+        // Its refusals (a layer kind, a format, a head size) are what this
+        // backend has no path for: the CPU may run the model.
+        let model = crate::model::gpu::GpuNet::with(&gpu, config, weights, opt).map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
         Ok(GpuSession { model, gpu, text: Arc::new(text), cpu: None, decode: None, decode_cores: Vec::new(), lookup_fixed: false, vision: None, audio: None })
     }
 
@@ -794,8 +808,13 @@ impl GpuSession {
             ));
         }
         let text = Text::from_gguf(&g)?;
-        let gpu = crate::kernels::vulkan::Gpu::new().map_err(io::Error::other)?;
-        let model = crate::model::gpu::GpuNet::with(&gpu, config, weights, crate::model::gpu::Options::default()).map_err(io::Error::other)?;
+        config.device_path().map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
+        // No usable Vulkan device: this phone cannot, rather than a fault.
+        let gpu = crate::kernels::vulkan::Gpu::new().map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
+        // Its refusals (a layer kind, a format, a head size) are what this
+        // backend has no path for: the CPU may run the model.
+        let model = crate::model::gpu::GpuNet::with(&gpu, config, weights, crate::model::gpu::Options::default())
+            .map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
         // The CPU copy wants the memory; after the upload the GPU reads only
         // its own buffers (and the embedding/table rows the CPU shares).
         model.release_uploaded();
@@ -928,7 +947,7 @@ impl GpuSession {
         let np = tokens.len().min(steps);
         let mut stats = Stats { prefill_tokens: np, ..Stats::default() };
         let t0 = Instant::now();
-        let mut logits = self.prompt(&tokens[..np])?;
+        let mut logits = self.prefill(&tokens[..np], 0)?;
         stats.prefill = t0.elapsed();
         let (t1, mut pos, mut token) = (Instant::now(), np, tokens[np - 1]);
         // Greedy decoding takes the GPU's argmax instead of reading the
@@ -957,8 +976,17 @@ impl GpuSession {
         Ok(stats)
     }
 
-    fn prompt(&mut self, tokens: &[usize]) -> Result<Vec<f32>, String> {
-        self.prefill(tokens, 0)
+    /// The tokens a prompt from `start` is run in at a time (at least
+    /// `want`, a whole number of the device's batches), or `None` for all
+    /// at once: a first prompt that is handed to another device (the CPU's
+    /// for a GPU decode, the GPU's for a CPU decode) runs whole, as later
+    /// chunks would go elsewhere.
+    pub(crate) fn prompt_chunk(&self, start: usize, want: usize) -> Option<usize> {
+        if self.cpu.is_some() || self.decode.is_some() {
+            return (start > 0).then_some(want);
+        }
+        let b = self.model.batch().max(1);
+        Some(want.div_ceil(b) * b)
     }
 
     /// Whether prompts run on a CPU copy of the model.
@@ -986,6 +1014,7 @@ impl GpuSession {
         steps: usize,
         k: usize,
         ngram: usize,
+        on_prompt: &mut dyn FnMut(usize, usize) -> bool,
         mut emit: impl FnMut(&[u8]) -> bool,
     ) -> Result<(Stats, Lookup), String> {
         let steps = steps.min(self.model.config().seq_len);
@@ -995,9 +1024,12 @@ impl GpuSession {
         let mut len = DraftLen::new(k);
         let np = hist.len().min(steps);
         let t0 = Instant::now();
-        let mut next = sampler.pick(&mut self.prompt(&hist[..np])?);
+        let chunk = self.prompt_chunk(0, crate::api::PROMPT_CHUNK);
+        let (done, logits) = prompt_reported(&hist[..np], chunk, on_prompt, |part, at| self.prefill(part, at))?;
         stats.prefill = t0.elapsed();
-        stats.prefill_tokens = np;
+        stats.prefill_tokens = done;
+        let Some(mut logits) = logits else { return Ok((stats, look)) };
+        let mut next = sampler.pick(&mut logits);
         let t1 = Instant::now();
         let vocab = self.model.config().vocab_size;
         // `pos`: positions in the cache; `next` is certain but not yet in it.
@@ -1100,13 +1132,19 @@ impl DspSession {
             eprintln!("dsp load: gguf and tokenizer {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
         }
         let t = std::time::Instant::now();
-        let dsp = crate::kernels::hexagon::Dsp::open(dir).map_err(io::Error::other)?;
+        config.device_path().map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
+        // FastRPC missing or the unsigned module refused (a locked phone):
+        // this phone cannot, rather than a fault.
+        let dsp = crate::kernels::hexagon::Dsp::open(dir).map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
         if prof {
             eprintln!("dsp load: Dsp::open {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
         }
         // The per-layer path caps by what HMX fits (LFM3: 192, Gemma: 128).
         let batch = if config.uniform() { Self::BATCH } else { 192 }.min(config.seq_len);
-        let model = crate::model::dsp::DspModel::new(&dsp, config, weights, threads, batch, false).map_err(io::Error::other)?;
+        // Its refusals (a layer kind, a format, a head size) are what this
+        // backend has no path for: the CPU may run the model.
+        let model =
+            crate::model::dsp::DspModel::new(&dsp, config, weights, threads, batch, false).map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
         Ok(DspSession { model, vision: None, dsp, text: Arc::new(text), lookup_fixed: false, decode: None, decode_cores: Vec::new() })
     }
 
@@ -1150,7 +1188,7 @@ impl DspSession {
         let np = tokens.len().min(steps);
         let mut stats = Stats { prefill_tokens: np, ..Stats::default() };
         let t0 = Instant::now();
-        let mut logits = self.prompt(&tokens[..np])?;
+        let mut logits = self.prefill(&tokens[..np], 0)?;
         stats.prefill = t0.elapsed();
         let (t1, mut pos, mut token) = (Instant::now(), np, tokens[np - 1]);
         // Greedy decoding takes the DSP's argmax instead of reading the logits.
@@ -1174,8 +1212,14 @@ impl DspSession {
         Ok(stats)
     }
 
-    fn prompt(&mut self, tokens: &[usize]) -> Result<Vec<f32>, String> {
-        self.prefill(tokens, 0)
+    /// As the GPU session's `prompt_chunk`: a first prompt handed to the
+    /// CPU's decode runs whole.
+    pub(crate) fn prompt_chunk(&self, start: usize, want: usize) -> Option<usize> {
+        if self.decode.is_some() {
+            return (start > 0).then_some(want);
+        }
+        let b = self.model.batch.max(1);
+        Some(want.div_ceil(b) * b)
     }
 
     /// Runs `tokens` from position `start` (the KV cache holds 0..start) in
@@ -1236,6 +1280,7 @@ impl DspSession {
         steps: usize,
         k: usize,
         ngram: usize,
+        on_prompt: &mut dyn FnMut(usize, usize) -> bool,
         mut emit: impl FnMut(&[u8]) -> bool,
     ) -> Result<(Stats, Lookup), String> {
         let steps = steps.min(self.model.config.seq_len);
@@ -1246,9 +1291,12 @@ impl DspSession {
         let mut len = DraftLen::new(k);
         let np = hist.len().min(steps);
         let t0 = Instant::now();
-        let mut next = sampler.pick(&mut self.prompt(&hist[..np])?);
+        let chunk = self.prompt_chunk(0, crate::api::PROMPT_CHUNK);
+        let (done, logits) = prompt_reported(&hist[..np], chunk, on_prompt, |part, at| self.prefill(part, at))?;
         stats.prefill = t0.elapsed();
-        stats.prefill_tokens = np;
+        stats.prefill_tokens = done;
+        let Some(mut logits) = logits else { return Ok((stats, look)) };
+        let mut next = sampler.pick(&mut logits);
         let t1 = Instant::now();
         let vocab = self.model.config.vocab_size;
         // `pos`: positions in the cache; `next` is certain but not yet in it.
@@ -1326,6 +1374,33 @@ impl DspSession {
             _ => None,
         }
     }
+}
+
+/// `tokens` from position 0 through `run(part, at)` in chunks of `chunk`
+/// (`None`: all at once), asking `on_prompt(done, total)` before the first
+/// and after each: the tokens read and the last chunk's logits, `None` for
+/// them when it said stop.
+fn prompt_reported<E>(
+    tokens: &[usize],
+    chunk: Option<usize>,
+    on_prompt: &mut dyn FnMut(usize, usize) -> bool,
+    mut run: impl FnMut(&[usize], usize) -> Result<Vec<f32>, E>,
+) -> Result<(usize, Option<Vec<f32>>), E> {
+    let n = tokens.len();
+    if !on_prompt(0, n) {
+        return Ok((0, None));
+    }
+    let chunk = chunk.unwrap_or(n).max(1);
+    let (mut at, mut logits) = (0, Vec::new());
+    while at < n {
+        let end = (at + chunk).min(n);
+        logits = run(&tokens[at..end], at)?;
+        at = end;
+        if !on_prompt(at, n) {
+            return Ok((at, None));
+        }
+    }
+    Ok((at, Some(logits)))
 }
 
 #[cfg(test)]
@@ -1413,7 +1488,7 @@ mod tests {
         for p in 0..prompt_tokens.len() - 1 {
             out.extend(s.text.piece(prompt_tokens[p], prompt_tokens[p + 1]));
         }
-        let (stats, look) = s.generate_lookup("Once upon a time", &mut Sampler::unchecked(0.0, 0.9, 0, 1), 64, 4, 1, |b| {
+        let (stats, look) = s.generate_lookup("Once upon a time", &mut Sampler::unchecked(0.0, 0.9, 0, 1), 64, 4, 1, &mut |_, _| true, |b| {
             out.extend_from_slice(b);
             true
         });
@@ -1435,7 +1510,7 @@ mod tests {
         for p in 0..prompt.len() - 1 {
             out.extend(s.text.piece(prompt[p], prompt[p + 1]));
         }
-        let (stats, look) = s.generate_draft(&mut draft, "Once upon a time", &mut Sampler::unchecked(0.0, 0.9, 0, 1), 64, 4, |b| {
+        let (stats, look) = s.generate_draft(&mut draft, "Once upon a time", &mut Sampler::unchecked(0.0, 0.9, 0, 1), 64, 4, &mut |_, _| true, |b| {
             out.extend_from_slice(b);
             true
         });
@@ -1476,7 +1551,7 @@ mod tests {
         }
         let mut draft = Drafter::new(Session::open(&qad, None, 64, Format::F32, None).unwrap());
         let mut spec: Vec<Vec<u8>> = Vec::new();
-        let (_, look) = s.generate_draft(&mut draft, prompt, &mut Sampler::unchecked(0.0, 0.9, 0, 1), steps, 4, |b| {
+        let (_, look) = s.generate_draft(&mut draft, prompt, &mut Sampler::unchecked(0.0, 0.9, 0, 1), steps, 4, &mut |_, _| true, |b| {
             spec.push(b.to_vec());
             true
         });
@@ -1546,7 +1621,7 @@ mod tests {
         .unwrap();
         let mut looked = Vec::new();
         let (stats, look) = s
-            .generate_lookup(prompt, &mut Sampler::unchecked(0.0, 0.9, 0, 1), 96, 4, 2, |b| {
+            .generate_lookup(prompt, &mut Sampler::unchecked(0.0, 0.9, 0, 1), 96, 4, 2, &mut |_, _| true, |b| {
                 looked.extend_from_slice(b);
                 true
             })
@@ -1579,7 +1654,7 @@ mod tests {
         .unwrap();
         let mut looked = Vec::new();
         let (stats, look) = s
-            .generate_lookup(prompt, &mut Sampler::unchecked(0.0, 0.9, 0, 1), 96, 4, 2, |b| {
+            .generate_lookup(prompt, &mut Sampler::unchecked(0.0, 0.9, 0, 1), 96, 4, 2, &mut |_, _| true, |b| {
                 looked.extend_from_slice(b);
                 true
             })

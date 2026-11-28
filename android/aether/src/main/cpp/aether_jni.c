@@ -3,7 +3,8 @@
  * Strings arrive as byte[] of UTF-8 (Kotlin's String.toByteArray()), not
  * jstring: JNI's GetStringUTFChars gives "modified UTF-8", which encodes
  * emoji and NUL differently from the real UTF-8 the engine expects.
- * Errors become a java.io.IOException carrying aether_last_error(). */
+ * Errors become a dev.aether.AetherException (an IOException) carrying
+ * aether_last_error() and aether_last_error_code(). */
 #include <jni.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,9 +20,19 @@ static char *cstr(JNIEnv *env, jbyteArray a) {
     return s;
 }
 
+/* A dev.aether.AetherException with the failure's code (an IOException). */
 static void throw_error(JNIEnv *env) {
-    jclass c = (*env)->FindClass(env, "java/io/IOException");
-    (*env)->ThrowNew(env, c, aether_last_error());
+    jclass c = (*env)->FindClass(env, "dev/aether/AetherException");
+    jmethodID init = c ? (*env)->GetMethodID(env, c, "<init>", "(ILjava/lang/String;)V") : NULL;
+    jstring msg = init ? (*env)->NewStringUTF(env, aether_last_error()) : NULL;
+    jobject e = msg ? (*env)->NewObject(env, c, init, (jint)aether_last_error_code(), msg) : NULL;
+    if (e) {
+        (*env)->Throw(env, (jthrowable)e);
+        return;
+    }
+    /* The class missing (a minified app without the AAR's rules): the old IOException. */
+    (*env)->ExceptionClear(env);
+    (*env)->ThrowNew(env, (*env)->FindClass(env, "java/io/IOException"), aether_last_error());
 }
 
 JNIEXPORT jlong JNICALL
@@ -144,7 +155,49 @@ struct callback {
     JNIEnv *env;
     jobject target;
     jmethodID on_text;
+    jobject prompt_target; /* an Aether.OnPrompt, or NULL */
+    jmethodID on_prompt;
 };
+
+static int on_prompt(size_t done, size_t total, void *user) {
+    struct callback *cb = user;
+    JNIEnv *env = cb->env;
+    jboolean go = (*env)->CallBooleanMethod(env, cb->prompt_target, cb->on_prompt, (jint)done, (jint)total);
+    /* A Kotlin exception stops reading; it is rethrown on return. */
+    return !(*env)->ExceptionCheck(env) && go;
+}
+
+/* on_text and, if prompt_target is given, on_prompt for one call. */
+static struct callback callbacks(JNIEnv *env, jobject target, jobject prompt_target) {
+    struct callback cb = {env, target, (*env)->GetMethodID(env, (*env)->GetObjectClass(env, target), "onText", "([B)Z"), prompt_target, NULL};
+    if (prompt_target) cb.on_prompt = (*env)->GetMethodID(env, (*env)->GetObjectClass(env, prompt_target), "onPrompt", "(II)Z");
+    return cb;
+}
+
+/* ChatOptions as Kotlin passes it: floats {temperature, top_p, min_p,
+ * repeat_penalty}, ints {max_tokens, top_k, repeat_last_n, lookup,
+ * lookup_ngram, thinking, hide_think}, the seed. */
+static AetherOptions chat_options(JNIEnv *env, jfloatArray floats, jintArray ints, jlong seed) {
+    AetherOptions o;
+    aether_options_default(&o);
+    jfloat f[4];
+    jint i[7];
+    (*env)->GetFloatArrayRegion(env, floats, 0, 4, f);
+    (*env)->GetIntArrayRegion(env, ints, 0, 7, i);
+    o.temperature = f[0];
+    o.top_p = f[1];
+    o.min_p = f[2];
+    o.repeat_penalty = f[3];
+    o.max_tokens = (uint32_t)i[0];
+    o.top_k = i[1];
+    o.repeat_last_n = (uint32_t)i[2];
+    o.lookup = (uint32_t)i[3];
+    o.lookup_ngram = (uint32_t)i[4];
+    o.thinking = i[5];
+    o.hide_think = i[6];
+    o.seed = (uint64_t)seed;
+    return o;
+}
 
 static int on_text(const uint8_t *bytes, size_t len, void *user) {
     struct callback *cb = user;
@@ -160,17 +213,17 @@ static int on_text(const uint8_t *bytes, size_t len, void *user) {
 
 /* The full stats of the session's last call as Kotlin reads them:
  * {prefill tokens, prefill ms, decode tokens, decode ms, reused tokens,
- * reply tokens, finish}. */
+ * reply tokens, finish, dropped}. */
 static jdoubleArray stats_array(JNIEnv *env, AetherSession *s) {
     AetherStatsV2 st = {.size = sizeof st};
     if (aether_last_stats(s, &st) != AETHER_OK) {
         throw_error(env);
         return NULL;
     }
-    jdouble v[7] = {st.prefill_tokens, st.prefill_ms,    st.decode_tokens, st.decode_ms,
-                    st.reused_tokens,  st.reply_tokens, st.finish};
-    jdoubleArray out = (*env)->NewDoubleArray(env, 7);
-    (*env)->SetDoubleArrayRegion(env, out, 0, 7, v);
+    jdouble v[8] = {st.prefill_tokens, st.prefill_ms,    st.decode_tokens, st.decode_ms,
+                    st.reused_tokens,  st.reply_tokens, st.finish,        st.dropped};
+    jdoubleArray out = (*env)->NewDoubleArray(env, 8);
+    (*env)->SetDoubleArrayRegion(env, out, 0, 8, v);
     return out;
 }
 
@@ -201,8 +254,7 @@ JNIEXPORT jdoubleArray JNICALL
 Java_dev_aether_Aether_nativeGenerate(JNIEnv *env, jclass cls, jlong handle, jbyteArray prompt, jboolean chat,
                                            jfloat temperature, jfloat top_p, jint max_tokens, jlong seed, jobject target) {
     (void)cls;
-    jclass tc = (*env)->GetObjectClass(env, target);
-    struct callback cb = {env, target, (*env)->GetMethodID(env, tc, "onText", "([B)Z")};
+    struct callback cb = callbacks(env, target, NULL);
     char *p = cstr(env, prompt);
     int code = aether_generate((AetherSession *)(intptr_t)handle, p, chat, temperature, top_p, (uint32_t)max_tokens,
                                (uint64_t)seed, on_text, &cb, NULL);
@@ -220,8 +272,7 @@ JNIEXPORT jdoubleArray JNICALL
 Java_dev_aether_Aether_nativeChat(JNIEnv *env, jclass cls, jlong handle, jintArray roles, jobjectArray contents,
                                   jfloat temperature, jfloat top_p, jint max_tokens, jlong seed, jobject target) {
     (void)cls;
-    jclass tc = (*env)->GetObjectClass(env, target);
-    struct callback cb = {env, target, (*env)->GetMethodID(env, tc, "onText", "([B)Z")};
+    struct callback cb = callbacks(env, target, NULL);
     jsize n;
     AetherMessage *m = messages(env, roles, contents, &n);
     if (!m) {
@@ -239,6 +290,55 @@ Java_dev_aether_Aether_nativeChat(JNIEnv *env, jclass cls, jlong handle, jintArr
     return stats_array(env, s);
 }
 
+/* aether_chat_opts; returns the stats as stats_array does. */
+JNIEXPORT jdoubleArray JNICALL
+Java_dev_aether_Aether_nativeChatOpts(JNIEnv *env, jclass cls, jlong handle, jintArray roles, jobjectArray contents, jfloatArray floats,
+                                      jintArray ints, jlong seed, jobject prompt_target, jobject target) {
+    (void)cls;
+    struct callback cb = callbacks(env, target, prompt_target);
+    AetherOptions o = chat_options(env, floats, ints, seed);
+    jsize n;
+    AetherMessage *m = messages(env, roles, contents, &n);
+    if (!m) {
+        (*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/OutOfMemoryError"), "messages");
+        return NULL;
+    }
+    AetherSession *s = (AetherSession *)(intptr_t)handle;
+    int code = aether_chat_opts(s, m, (size_t)n, &o, on_text, prompt_target ? on_prompt : NULL, &cb, NULL);
+    free_messages(m, n);
+    if ((*env)->ExceptionCheck(env)) return NULL;
+    if (code != AETHER_OK) {
+        throw_error(env);
+        return NULL;
+    }
+    return stats_array(env, s);
+}
+
+/* aether_chat_json_opts; the reply as nativeChatJson's, the stats as stats_array does. */
+JNIEXPORT jdoubleArray JNICALL
+Java_dev_aether_Aether_nativeChatJsonOpts(JNIEnv *env, jclass cls, jlong handle, jbyteArray messages, jbyteArray tools, jfloatArray floats,
+                                          jintArray ints, jlong seed, jobject prompt_target, jobject target, jobjectArray reply) {
+    (void)cls;
+    struct callback cb = callbacks(env, target, prompt_target);
+    AetherOptions o = chat_options(env, floats, ints, seed);
+    char *m = cstr(env, messages), *t = cstr(env, tools);
+    AetherSession *s = (AetherSession *)(intptr_t)handle;
+    const char *json = NULL;
+    int code = aether_chat_json_opts(s, m, t, &o, on_text, prompt_target ? on_prompt : NULL, &cb, NULL, &json);
+    free(m);
+    free(t);
+    if ((*env)->ExceptionCheck(env)) return NULL;
+    if (code != AETHER_OK) {
+        throw_error(env);
+        return NULL;
+    }
+    jsize len = (jsize)strlen(json);
+    jbyteArray out = (*env)->NewByteArray(env, len);
+    (*env)->SetByteArrayRegion(env, out, 0, len, (const jbyte *)json);
+    (*env)->SetObjectArrayElement(env, reply, 0, out);
+    return stats_array(env, s);
+}
+
 JNIEXPORT jboolean JNICALL
 Java_dev_aether_Aether_nativeHasTools(JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
@@ -253,8 +353,7 @@ Java_dev_aether_Aether_nativeChatJson(JNIEnv *env, jclass cls, jlong handle, jby
                                       jfloat temperature, jfloat top_p, jint max_tokens, jlong seed, jobject target,
                                       jobjectArray reply) {
     (void)cls;
-    jclass tc = (*env)->GetObjectClass(env, target);
-    struct callback cb = {env, target, (*env)->GetMethodID(env, tc, "onText", "([B)Z")};
+    struct callback cb = callbacks(env, target, NULL);
     char *m = cstr(env, messages), *t = cstr(env, tools);
     AetherSession *s = (AetherSession *)(intptr_t)handle;
     const char *json = NULL;
@@ -369,8 +468,7 @@ Java_dev_aether_Aether_nativeChatVision(JNIEnv *env, jclass cls, jlong handle, j
                                         jintArray widths, jintArray heights, jbyteArray rgb, jfloat temperature, jfloat top_p,
                                         jint max_tokens, jlong seed, jobject target) {
     (void)cls;
-    jclass tc = (*env)->GetObjectClass(env, target);
-    struct callback cb = {env, target, (*env)->GetMethodID(env, tc, "onText", "([B)Z")};
+    struct callback cb = callbacks(env, target, NULL);
     struct vision v;
     if (!vision_messages(env, roles, contents, counts, widths, heights, rgb, &v)) return NULL;
     AetherSession *s = (AetherSession *)(intptr_t)handle;
@@ -493,8 +591,7 @@ Java_dev_aether_Aether_nativeChatAudio(JNIEnv *env, jclass cls, jlong handle, ji
                                        jintArray rates, jintArray lengths, jfloatArray samples, jfloat temperature, jfloat top_p,
                                        jint max_tokens, jlong seed, jobject target) {
     (void)cls;
-    jclass tc = (*env)->GetObjectClass(env, target);
-    struct callback cb = {env, target, (*env)->GetMethodID(env, tc, "onText", "([B)Z")};
+    struct callback cb = callbacks(env, target, NULL);
     struct clips v;
     if (!audio_messages(env, roles, contents, counts, rates, lengths, samples, &v)) return NULL;
     AetherSession *s = (AetherSession *)(intptr_t)handle;
@@ -812,7 +909,7 @@ Java_dev_aether_Aether_nativeChatSpeech(JNIEnv *env, jclass cls, jlong handle, j
                                         jint max_tokens, jlong seed, jobject text_target, jobject audio_target) {
     (void)cls;
     struct speech_callbacks cb = {
-        {env, text_target, (*env)->GetMethodID(env, (*env)->GetObjectClass(env, text_target), "onText", "([B)Z")},
+        callbacks(env, text_target, NULL),
         {env, audio_target, (*env)->GetMethodID(env, (*env)->GetObjectClass(env, audio_target), "onAudio", "([F)Z")},
     };
     struct clips v;

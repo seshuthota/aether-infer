@@ -120,3 +120,6 @@ name = "mem_read"
 
 [[example]]
 name = "attn_bench"
+
+[[example]]
+name = "prompt_chunks"
