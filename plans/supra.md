@@ -175,3 +175,27 @@ LFM3 Q4_K_M's KL against BF16 (20 chunks) is 0.1150 with `smmla` and
 0.1182 without (the PC: 0.1150). An 8-chunk run had pointed the other way
 (0.0935 against 0.0846): noise. The test now bounds only the f16 run
 against the f32 run's own distance (`084d49e`).
+
+## S7: past 1000 tok/s with context
+
+S6 reached 1232 tok/s at depth 0; at depth 256 (f16 cache) decode stayed
+near 940. Q4_0, 6 threads (cores 2-7), tg128, alternated A/B
+(`ab2.sh`), each run under 40 °C, caps 2.92/3.07 GHz, on battery:
+
+| Change | d0 | d256 |
+| --- | --- | --- |
+| No allocation per product or layer (`99620b9`) | even | even |
+| Thread shares by core speed | even (the caps put the cores at about the same clock) | dropped |
+| Prefetch in decode attention | 1364-1391 → 1399-1400 | 879-999 → 1084-1099 (+9-10 %); 1 thread 278-281 → 318 (+14 %) |
+
+- Attention was waiting on memory: in the model about 48 ns per head and
+  position against 26 in a warm micro-benchmark (`attn_bench`). Each
+  layer's cache comes back from DRAM as 128 bytes (f16) of every 1280-byte
+  K/V row, a stride the hardware prefetcher does not follow.
+  `KvRow::prefetch` (`prfm pldl1keep`) asks for the next block's keys and
+  the block's values while scores are computed (`group_fixed`).
+- `attn_bench` alone does not show it (warm 8.6 → 9.7 ns, cold f16 12.0 →
+  10.7): the gain is in the model, where the rows are cold.
+- Greedy output unchanged (300 tokens, f32 and f16 caches: same md5).
+- Next levers: the spin and imbalance between products, and a head-major
+  cache layout (each head's rows contiguous).

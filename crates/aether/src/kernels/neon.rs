@@ -289,8 +289,15 @@ unsafe fn group_fixed<R: KvRow, const V: usize>(
     // the bounds the caller guarantees.
     unsafe {
         let load = |p: *const f32| -> [float32x4_t; V] { std::array::from_fn(|j| vld1q_f32(p.add(4 * j))) };
+        // Prefetch (`KvRow::prefetch`): the first block's keys now; in each
+        // block the next block's keys, and this block's values for the
+        // weighted sum after the softmax, so both arrive while scores are
+        // computed.
+        (0..POS_BLOCK.min(n)).for_each(|t| keys(t).prefetch());
         for tb in (0..n).step_by(POS_BLOCK) {
             let te = (tb + POS_BLOCK).min(n);
+            (te..(te + POS_BLOCK).min(n)).for_each(|t| keys(t).prefetch());
+            (tb..te).for_each(|t| values(t).prefetch());
             for h in 0..g {
                 let qv = load(q.as_ptr().add(h * hs));
                 let sh = scores.as_mut_ptr().add(h * n);
