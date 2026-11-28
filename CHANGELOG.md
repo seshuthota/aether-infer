@@ -7,6 +7,21 @@ change between minor versions.
 
 ## Unreleased
 
+- Errors an app can act on. The C ABI adds `AETHER_ERR_UNSUPPORTED` (5:
+  this build, phone or backend cannot do it; another backend may) and
+  `AETHER_ERR_CONTEXT` (6: the prompt plus `max_tokens` does not fit), and
+  `aether_last_error_code()`. **Changed codes:** what was
+  `AETHER_ERR_LOAD` for a missing feature, GPU or DSP, a model or format a
+  backend has no path for, or a session without the asked-for part (no
+  chat template, vision or audio encoder, not a decision model) is now
+  `AETHER_ERR_UNSUPPORTED`; a turn past the context, `AETHER_ERR_ARGUMENT`
+  before, is now `AETHER_ERR_CONTEXT`. The GPU and DSP check the
+  architecture first: Qwen3 (Supra2.5) on the GPU said "layer 0 has no
+  post-attention norm", now that it has no GPU path. The AAR throws
+  `dev.aether.AetherException` (an `IOException`, so existing catches
+  hold) with `code` and `kind`; `Aether.Finish` gains `UNKNOWN` for a
+  finish reason the Kotlin layer does not know, instead of `LENGTH`.
+
 - GPU prompt, CPU decode: `Backend::GpuWithCpuDecode { cores }` (with
   `aether_open_gpu_cpu_decode`, `Aether.openGpuCpuDecode` and
   `aether --cpu-decode`) runs the prompt batched on the GPU, copies its KV

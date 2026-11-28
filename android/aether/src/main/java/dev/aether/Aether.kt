@@ -55,6 +55,12 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         CANCELLED,
         /** The model called tools ([chatJson]). */
         TOOL_CALLS,
+        /**
+         * A reason this version of the Kotlin layer does not know (a newer native library);
+         * check [Stats.replyTokens] rather than assume the reply was cut off. A `when` over
+         * [Finish] should keep an `else` branch: new reasons may be added.
+         */
+        UNKNOWN,
     }
 
     /**
@@ -192,7 +198,10 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         IntArray(messages.size) { messages[it].role.ordinal } to Array(messages.size) { messages[it].content.toByteArray() }
 
     private fun stats(s: DoubleArray) =
-        Stats(s[0].toInt(), s[1], s[2].toInt(), s[3], s[4].toInt(), s[5].toInt(), Finish.entries.getOrElse(s[6].toInt()) { Finish.LENGTH })
+        Stats(s[0].toInt(), s[1], s[2].toInt(), s[3], s[4].toInt(), s[5].toInt(), finishOf(s[6].toInt()))
+
+    /** The C ABI's `AETHER_FINISH_*` code; [Finish.UNKNOWN] for one this layer does not know. */
+    private fun finishOf(code: Int) = Finish.entries.getOrNull(code)?.takeIf { it != Finish.UNKNOWN } ?: Finish.UNKNOWN
 
     /**
      * Prompt lookup decoding for later [generate] calls: up to [k] draft

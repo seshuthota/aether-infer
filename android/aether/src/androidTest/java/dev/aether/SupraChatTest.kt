@@ -3,6 +3,7 @@ package dev.aether
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -36,6 +37,31 @@ class SupraChatTest {
             val b = s.chat(history, 0f, 1f, 96, 1) { second.append(String(it, Charsets.UTF_8)); true }
             assertTrue("reused ${b.reusedTokens} of ${a.prefillTokens + a.replyTokens}", b.reusedTokens >= a.prefillTokens)
             assertTrue("second turn: '$second'", b.replyTokens > 0 && second.isNotEmpty())
+        }
+    }
+
+    /**
+     * Errors an app can act on (AetherException's kind): a turn that does not fit the
+     * 512-token context, and the GPU, which has no path for Qwen3 (it said "layer 0 has no
+     * post-attention norm" before), where the CPU runs the model.
+     */
+    @Test
+    fun refusesWithKinds() {
+        assumeTrue("$model missing; adb push it first", model.isFile)
+        Aether.open(model.path, "2-7", 512).use { s ->
+            try {
+                s.chat(listOf(Aether.Message(Aether.Role.USER, "Hello")), 0f, 1f, 512, 1) { true }
+                fail("a turn past the context must throw")
+            } catch (e: AetherException) {
+                assertEquals(e.toString(), AetherException.Kind.CONTEXT_FULL, e.kind)
+            }
+        }
+        try {
+            Aether.openGpu(model.path, "2-7", 512).close()
+            fail("the GPU has no Qwen3 path")
+        } catch (e: AetherException) {
+            assertEquals(e.toString(), AetherException.Kind.UNSUPPORTED, e.kind)
+            assertTrue(e.toString(), e.message!!.contains("CPU"))
         }
     }
 }

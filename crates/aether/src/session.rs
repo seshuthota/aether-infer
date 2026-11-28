@@ -730,8 +730,12 @@ impl GpuSession {
     fn open_with(path: &Path, max_seq: usize, opt: crate::model::gpu::Options) -> io::Result<GpuSession> {
         let (config, weights, g) = gguf::load(path, max_seq)?;
         let text = Text::from_gguf(&g)?;
-        let gpu = crate::kernels::vulkan::Gpu::new().map_err(io::Error::other)?;
-        let model = crate::model::gpu::GpuNet::with(&gpu, config, weights, opt).map_err(io::Error::other)?;
+        config.device_path().map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
+        // No usable Vulkan device: this phone cannot, rather than a fault.
+        let gpu = crate::kernels::vulkan::Gpu::new().map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
+        // Its refusals (a layer kind, a format, a head size) are what this
+        // backend has no path for: the CPU may run the model.
+        let model = crate::model::gpu::GpuNet::with(&gpu, config, weights, opt).map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
         Ok(GpuSession { model, gpu, text: Arc::new(text), cpu: None, decode: None, decode_cores: Vec::new(), lookup_fixed: false, vision: None, audio: None })
     }
 
@@ -794,8 +798,13 @@ impl GpuSession {
             ));
         }
         let text = Text::from_gguf(&g)?;
-        let gpu = crate::kernels::vulkan::Gpu::new().map_err(io::Error::other)?;
-        let model = crate::model::gpu::GpuNet::with(&gpu, config, weights, crate::model::gpu::Options::default()).map_err(io::Error::other)?;
+        config.device_path().map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
+        // No usable Vulkan device: this phone cannot, rather than a fault.
+        let gpu = crate::kernels::vulkan::Gpu::new().map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
+        // Its refusals (a layer kind, a format, a head size) are what this
+        // backend has no path for: the CPU may run the model.
+        let model = crate::model::gpu::GpuNet::with(&gpu, config, weights, crate::model::gpu::Options::default())
+            .map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
         // The CPU copy wants the memory; after the upload the GPU reads only
         // its own buffers (and the embedding/table rows the CPU shares).
         model.release_uploaded();
@@ -1100,13 +1109,19 @@ impl DspSession {
             eprintln!("dsp load: gguf and tokenizer {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
         }
         let t = std::time::Instant::now();
-        let dsp = crate::kernels::hexagon::Dsp::open(dir).map_err(io::Error::other)?;
+        config.device_path().map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
+        // FastRPC missing or the unsigned module refused (a locked phone):
+        // this phone cannot, rather than a fault.
+        let dsp = crate::kernels::hexagon::Dsp::open(dir).map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
         if prof {
             eprintln!("dsp load: Dsp::open {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
         }
         // The per-layer path caps by what HMX fits (LFM3: 192, Gemma: 128).
         let batch = if config.uniform() { Self::BATCH } else { 192 }.min(config.seq_len);
-        let model = crate::model::dsp::DspModel::new(&dsp, config, weights, threads, batch, false).map_err(io::Error::other)?;
+        // Its refusals (a layer kind, a format, a head size) are what this
+        // backend has no path for: the CPU may run the model.
+        let model =
+            crate::model::dsp::DspModel::new(&dsp, config, weights, threads, batch, false).map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
         Ok(DspSession { model, vision: None, dsp, text: Arc::new(text), lookup_fixed: false, decode: None, decode_cores: Vec::new() })
     }
 

@@ -27,6 +27,8 @@ pub const AETHER_ERR_ARGUMENT: c_int = 1;
 pub const AETHER_ERR_LOAD: c_int = 2;
 pub const AETHER_ERR_PANIC: c_int = 3;
 pub const AETHER_ERR_BACKEND: c_int = 4;
+pub const AETHER_ERR_UNSUPPORTED: c_int = 5;
+pub const AETHER_ERR_CONTEXT: c_int = 6;
 
 pub const AETHER_ROLE_SYSTEM: c_int = 0;
 pub const AETHER_ROLE_USER: c_int = 1;
@@ -226,6 +228,7 @@ pub type AetherTokenCallback = extern "C" fn(bytes: *const u8, len: usize, user:
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
+    static LAST_CODE: std::cell::Cell<c_int> = const { std::cell::Cell::new(AETHER_OK) };
 }
 
 fn set_error(msg: impl Into<Vec<u8>>) {
@@ -235,27 +238,35 @@ fn set_error(msg: impl Into<Vec<u8>>) {
 
 /// Records `e` as the last error and returns its code: bad arguments are
 /// `AETHER_ERR_ARGUMENT`, a device failure while running
-/// `AETHER_ERR_BACKEND`, and anything else (a file, a format, a build
-/// without the feature) `AETHER_ERR_LOAD`.
+/// `AETHER_ERR_BACKEND`, what this build, this phone or this backend
+/// cannot do (no `vulkan` feature, no DSP, a model without a GPU path)
+/// `AETHER_ERR_UNSUPPORTED`, and anything else (a file, a format)
+/// `AETHER_ERR_LOAD`.
 fn error_code(e: &Error) -> c_int {
     set_error(e.message());
     match e.kind() {
         ErrorKind::InvalidInput => AETHER_ERR_ARGUMENT,
         ErrorKind::Backend => AETHER_ERR_BACKEND,
+        ErrorKind::Unsupported => AETHER_ERR_UNSUPPORTED,
         _ => AETHER_ERR_LOAD,
     }
 }
 
 /// Runs `body`, converting a panic into `AETHER_ERR_PANIC`.
+/// A failure's code is kept for `aether_last_error_code`.
 fn guard(body: impl FnOnce() -> c_int) -> c_int {
-    match catch_unwind(AssertUnwindSafe(body)) {
+    let code = match catch_unwind(AssertUnwindSafe(body)) {
         Ok(code) => code,
         Err(p) => {
             let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".into());
             set_error(format!("internal error: {msg}"));
             AETHER_ERR_PANIC
         }
+    };
+    if code != AETHER_OK {
+        LAST_CODE.with(|c| c.set(code));
     }
+    code
 }
 
 /// # Safety
@@ -309,6 +320,14 @@ unsafe fn out_slice<'a, T>(buf: *mut T, cap: usize, need: usize, what: &str) -> 
 #[unsafe(no_mangle)]
 pub extern "C" fn aether_last_error() -> *const c_char {
     LAST_ERROR.with(|e| e.borrow().as_ptr())
+}
+
+/// The code (an `AETHER_ERR_*`) of the last failed call on this thread, the
+/// one `aether_last_error` describes; `AETHER_OK` if none failed yet. For
+/// layers that keep only "it failed" (a JNI bridge throwing an exception).
+#[unsafe(no_mangle)]
+pub extern "C" fn aether_last_error_code() -> c_int {
+    LAST_CODE.with(|c| c.get())
 }
 
 /// The library's version ("0.1.0"), a static string.
@@ -489,7 +508,7 @@ pub unsafe extern "C" fn aether_open_audio(
 /// given: decode on a CPU copy of the model on those cores (as
 /// [`aether_open_gpu_cpu_decode`], twice the weights in memory).
 /// `image_max_tokens` as in [`aether_open_vision`]. Fails with
-/// `AETHER_ERR_LOAD` without the `vulkan` feature or a usable GPU.
+/// `AETHER_ERR_UNSUPPORTED` without the `vulkan` feature or a usable GPU.
 ///
 /// # Safety
 /// As [`aether_open_vision`].
@@ -521,7 +540,7 @@ pub unsafe extern "C" fn aether_open_media_gpu(
 /// [`aether_open_vision`] / [`aether_open_audio`] on the Hexagon DSP, for
 /// LFM3-VL and LFM3-Audio: the LM's prompt and decode run on the DSP (as
 /// [`aether_open_dsp`], `dir` the same), the encoders on the CPU's cores.
-/// Fails with `AETHER_ERR_LOAD` without the `hexagon` feature or the DSP.
+/// Fails with `AETHER_ERR_UNSUPPORTED` without the `hexagon` feature or the DSP.
 ///
 /// # Safety
 /// `path`, `mmproj` and `dir` must be NUL-terminated strings; `out` as in
@@ -562,7 +581,7 @@ pub unsafe extern "C" fn aether_open_media_dsp(
 /// (`dir` null: on `cores`) or the Hexagon DSP (`dir` given, as
 /// [`aether_open_media_dsp`]; `cores` unused). On the phone the encoders are
 /// about twice as fast on the GPU, the LM faster on the CPU or the DSP.
-/// Fails with `AETHER_ERR_LOAD` without the `vulkan` feature or a GPU with
+/// Fails with `AETHER_ERR_UNSUPPORTED` without the `vulkan` feature or a GPU with
 /// int8 dot products.
 ///
 /// # Safety
@@ -666,7 +685,7 @@ pub unsafe extern "C" fn aether_generate(
         let (prompt_len, context) = (s.session.prompt_len(prompt, &opts), s.session.context());
         if prompt_len + max_tokens as usize > context {
             set_error(format!("prompt ({prompt_len} tokens) + max_tokens ({max_tokens}) exceeds the context ({context})"));
-            return AETHER_ERR_ARGUMENT;
+            return AETHER_ERR_CONTEXT;
         }
         let st = match s.session.generate(prompt, &opts, |piece| on_text(piece.as_ptr(), piece.len(), user) != 0) {
             Ok(st) => st,
@@ -696,8 +715,8 @@ pub unsafe extern "C" fn aether_generate(
 /// (`stats.reused_tokens`). Sampling as in `aether_generate`, and a negative
 /// `temperature` or `top_p` takes the family's own. The rendered
 /// conversation plus `max_tokens` must fit the context
-/// (`aether_chat_prompt_len`; `AETHER_ERR_ARGUMENT` otherwise), and a model
-/// without a chat template (llama2.c) is `AETHER_ERR_LOAD`. `stats` may be
+/// (`aether_chat_prompt_len`; `AETHER_ERR_CONTEXT` otherwise), and a model
+/// without a chat template (llama2.c) is `AETHER_ERR_UNSUPPORTED`. `stats` may be
 /// null; else its `size` must be set.
 ///
 /// # Safety
@@ -768,7 +787,7 @@ unsafe fn chat_tools_with(
     let context = s.session.context();
     if prompt_len + max_tokens as usize > context {
         set_error(format!("conversation ({prompt_len} tokens) + max_tokens ({max_tokens}) exceeds the context ({context})"));
-        return AETHER_ERR_ARGUMENT;
+        return AETHER_ERR_CONTEXT;
     }
     let st = match s.session.chat(messages, &opts, |piece| {
         if let Some(t) = text.as_deref_mut() {
@@ -812,7 +831,7 @@ pub unsafe extern "C" fn aether_has_tools(session: *const AetherSession) -> c_in
 /// A reply with calls finishes with `AETHER_FINISH_TOOL_CALLS`. Malformed
 /// JSON, or a conversation the template refuses (Llama 3: two calls in
 /// one message), is `AETHER_ERR_ARGUMENT`; tools for a model without them
-/// (`aether_has_tools`) `AETHER_ERR_LOAD`.
+/// (`aether_has_tools`) `AETHER_ERR_UNSUPPORTED`.
 ///
 /// # Safety
 /// As [`aether_chat`]; `messages` NUL-terminated, `tools` null or
@@ -875,7 +894,7 @@ pub unsafe extern "C" fn aether_chat_json(
 /// scaled to the session's image token cap and encoded when its tokens run;
 /// a next turn that keeps the same pictures does not encode them again. A
 /// session without an LFM3-VL vision encoder, or a GPU or DSP one, is
-/// `AETHER_ERR_LOAD`; a bad image `AETHER_ERR_ARGUMENT`.
+/// `AETHER_ERR_UNSUPPORTED`; a bad image `AETHER_ERR_ARGUMENT`.
 ///
 /// # Safety
 /// As [`aether_chat`]; `msgs` `n` messages as [`AetherVisionMessage`]
@@ -1006,7 +1025,7 @@ pub unsafe extern "C" fn aether_n_ctx(session: *const AetherSession) -> u32 {
 /// with null or "", the prompt runs on the GPU, batched as well. Gemma 4
 /// has no CPU prompt on this path yet: it runs its prompt on the GPU even
 /// with `cores` (`aether_prompt_on_cpu` tells which).
-/// `max_seq` as in `aether_open`. Fails with `AETHER_ERR_LOAD` when the
+/// `max_seq` as in `aether_open`. Fails with `AETHER_ERR_UNSUPPORTED` when the
 /// library was built without the `vulkan` feature, there is no usable GPU,
 /// or a matrix is in a format the GPU does not read (other than Q4_0,
 /// Q5_0, Q8_0, Q4_K, Q6_K).
@@ -1036,10 +1055,10 @@ pub unsafe extern "C" fn aether_open_gpu(path: *const c_char, cores: *const c_ch
 /// `aether_prompt_on_cpu` stays 0 and `aether_decode_on_cpu` is 1 for these
 /// sessions. Costs a second copy of the weights in memory (the GPU's mapped
 /// weight pages are released after the upload). Gemma 4 and LFM3 only: a
-/// uniform model (Qwen, SmolLM2, Llama) returns `AETHER_ERR_LOAD` with an
+/// uniform model (Qwen, SmolLM2, Llama) returns `AETHER_ERR_UNSUPPORTED` with an
 /// "unsupported" message. `max_seq` as in `aether_open`. A build without the
 /// `vulkan` feature falls back to a plain CPU session on `cores`; a Vulkan
-/// build with no usable GPU fails with `AETHER_ERR_LOAD`, as
+/// build with no usable GPU fails with `AETHER_ERR_UNSUPPORTED`, as
 /// `aether_open_gpu` does (the caller can open a CPU session then).
 ///
 /// # Safety
@@ -1058,7 +1077,7 @@ pub unsafe extern "C" fn aether_open_gpu_cpu_decode(path: *const c_char, cores: 
         };
         // A build without the feature has no GPU path at all: a CPU session
         // keeps an app working. A Vulkan build with no usable GPU fails with
-        // AETHER_ERR_LOAD (as aether_open_gpu does), and so does a model this
+        // AETHER_ERR_UNSUPPORTED (as aether_open_gpu does), and so does a model this
         // backend refuses (the uniform path): neither is silently switched.
         #[cfg(not(feature = "vulkan"))]
         let fallback = Some(Backend::Cpu { cores: Some(cores.clone()) });
@@ -1074,7 +1093,7 @@ pub unsafe extern "C" fn aether_open_gpu_cpu_decode(path: *const c_char, cores: 
 /// call on the vector units), then one DSP call per token. `dir` is a
 /// writable directory the DSP library is written to and loaded from (an
 /// app's files directory). `max_seq` as in `aether_open`. Fails with
-/// `AETHER_ERR_LOAD` when the library was built without the `hexagon`
+/// `AETHER_ERR_UNSUPPORTED` when the library was built without the `hexagon`
 /// feature, the DSP cannot be opened, or a matrix is in another format
 /// (Q4_0, Q5_0, Q8_0, Q4_K and Q6_K work).
 ///
@@ -1098,7 +1117,7 @@ pub unsafe extern "C" fn aether_open_dsp(path: *const c_char, dir: *const c_char
 /// prompt on the DSP, then its KV cache (and LFM3's conv states) copied
 /// to a CPU copy of the model on `cores` (e.g. `"2-7"`), which decodes;
 /// later turns prompt on the CPU. LFM3 and Gemma 4; a uniform model
-/// (Qwen, SmolLM2, Llama) fails with `AETHER_ERR_LOAD`, as does a build
+/// (Qwen, SmolLM2, Llama) fails with `AETHER_ERR_UNSUPPORTED`, as does a build
 /// without the `hexagon` feature. Twice the weights in memory.
 ///
 /// # Safety
@@ -1442,7 +1461,7 @@ pub unsafe extern "C" fn aether_eval(session: *mut AetherSession, tokens: *const
 /// owned by the session and valid until the next `aether_decide` on it or
 /// `aether_close`. One forward pass from position 0, on the CPU; a
 /// malformed request is `AETHER_ERR_ARGUMENT`, a model that is not a
-/// decision model or a GPU/DSP session `AETHER_ERR_LOAD`.
+/// decision model or a GPU/DSP session `AETHER_ERR_UNSUPPORTED`.
 ///
 /// # Safety
 /// `session` as in `aether_generate`; `request` NUL-terminated; `json`
@@ -1632,7 +1651,7 @@ unsafe fn audio_messages_arg(msgs: *const AetherAudioMessage, n: usize) -> Resul
 /// [`aether_open_audio`]: each clip (16 kHz) becomes the model's audio
 /// tokens, encoded when they run; a next turn that keeps the same clips
 /// does not encode them again. The samples are copied during the call. A
-/// session without an audio encoder is `AETHER_ERR_LOAD`; a bad
+/// session without an audio encoder is `AETHER_ERR_UNSUPPORTED`; a bad
 /// clip or another rate `AETHER_ERR_ARGUMENT`.
 ///
 /// # Safety
@@ -1748,7 +1767,7 @@ pub unsafe extern "C" fn aether_transcriber_open(dir: *const c_char, cores: *con
 
 /// [`aether_transcriber_open`] with Whisper's encoder on the GPU (its
 /// matrices as Q8_0); the decoder runs on every CPU core. Fails with
-/// `AETHER_ERR_LOAD` for Moonshine, without the `vulkan` feature, or
+/// `AETHER_ERR_UNSUPPORTED` for Moonshine, without the `vulkan` feature, or
 /// without a GPU with int8 dot products.
 ///
 /// # Safety
@@ -1781,7 +1800,7 @@ pub unsafe extern "C" fn aether_transcriber_open_gpu(dir: *const c_char, out: *m
 /// [`aether_open_audio`]): the Rust API's `Transcriber::from_model`. It
 /// outlives the session if need be (the weights are shared and freed with
 /// the last of them); each transcription runs in a KV cache of its own. A
-/// session without an audio encoder is `AETHER_ERR_LOAD`.
+/// session without an audio encoder is `AETHER_ERR_UNSUPPORTED`.
 ///
 /// # Safety
 /// `session` as in `aether_generate`; `out` writable for one pointer.
@@ -2055,7 +2074,7 @@ pub unsafe extern "C" fn aether_speak(
 /// card's 19 languages (null: American English); the card's sampling
 /// (`temperature` < 0 in [`aether_speak`] is 1.0). It may outlive the
 /// session; each call runs in a KV cache of its own. A session that does
-/// not speak is `AETHER_ERR_LOAD`.
+/// not speak is `AETHER_ERR_UNSUPPORTED`.
 ///
 /// # Safety
 /// `session` as in `aether_generate`; `out` writable for one pointer.
@@ -2333,11 +2352,12 @@ mod tests {
             let mut s2: *mut AetherSession = std::ptr::null_mut();
             assert_eq!(aether_open(bad.as_ptr(), std::ptr::null(), 256, &mut s2), AETHER_ERR_LOAD);
             assert!(CStr::from_ptr(aether_last_error()).to_str().unwrap().contains("nonexistent"));
+            assert_eq!(aether_last_error_code(), AETHER_ERR_LOAD);
             assert_eq!(aether_generate(s, std::ptr::null(), 0, 0.0, 0.9, 8, 1, collect, std::ptr::null_mut(), std::ptr::null_mut()), AETHER_ERR_ARGUMENT);
             // A model that is not a decision model cannot answer one.
             let req = CString::new(r#"{"state": 1, "questions": {"q": {"type": "noul"}}}"#).unwrap();
             let mut json: *const c_char = std::ptr::null();
-            assert_eq!(aether_decide(s, req.as_ptr(), &mut json), AETHER_ERR_LOAD);
+            assert_eq!(aether_decide(s, req.as_ptr(), &mut json), AETHER_ERR_UNSUPPORTED);
             assert!(CStr::from_ptr(aether_last_error()).to_str().unwrap().contains("not a decision model"));
             aether_close(s);
         }
@@ -2431,7 +2451,7 @@ mod tests {
             aether_close(s);
             // Without a vision encoder, pictures are refused; text alone works.
             assert_eq!(aether_open(path.as_ptr(), std::ptr::null(), 512, &mut s), AETHER_OK);
-            assert_eq!(aether_chat_vision_prompt_len(s, msgs.as_ptr(), 1, &mut n), AETHER_ERR_LOAD);
+            assert_eq!(aether_chat_vision_prompt_len(s, msgs.as_ptr(), 1, &mut n), AETHER_ERR_UNSUPPORTED);
             assert!(CStr::from_ptr(aether_last_error()).to_str().unwrap().contains("vision encoder"));
             let text = [AetherVisionMessage { role: AETHER_ROLE_USER, content: q.as_ptr(), images: std::ptr::null(), n_images: 0 }];
             assert_eq!(aether_chat_vision_prompt_len(s, text.as_ptr(), 1, &mut n), AETHER_OK);
@@ -2541,10 +2561,10 @@ mod tests {
             assert_eq!(aether_chat_audio_prompt_len(s, assistant.as_ptr(), 1, &mut n), AETHER_ERR_ARGUMENT);
             aether_close(s);
             assert_eq!(aether_open(path.as_ptr(), cores.as_ptr(), 512, &mut s), AETHER_OK);
-            assert_eq!(aether_chat_audio_prompt_len(s, msgs.as_ptr(), 2, &mut n), AETHER_ERR_LOAD);
-            assert_eq!(aether_transcriber_from_session(s, &mut t), AETHER_ERR_LOAD);
+            assert_eq!(aether_chat_audio_prompt_len(s, msgs.as_ptr(), 2, &mut n), AETHER_ERR_UNSUPPORTED);
+            assert_eq!(aether_transcriber_from_session(s, &mut t), AETHER_ERR_UNSUPPORTED);
             let mut syn: *mut AetherSynthesizer = std::ptr::null_mut();
-            assert_eq!(aether_synthesizer_from_session(s, &mut syn), AETHER_ERR_LOAD);
+            assert_eq!(aether_synthesizer_from_session(s, &mut syn), AETHER_ERR_UNSUPPORTED);
             aether_close(s);
         }
     }
@@ -2553,7 +2573,7 @@ mod tests {
     /// (`aether_open_media_gpu`: the LM's prompt and decode and the audio
     /// encoder there) gives the CPU's reply on jfk, and Whisper with its
     /// encoder on the GPU (`aether_transcriber_open_gpu`) its text. A build
-    /// or a machine without a GPU refuses with `AETHER_ERR_LOAD`.
+    /// or a machine without a GPU refuses with `AETHER_ERR_UNSUPPORTED`.
     #[test]
     fn c_abi_media_on_the_gpu() {
         let (Some(model), Some(mmproj), Some(whisper), Some(wav)) = (
@@ -2805,7 +2825,8 @@ mod tests {
             assert_eq!(aether_chat_prompt_len(s, null_content.as_ptr(), 1, &mut n), AETHER_ERR_ARGUMENT);
             // Too long for the context.
             let code = aether_chat(s, msgs.as_ptr(), msgs.len(), 0.0, 0.9, 250, 1, collect, std::ptr::null_mut(), std::ptr::null_mut());
-            assert_eq!(code, AETHER_ERR_ARGUMENT);
+            assert_eq!(code, AETHER_ERR_CONTEXT);
+            assert_eq!(aether_last_error_code(), AETHER_ERR_CONTEXT);
             aether_close(s);
             aether_close(fresh);
         }
@@ -2880,7 +2901,7 @@ mod tests {
                 std::ptr::null_mut(),
                 &mut reply,
             );
-            assert_eq!(code, AETHER_ERR_LOAD, "{:?}", CStr::from_ptr(aether_last_error()));
+            assert_eq!(code, AETHER_ERR_UNSUPPORTED, "{:?}", CStr::from_ptr(aether_last_error()));
             aether_close(s);
         }
     }
@@ -2895,7 +2916,7 @@ mod tests {
             assert_eq!(aether_open(path.as_ptr(), std::ptr::null(), 64, &mut s), AETHER_OK);
             let msgs = [AetherMessage { role: AETHER_ROLE_USER, content: c"hi".as_ptr() }];
             let mut n = 0usize;
-            assert_eq!(aether_chat_prompt_len(s, msgs.as_ptr(), 1, &mut n), AETHER_ERR_LOAD);
+            assert_eq!(aether_chat_prompt_len(s, msgs.as_ptr(), 1, &mut n), AETHER_ERR_UNSUPPORTED);
             assert!(CStr::from_ptr(aether_last_error()).to_str().unwrap().contains("chat template"));
             aether_close(s);
         }
@@ -3032,7 +3053,7 @@ mod tests {
             if code == AETHER_OK {
                 aether_close(s);
             }
-            assert_eq!(code, AETHER_ERR_LOAD, "a uniform model must be refused, not switched: {:?}", CStr::from_ptr(aether_last_error()));
+            assert_eq!(code, AETHER_ERR_UNSUPPORTED, "a uniform model must be refused, not switched: {:?}", CStr::from_ptr(aether_last_error()));
         }
         let Some(model) = golden("gguf/LFM3-1.7B-QAD-Q4_0.gguf") else { return };
         let path = CString::new(model.to_str().unwrap()).unwrap();
@@ -3086,7 +3107,7 @@ mod tests {
             if code == AETHER_OK {
                 aether_close(s);
             }
-            assert_eq!(code, AETHER_ERR_LOAD, "a uniform model must be refused: {:?}", CStr::from_ptr(aether_last_error()));
+            assert_eq!(code, AETHER_ERR_UNSUPPORTED, "a uniform model must be refused: {:?}", CStr::from_ptr(aether_last_error()));
         }
     }
 

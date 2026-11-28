@@ -18,10 +18,16 @@ extern "C" {
 #endif
 
 #define AETHER_OK          0
-#define AETHER_ERR_ARGUMENT 1  /* null / non-UTF-8 argument, prompt too long */
-#define AETHER_ERR_LOAD    2   /* model file missing or unreadable */
+#define AETHER_ERR_ARGUMENT 1  /* null / non-UTF-8 / malformed argument */
+#define AETHER_ERR_LOAD    2   /* model file missing, unreadable or malformed */
 #define AETHER_ERR_PANIC   3   /* internal error (a bug); see aether_last_error */
 #define AETHER_ERR_BACKEND 4   /* the GPU or the DSP failed while running */
+#define AETHER_ERR_UNSUPPORTED 5 /* this build, phone or backend cannot do it (no vulkan /
+                                  * hexagon feature, no usable GPU or DSP, a model with no
+                                  * path on that backend, a request this model has no part
+                                  * for); another backend may (before 2026-11-28: AETHER_ERR_LOAD) */
+#define AETHER_ERR_CONTEXT 6   /* the prompt or conversation + max_tokens does not fit the
+                                * context (before 2026-11-28: AETHER_ERR_ARGUMENT) */
 
 /* Roles of an AetherMessage. */
 #define AETHER_ROLE_SYSTEM    0
@@ -103,9 +109,10 @@ int aether_open_vision(const char *path, const char *mmproj, const char *cores, 
  * prompts faster than the GPU on the phone; twice the memory); NULL / ""
  * runs the prompt on the GPU, batched as well. Gemma 4 runs its prompt on
  * the GPU even with cores (aether_prompt_on_cpu tells which). Fails with
- * AETHER_ERR_LOAD if the library was built
- * without the vulkan feature, there is no usable GPU, or a matrix is in a
- * format the GPU does not read (other than Q4_0, Q5_0, Q8_0, Q4_K, Q6_K). */
+ * AETHER_ERR_UNSUPPORTED if the library was built without the vulkan
+ * feature, there is no usable GPU, the model has no GPU path (Qwen3,
+ * Qwen3.5), or a matrix is in a format the GPU does not read (other than
+ * Q4_0, Q5_0, Q8_0, Q4_K, Q6_K): aether_open may still run it. */
 int aether_open_gpu(const char *path, const char *cores, uint32_t max_seq, AetherSession **out);
 
 /* Loads for the GPU prompt and the CPU decode: the prompt batched on the
@@ -114,26 +121,27 @@ int aether_open_gpu(const char *path, const char *cores, uint32_t max_seq, Aethe
  * aether_prompt_on_cpu stays 0; aether_decode_on_cpu is 1. Twice the
  * weights in memory (the GPU's mapped pages are released after the upload).
  * Gemma 4 and LFM3 only; a uniform model (Qwen, SmolLM2, Llama) returns
- * AETHER_ERR_LOAD. A build without vulkan falls back to a CPU session on
- * cores; a Vulkan build with no usable GPU fails with AETHER_ERR_LOAD, as
- * aether_open_gpu does. Fails with AETHER_ERR_LOAD on a unreadable format,
- * as aether_open_gpu. */
+ * AETHER_ERR_UNSUPPORTED. A build without vulkan falls back to a CPU
+ * session on cores; a Vulkan build with no usable GPU fails with
+ * AETHER_ERR_UNSUPPORTED, as aether_open_gpu does, and so does a format
+ * the GPU does not read. */
 int aether_open_gpu_cpu_decode(const char *path, const char *cores, uint32_t max_seq, AetherSession **out);
 
 /* Loads a --pure Q4_0 .gguf (or a Q4_K_M one) for the Hexagon DSP: prompts
  * in batches on its matrix unit (HMX; for Q4_K_M, 8 tokens a call on the
  * vector units), then one DSP call per token. dir: a writable directory
  * the DSP library is written to and loaded from (an app's files directory).
- * Fails with AETHER_ERR_LOAD if the library was built without the hexagon
- * feature, the DSP cannot be opened, or a matrix is in another format
- * (Q4_0, Q5_0, Q8_0, Q4_K and Q6_K work). */
+ * Fails with AETHER_ERR_UNSUPPORTED if the library was built without the
+ * hexagon feature, the DSP cannot be opened (no FastRPC, or a phone that
+ * refuses unsigned modules), the model has no DSP path, or a matrix is in
+ * another format (Q4_0, Q5_0, Q8_0, Q4_K and Q6_K work). */
 int aether_open_dsp(const char *path, const char *dir, uint32_t max_seq, AetherSession **out);
 
 /* aether_open_dsp for the DSP's prompt and the CPU's decode: the prompt on
  * the DSP, its KV cache (and LFM3's conv states) copied to a CPU copy of
  * the model on cores (e.g. "2-7"), which decodes; later turns prompt on the
  * CPU. LFM3 and Gemma 4; a uniform model (Qwen, SmolLM2, Llama) fails with
- * AETHER_ERR_LOAD, as does a build without hexagon. Twice the weights in
+ * AETHER_ERR_UNSUPPORTED, as does a build without hexagon. Twice the weights in
  * memory. */
 int aether_open_dsp_cpu_decode(const char *path, const char *dir, const char *cores, uint32_t max_seq, AetherSession **out);
 
@@ -141,7 +149,7 @@ int aether_open_dsp_cpu_decode(const char *path, const char *dir, const char *co
  * temperature 0 = greedy; seed 0 is taken as 1. A negative temperature or
  * top_p takes the model family's own (a negative top_p its top-k too;
  * otherwise top-k is off). The prompt plus max_tokens must fit max_seq
- * (AETHER_ERR_ARGUMENT otherwise). stats may be NULL; aether_last_stats
+ * (AETHER_ERR_CONTEXT otherwise). stats may be NULL; aether_last_stats
  * has the rest. */
 int aether_generate(AetherSession *session, const char *prompt, int chat,
                     float temperature, float top_p, uint32_t max_tokens, uint64_t seed,
@@ -153,8 +161,8 @@ int aether_generate(AetherSession *session, const char *prompt, int chat,
  * keeps its KV cache between calls, so the same conversation sent again
  * with the reply and a new user message appended runs only its new tokens
  * (stats->reused_tokens). The rendered conversation plus max_tokens must fit
- * max_seq (aether_chat_prompt_len; AETHER_ERR_ARGUMENT otherwise); a model
- * without a chat template (llama2.c) is AETHER_ERR_LOAD. stats may be NULL;
+ * max_seq (aether_chat_prompt_len; AETHER_ERR_CONTEXT otherwise); a model
+ * without a chat template (llama2.c) is AETHER_ERR_UNSUPPORTED. stats may be NULL;
  * else set stats->size. */
 int aether_chat(AetherSession *session, const AetherMessage *msgs, size_t n,
                 float temperature, float top_p, uint32_t max_tokens, uint64_t seed,
@@ -181,7 +189,7 @@ int aether_has_tools(const AetherSession *session);
  * valid until the next aether_chat_json or aether_close. A reply with calls
  * finishes with AETHER_FINISH_TOOL_CALLS. Malformed JSON, or a conversation
  * the template refuses (Llama 3: two calls in one message), is
- * AETHER_ERR_ARGUMENT; tools for a model without them AETHER_ERR_LOAD. */
+ * AETHER_ERR_ARGUMENT; tools for a model without them AETHER_ERR_UNSUPPORTED. */
 int aether_chat_json(AetherSession *session, const char *messages, const char *tools,
                      float temperature, float top_p, uint32_t max_tokens, uint64_t seed,
                      AetherTokenCallback on_text, void *user, AetherStatsV2 *stats,
@@ -255,7 +263,7 @@ int aether_eval(AetherSession *session, const uint32_t *tokens, size_t n, uint32
  * by the session and valid until the next aether_decide or aether_close.
  * One forward pass from position 0, CPU sessions only. A malformed request
  * is AETHER_ERR_ARGUMENT; a model that is not a decision model, or a GPU or
- * DSP session, AETHER_ERR_LOAD. */
+ * DSP session, AETHER_ERR_UNSUPPORTED. */
 int aether_decide(AetherSession *session, const char *request, const char **json);
 
 /* One decoded image: width x height pixels, RGB, 8 bits a channel,
@@ -270,7 +278,7 @@ typedef struct {
  * .. images[n-1] become "Picture 1" .. "Picture n" of the request, at most
  * 8. A request's own "images" list, if any, must name as many. The pixels
  * are copied during the call. A session without a vision encoder is
- * AETHER_ERR_LOAD; a bad image AETHER_ERR_ARGUMENT. */
+ * AETHER_ERR_UNSUPPORTED; a bad image AETHER_ERR_ARGUMENT. */
 int aether_decide_images(AetherSession *session, const char *request, const AetherImage *images, size_t n, const char **json);
 
 /* One message of a conversation with pictures, for aether_chat_vision: as
@@ -288,7 +296,7 @@ typedef struct {
  * session's image_max_tokens and encoded when its tokens run; a next turn
  * that keeps the same pictures does not encode them again. A session
  * without an LFM3-VL vision encoder (or a GPU or DSP one) is
- * AETHER_ERR_LOAD; a bad image AETHER_ERR_ARGUMENT. */
+ * AETHER_ERR_UNSUPPORTED; a bad image AETHER_ERR_ARGUMENT. */
 int aether_chat_vision(AetherSession *session, const AetherVisionMessage *msgs, size_t n,
                        float temperature, float top_p, uint32_t max_tokens, uint64_t seed,
                        AetherTokenCallback on_text, void *user, AetherStatsV2 *stats);
@@ -311,14 +319,14 @@ int aether_open_audio(const char *path, const char *mmproj, const char *cores, u
  * they run on the CPU). cores NULL or "": decode on the GPU too; given:
  * decode on a CPU copy of the model on those cores (as
  * aether_open_gpu_cpu_decode, twice the weights in memory).
- * image_max_tokens as in aether_open_vision. Fails with AETHER_ERR_LOAD
- * without the vulkan feature or a usable GPU. */
+ * image_max_tokens as in aether_open_vision. Fails with
+ * AETHER_ERR_UNSUPPORTED without the vulkan feature or a usable GPU. */
 int aether_open_media_gpu(const char *path, const char *mmproj, const char *cores, uint32_t max_seq, uint32_t image_max_tokens,
                           AetherSession **out);
 
 /* The same on the Hexagon DSP: the LM's prompt and decode on the DSP (as
  * aether_open_dsp, dir the same), the encoders on the CPU's cores. Fails
- * with AETHER_ERR_LOAD without the hexagon feature or the DSP. */
+ * with AETHER_ERR_UNSUPPORTED without the hexagon feature or the DSP. */
 int aether_open_media_dsp(const char *path, const char *mmproj, const char *dir, uint32_t max_seq, uint32_t image_max_tokens,
                           AetherSession **out);
 
@@ -332,8 +340,8 @@ int aether_open_media_dsp_cpu_decode(const char *path, const char *mmproj, const
  * LFM3-Audio's audio encoder on the GPU and the LM on the CPU (dir NULL: on
  * cores) or the Hexagon DSP (dir given, as aether_open_media_dsp; cores
  * unused). On the phone the encoders are about twice as fast on the GPU,
- * the LM faster on the CPU or the DSP. Fails with AETHER_ERR_LOAD without
- * the vulkan feature or a GPU with int8 dot products. */
+ * the LM faster on the CPU or the DSP. Fails with AETHER_ERR_UNSUPPORTED
+ * without the vulkan feature or a GPU with int8 dot products. */
 int aether_open_media_encoders_gpu(const char *path, const char *mmproj, const char *cores, const char *dir, uint32_t max_seq,
                                    uint32_t image_max_tokens, AetherSession **out);
 
@@ -360,7 +368,7 @@ typedef struct {
  * does not encode them again. LFM3-Audio's model card prompts: a system
  * message "Perform ASR in English." transcribes a clip; "Translate the
  * following speech from French to English in text form." translates it.
- * A session without an audio encoder is AETHER_ERR_LOAD; a bad clip or
+ * A session without an audio encoder is AETHER_ERR_UNSUPPORTED; a bad clip or
  * another rate AETHER_ERR_ARGUMENT. */
 int aether_chat_audio(AetherSession *session, const AetherAudioMessage *msgs, size_t n,
                       float temperature, float top_p, uint32_t max_tokens, uint64_t seed,
@@ -380,16 +388,16 @@ typedef struct AetherTranscriber AetherTranscriber;
 int aether_transcriber_open(const char *dir, const char *cores, AetherTranscriber **out);
 
 /* aether_transcriber_open with Whisper's encoder on the GPU (its matrices
- * as Q8_0); the decoder runs on every CPU core. Fails with AETHER_ERR_LOAD
- * for Moonshine, without the vulkan feature, or without a GPU with int8 dot
- * products. */
+ * as Q8_0); the decoder runs on every CPU core. Fails with
+ * AETHER_ERR_UNSUPPORTED for Moonshine, without the vulkan feature, or
+ * without a GPU with int8 dot products. */
 int aether_transcriber_open_gpu(const char *dir, AetherTranscriber **out);
 
 /* A transcriber on the weights of an LFM3-Audio session (from
  * aether_open_audio), shared: it may outlive the session, and each
  * transcription runs in a KV cache of its own. language takes the model
  * card's 18 codes; translation into English needs the language. A session
- * without an audio encoder is AETHER_ERR_LOAD. */
+ * without an audio encoder is AETHER_ERR_UNSUPPORTED. */
 int aether_transcriber_from_session(AetherSession *session, AetherTranscriber **out);
 
 /* Transcribes n samples of mono PCM in [-1, 1] at rate Hz (16000: resample
@@ -439,7 +447,7 @@ int aether_speak(AetherSynthesizer *s, const char *text, const char *voice, cons
  * its mmproj with the speech generator), shared: it may outlive the
  * session. Voices "female" and "male"; the model card's 19 languages
  * (NULL: American English); temperature < 0 in aether_speak is the card's
- * 1.0. A session that does not speak is AETHER_ERR_LOAD. */
+ * 1.0. A session that does not speak is AETHER_ERR_UNSUPPORTED. */
 int aether_synthesizer_from_session(AetherSession *session, AetherSynthesizer **out);
 
 /* A reply in text and speech from an LFM3-Audio session: the model card's
@@ -460,6 +468,10 @@ void aether_synthesizer_close(AetherSynthesizer *s);
 
 /* Message for the last error on this thread; valid until the next call. */
 const char *aether_last_error(void);
+
+/* Code (an AETHER_ERR_*) of the last failed call on this thread, the one
+ * aether_last_error describes; AETHER_OK if none failed yet. */
+int aether_last_error_code(void);
 
 /* Frees a session (NULL allowed). */
 void aether_close(AetherSession *session);

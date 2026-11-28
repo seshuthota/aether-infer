@@ -588,6 +588,21 @@ impl Config {
             && self.logit_softcap.is_none()
     }
 
+    /// Whether the GPU and DSP have a path for this model: the uniform one,
+    /// or the per-layer one, written for Gemma 4 and LFM3 (sandwich norms on
+    /// every layer). Anything else (Qwen3's Q/K norms without them, Qwen3.5's
+    /// Gated DeltaNet) is CPU-only; the error says so instead of the
+    /// per-layer path failing on a tensor the model never had.
+    pub fn device_path(&self) -> Result<(), String> {
+        if self.has_delta() {
+            return Err("Gated DeltaNet layers (Qwen3.5) are CPU-only; the GPU and DSP paths are a later plan (plans/new-architectures.md)".into());
+        }
+        if !self.uniform() && !self.sandwich_norm {
+            return Err("this architecture (Q/K norms without sandwich norms, as Qwen3's) has no GPU or DSP path; it runs on the CPU".into());
+        }
+        Ok(())
+    }
+
     pub fn has_window(&self) -> bool {
         (0..self.n_layers).any(|l| self.window(l).is_some())
     }

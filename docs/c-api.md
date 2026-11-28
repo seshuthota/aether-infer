@@ -12,9 +12,14 @@ cc -O2 -Icrates/aether-capi/include app.c -Ltarget/release -laether
 ## Rules
 
 - Every function returns a code: `AETHER_OK` (0), `AETHER_ERR_ARGUMENT`,
-  `AETHER_ERR_LOAD`, `AETHER_ERR_PANIC` (a bug) or `AETHER_ERR_BACKEND`
-  (the GPU or DSP failed while running). `aether_last_error()` gives the
-  message for the calling thread. Nothing aborts the caller: a Rust panic is
+  `AETHER_ERR_LOAD` (the file is missing, unreadable or malformed),
+  `AETHER_ERR_PANIC` (a bug), `AETHER_ERR_BACKEND` (the GPU or DSP failed
+  while running), `AETHER_ERR_UNSUPPORTED` (this build, phone or backend
+  cannot do it: no usable GPU or DSP, a model with no path there, a request
+  the model has no part for; another backend may) or `AETHER_ERR_CONTEXT`
+  (the prompt plus `max_tokens` does not fit). `aether_last_error()` gives
+  the message for the calling thread, `aether_last_error_code()` the code
+  (for a layer that keeps only "it failed", such as a JNI bridge). Nothing aborts the caller: a Rust panic is
   caught at the boundary and turned into `AETHER_ERR_PANIC`.
 - An `AetherSession *` is opaque; free it once with `aether_close`. Do not
   use one session from two threads at the same time.
@@ -74,6 +79,7 @@ cc -O2 -Icrates/aether-capi/include app.c -Ltarget/release -laether
 | `aether_speak(s, text, voice, language, temperature, seed, on_audio, user)` | text to 24 kHz mono f32 audio, streamed through `on_audio` (returning 0 stops) |
 | `aether_synthesizer_close(s)` | free the synthesizer |
 | `aether_last_error()` | the last error's message on this thread |
+| `aether_last_error_code()` | the last failed call's code on this thread |
 | `aether_close(s)` | free the session |
 
 `aether_eval` runs positions in order: `pos` may not skip past the

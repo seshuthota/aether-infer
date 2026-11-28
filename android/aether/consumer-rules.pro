@@ -1,3 +1,5 @@
 # The JNI shim finds these by name: keep them in apps that minify.
 -keep class dev.aether.Aether { native <methods>; }
 -keep class dev.aether.Aether$OnText { *; }
+# Thrown from the JNI shim, which finds its (int, String) constructor by name.
+-keep class dev.aether.AetherException { <init>(int, java.lang.String); }

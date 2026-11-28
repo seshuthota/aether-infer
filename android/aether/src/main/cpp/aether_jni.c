@@ -3,7 +3,8 @@
  * Strings arrive as byte[] of UTF-8 (Kotlin's String.toByteArray()), not
  * jstring: JNI's GetStringUTFChars gives "modified UTF-8", which encodes
  * emoji and NUL differently from the real UTF-8 the engine expects.
- * Errors become a java.io.IOException carrying aether_last_error(). */
+ * Errors become a dev.aether.AetherException (an IOException) carrying
+ * aether_last_error() and aether_last_error_code(). */
 #include <jni.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,9 +20,19 @@ static char *cstr(JNIEnv *env, jbyteArray a) {
     return s;
 }
 
+/* A dev.aether.AetherException with the failure's code (an IOException). */
 static void throw_error(JNIEnv *env) {
-    jclass c = (*env)->FindClass(env, "java/io/IOException");
-    (*env)->ThrowNew(env, c, aether_last_error());
+    jclass c = (*env)->FindClass(env, "dev/aether/AetherException");
+    jmethodID init = c ? (*env)->GetMethodID(env, c, "<init>", "(ILjava/lang/String;)V") : NULL;
+    jstring msg = init ? (*env)->NewStringUTF(env, aether_last_error()) : NULL;
+    jobject e = msg ? (*env)->NewObject(env, c, init, (jint)aether_last_error_code(), msg) : NULL;
+    if (e) {
+        (*env)->Throw(env, (jthrowable)e);
+        return;
+    }
+    /* The class missing (a minified app without the AAR's rules): the old IOException. */
+    (*env)->ExceptionClear(env);
+    (*env)->ThrowNew(env, (*env)->FindClass(env, "java/io/IOException"), aether_last_error());
 }
 
 JNIEXPORT jlong JNICALL
