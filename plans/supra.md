@@ -159,9 +159,43 @@ memory's limit: the decode products were the cost.
 - What is left: serial main-thread work (about 13 % of the main thread's
   time) and attention (about 12 %).
 
-Found on the way, older than all of this: on the phone, Gemma 3 270M
-Q8_0's decode and batch logits part from the PC's once attention spans
-2-3 keys (`kvcache::tests::f16_cache_decode_matches_batch` fails there with
-the f32 cache, on `kv-f16` alone too); the matrices agree, so a NEON
-attention path at head size 256 is the suspect. Open; details in
-`../Aether/results/supra/s6/README.md`.
+Found on the way, and closed (2026-11-28): `kvcache::tests::
+f16_cache_decode_matches_batch` failed on the phone (on PR #9's branch
+too), first on Gemma 3 270M, then on LFM3, with the f32 cache. Not a
+kernel fault. The phone's decode and prompt paths differ by design
+(K-quant prompts quantize activations to Q8_0 for `smmla`, decode to Q8_K
+for `sdot`), and a last-bit difference can round a Q8_0 block's f16 scale
+the other way (Gemma 3, layer 2, position 2: a block's largest input
+8.85307 against 8.85308). The test's random tokens amplify it: on the host,
+where the paths agree bit for bit, the f16 cache alone moves Gemma 3
+270M's logits by 0.26. Checked on the phone: the `smmla` K-quant path
+equals dequant(Q8_0(x)) @ W from gguf-py on LFM3's real matrices at 64
+and 512 tokens; grouped products equal single ones bit for bit; and
+LFM3 Q4_K_M's KL against BF16 (20 chunks) is 0.1150 with `smmla` and
+0.1182 without (the PC: 0.1150). An 8-chunk run had pointed the other way
+(0.0935 against 0.0846): noise. The test now bounds only the f16 run
+against the f32 run's own distance (`084d49e`).
+
+## S7: past 1000 tok/s with context
+
+S6 reached 1232 tok/s at depth 0; at depth 256 (f16 cache) decode stayed
+near 940. Q4_0, 6 threads (cores 2-7), tg128, alternated A/B
+(`ab2.sh`), each run under 40 °C, caps 2.92/3.07 GHz, on battery:
+
+| Change | d0 | d256 |
+| --- | --- | --- |
+| No allocation per product or layer (`99620b9`) | even | even |
+| Thread shares by core speed | even (the caps put the cores at about the same clock) | dropped |
+| Prefetch in decode attention | 1364-1391 → 1399-1400 | 879-999 → 1084-1099 (+9-10 %); 1 thread 278-281 → 318 (+14 %) |
+
+- Attention was waiting on memory: in the model about 48 ns per head and
+  position against 26 in a warm micro-benchmark (`attn_bench`). Each
+  layer's cache comes back from DRAM as 128 bytes (f16) of every 1280-byte
+  K/V row, a stride the hardware prefetcher does not follow.
+  `KvRow::prefetch` (`prfm pldl1keep`) asks for the next block's keys and
+  the block's values while scores are computed (`group_fixed`).
+- `attn_bench` alone does not show it (warm 8.6 → 9.7 ns, cold f16 12.0 →
+  10.7): the gain is in the model, where the rows are cold.
+- Greedy output unchanged (300 tokens, f32 and f16 caches: same md5).
+- Next levers: the spin and imbalance between products, and a head-major
+  cache layout (each head's rows contiguous).

@@ -357,18 +357,28 @@ fn matmul_batch_rows_scalar(o: SharedOut, d: usize, r: std::ops::Range<usize>, x
 
 /// Quantizes `t` activation vectors (`x` is `[t, n]`, n a multiple of 32)
 /// to Q8_0 for the integer dot-product kernels, one token per piece across
-/// `pool`.
+/// `pool` (the tests' form of [`quantize_activations_into`]).
+#[cfg(all(test, target_arch = "aarch64"))]
 fn quantize_activations(pool: Option<&ThreadPool>, x: &[f32], t: usize) -> Vec<BlockQ8_0> {
+    let mut q = Vec::new();
+    quantize_activations_into(pool, x, t, &mut q);
+    q
+}
+
+/// Quantizes `t` activation vectors (`x` is `[t, n]`, n a multiple of 32)
+/// to Q8_0 for the integer dot-product kernels, into `q` (its memory
+/// reused), one token per piece across `pool`.
+fn quantize_activations_into(pool: Option<&ThreadPool>, x: &[f32], t: usize, q: &mut Vec<BlockQ8_0>) {
     let n = x.len() / t;
-    let mut q = vec![BlockQ8_0 { d: 0, qs: [0; QK] }; x.len() / QK];
-    crate::pool::par_chunks_mut(pool, &mut q, n / QK, &|i, q| {
+    q.clear();
+    q.resize(x.len() / QK, BlockQ8_0 { d: 0, qs: [0; QK] });
+    crate::pool::par_chunks_mut(pool, q, n / QK, &|i, q| {
         let x = &x[i * n..(i + 1) * n];
         #[cfg(target_arch = "aarch64")]
         neon_quant::quantize_q8_0(x, q);
         #[cfg(not(target_arch = "aarch64"))]
         crate::quant::quantize_q8_0(x, q);
     });
-    q
 }
 
 /// Σ of each Q8_0 block's 32 int8 values, once per activation vector: the
@@ -403,14 +413,56 @@ fn wants_q8_k(w: &Weight, n: usize) -> bool {
 /// Quantizes `t` activation vectors to Q8_K (256 values per block), one
 /// token per piece across `pool`. K-quant matrices use these: one f32 scale
 /// per super-block lets their sub-block scales stay in int32.
-fn quantize_q8_k_activations(pool: Option<&ThreadPool>, x: &[f32], t: usize) -> Vec<BlockQ8_K> {
+fn quantize_q8_k_activations(pool: Option<&ThreadPool>, x: &[f32], t: usize, q: &mut Vec<BlockQ8_K>) {
     let n = x.len() / t;
     assert!(n.is_multiple_of(QK_K), "a K-quant activation is whole super-blocks");
-    let mut q = vec![BlockQ8_K { d: 0.0, qs: [0; QK_K], bsums: [0; QK_K / 16] }; x.len() / QK_K];
-    crate::pool::par_chunks_mut(pool, &mut q, n / QK_K, &|i, q| {
+    q.clear();
+    q.resize(x.len() / QK_K, BlockQ8_K { d: 0.0, qs: [0; QK_K], bsums: [0; QK_K / 16] });
+    crate::pool::par_chunks_mut(pool, q, n / QK_K, &|i, q| {
         crate::quant::quantize_q8_k(&x[i * n..(i + 1) * n], q);
     });
-    q
+}
+
+/// A product's quantized activations: Q8_0 blocks (`xq`) with their scales
+/// as f32 (`xd`), Q8_K blocks (`xk`) for K-quant matrices, and the Q8_0
+/// blocks broadcast for the decode GEMV (`xb`). Each is empty when the
+/// product does not use it.
+#[derive(Default)]
+struct Acts {
+    xq: Vec<BlockQ8_0>,
+    xd: Vec<f32>,
+    xk: Vec<BlockQ8_K>,
+    xb: Vec<i8>,
+}
+
+impl Acts {
+    /// Quantizes `x` (`t` tokens) as the product needs: Q8_0 (and its f32
+    /// scales) if `q8_0`, Q8_K if `q8_k`, the decode broadcast if `q8_0`
+    /// and [`decode_broadcast`] says one of `ws` reads it.
+    fn fill(&mut self, pool: Option<&ThreadPool>, x: &[f32], t: usize, q8_0: bool, q8_k: bool, ws: &[&Weight]) {
+        self.xq.clear();
+        self.xd.clear();
+        self.xk.clear();
+        self.xb.clear();
+        if q8_0 {
+            quantize_activations_into(pool, x, t, &mut self.xq);
+            // The activation's scales as f32, converted once rather than per row.
+            self.xd.extend(self.xq.iter().map(|b| crate::quant::f16_to_f32(b.d)));
+            decode_broadcast(ws, &self.xq, t, &mut self.xb);
+        }
+        if q8_k {
+            quantize_q8_k_activations(pool, x, t, &mut self.xk);
+        }
+    }
+}
+
+/// Runs `f` on activation buffers: for one token (decode, every product of
+/// every layer) the calling thread's own, kept between calls so decode
+/// allocates nothing; for a prompt new ones, so no prompt-sized buffers
+/// stay behind.
+fn with_acts<R>(t: usize, f: impl FnOnce(&mut Acts) -> R) -> R {
+    thread_local!(static DECODE: std::cell::RefCell<Acts> = std::cell::RefCell::new(Acts::default()));
+    if t == 1 { DECODE.with_borrow_mut(f) } else { f(&mut Acts::default()) }
 }
 
 /// One row's dot product with one quantized activation (any CPU).
@@ -842,13 +894,13 @@ fn rows_block(len: usize, bytes: usize, threads: usize, t: usize) -> usize {
 /// Decode's activation broadcast for the Q4_0 / Q5_0 four-row kernels
 /// ([`neon_quant::broadcast_q8_0`]), made once per product on the calling
 /// thread; empty when no matrix uses it.
-fn decode_broadcast(ws: &[&Weight], xq: &[BlockQ8_0], t: usize) -> Vec<i8> {
+fn decode_broadcast(ws: &[&Weight], xq: &[BlockQ8_0], t: usize, out: &mut Vec<i8>) {
+    out.clear();
     #[cfg(target_arch = "aarch64")]
     if t == 1 && has_dot4() && ws.iter().any(|w| matches!(w, Weight::Q4_0x4(_) | Weight::Q5_0x4(_))) {
-        return neon_quant::broadcast_q8_0(xq);
+        neon_quant::broadcast_q8_0_into(xq, out);
     }
     let _ = (ws, xq, t);
-    Vec::new()
 }
 
 /// `out[t] = W · x[t]` for `t` tokens and any storage format of W, split by
@@ -865,38 +917,35 @@ pub fn linear_batch_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w:
         // A K-quant-only product needs Q8_K, not Q8_0; the `smmla` prefill
         // path is the exception (it still uses Q8_0 activation pairs).
         let need_q8_0 = mmla || !wants_q8_k(w, n);
-        let (xq, xd) = if need_q8_0 {
-            let xq = quantize_activations(pool, x, t);
-            // The activation's scales as f32, converted once rather than per row.
-            let xd: Vec<f32> = xq.iter().map(|b| crate::quant::f16_to_f32(b.d)).collect();
-            (xq, xd)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let xsum = (need_q8_0 && !mmla && matches!(w, Weight::Q1_0t(_) | Weight::Q2_0(_) | Weight::Q2_0t(_))).then(|| q8_0_sums(&xq));
-        let o = SharedOut(out.as_mut_ptr());
-        #[cfg(target_arch = "aarch64")]
-        if mmla {
-            let xp = neon_quant::interleave_pairs(pool, &xq, &xd, t);
+        let need_q8_k = !mmla && wants_q8_k(w, n);
+        return with_acts(t, |a| {
+            let one = [w];
+            a.fill(pool, x, t, need_q8_0, need_q8_k, if mmla { &[] } else { &one });
+            let (xq, xd) = (&a.xq, &a.xd);
+            let xsum = (need_q8_0 && !mmla && matches!(w, Weight::Q1_0t(_) | Weight::Q2_0(_) | Weight::Q2_0t(_))).then(|| q8_0_sums(xq));
+            let o = SharedOut(out.as_mut_ptr());
+            #[cfg(target_arch = "aarch64")]
+            if mmla {
+                let xp = neon_quant::interleave_pairs(pool, xq, xd, t);
+                match pool.filter(|p| p.threads() > 1) {
+                    // SAFETY: each thread writes only its own rows of `out`.
+                    Some(p) => p.for_blocks(d, crate::pool::block_size(d, p.threads(), ROW_BLOCK), &|r| unsafe { quant_rows_mmla(o, d, r, w, &xp, t) }),
+                    // SAFETY: single thread, all rows.
+                    None => unsafe { quant_rows_mmla(o, d, 0..d, w, &xp, t) },
+                }
+                return;
+            }
+            let xk = need_q8_k.then_some(&a.xk[..]);
+            let xb = &a.xb;
             match pool.filter(|p| p.threads() > 1) {
                 // SAFETY: each thread writes only its own rows of `out`.
-                Some(p) => p.for_blocks(d, crate::pool::block_size(d, p.threads(), ROW_BLOCK), &|r| unsafe { quant_rows_mmla(o, d, r, w, &xp, t) }),
+                Some(p) => {
+                    p.for_blocks(d, rows_block(d, w.bytes(), p.threads(), t), &|r| unsafe { quant_rows(o, d, r, w, n, xq, xd, xk, xsum.as_deref(), xb, t) })
+                }
                 // SAFETY: single thread, all rows.
-                None => unsafe { quant_rows_mmla(o, d, 0..d, w, &xp, t) },
+                None => unsafe { quant_rows(o, d, 0..d, w, n, xq, xd, xk, xsum.as_deref(), xb, t) },
             }
-            return;
-        }
-        let xk = wants_q8_k(w, n).then(|| quantize_q8_k_activations(pool, x, t));
-        let xb = decode_broadcast(&[w], &xq, t);
-        match pool.filter(|p| p.threads() > 1) {
-            // SAFETY: each thread writes only its own rows of `out`.
-            Some(p) => p.for_blocks(d, rows_block(d, w.bytes(), p.threads(), t), &|r| unsafe {
-                quant_rows(o, d, r, w, n, &xq, &xd, xk.as_deref(), xsum.as_deref(), &xb, t)
-            }),
-            // SAFETY: single thread, all rows.
-            None => unsafe { quant_rows(o, d, 0..d, w, n, &xq, &xd, xk.as_deref(), xsum.as_deref(), &xb, t) },
-        }
-        return;
+        });
     };
     if t == 1 { matmul_on(pool, out, x, f) } else { matmul_batch_on(pool, out, x, f, t) }
 }
@@ -925,47 +974,43 @@ pub fn linear_many_batch_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], 
     // Q8_0 is needed only for a non-K-quant matrix or the `smmla` prefill
     // path; an all-K decode group quantizes Q8_K alone.
     let need_q8_0 = mmla || ws.iter().any(|w| !wants_q8_k(w, n));
-    let (xq, xd) = if need_q8_0 {
-        let xq = quantize_activations(pool, x, t);
-        let xd: Vec<f32> = xq.iter().map(|b| crate::quant::f16_to_f32(b.d)).collect();
-        (xq, xd)
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    let xsum = (!mmla && ws.iter().any(|w| matches!(w, Weight::Q1_0t(_) | Weight::Q2_0(_) | Weight::Q2_0t(_)) && !wants_q8_k(w, n))).then(|| q8_0_sums(&xq));
-    #[cfg(target_arch = "aarch64")]
-    let xp = mmla.then(|| neon_quant::interleave_pairs(pool, &xq, &xd, t));
-    #[cfg(target_arch = "aarch64")]
-    let xk = (!mmla && ws.iter().any(|w| wants_q8_k(w, n))).then(|| quantize_q8_k_activations(pool, x, t));
-    let xb = if mmla { Vec::new() } else { decode_broadcast(ws, &xq, t) };
-    #[cfg(not(target_arch = "aarch64"))]
-    let xk = ws.iter().any(|w| wants_q8_k(w, n)).then(|| quantize_q8_k_activations(pool, x, t));
-    let total: usize = outs.iter().map(|o| o.len() / t).sum();
-    let block = rows_block(total, ws.iter().map(|w| w.bytes()).sum(), p.threads(), t);
-    // (matrix, rows) pieces, each at most `block` rows, aligned within its
-    // own matrix.
-    let pieces: Vec<(usize, std::ops::Range<usize>)> = outs
-        .iter()
-        .enumerate()
-        .flat_map(|(k, o)| {
-            let d = o.len() / t;
-            (0..d).step_by(block).map(move |s| (k, s..(s + block).min(d)))
-        })
-        .collect();
-    let os: Vec<(SharedOut, usize)> = outs.iter_mut().map(|o| (SharedOut(o.as_mut_ptr()), o.len() / t)).collect();
-    p.for_blocks(pieces.len(), 1, &|r| {
-        for (k, rows) in pieces[r].iter().cloned() {
-            let (o, d) = os[k];
-            #[cfg(target_arch = "aarch64")]
-            if let Some(xp) = &xp {
-                // SAFETY: each piece's rows belong to one output and every
-                // piece is handed to exactly one thread; has_mmla checked.
-                unsafe { quant_rows_mmla(o, d, rows, ws[k], xp, t) };
-                continue;
+    let need_q8_k = !mmla && ws.iter().any(|w| wants_q8_k(w, n));
+    with_acts(t, |a| {
+        a.fill(pool, x, t, need_q8_0, need_q8_k, if mmla { &[] } else { ws });
+        let (xq, xd) = (&a.xq[..], &a.xd[..]);
+        let xsum = (!mmla && ws.iter().any(|w| matches!(w, Weight::Q1_0t(_) | Weight::Q2_0(_) | Weight::Q2_0t(_)) && !wants_q8_k(w, n))).then(|| q8_0_sums(xq));
+        #[cfg(target_arch = "aarch64")]
+        let xp = mmla.then(|| neon_quant::interleave_pairs(pool, xq, xd, t));
+        let xk = need_q8_k.then_some(&a.xk[..]);
+        let xb = &a.xb[..];
+        let total: usize = outs.iter().map(|o| o.len() / t).sum();
+        let bytes: usize = ws.iter().map(|w| w.bytes()).sum();
+        let block = rows_block(total, bytes, p.threads(), t);
+        // (matrix, rows) pieces, each at most `block` rows, aligned within its
+        // own matrix.
+        let pieces: Vec<(usize, std::ops::Range<usize>)> = outs
+            .iter()
+            .enumerate()
+            .flat_map(|(k, o)| {
+                let d = o.len() / t;
+                (0..d).step_by(block).map(move |s| (k, s..(s + block).min(d)))
+            })
+            .collect();
+        let os: Vec<(SharedOut, usize)> = outs.iter_mut().map(|o| (SharedOut(o.as_mut_ptr()), o.len() / t)).collect();
+        p.for_blocks(pieces.len(), 1, &|r| {
+            for (k, rows) in pieces[r].iter().cloned() {
+                let (o, d) = os[k];
+                #[cfg(target_arch = "aarch64")]
+                if let Some(xp) = &xp {
+                    // SAFETY: each piece's rows belong to one output and every
+                    // piece is handed to exactly one thread; has_mmla checked.
+                    unsafe { quant_rows_mmla(o, d, rows, ws[k], xp, t) };
+                    continue;
+                }
+                // SAFETY: as above.
+                unsafe { quant_rows(o, d, rows, ws[k], n, xq, xd, xk, xsum.as_deref(), xb, t) }
             }
-            // SAFETY: as above.
-            unsafe { quant_rows(o, d, rows, ws[k], n, &xq, &xd, xk.as_deref(), xsum.as_deref(), &xb, t) }
-        }
+        });
     });
 }
 

@@ -29,6 +29,13 @@ pub trait KvRow: Copy {
     /// `i + 4 <= self.len()`.
     #[cfg(target_arch = "aarch64")]
     unsafe fn load4(self, i: usize) -> float32x4_t;
+    /// Asks for the row's cache lines ahead of use (no effect on results).
+    /// Decode reads each layer's cached rows back from DRAM, 128 or 256
+    /// bytes of every K/V row: a stride the hardware prefetcher does not
+    /// follow, so on the phone the attention kernels waited on memory about
+    /// as long as they computed (plans/supra.md, S7).
+    #[cfg(target_arch = "aarch64")]
+    fn prefetch(self);
     /// Elements `i..i + 8`, as f32.
     ///
     /// # Safety
@@ -53,11 +60,29 @@ impl KvRow for &[f32] {
         // SAFETY: i + 4 <= len (the caller's contract).
         unsafe { vld1q_f32(self.as_ptr().add(i)) }
     }
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn prefetch(self) {
+        prefetch_bytes(self.as_ptr().cast(), 4 * <[f32]>::len(self));
+    }
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     unsafe fn load8(self, i: usize) -> __m256 {
         // SAFETY: i + 8 <= len and AVX is present (the caller's contract).
         unsafe { _mm256_loadu_ps(self.as_ptr().add(i)) }
+    }
+}
+
+/// `prfm pldl1keep` on each 64-byte line of `len` bytes at `p`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn prefetch_bytes(p: *const u8, len: usize) {
+    let mut o = 0;
+    while o < len {
+        // SAFETY: a prefetch is a hint: it never faults and changes no
+        // architectural state, whatever the address.
+        unsafe { std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) p.wrapping_add(o), options(nostack, preserves_flags, readonly)) };
+        o += 64;
     }
 }
 
@@ -85,6 +110,11 @@ impl KvRow for F16Row<'_> {
             std::arch::asm!("fcvtl {0:v}.4s, {1:v}.4h", out(vreg) r, in(vreg) h, options(pure, nomem, nostack));
         }
         r
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn prefetch(self) {
+        prefetch_bytes(self.0.as_ptr().cast(), 2 * self.0.len());
     }
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]

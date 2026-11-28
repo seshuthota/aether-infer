@@ -1736,14 +1736,21 @@ unsafe fn gemv4_pre<const F: i32>(a: &[i8], xd: &[f32], load: impl Fn(usize) -> 
 /// [`gemv_rows_q4_0x4`] / [`gemv_rows_q5_0x4`]: per block 64 bytes, its four
 /// 8-byte chunks each written twice.
 pub fn broadcast_q8_0(x: &[BlockQ8_0]) -> Vec<i8> {
-    let mut out = Vec::with_capacity(64 * x.len());
+    let mut out = Vec::new();
+    broadcast_q8_0_into(x, &mut out);
+    out
+}
+
+/// [`broadcast_q8_0`] into `out` (cleared first), reusing its memory.
+pub fn broadcast_q8_0_into(x: &[BlockQ8_0], out: &mut Vec<i8>) {
+    out.clear();
+    out.reserve(64 * x.len());
     for xb in x {
         for c in xb.qs.chunks_exact(8) {
             out.extend_from_slice(c);
             out.extend_from_slice(c);
         }
     }
-    out
 }
 
 /// One repacked group of four Q8_0 rows · one Q8_0 token; see [`gemv4`].

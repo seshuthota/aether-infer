@@ -117,3 +117,6 @@ required-features = ["vulkan"]
 
 [[example]]
 name = "mem_read"
+
+[[example]]
+name = "attn_bench"
