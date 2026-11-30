@@ -1,0 +1,698 @@
+# LFM3-Audio full duplex (plan, 2026-11-30)
+
+Run **MAdel121/LFM3-Audio-2B-Full-Duplex** on the engine: the model listens
+and speaks at the same time in 80 ms steps. It decides on its own when to
+start a reply, when to stop, and when to murmur a backchannel ("mm-hmm"), and
+it yields when the user talks over it.
+
+This file is the source of truth for the work. Phases D0–D9 run in order.
+Each phase ends with a check against the reference. **REVIEW** gates (A–D) are
+points where the agent stops and hands back to seshu for review before going on.
+
+## 0. What the model is
+
+- **Base:** `LiquidAI/LFM3-Audio-2B`, the model the engine already runs
+  (`docs/speech.md`, `docs/text-to-speech.md`). The adapter pins base revision
+  `9d49701c372d6011d900f6abb40c6b296fb706dd`. Our `hostdata/lfm3-audio/hf` is
+  at `2d6c1f99…`, a later commit that changed no weights (the head commit only
+  touched a nav icon). D0 confirms this by sha256 of `model.safetensors`.
+- **Duplex repo** (about 70 MB, no base weights):
+  - `adapter/adapter_model.safetensors` (68 MB): a PEFT LoRA, r 16, alpha 32
+    (scale 2.0), no DoRA or rsLoRA. Target regex:
+    `model\.(language_model|depth_decoder)\..*\.(q_proj|k_proj|v_proj|o_proj|in_proj|out_proj|w1|w2|w3)`.
+    It touches the **LM** and the **depth decoder**, so both the LM GGUF and
+    the mmproj change.
+  - `earhead/head-isolated-v4.pt` (1.4 MB): the backchannel head, a
+    91K-parameter causal Conv1D over the projected ear rows.
+  - `clips/silence-pool.json`: `{"frames": [[12 codes] × ~203]}`, the codec
+    frames written while listening.
+  - `clips/pool-tight.json` plus `clips/codes/*.npy`: the backchannel clips.
+    The champion set is `voice_chat_mmhmm_22`, `voice_chat_mmhmm_07` and
+    `voice_chat_yeah_00`.
+  - `duplex/*.py` (the runtime: `sequence.py`, `timeline.py`, `runtime.py`,
+    `decide.py`, `conversation.py`, `bc_head.py`, `loader.py`) and
+    `eval/demo.py`, `eval/live.py`. This code is **the reference**.
+- **License:** the base is under the LFM Open License v1.0. The duplex release
+  is a *non-commercial research prototype*, and its training data (oto turn-104h,
+  Open Yap) is non-commercial. Fine for us to run and study. **Do not** put its
+  weights, clips or converted GGUFs in a release, the AAR, `fetch_models.sh`
+  defaults, or anything public. Converted files live in `hostdata/` only. Say
+  this in the docs page.
+
+## 1. How duplex works (what we must reproduce)
+
+Clock: one **step = 80 ms**, 1280 samples at 16 kHz in and 1920 samples at
+24 kHz out. Frame index k starts at 1. Offset **o = 1** (the default
+everywhere, `--champion` included).
+
+**Prompt prefix.** The chat template is rendered for
+`[system: "Respond with interleaved text and audio.", assistant: ""]` with
+`continue_final_message=True` and tokenized with `add_special_tokens=False`.
+Expected:
+`<|startoftext|><|im_start|>system\nRespond with interleaved text and audio.<|im_end|>\n<|im_start|>assistant\n`.
+This is inferred, so D0 dumps the real ids. The prefix has no `<|audio|>`
+rows. It is prefilled at the first read.
+
+**Rows** (each takes one KV position, and RoPE counts every row):
+
+- `u(j)`: ear token j, the encoder and projector output (2048-wide) put in
+  place of a `<|audio|>` embedding. Ear token j reads samples up to
+  `1280·j + 1519` (a 15 ms look-ahead).
+- `a(k)`: own frame k, `get_audio_out_embeds(codes)` (we have this as
+  `DepthDecoder::frame_embedding`; D0 confirms it is the same function).
+- text token rows: `embed_tokens`.
+
+**Listening step** (TEXT mode, nothing open):
+
+1. Append `u(k−o)`, then `a(k)` = `silence[quiet % len]`. `quiet` counts
+   listening steps from 0 per conversation. The choice is deterministic and
+   cyclic.
+2. Run the LM over the pending rows in **one call** (the chunking is part of
+   the reference). The rows are `[a(k−1) if it was speaking, u(k−o), a(k)]`.
+3. Start reading: take `lm_head` of the hidden at the **last** row (the
+   silence `a(k)`). Set every placeholder token id to −∞ and take the softmax
+   over the text vocab, on raw logits (no temperature, no penalty).
+   `p_start = P(<|mixed_start|>)`, `p_audio_start = P(<|audio_start|>)`.
+4. `started = p_start > 0.40` (**strict**; the card's `>=` is wrong).
+   - With the ear head (champion): `bc = !started && !resting && p_bc > head.line`
+     (strict). An answer always wins.
+   - Without a head: `bc = p_audio_start > 0.5`, and if both fire the larger
+     wins.
+   - `resting` = a backchannel overlay is playing, or `k − last_own ≤ 31`
+     (2.48 s). `last_own` is updated on every own frame.
+5. If `started`: write `<|mixed_start|>` and enter interleaved mode. Nothing
+   goes to the speaker on a listening step (the codec does not run).
+
+**Speaking step** (interleaved mode: 6 text slots, then 12 frames, repeated.
+Text slots take no time. `<|text_end|>` closes the text and the rest is
+speech):
+
+- Text slot: `lm_head(hidden at the last row)`. Greedy, with a text
+  repetition penalty of **1.12** over a window of 32 (the champion and live
+  default; offline without `--champion` it is 1.0). Write the token row.
+- Frame slot k:
+  1. Append `u(k−o)` and run the LM over the pending `[a(k−1), u(k−o)]` in
+     one call. The hidden at the `u(k−o)` row drives the frame.
+  2. Stop score: run the depth decoder's first MaskGIT pass with all 12
+     codebooks masked and no codes known, giving raw logits `[12, 2017]`.
+     `r = mean over codebooks of softmax(logits)[2016]`, in f32.
+  3. If `r >= 0.5` (**non-strict**): the frame is all 2016 (the stop frame).
+     It is written to the KV, **not** decoded. Flush the codec (the 480-sample
+     hold-back), go back to TEXT mode (listening), and draw no random numbers.
+  4. Otherwise: run MaskGIT as we already do (a random order of 12, a
+     4/4/4 split, 3 passes) with **2016 suppressed in every pass**. Audio
+     sampling uses temperature 1.0, top-k 128, and a repetition penalty of
+     1.1 over 4096 frames per codebook. The history holds only drawn frames
+     and is never reset in a conversation. Append `a(k)`, and stream-decode
+     the frame through the codec (1920 samples out, 480 of overlap held back).
+- KV only grows. There is no rollback and no crop, and nothing is removed on
+  barge-in. Barge-in is just the `r` rule firing while the user's audio keeps
+  flowing in.
+- Context: stop cleanly at `positions > 32000 − 256`. Two rows per step is
+  about 21 minutes. The card's "~3 minutes" is a Mac MPS speed limit, not
+  ours.
+
+**Backchannel head** (`bc_head.py`, champion `head-isolated-v4.pt`):
+
+- Input: the last 61 projected ear rows (a deque of 96). Each row: `z = (x − mean)/std`,
+  then `z @ componentsᵀ` (128 PCA components), plus a 129th channel
+  `(‖x‖ − norm_mean)/norm_std`. That is 129 channels per row.
+- Net: `Conv1d(129→64, k1)`, then 4 residual blocks with dilations 1, 2, 4, 8.
+  Each block left-pads `4·d` and computes `h + gelu_erf(Conv1d(64→64, k5, dil d))`.
+  Then `Conv1d(64→1, k1)`. `p_bc = sigmoid(last logit)`.
+- Checkpoint keys: `state` (`projection.{mean,std,components,norm_mean,norm_std}`,
+  `inp.*`, `blocks.{0..3}.conv.*`, `out.*`), `line` (the threshold), `meta`,
+  and optional gates (`recent_rms_min`, `isolate_kv`, `min_voiced_frames`,
+  `voiced_over`, `voiced_window`, `rms_window`, `quiet_reset_tokens`,
+  `pc0_speech_sign`). **D0 reads every value.** Their meaning has to be read in
+  `bc_head.py` and `conversation.py` and written down here.
+- Playback when `isolate_kv` is true: the LM keeps taking **silence listening
+  steps**. The clip's frames are decoded on a **second codec stream** scaled
+  by `bc_gain` 0.5, and never enter the KV. When it is false:
+  `<|audio_start|>`, then the clip frames plus a stop frame, all forced into
+  the KV. Clips are chosen cyclically (`played % 3`).
+
+**Output** (offline `eval/demo.py`): a 24 kHz stereo WAV (left: the user
+resampled 3/2 with `resample_poly`; right: the model) and a JSON with `turns`
+(`start_s`, `end_s`, `speech_frames`, `ended_by_itself`, `r_end`, `text`),
+`backchannels`, and per listening step `listening` (`t`, `p_start`, `p_bc`,
+`started`, `backchannel`).
+
+## 1a. D0 findings (2026-11-30)
+
+Everything below is read from the reference, not inferred.
+
+### Fetched and pinned
+
+- Duplex repo `MAdel121/LFM3-Audio-2B-Full-Duplex` at
+  `6e1cdbcc1bc68c8173c5d90be188c267320197b8` (the plan's `6e1cdbc`), in
+  `hostdata/lfm3-duplex/` by `hostdata/lfm3-duplex/fetch.sh`: adapter, ear
+  head, clips, `duplex/`, `eval/`. 70 MB.
+- The base is pinned `9d49701c372d6011d900f6abb40c6b296fb706dd`; its
+  `model.safetensors` LFS sha256 is
+  `9abe5e402f163296e0988f94ad67f65dab61c723e260fea9374109b3775e28f7`
+  at **both** revisions, and `hostdata/lfm3-audio/hf/model.safetensors` has
+  exactly that sha256. `chat_template.jinja` is the template
+  `sequence.py` pins (`sha256 8769fc2a…`).
+- The `.pt` was loaded with `torch.load(..., weights_only=True)` in
+  `tools/.venv` (torch 2.15.0+cpu).
+
+### The prefix (dumped, not inferred)
+
+16 ids, `<|startoftext|><|im_start|>system\nRespond with interleaved text and
+audio.<|im_end|>\n<|im_start|>assistant\n`:
+
+```
+[124894, 124899, 23630, 207, 89056, 415, 117727, 2803, 309, 13551, 22,
+ 124900, 207, 124899, 63514, 207]
+```
+
+No `<|audio|>` rows. The last id is `\n`, so the sequence opens in TEXT mode
+(`Sequence._open`). The prefix is **not** prefilled on its own: it is put in
+the pending queue at session init and the first read feeds it together with
+the first listening step's `u(0), a(1)` — one LM call over 18 rows.
+
+Ids: `<|startoftext|>` 124894, `<|im_start|>` 124899, `<|im_end|>` 124900,
+`<|endoftext|>` 124895, `<|audio|>` 125031, `<|audio_out|>` 125032,
+`<|mixed_start|>` 125015, `<|audio_start|>` 125012, `<|text_end|>` 125014.
+The end-of-turn ids are `[124900, 125014]` (generation config). The text
+vocabulary is 128000 (`lm_head`), the audio vocabulary 2017.
+
+### Placeholders, maskGIT, `_sample`
+
+- `_placeholder_token_ids` = `[125031, 125032]` (`<|audio|>`,
+  `<|audio_out|>`). The start reading is `softmax(logits.float())` over all
+  128000 text ids with **both** at −∞; `p_start = P(125015)`,
+  `p_audio_start = P(125012)`.
+- `maskgit_schedule` = `[4, 4, 4]` (`maskgit_steps` 3, `codebooks` 12). One
+  `torch.randperm(12)` per drawn frame; `order.split([4, 4, 4])`. Pass 0
+  reuses the fully masked logits computed for `r`; passes 1 and 2 run the
+  depth decoder again with the revealed codebooks unmasked. Within a pass the
+  4 codes are drawn one at a time, in the randperm's order, from the *same*
+  logits. A stop frame draws nothing and costs 1 depth pass; a drawn frame 3.
+- `_sample`, in this order, on that codebook's raw logits: (1) `.float()`;
+  (2) the repetition penalty, if `!= 1.0` and a history exists (`score<0 ?
+  score·p : score/p`, applied once per id in the history); (3) the suppressed
+  ids to −∞; (4) the warpers in the order they were built — temperature, then
+  top-k (speech: 1.0, 128; text: greedy, none, because `do_sample` is false);
+  (5) `argmax` if no warpers, else one `multinomial` on the softmax. So the
+  penalty acts on raw logits and top-k cuts after it; `r` is read before all
+  of it, from raw logits, in f32.
+
+### The ear head (`head-isolated-v4.pt`, sha256 `7ebf01b3…`)
+
+| Field | Value | Meaning |
+| --- | --- | --- |
+| `line` | 0.51 | backchannel fires at `p_bc > line`, strict |
+| `isolate_kv` | True | clip on a second codec stream, out of the KV |
+| `recent_rms_min` | 0.0025 | after `probability`: if the max of the last `rms_window` chunk RMS is below it, `p_bc = 0` |
+| `rms_window` | 2 | chunks (80 ms each) |
+| `min_voiced_frames` | 52 | inside `probability`: needs 52 voiced rows |
+| `pc0_speech_sign` | −1.0 | a row is voiced when `−PC0 > voiced_over` |
+| `voiced_over` | 12.5 | on the projection's first component |
+| `voiced_window` | 96 | rows counted (the deque's length) |
+| `quiet_reset_tokens` | 19 | 19 listening steps in a row with chunk RMS below `recent_rms_min` drop every ear row |
+
+Architecture: standardise (2048 means/stds), 128 PCA components, plus the
+standardised L2 norm as a 129th channel; `Conv1d(129→64, k1)`, four residual
+blocks (`h + gelu_erf(Conv1d(64→64, k5, dil d))`, left pad `4d`, d = 1,2,4,8),
+`Conv1d(64→1, k1)`, `sigmoid`. Receptive field 61 rows (4.88 s). The values
+`meta` also give the calibration.
+
+Order at a listening step (all in `conversation.py`): the quiet counter and
+reset → `probability()` (net, then the voiced gate) → the RMS gate → `resting`
+→ `bc = not started and not resting and p_bc > line`. An answer always wins.
+`resting` is the overlay playing, or `k − last_own ≤ 31` **inclusive**;
+`last_own` is set by every frame the model speaks or ends — replies and
+backchannels both — and **not** by a listening silence row (the plan's "every
+own frame" needs this correction).
+
+### The clock and the rows
+
+- One step 80 ms; ear token j reads samples through `1280·j + 1519` (15 ms
+  look-ahead). `EarStream.upto(j)` asks the source for exactly the samples to
+  that point: 1520 for token 0, 1280 for each later token.
+- `chunk_rms` is the RMS of the samples that call read: `[0, 1520)` for token
+  0, `[1280j + 240, 1280j + 1520)` for token j ≥ 1. The head's gates read
+  this deque (maxlen 16).
+- `first_frame = 1`, `offset = 1`: the first listening step is k = 1, hears
+  `u(0)` and fills `a(1)`; there is no `a(0)`. With n input samples the last
+  step is `(n − 1520) // 1280 + 1` and `while seq.k < last` runs.
+- Rows `u(j)` and `a(k)` are the LM's input embeddings (`codebook_embedding`
+  summed per frame = our `DepthDecoder::frame_embedding`; the codebook table
+  is the GGUF's `a.gen.code.out_embd.weight`). Text rows are
+  `embed_tokens`. Every row takes one position; positions are absolute from
+  0; the mask is all ones; KV only grows.
+
+### One LM call per pending-row group (the chunking)
+
+- listen: `[a(k−1)]` only if the previous step ended a turn (the all-2016
+  frame queued by `_feed_frame`) then `u(k−1)`, then `a(k)` = the silence
+  frame. So 2 rows, or 3 at a turn's end.
+- frame: `[a(k−1), u(k−1)]`, 2 rows. If text slots run first, each is its own
+  1-row call and puts its token row; the first frame of a block follows the
+  user row: `[text…, u, a]`.
+- text slot: 1 row (the previous text token, or the `<|mixed_start|>` row for
+  the first slot after a start).
+- `Backbone.hidden()` concatenates every pending row and runs **one** LM call;
+  the hidden read is at the last row. The reference refuses if the number of
+  positions differs from the sequence's ids.
+
+### Decisions, layout, bookkeeping
+
+- `started = p_start > 0.4` (strict; the card's `≥` is wrong). Without a
+  head: `bc = p_audio_start > 0.5` (strict), and if both fire the larger wins
+  (`started, bc = p ≥ p_bc, p_bc > p`). With the head: the rule above.
+- `r ≥ 0.5` non-strict (`decide.fires`, a plain Python float bar). The stop
+  frame is all 2016, is fed to the KV through `get_audio_out_embeds`, sets
+  TEXT mode, is **not** decoded, and draws nothing; the codec stream closes.
+- Layout: 6 text slots, then 12 frames, repeated. `<|text_end|>` at a text
+  slot ends the text and starts the speech (no more text, and the frame
+  counters stop counting); `<|im_end|>` closes the turn. Inside a mixed text
+  block `<|audio_start|>`/`<|mixed_start|>` are ordinary text tokens
+  (`put_text`, the `elif mixed: pass` branch).
+- `quiet` counts listening steps from 0; the silence frame is
+  `silence[quiet % 203]` (203 frames in `clips/silence-pool.json`).
+- Speech repetition history: the drawn frames only, last 4096, per codebook.
+  Text history: the last 32 **sampled** text tokens (forced markers such as
+  `<|mixed_start|>` are not in it). Neither is reset in one conversation
+  (`next_turn` would reset both; the demo loop never calls it).
+- `last` steps means `last − 1` listening/frame decisions; an open turn at
+  the end of the audio is closed with `end_frame=None`.
+
+### The codec stream's `finalize`
+
+- `trim = (1280 − 320)/2 = 480`, `tail = 960`. A frame computes 1920 samples
+  (6 ISTFT frames, hop 320, window 1280). The first chunk trims 480 from the
+  front and holds back 960 → **1440 samples emitted**; every later chunk
+  emits 1920; `finalize` (an empty chunk) prepends the held tail, drops the
+  last 480 → **480 emitted**. A turn of N frames therefore emits
+  1440 + 1920(N−1) at the frame calls and 480 at close = 1920N, the whole
+  decode. A stop frame is never decoded (2016 is not a codec code): the
+  stream is closed instead. Listening steps never run the codec.
+- **The offline `eval/demo.py` passes no codec to the session**
+  (`Session(..., codec=None)`); it decodes each turn whole at the end. So the
+  per-frame streamed audio is not in demo's own run: D0 streams every turn
+  through `Runtime.CodecStream` after the run (the same reference class) and
+  checks that the concatenation equals `two_sided`'s whole decode.
+
+### Backchannels
+
+- `isolate_kv` true (champion): at a listening step the clip's next row is
+  decoded on a second `CodecStream`, scaled by `bc_gain` 0.5 (the close flush
+  too), while the LM keeps taking normal listening steps (u + silence). The
+  end row (all 2016) closes the stream and becomes a Turn with no `r_end`.
+  Those rows never enter the KV. `last_own` is set to each listening k that
+  plays a row, so the refractory runs from the last played row.
+- An answer that starts while an overlay plays keeps the played rows as the
+  backchannel and abandons the stream (no close). Not hit by the test clips.
+- Otherwise (`isolate_kv` false, or a head-less run with clips):
+  `<|audio_start|>` and then the clip rows plus an end frame are forced into
+  the KV through `Session.forced_frame` (no draw, no speech history).
+- Clips cycle `bc_clips[played % 3]`: `voice_chat_mmhmm_22` (6 frames),
+  `voice_chat_mmhmm_07` (8), `voice_chat_yeah_00` (6).
+
+### What the test clips do (measured, champion, f32 CPU)
+
+The four clips (`tools/gen_lfm3_duplex_clips.sh` → `testdata/lfm3-duplex/clips`)
+and the three reference runs, all at seed 0, f32, `torch.set_num_threads(1)`:
+
+| clip | audio | what it is |
+| --- | --- | --- |
+| `q1` | 10.48 s | "What's the capital of Australia?", 6 s of silence |
+| `long-pauses` | 22.24 s | four sentences with 0.9–1.2 s pauses, 3 s at the end |
+| `barge-in` | 17.92 s | a question, 4 s (the model answers), "Actually, wait", 1 s, a new question |
+| `monologue` | 14.72 s | LibriSpeech 3 + a 0.5 s pause + LibriSpeech 4 (real speech; the only clip where the head fires) |
+
+Champion (`--champion`), rows are the JSON's turns (`start_s`, `end_s`,
+frames, `ended_by_itself`, `r_end`); `steps` = own frames + listening steps:
+
+| clip | steps | listens read | text | frames (stops) | turns | backchannels |
+| --- | --- | --- | --- | --- | --- | --- |
+| `q1` | 130 | 66 | 17 | 63 (1) | 1: 4.96–9.92, 62 frames, ended at r 0.964 | 0 |
+| `long-pauses` | 277 | 176 | 60 | 101 (3) | 4: 6.96–7.92 (12, r 0.888), 9.84–12.08 (28, r 0.810), 14.00–15.84 (23, r 0.691), 19.44–22.24 (35, open) | 0 |
+| `barge-in` | 223 | 79 | 55 | 144 (1) | 2: 4.24–13.20 (112, r 0.980), 15.44–17.92 (31, open) | 0 |
+| `monologue` | 183 | 181 | 6 | 2 (0) | 1: 14.56–14.72 (2, open) | 0 |
+
+The ear head never crosses 0.51 on the TTS clips (max 0.40 during speech) and
+crosses only at a speech/pause edge on real speech (0.574 at a 0.5 s pause),
+where the conversation's RMS gate mutes it. So no backchannel opens on any
+natural clip. `bc-lowline` (the same champion with the head's line set to
+0.35 in memory, a test input only) fires once, on `monologue` at 5.52 s:
+`p_bc` 0.385 > 0.35, not started, not resting, and plays the 6-frame
+`voice_chat_mmhmm_22` clip from 5.60 to 6.08 s on the second codec stream at
+gain 0.5. That is D4's overlay golden. `no-head` never sees
+`p_audio_start > 0.5` (max 0.35) either; it differs from the champion only
+through the text and the turns it opens.
+
+`greedy` (audio top-k 1) diverges from the champion at the first frame but
+keeps the same turn structure on `long-pauses`; `q1` becomes one open turn of
+69 frames instead of 62 + a stop, `barge-in` stops at r 0.853 (champion
+0.980). These are D3's end-to-end comparisons.
+
+### The dump (D0)
+
+```
+tools/.venv/bin/python -I tools/hf_dump_lfm3_duplex.py \
+    hostdata/lfm3-audio/hf hostdata/lfm3-duplex testdata/lfm3-duplex/clips testdata/lfm3-duplex \
+    champion greedy no-head bc-lowline
+```
+
+writes `testdata/lfm3-duplex/{champion,greedy,no-head,bc-lowline}/{clip}.safetensors`
+(7–13 MB each; the layout is the tool's docstring), each with demo.py's own
+`<clip>.wav` and `<clip>.json`, plus `meta.json` and `merged.safetensors`
+(rows of three `peft`-merged tensors: `q_proj` rows, `conv.in_proj` rows, the
+depth decoder's layer-0 `k_proj` whole — they match `base + 2·B·A` to
+3.7e-9). Checks passed on every run (16 of 16):
+
+- the per-frame codec audio, streamed through the reference's own
+  `CodecStream` per turn and placed at the turn's start frame (gain 0.5 for a
+  backchannel), rebuilds demo.py's stereo mix to ≤ 8.9e-6 (f32 streaming vs
+  the whole decode);
+- the written WAV is that mix rounded to int16 (≤ 1/32767);
+- the JSON's turn, backchannel and listening rows are the recorded ones, and
+  every `p_start` / `p_audio_start` matches to 1e-6.
+
+Other checks on the goldens: `r` recomputed from the stored first-pass logits
+matches `frame.r` to 3e-12; the stored streamed mel equals the whole-clip mel
+on its overlap to 2.4e-7; the row counts per LM call are exactly the plan's
+chunking (1 call of 18 rows = prefix + first step, 2 rows per frame, 2 per
+listening step and 3 after a stop, 1 per text slot).
+
+### D1 seeds (from D0)
+
+- The adapter is r 16, alpha 32 (scale 2.0), no DoRA/rsLoRA, weights f32, 163
+  modules: 13 convolution LM layers × 5 targets (`in_proj`, `out_proj`,
+  `w1`, `w2`, `w3`), 11 attention LM layers × 7 (`q`, `k`, `v`, `o`, `w1`,
+  `w2`, `w3`), and all 3 depth-decoder layers × 7.
+- Names differ across the three files. The HF checkpoint uses the legacy
+  flattened names (`lfm.model.layers.N.self_attn.q_proj.weight`,
+  `depthformer.model.layers.N…`, `codebook_embedding.weight`,
+  `depth_embeddings.N…`); the adapter (PEFT) targets
+  `model.language_model.layers.N…` and `model.depth_decoder.model.layers.N…`;
+  the GGUF has `blk.N.{attn_q,attn_k,attn_v,attn_output,shortconv.in_proj,shortconv.out_proj,ffn_gate,ffn_down,ffn_up}`
+  for the LM and `a.gen.code.blk.N.*` for the depth decoder. The LM's frame
+  table `codebook_embedding.weight` is the mmproj's
+  `a.gen.code.out_embd.weight`; the depth decoder's own tables are
+  `a.gen.code.embd.weight`.
+- `conv.in_proj` is `[3·2048, 2048]` (B, C, x); the GGUF row order is to be
+  confirmed in D1 against the base weights.
+
+### Deviations from the plan (the reference wins)
+
+1. `last_own` is not updated by listening silence rows (§1 step 4).
+2. `eval/demo.py` gives the session no codec, so streamed codec goldens come
+   from `Runtime.CodecStream` run per turn, not from demo's run.
+3. `<|audio_start|>` sampled inside a mixed text block is ordinary text; the
+   "backchannel from a text slot" does not exist in this loop.
+4. The text penalty is 1.12 only because `--champion` sets it; the shipped
+   generation config has 1.0.
+5. `positions > 32000 − 256` is `live.py`'s stop rule; the offline demo has
+   no context check, and the runtime raises above 32000.
+6. The overlay's `bc_gain` 0.5 also scales the close flush.
+
+## 2. What the engine has and what is new
+
+| Piece | Where | Status |
+| --- | --- | --- |
+| log-mel 128 bins, 16 kHz | `audio.rs` `LogMel::lfm3_audio` | have (whole clip); **new: streaming** |
+| Ear encoder (downsampler, 17 LFM2 blocks, window 32, projector) | `model/lfm3_audio.rs` `AudioEncoder` | have (whole clip); **new: streaming**. `LfmStack` already carries `StackState` |
+| LM, LFM3 2B (conv / full / sliding) | `model/transformer.rs` | have; `forward_batch_embeds` and `forward_batch_with` take multi-row embeds |
+| Depth decoder, MaskGIT, frame embedding | `lfm3_audio.rs` `DepthDecoder` | have; **new: first-pass `r` read, eos suppression** |
+| Codec decoder, streaming | `lfm3_audio.rs` `CodecDecoder::stream/decode_next/finish` | have; **new: two streams at once (overlay)** |
+| Speech ids (`<|audio_out|>`, `<|mixed_start|>`, …) | `lfm3_audio.rs` `SpeechIds` | have |
+| Interleaved generate loop | `lfm3_audio.rs` `generate` | have (turn-based); duplex needs **its own step loop**, not a patch to `generate` |
+| LoRA | none | **new: offline merge into GGUFs** |
+| Ear head | none | **new** |
+| Duplex session, API, CLI, C ABI, AAR | none | **new** |
+
+The local llama.cpp (`~/llama.cpp` at d02b4c0d6) has **no LFM3 or LFM3-Audio
+support** in `convert_hf_to_gguf.py`. LiquidAI's GGUFs come from their own
+build, so we cannot reconvert a merged HF checkpoint with it. That is why we
+merge into the GGUFs directly (D1).
+
+## 3. Correctness strategy
+
+The external reference is the duplex repo's own Python (transformers ≥ 5.20.2,
+peft ≥ 0.21.2, torch ≥ 2.8). It runs on the PC in **f32 on the CPU**
+(`--device cpu`; the default is `mps`). Use `torch.set_num_threads(1)` as
+demo.py does, or more threads if the dump script records it. The dump tool is
+`tools/hf_dump_lfm3_duplex.py`, in the style of `tools/hf_dump_lfm3_audio.py`.
+Its venv and `-I` run are described in its docstring.
+
+Bit-exact end to end is impossible: the engine has its own RNG, kernels and
+quantization. So every check is one of the following:
+
+1. **Teacher-forced per step**: feed the reference's own decisions and codes
+   into our loop and compare the numbers at every step: ear rows, LM hidden,
+   `p_start`, `p_bc`, `r`, MaskGIT logits, codec samples. Report relative error.
+2. **Decision agreement**: compare our decisions with the reference's,
+   excluding steps where the reference value is within a margin (say 0.02) of
+   its threshold, and report the margin cases separately.
+3. **Greedy end to end**: a dump variant with audio top-k 1 (greedy). Codes
+   and turn timing should then match the f32 engine exactly, or the first
+   divergence should be explained.
+4. **Quantized** (Q8_0 and Q4_K_M): decision agreement and turn-timing
+   deltas on the eval clips. Expect drift, measure it, and do not gate on it.
+
+No second implementation of our own serves as an oracle (repo rule). The LoRA
+merge is checked against `peft`'s `merge_and_unload` (D1).
+
+## 4. Phases
+
+### D0. Fetch, read, dump goldens (no engine code)
+
+- `hostdata/lfm3-duplex/fetch.sh`, pinned to the duplex repo's commit
+  (`6e1cdbc` or whatever `main` is on the day; record the full sha). Fetch the
+  adapter, earhead, clips, `duplex/` and `eval/`. Verify that the base
+  `model.safetensors` sha256 matches the pinned revision's.
+- Read every file in `duplex/`, plus `modeling_lfm3_audio.py`'s
+  `get_audio_out_embeds`, `depth_decoder`, `_sample`, `maskgit_schedule` and
+  `_placeholder_token_ids`, and the streaming mel in
+  `feature_extraction_lfm3_audio.py`. Fill in every "D0 confirms" in §1 and
+  write the answers into this file (a "D0 findings" section):
+  - the exact prefix ids
+  - the placeholder id list
+  - the maskgit schedule
+  - all the ear head's checkpoint values (`line`, `isolate_kv`, the gates).
+    Load the `.pt` with `torch.load(..., weights_only=True)` in an isolated
+    venv; it is a downloaded pickle.
+  - how `_sample` applies top-k, temperature and the penalty, in which order
+    and on what
+  - the codec stream's `finalize` semantics
+- Test inputs: 3 to 5 16 kHz clips of **two-sided conversation-like audio**
+  (a question, then silence; a long user turn with pauses; an interruption
+  while the model talks, so the user's audio must continue after a pause).
+  Make them with `aether speak` (Qwen3-TTS) plus silence/ffmpeg concatenation,
+  and check them into `testdata/lfm3-duplex/clips` if small, `hostdata/`
+  otherwise.
+- `tools/hf_dump_lfm3_duplex.py` writes `testdata/lfm3-duplex/*.safetensors`
+  plus `meta.json`, with per clip:
+  - the prefix ids; mel features (whole, and the streaming chunks); ear rows
+    per token
+  - per step: rows fed (kind and value), hidden at the read row, `p_start`,
+    `p_audio_start`, `p_bc`, decision; per frame: `r`, MaskGIT order, codes,
+    pass logits for the first N frames; text ids
+  - the codec output per frame (streamed), plus demo.py's WAV and JSON
+  - the merged weights of 2 or 3 sample tensors (for D1)
+  - Variants: `champion` (sampled, seed 0), `greedy` (audio top-k 1), and
+    `no-head` (the `audio_start` rule)
+- **Check:** the dump script asserts that its own taps reproduce
+  demo.py's WAV and JSON on the same run.
+- **→ REVIEW A** (the D0 findings, the goldens, the clip set).
+
+### D1. LoRA merge into GGUFs
+
+- `tools/merge_lfm3_duplex.py` (Python, the `gguf` package from llama.cpp's
+  `gguf-py`):
+  - Read `LFM3-Audio-2B-BF16.gguf` and `mmproj-LFM3-Audio-2B-F16.gguf`.
+  - Map each LoRA target (HF name) to its GGUF tensor. Write the map as a
+    table in this file; `in_proj` is the conv layers' fused projection, so
+    check its row order.
+  - Merge in f32: `W' = W + (alpha/r) · B·A`.
+  - Write `LFM3-Duplex-2B-F32.gguf` (or BF16) and `mmproj-LFM3-Duplex-F16.gguf`
+    (or F32), keeping every other tensor and all metadata byte for byte.
+    Write to `hostdata/lfm3-duplex/gguf/`.
+- Quantize the LM with `aether quantize` to Q8_0 and Q4_K_M (an imatrix from
+  duplex-style prompts is optional, for later). The mmproj: F16 first; Q8_0
+  only if the engine's mmproj path already reads Q8_0 depth-decoder matrices
+  (it does for LiquidAI's file).
+- **Check:** every merged tensor against `peft` `merge_and_unload()` in f32
+  (max abs error ≲ bf16 rounding of the base); and `transformers` logits on a
+  fixed prompt vs our f32 engine on the merged GGUF. Also test the unmerged
+  path: the same code with the adapter absent equals the base.
+- Not now: runtime LoRA (`--lora` à la llama.cpp). Note it in "Later".
+
+### D2. Streaming front end: mel + ear
+
+- `LogMel` streaming: push samples, get the complete frames (`center=false`,
+  so streaming equals whole-clip; the padding rule is right side, min 400,
+  aligned to 160).
+- `AudioEncoder` streaming (`EarStream`): push mel frames, get each ear row
+  as soon as its 8 frames plus the downsampler's look-ahead have arrived.
+  Carry the downsampler's left context and the `LfmStack` `StackState`
+  (window 32). Derive the receptive field and write it down: it should
+  explain the `1280·j + 1519` rule.
+- **Check:** streamed rows == whole-clip rows (≤ 1e-6 relative) for chunk
+  sizes 1, 160, 1280 and random; and == the reference's EarStream rows
+  (≤ 1e-4, the same bound as the existing H2/H3 tests).
+
+### D3. The step loop (f32, CPU, offline)
+
+- New module `model/lfm3_duplex.rs` (the CPU parts generic over `SpeechLm`,
+  as `generate` is). Contents:
+  - `DuplexState`: mode (Listen / Interleaved{slots_left, speaking, text_done}
+    / Overlay{clip, row}), k, positions, the `quiet` counter, `last_own`,
+    pending rows, ear deque, samplers, codec stream(s), RNG.
+  - `step(ear_row) -> StepOut { audio: Vec<f32>, text: Vec<u32>, event: Option<Event> }`
+    implementing §1 exactly. Implement the comparisons exactly (`>` vs `>=`)
+    and write the reason next to each.
+  - Multi-row LM calls via `forward_batch_embeds`/`forward_batch_with` with
+    the reference's chunking. Extend `SpeechLm` with a multi-row method and
+    give the device backends a fallback that runs single steps.
+  - `DepthDecoder::stop_score(hidden) -> f32` (the first pass, fully masked),
+    and a `suppress` argument for MaskGIT. Reuse the first-pass logits for
+    pass 1 if the reference's draw order allows it (check `_draw`; if pass 1
+    of the draw is the same computation, run it only once, which saves 1 of 3
+    depth passes per frame).
+  - The silence pool and clips as small tables, loaded from a sidecar file
+    (`duplex.json`: silence frames, clip codes, gains, thresholds, offset)
+    next to the GGUF. Do not compile them in.
+- **Check:** teacher-forced per step on every clip (hidden, `p_start`, `r`,
+  logits, codes, samples); greedy end to end (identical codes and turn
+  boundaries in f32, or a written explanation of the first divergence).
+  Report a table: clip, steps, max relative error per quantity, decisions
+  agreeing / margin cases.
+
+### D4. The ear head
+
+- Convert the `.pt` to safetensors in D0's tool (`earhead.safetensors`
+  plus the `line` and gates in `duplex.json`). Rust: the PCA projection, 6
+  small conv layers, and a running input of the last 61 rows. Its cost is
+  tiny (about 61 × 90K MACs per step at most, less if made incremental).
+- The overlay: a second `CodecStream`, gain 0.5, mixed into the output; the
+  LM keeps listening; refractory 31 frames.
+- **Check:** `p_bc` per listening step against the reference (≤ 1e-4),
+  backchannel events identical in the teacher-forced run, and the overlay
+  audio against the reference's.
+- **→ REVIEW B** (D1–D4: the offline duplex engine on the PC, f32 and Q4_K_M
+  numbers).
+
+### D5. API, CLI, offline demo
+
+- Rust: `Model::duplex(&DuplexOptions) -> DuplexSession` (needs an LFM3-Audio
+  model with an mmproj, plus the sidecar). The session is
+  `push(&[f32] 16 kHz) -> Vec<DuplexEvent>` (`Audio(Vec<f32>)` at 24 kHz,
+  `Text(String)`, `TurnStart`, `TurnEnd { by_itself, r }`, `Backchannel`), and
+  `finish()`. `DuplexOptions` holds seed, start/stop bars, bc on/off/gain,
+  text penalty and offset (fixed at 1 for now), each defaulting to the
+  champion's. Errors: `Unsupported` when the model lacks the parts.
+- CLI: `aether duplex -m LM.gguf --mmproj MM.gguf --duplex duplex.json -f in.wav -o out.wav [--json out.json]`
+  writes the same stereo WAV and JSON shape as `eval/demo.py`.
+- `docs/duplex.md`: what it is, the license warning, the commands, how it
+  is checked (the tables from D3 and D4), the limits (headphones only, no echo
+  cancellation, English, research use).
+- **Check:** the CLI's JSON turn list vs demo.py's on the eval clips (f32
+  greedy: identical; champion: decision agreement table).
+
+### D6. The real-time budget on the PC, then the phone
+
+Every step must finish in under 80 ms, sustained, including at depth (KV
+grows about 25 rows a second). Per step:
+
+| Part | Listening | Speaking frame |
+| --- | --- | --- |
+| mel + ear row (17 blocks, 768 wide) | yes | yes |
+| LM over 2 rows (3 at a turn's end) | yes | yes |
+| `r` (depth pass 1) + 2 more passes + sampling | no | yes |
+| codec, 1 frame (2 with an overlay) | no | yes |
+| ear head | yes | (only to keep its window) |
+
+Today's turn-based speech reply runs at 1.1–1.5× real time on the phone CPU
+(Q4_K_M, battery). That is the LM step plus depth plus codec per frame, about
+53–73 ms. Duplex adds a second LM row and the ear on every step, so it is
+**tight**.
+
+- `aether duplex --bench`: a per-part timing breakdown per step, p50/p95/max,
+  at depths 0, 2000 and 6000 rows.
+- Phone runs through `scripts/adb-run.sh` with the screen held on (cpu7
+  drops to 1.02 GHz with the screen off). Record the SoC temperature before
+  and after, and the cores used. Results go in
+  `../Aether/results/lfm3-duplex/` with the conditions.
+- Options if it does not fit, in order of least work: the prime cores for the
+  LM and the performance cores for the ear/codec in parallel (the ear for
+  step k+1 overlaps the depth/codec of step k); reuse pass 1 for `r` (D3);
+  Q4_0 instead of Q4_K_M; the ear encoder on the GPU (`encoders_on_gpu`
+  exists); skip the ear head when it is resting. Measure each; do not guess.
+- **→ REVIEW C** (the budget table, PC and phone).
+
+### D7. Live loop on the PC
+
+- A real-time driver: the microphone and speaker through the PC's audio
+  (the CLI, `--live`, behind a cargo feature so the core crate gains no
+  dependency). A ring buffer in, a jitter buffer out, a fixed 80 ms tick, and
+  late steps counted and logged (never silently dropped). Headphones only.
+- Log per step (as live.py's `steps`) to a JSON for later analysis.
+- **Check:** a 3-minute talk with no step later than 80 ms at p99 on the PC,
+  and a subjective note on turn-taking. Record the WAV and JSON in
+  `hostdata/`.
+
+### D8. C ABI and AAR
+
+- `aether_duplex_open(model, mmproj, sidecar, opts_json, &d)`,
+  `aether_duplex_push(d, samples, n, cb)` (events through a callback as
+  JSON plus PCM), `aether_duplex_close`. Kotlin: `dev.aether.Duplex` with
+  `AudioRecord` (16 kHz, `VOICE_COMMUNICATION` source) and `AudioTrack`
+  (24 kHz) on their own threads, and the engine on a third.
+- The AAR must **not** bundle any duplex file. The app loads the user's own
+  files.
+- **Check:** an instrumented test on the phone pushing a WAV through
+  `Duplex`, giving the same turn list as the CLI on the phone.
+
+### D9. Aether Chat app (separate repo, optional)
+
+- A "Talk" screen in `../aether-chat`, push to talk off and duplex on, with
+  headphones required. This is the app's plan, not this one. Hand over the
+  `Duplex` API and stop here.
+- **→ REVIEW D**.
+
+## 5. Things that must match exactly (from the reference)
+
+1. Chunking: one LM call per pending-row group (`[a(k−1), u(k−o)]`, or
+   `[a(k−1), u(k−o), a(k)]` when listening).
+2. `p_start > 0.4` strict; `p_bc > line` strict; `r >= 0.5` non-strict.
+3. The start reading: softmax over raw logits with the placeholder ids at −∞;
+   no penalty, no temperature.
+4. `r`: f32 mean over 12 codebooks of softmax p(2016) over 2017 entries,
+   from the fully masked first pass.
+5. No random draws on a stop frame; 2016 suppressed in every pass otherwise.
+6. Silence index = the listening-step counter from 0 per conversation.
+7. Refractory 31 frames from the last own frame.
+8. Repetition windows: speech 4096 (drawn frames only), text 32; never reset.
+9. Ear token j reads samples through `1280·j + 1519`; offset 1.
+10. The codec is streamed per frame and flushed on the stop frame. A stop
+    frame is never decoded. Listening steps never run the codec.
+
+## 6. Open questions and risks
+
+- **The real-time fit on the phone** (D6) is the main risk. If it does not fit
+  at Q4_K_M with everything on the CPU, the fallback order is in D6.
+- **Batch effects:** the reference notes batching changes `r` by up to
+  1.7e-6 (CPU f32). Quantization changes it far more, so decisions near the
+  bars will flip. Measure how often (D3, D5), and do not tune thresholds to
+  hide it.
+- **`isolate_kv`, `line` and the gates** are in the `.pt`, unread until D0.
+- **The noisy-OR stop window and 2.0 s keep windows** on the card are training
+  losses, not inference. Do not implement them.
+- **The prefix string and `get_audio_out_embeds`** are unverified until D0.
+- **Echo:** the reference assumes headphones. Speaker use needs AEC (Android's
+  `AcousticEchoCanceler` on the `VOICE_COMMUNICATION` source might be enough).
+  Later, measured, not now.
+- **License:** keep everything duplex-specific out of public artifacts (§0).
+
+## 7. Later (not in this plan)
+
+Runtime LoRA (`--lora`); duplex on the GPU and DSP backends (the per-step LM
+call is small, so the DSP's slower decode step is likely to lose); `aether
+serve` over WebSocket; context rollover past 32K; speaker mode with AEC;
+energy per minute of conversation.

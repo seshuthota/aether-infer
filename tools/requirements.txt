@@ -9,3 +9,8 @@ transformers
 gguf
 sentencepiece
 matplotlib
+# plans/lfm3-duplex.md: the duplex reference's own runtime (eval/demo.py)
+peft
+scipy
+soundfile
+soxr
