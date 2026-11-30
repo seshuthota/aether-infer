@@ -123,15 +123,17 @@ fn rows_into<B: Copy>(x: &[f32], cols: usize, per_row: usize, qw: Option<&[f32]>
 
 /// Whether `llama-quantize` converts this tensor (`tensor_allows_quantization`
 /// for the dense models read here). LFM2's `shortconv.conv.weight` is a
-/// depthwise kernel of 7 taps, and an audio mmproj's `a.conv1d.*`,
-/// `conv_dw` and `a.gen.wav.quant.*` are small or feed f32 kernels:
-/// llama-quantize leaves them in their stored type, and so do we.
+/// depthwise kernel of 7 taps, LFM3-VL's `conv2d_spatial.weight` is a
+/// depthwise Conv2d kernel (`CONV_2D_DW` takes F32 kernels), and an audio
+/// mmproj's `a.conv1d.*`, `conv_dw` and `a.gen.wav.quant.*` are small or feed
+/// f32 kernels: llama-quantize leaves them in their stored type, and so do we.
 fn is_matrix(name: &str, dims: &[usize]) -> bool {
     dims.len() >= 2
         && name.ends_with("weight")
         && !name.contains("_norm.weight")
         && !name.contains("ssm_conv1d")
         && !name.contains("shortconv.conv.weight")
+        && !name.contains("conv2d_spatial.weight")
         && !name.contains("conv_dw")
         && !name.starts_with("a.conv1d.")
         && !name.starts_with("a.gen.wav.quant.")
