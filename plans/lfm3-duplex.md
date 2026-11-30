@@ -360,7 +360,9 @@ tools/.venv/bin/python -I tools/hf_dump_lfm3_duplex.py \
 
 writes `testdata/lfm3-duplex/{champion,greedy,no-head,bc-lowline}/{clip}.safetensors`
 (7–13 MB each; the layout is the tool's docstring), each with demo.py's own
-`<clip>.wav` and `<clip>.json`, plus `meta.json` and `merged.safetensors`
+`<clip>.wav` and `<clip>.json`, plus `meta.json` and `merged.safetensors`.
+The `no-adapter` variant (the same champion settings on the untouched base) is
+recorded for q1 only; D1 uses it to show the loader's numbers are unchanged.
 (rows of three `peft`-merged tensors: `q_proj` rows, `conv.in_proj` rows, the
 depth decoder's layer-0 `k_proj` whole — they match `base + 2·B·A` to
 3.7e-9). Checks passed on every run (16 of 16):
@@ -422,7 +424,7 @@ listening step and 3 after a stop, 1 per text slot).
 | Codec decoder, streaming | `lfm3_audio.rs` `CodecDecoder::stream/decode_next/finish` | have; **new: two streams at once (overlay)** |
 | Speech ids (`<|audio_out|>`, `<|mixed_start|>`, …) | `lfm3_audio.rs` `SpeechIds` | have |
 | Interleaved generate loop | `lfm3_audio.rs` `generate` | have (turn-based); duplex needs **its own step loop**, not a patch to `generate` |
-| LoRA | none | **new: offline merge into GGUFs** |
+| LoRA | `tools/merge_lfm3_duplex.py` | have: offline F32 merge into the GGUFs (D1); runtime LoRA later |
 | Ear head | none | **new** |
 | Duplex session, API, CLI, C ABI, AAR | none | **new** |
 
@@ -575,6 +577,10 @@ merge is checked against `peft`'s `merge_and_unload` (D1).
 - **Check:** `p_bc` per listening step against the reference (≤ 1e-4),
   backchannel events identical in the teacher-forced run, and the overlay
   audio against the reference's.
+- Add a test input where **an answer starts while an overlay plays** (the
+  `bc-lowline` head plus a clip with a question right after the murmur): no
+  current clip reaches that branch (the reference keeps the played rows as a
+  backchannel and abandons the stream without a close).
 - **→ REVIEW B** (D1–D4: the offline duplex engine on the PC, f32 and Q4_K_M
   numbers).
 
@@ -655,6 +661,108 @@ Today's turn-based speech reply runs at 1.1–1.5× real time on the phone CPU
   headphones required. This is the app's plan, not this one. Hand over the
   `Duplex` API and stop here.
 - **→ REVIEW D**.
+
+## 4a. D1 results (2026-11-30)
+
+`tools/merge_lfm3_duplex.py` merges the adapter into both files in f32 and
+writes, to `hostdata/lfm3-duplex/gguf/` (license: hostdata only):
+
+| file | size | what |
+| --- | --- | --- |
+| `LFM3-Duplex-2B-F32.gguf` | 6.40 GB | 142 of 287 tensors F32 (every LoRA target), 145 untouched byte for byte |
+| `mmproj-LFM3-Duplex-F32.gguf` | 0.64 GB | 21 of 319 tensors F32 (the depth decoder's targets), 298 untouched |
+| `LFM3-Duplex-2B-Q8_0.gguf` | 1.85 GB | the F32 LM through `aether quantize` (6.7 s) |
+| `LFM3-Duplex-2B-Q4_K_M.gguf` | 1.10 GB | the same, Q4_K_M (109 s) |
+| `merge-report.json` | 58 KB | the per-tensor map, base residual and BF16 loss |
+
+The rewrite copies the header and the metadata block byte for byte and keeps
+the tensor infos in their order; only the 163 targets' dtype (F32) and, after
+the first of them, every tensor's data offset change. The script reads both
+files back and checks the KV block, every untouched tensor's data bytes, and
+every merged tensor's values.
+
+### The map (T = identity, all 163)
+
+The adapter's PEFT names are `model.language_model.layers.N.<mod>` and
+`model.depth_decoder.model.layers.N.<mod>`; the HF checkpoint stores the same
+weights under the legacy names `lfm.model.layers.N.<mod>` and
+`depthformer.model.layers.N.<mod>`.
+
+| adapter module (both towers) | GGUF, LM (`blk.N.`) | GGUF, depth decoder (`a.gen.code.blk.N.`) | T |
+| --- | --- | --- | --- |
+| `self_attn.q_proj` | `attn_q` | `attn_q` | identity |
+| `self_attn.k_proj` | `attn_k` | `attn_k` | identity |
+| `self_attn.v_proj` | `attn_v` | `attn_v` | identity |
+| `self_attn.o_proj` | `attn_output` | `attn_out` | identity |
+| `feed_forward.w1` | `ffn_gate` | `ffn_gate` | identity |
+| `feed_forward.w2` | `ffn_down` | `ffn_down` | identity |
+| `feed_forward.w3` | `ffn_up` | `ffn_up` | identity |
+| `conv.in_proj` | `shortconv.in_proj` (`[3·2048, 2048]`) | — | identity |
+| `conv.out_proj` | `shortconv.out_proj` | — | identity |
+
+No transpose, no B/C/x order change in `in_proj` (its three 2048-row blocks
+are B, C, x in both files), and **no q/k RoPE permutation**: the script
+tries each candidate and identity is the one that matches. It matches bit for
+bit at all 163 targets — the BF16 LM exactly, and the F16 mmproj exactly after
+rounding the checkpoint's bf16 value to F16 (max residual 0.0; the F16 file's
+subnormal values are the only place it differs from bf16, by ≤ 3e-8). So the
+same T (identity) applies to B·A. 142 targets are in the LM, 21 in the depth
+decoder.
+
+### Precision: BF16 would lose 1.8–8.1% of the LoRA's change
+
+Per tensor, `‖bf16(W') − W'‖ / ‖Δ‖` over the 163 merged tensors (the table
+`merge-report.json` holds every one):
+
+| group | n | min | median | max |
+| --- | --- | --- | --- | --- |
+| depth decoder | 21 | 1.80% | 3.49% | 8.12% |
+| LM attention | 44 | 1.79% | 3.32% | 7.01% |
+| LM conv in_proj | 13 | 2.15% | 2.64% | 3.44% |
+| LM conv out_proj | 13 | 3.33% | 3.95% | 4.79% |
+| LM ffn | 72 | 2.25% | 3.13% | 5.86% |
+| **all** | **163** | **1.79%** | **3.24%** | **8.12%** |
+
+19 of 163 lose more than 5%. That is why the merged tensors are F32, not
+rounded back to BF16/F16 (a bulk rounding would erase up to a twelfth of the
+adapter's effect on the attention value projections, where Δ is smallest
+against W).
+
+### Oracle
+
+- **peft's `merge_and_unload()`** in f32, all 163 tensors against the merged
+  GGUFs: max relative 7.0e-8 (`a.gen.code.blk.1.ffn_down.weight`), median
+  1.6e-8, max absolute 1.5e-8 — f32 matmul-order noise, no tensor off.
+- The D0 dump's sample rows: q_proj row 0/1/1024 **1.9e-9**, in_proj rows
+  **3.7e-9**, depth k_proj whole **7.5e-9**.
+- **First duplex step, engine vs reference** (tests
+  `lfm3_duplex_merged_first_step_matches_reference` and
+  `lfm3_duplex_base_first_step_matches_reference`): the golden's own rows are
+  fed call by call through the existing batched embed forward, all 146 calls
+  of q1's champion run, and the reference's numbers compared. Merged F32 GGUFs
+  against the champion golden: every read's hidden **7.1e-6** relative,
+  `p_start` 0.006293 vs 0.006293 (**4.1e-8**), the first speaking frame (call
+  67) hidden 1.5e-6, **r 4.280e-6 vs 4.280e-6 (2.7e-12)**, first-pass logits
+  **1.1e-6**. Untouched GGUFs (BF16 LM + F16 mmproj) against the no-adapter
+  reference on the same clip: 129 listening reads, hidden **5.2e-6**,
+  `p_start` **8.6e-12**, and no speaking frame (the base never starts on a
+  continuous stream, as its card says). So the loader speaks the merged model
+  and the base exactly as transformers does.
+
+The mmproj stays F32 for the touched tensors; Q8_0 for it waits for D3's
+teacher-forced numbers.
+
+The quantized LMs load and answer (`aether run`: Q8_0 "The capital of France
+is Paris", Q4_K_M "… is France"), and the quantizer's byte-for-byte tests
+against llama-quantize still pass.
+
+Two small engine changes were needed for `aether quantize` to take the merged
+file at all: it refused `blk.0.shortconv.conv.weight` (7 columns) and a BF16
+matrix. llama-quantize leaves LFM2's `shortconv.conv.weight` (and an audio
+mmproj's `a.conv1d.*`, `conv_dw`, `a.gen.wav.quant.*`) in its stored type and
+reads BF16 input; `is_matrix` and `floats` in `format/quantize.rs` now do the
+same. Neither changes a published file: the SmolLM2 goldens are still byte for
+byte llama-quantize's.
 
 ## 5. Things that must match exactly (from the reference)
 

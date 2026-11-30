@@ -1338,4 +1338,155 @@ mod tests {
     fn lfm3_audio_codec_matches_transformers() {
         check_codec(F16, 1e-4, 100.0);
     }
+
+    /// The D1 teacher-forced errors: the worst hidden over the replayed calls,
+    /// the first start reading, and the first speaking frame's `(r, pass logits)`.
+    struct Forced {
+        hidden: f32,
+        p_start: f32,
+        frame: Option<(f32, f32)>,
+    }
+
+    /// plans/lfm3-duplex.md D1: the reference's first duplex step, teacher-forced
+    /// into the LM. The golden's own rows (the 16 prefix ids, the ear rows, the
+    /// silence and text rows, the frame embeddings) are fed call by call with the
+    /// existing batched embed forward; every read's hidden is compared, then the
+    /// first start reading (`p_start`) and the first speaking frame's `r` and
+    /// first-pass logits. Returns the four errors: hidden (relative), p_start
+    /// (absolute), r (absolute) and pass-0 logits (relative).
+    fn check_duplex_forced(lm: &str, mmproj: &str, gold: &str) -> Option<Forced> {
+        use crate::weight::Format;
+        let (Some(lm), Some(mm), Some(gold)) = (host_golden(lm), host_golden(mmproj), golden(gold)) else { return None };
+        let st = SafeTensors::open(&gold).unwrap();
+        let cores: Vec<usize> = (0..std::thread::available_parallelism().map_or(4, |n| n.get()).min(8)).collect();
+        let mut s = crate::session::Session::open(&lm, None, 4096, Format::F32, Some(&cores)).unwrap();
+        let depth = DepthDecoder::load(&Gguf::open(&mm).unwrap()).unwrap();
+        let dim = depth.lm_dim;
+        let ints_of = |name: &str| ints(&st, name);
+        let (prompt, ear) = (ints_of("prompt"), get(&st, "ear.rows"));
+        let (row_off, row_kind, row_val, row_codes) = (ints_of("row.offset"), ints_of("row.kind"), ints_of("row.value"), ints_of("row.codes"));
+        let (call_kind, call_hidden) = (ints_of("call.kind"), get(&st, "call.hidden"));
+        let (frame_k, frame_r, frame_hidden) = (ints_of("frame.k"), get(&st, "frame.r"), get(&st, "frame.hidden"));
+        let (pass0_frame, pass0) = (ints_of("pass0.frame"), get(&st, "pass0.logits"));
+        let p_start_ref = get(&st, "listen.p_start");
+        let audio = s.text.token_id("<|audio|>").unwrap();
+        let audio_out = s.text.token_id("<|audio_out|>").unwrap();
+        let mixed_start = s.text.token_id("<|mixed_start|>").unwrap();
+        let vocab = s.model.config.vocab_size;
+        let mut pos = 0;
+        let mut worst_hidden = 0f32;
+        let mut first_logits = Vec::new();
+        let mut first_frame = None;
+        for i in 0..call_kind.len() {
+            let (a, b) = (row_off[i], row_off[i + 1]);
+            let mut tokens = vec![0usize; b - a];
+            let mut embeds: Vec<(usize, Vec<f32>)> = Vec::new();
+            let mut run: Option<(usize, Vec<f32>)> = None;
+            for r in a..b {
+                let at = pos + r - a;
+                if row_kind[r] == 1 || row_kind[r] == 2 {
+                    let row = if row_kind[r] == 1 {
+                        let j = row_val[r];
+                        ear[j * dim..(j + 1) * dim].to_vec()
+                    } else {
+                        let mut v = vec![0f32; dim];
+                        depth.frame_embedding(&row_codes[r * 12..(r + 1) * 12], &mut v);
+                        v
+                    };
+                    match &mut run {
+                        Some((_, v)) => v.extend_from_slice(&row),
+                        None => run = Some((at, row)),
+                    }
+                } else {
+                    if let Some((first, v)) = run.take() {
+                        embeds.push((first, v));
+                    }
+                    tokens[r - a] = if row_kind[r] == 0 { prompt[at] } else { row_val[r] };
+                }
+            }
+            if let Some((first, v)) = run.take() {
+                embeds.push((first, v));
+            }
+            let refs: Vec<(usize, &[f32])> = embeds.iter().map(|(f, v)| (*f, v.as_slice())).collect();
+            let logits = s.model.forward_batch_with(&tokens, pos, &refs).to_vec();
+            if i == 0 {
+                first_logits = logits.clone();
+                assert_eq!(first_logits.len(), vocab);
+            }
+            let hidden = s.model.hidden().to_vec();
+            worst_hidden = worst_hidden.max(rel(&hidden, &call_hidden[i * dim..(i + 1) * dim]));
+            pos += b - a;
+            if call_kind[i] == 2 {
+                first_frame = Some(i);
+                break;
+            }
+        }
+        let mut probs = first_logits;
+        probs[audio] = f32::NEG_INFINITY;
+        probs[audio_out] = f32::NEG_INFINITY;
+        let max = probs.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let sum: f64 = probs.iter().map(|&l| ((l - max) as f64).exp()).sum();
+        let p_start = (((probs[mixed_start] - max) as f64).exp() / sum) as f32;
+        let start = first_frame;
+        let mut frame = None;
+        if let Some(call) = start {
+            let h = s.model.hidden().to_vec();
+            let masked = vec![true; depth.codebooks];
+            let codes = vec![0usize; depth.codebooks];
+            let pass = depth.logits(&h, &codes, &masked, Some(&pool()));
+            let mut r = 0f64;
+            for c in 0..depth.codebooks {
+                let row = &pass[c * depth.codebook_size..(c + 1) * depth.codebook_size];
+                let mx = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let den: f64 = row.iter().map(|&l| ((l - mx) as f64).exp()).sum();
+                r += ((row[2016] - mx) as f64).exp() / den;
+            }
+            let r = (r / depth.codebooks as f64) as f32;
+            let hrel = rel(&h, &frame_hidden[0..dim]);
+            assert_eq!(frame_k[0], pass0_frame[0]);
+            let lrel = rel(&pass[..12 * depth.codebook_size], &pass0[..12 * depth.codebook_size]);
+            eprintln!(
+                "{gold:?} call {call}: frame hidden {hrel:.1e}, r {:.1e} (ours {r:.3e}, ref {:.3e}), pass0 {lrel:.1e}",
+                (r - frame_r[0]).abs(),
+                frame_r[0]
+            );
+            frame = Some(((r - frame_r[0]).abs(), lrel));
+        }
+        eprintln!(
+            "{gold:?}: {pos} rows, hidden {worst_hidden:.1e}, p_start {:.1e} (ours {p_start:.6}, ref {:.6}), frame {start:?}",
+            (p_start - p_start_ref[0]).abs(),
+            p_start_ref[0]
+        );
+        Some(Forced { hidden: worst_hidden, p_start: (p_start - p_start_ref[0]).abs(), frame })
+    }
+
+    /// D1: the merged GGUFs against the champion's first duplex step.
+    #[test]
+    fn lfm3_duplex_merged_first_step_matches_reference() {
+        let Some(f) = check_duplex_forced(
+            "lfm3-duplex/gguf/LFM3-Duplex-2B-F32.gguf",
+            "lfm3-duplex/gguf/mmproj-LFM3-Duplex-F32.gguf",
+            "lfm3-duplex/champion/q1.safetensors",
+        ) else {
+            return;
+        };
+        let (r, l) = f.frame.expect("the champion answers the clip, so it has a speaking frame");
+        assert!(f.hidden < 1e-3 && f.p_start < 1e-3 && r < 1e-4 && l < 1e-3, "hidden {:.2e}, p_start {:.2e}, r {r:.2e}, logits {l:.2e}", f.hidden, f.p_start);
+    }
+
+    /// D1: the untouched GGUFs against the reference with no adapter — the loader
+    /// changed no number.
+    #[test]
+    fn lfm3_duplex_base_first_step_matches_reference() {
+        let Some(f) = check_duplex_forced(
+            "lfm3-audio/gguf/LFM3-Audio-2B-BF16.gguf",
+            "lfm3-audio/gguf/mmproj-LFM3-Audio-2B-F16.gguf",
+            "lfm3-duplex/no-adapter/q1.safetensors",
+        ) else {
+            return;
+        };
+        // the base never starts speaking on a continuous stream (the README)
+        assert!(f.frame.is_none(), "the untouched model answered the clip");
+        assert!(f.hidden < 1e-3 && f.p_start < 1e-3, "hidden {:.2e}, p_start {:.2e}", f.hidden, f.p_start);
+    }
 }

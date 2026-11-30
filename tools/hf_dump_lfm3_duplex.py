@@ -48,12 +48,14 @@ rebuilds `two_sided`'s stereo mix (<= 1e-5), that the written WAV is
 that mix rounded to int16, that the JSON's turn and step rows are the recorded
 ones, and that the recorded `p_start` is the JSON's.
 
-`bc-lowline` runs the champion with the ear head's line lowered to 0.35 (the
+`no-adapter` runs the champion's settings on the untouched base (D1's
+"loader unchanged" reference), and `bc-lowline` runs the champion with the
+ear head's line lowered to 0.35 (the
 checkpoint's 0.51 is never crossed on the test clips; this exercises the
 KV-isolated overlay). It is a test input, not a setting we ship; the JSON
 records the line used.
 
-The four variants: `champion` (adapter, ear head, clips, text penalty 1.12),
+The variants: `champion` (adapter, ear head, clips, text penalty 1.12),
 `greedy` (the same with audio top-k 1: a deterministic argmax per codebook, as
 `_sample` reads it), `no-head` (the model's own `<|audio_start|>` rule and its
 own sampled backchannel frames) and `bc-lowline`.
@@ -70,7 +72,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-VARIANTS = ("champion", "greedy", "no-head", "bc-lowline")
+VARIANTS = ("champion", "greedy", "no-head", "bc-lowline", "no-adapter")
 DEPTH_FRAMES = 6          # drawn frames whose three MaskGIT passes are kept
 FRAME_SAMPLES = 1920
 LOWLINE = 0.35
@@ -392,6 +394,8 @@ def variant_setup(name, ref, demo):
     CV, RT, DE, Q, BH, LD = ref
     ns = dict(champion=True, adapter=None, bc_gain=0.5, bc_refractory=31, bc_clips="none",
               bc_head="none" if name == "no-head" else None, text_repetition_penalty=None)
+    if name == "no-adapter":
+        ns["adapter"] = "none"
     undo = []
     if name == "greedy":
         orig = RT.shipped_speech
