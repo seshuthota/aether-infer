@@ -259,6 +259,44 @@ impl LogMel {
         self.log_mel(samples, samples.len(), frames, pool)
     }
 
+    /// Complete windows in a stream that has `avail` samples buffered: the
+    /// reference's `Lfm3AudioFeatureExtractor.stream` without `is_final` (no
+    /// padding, the tail waits for the next chunk).
+    pub fn stream_frames(&self, avail: usize) -> usize {
+        if avail < self.n_fft { 0 } else { 1 + (avail - self.n_fft) / self.hop }
+    }
+
+    /// [`LogMel::stream_frames`]'s `count` frames over `x`, which starts at the
+    /// stream's current sample: frame `r` reads `x[r · hop .. r · hop +
+    /// n_fft]` (zeros past the end), frame-major into `out`. The
+    /// [`MelStyle::Floor`] path only (LFM3-Audio's streaming front end).
+    pub(crate) fn frames_into(&self, x: &[f32], count: usize, out: &mut [f32], pool: Option<&ThreadPool>) {
+        assert!(matches!(self.style, MelStyle::Floor(_)), "streaming mel is LFM3-Audio's style");
+        assert_eq!(self.n_fft, 400, "the streaming front end's stack scratch holds 400 bins");
+        let MelStyle::Floor(floor) = self.style else { unreachable!() };
+        let floor = 10f64.powf(floor as f64);
+        let (mels, bins, n_fft, hop) = (self.mels, self.n_fft / 2 + 1, self.n_fft, self.hop);
+        assert!(out.len() >= count * mels);
+        par_chunks_mut(pool, &mut out[..count * mels], mels, &|t, row| {
+            // The FFT's windows, its spectra and the mel powers, on the stack:
+            // 400 points and 201 bins, one alloc-free frame.
+            let mut buf = [(0.0f64, 0.0f64); 400];
+            for (i, b) in buf[..n_fft].iter_mut().enumerate() {
+                b.0 = x.get(t * hop + i).map_or(0.0, |&v| v as f64) * self.hann[i];
+            }
+            let mut spec = [(0.0f64, 0.0f64); 400];
+            self.fft.run(&buf[..n_fft], &mut spec[..n_fft]);
+            let mut power = [0.0f64; 201];
+            for (p, s) in power[..bins].iter_mut().zip(&spec[..bins]) {
+                *p = s.0 * s.0 + s.1 * s.1;
+            }
+            for (m, o) in row.iter_mut().enumerate() {
+                let e: f64 = self.filters[m * bins..(m + 1) * bins].iter().zip(&power[..bins]).map(|(w, p)| w * p).sum();
+                *o = ((e.max(floor).log10() as f32) + 4.0) / 4.0;
+            }
+        });
+    }
+
     /// Frames of one window: 3000 for Whisper.
     pub fn frames(&self) -> usize {
         self.window_samples / self.hop
@@ -301,6 +339,11 @@ impl LogMel {
     /// `frames` frames over a signal of `len` samples whose first
     /// `x.len()` are `x` and the rest zeros.
     fn log_mel(&self, x: &[f32], len: usize, frames: usize, pool: Option<&ThreadPool>) -> Vec<f32> {
+        if self.style != MelStyle::Whisper {
+            let mut out = vec![0f32; frames * self.mels];
+            self.frames_into(x, frames, &mut out, pool);
+            return out;
+        }
         let at = |i: usize| x.get(i).map_or(0.0, |&v| v as f64);
         let whisper = self.style == MelStyle::Whisper;
         // Whisper's `center=True`: the signal reflected by n_fft / 2 at each

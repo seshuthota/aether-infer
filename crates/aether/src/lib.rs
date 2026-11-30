@@ -144,6 +144,11 @@ pub use weight::Format;
 #[cfg(test)]
 pub(crate) mod testutil;
 
+/// Allocation counting for tests (`plans/lfm3-duplex.md` D2): a streaming
+/// ear must add none per token in steady state.
+#[cfg(test)]
+pub(crate) mod test_alloc;
+
 #[cfg(test)]
 mod tests {
     #[test]

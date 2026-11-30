@@ -417,8 +417,8 @@ listening step and 3 after a stop, 1 per text slot).
 
 | Piece | Where | Status |
 | --- | --- | --- |
-| log-mel 128 bins, 16 kHz | `audio.rs` `LogMel::lfm3_audio` | have (whole clip); **new: streaming** |
-| Ear encoder (downsampler, 17 LFM2 blocks, window 32, projector) | `model/lfm3_audio.rs` `AudioEncoder` | have (whole clip); **new: streaming**. `LfmStack` already carries `StackState` |
+| log-mel 128 bins, 16 kHz | `audio.rs` `LogMel::lfm3_audio`, `LogMelStream` | have (whole clip and streaming, D2) |
+| Ear encoder (downsampler, 17 LFM2 blocks, window 32, projector) | `model/lfm3_audio.rs` `AudioEncoder`, `EarStream` | have (whole clip and streaming, D2); `StackState` carries the scratch |
 | LM, LFM3 2B (conv / full / sliding) | `model/transformer.rs` | have; `forward_batch_embeds` and `forward_batch_with` take multi-row embeds |
 | Depth decoder, MaskGIT, frame embedding | `lfm3_audio.rs` `DepthDecoder` | have; **new: first-pass `r` read, eos suppression** |
 | Codec decoder, streaming | `lfm3_audio.rs` `CodecDecoder::stream/decode_next/finish` | have; **new: two streams at once (overlay)** |
@@ -763,6 +763,102 @@ mmproj's `a.conv1d.*`, `conv_dw`, `a.gen.wav.quant.*`) in its stored type and
 reads BF16 input; `is_matrix` and `floats` in `format/quantize.rs` now do the
 same. Neither changes a published file: the SmolLM2 goldens are still byte for
 byte llama-quantize's.
+
+## 4b. D2 results (2026-11-30)
+
+### The reference's ear stream is its whole-clip encode
+
+`Runtime.EarStream` against the encoder's batch forward on the four clips
+(same `load_ear_parts`; the whole clip through `fe(...)` then
+`ear(features, lengths)`): the streamed rows equal the whole-clip rows on
+every complete token to **≤ 1.6e-6 absolute** (≤ 1.4e-6 relative), and the
+whole clip emits **one extra token**, its last partial window padded (q1 131
+against the stream's 130; the same on all four). So the plan's "streamed ==
+whole-clip" holds for the tokens a stream can have; the tail token is the
+clip's padding and a stream must not make it. The golden is the stream, and
+its token count.
+
+### The look-ahead, exactly
+
+Three stride-2 3×3 convolutions: level 1 column i reads mel 2i−1..2i+1,
+level 2 i reads level-1 2i−1..2i+1, level 3 k reads level-2 2k−1..2k+1. So
+ear token k reads mel frames **8k−7 .. 8k+7** (15; zeros before 0), and the
+last of them, frame 8k+7, ends at sample 160(8k+7)+399 = **1280k + 1519**.
+Token k exists once sample 1280k+1519 has arrived: **1520 samples for token
+0** (0..1519) and 1280 more for each later token.
+
+One boundary subtlety: the reference's streaming buffer starts at frame 0 for
+token 0 (its 8-frame plane, so the convs' hard zero padding sits at the
+clip's start) and at frame 8k−8 for token k ≥ 1 (16 frames, token k in
+column 1). Ours does both: token 0 on 8 frames, later tokens on 16, always
+the last column. (A 16-frame window for token 0 would compute the lower
+levels' padded columns from SiLU(bias) instead of the conv's hard zeros and
+be wrong — that was measured, 1.2e-2.)
+
+### What was built
+
+- `LogMelStream` (`audio.rs`): arbitrary chunks in, complete frames out,
+  never padding (duplex never finalizes). `LogMel::frames_into` is now the
+  one mel implementation for a clip and a stream, with the FFT's windows,
+  spectra and mel powers on the stack (`[C; 400]`, `[f64; 201]`), so a frame
+  allocates nothing.
+- `AudioEncoder::ear_stream()` / `EarStream::push` (`lfm3_audio.rs`): the
+  downsampler over the 16-frame window (`stage_into` into fixed buffers), the
+  stack over one row, the projector, and the reference's per-token chunk RMS
+  (`[0, 1520)`, then `[1280j + 240, 1280j + 1520)`).
+- `LfmStack` **already trimmed** its attention to `window − 1` keys and
+  values per layer and its conv tails to `width − 1` rows, so the state was
+  bounded. D2 added what a per-row stream needs: the run's scratch (rot, h,
+  o, wide, up, ks, vs, att, gates) now lives in `StackState`; the conv tail
+  shifts in place instead of `take`/`to_vec`; the attention weights use a
+  128-entry stack array (the windows are 32 and 30); `run_quiet` skips the
+  per-block name formatting. No number changed — the encoder, depth decoder,
+  codec and ASR tests are the same.
+
+### Check
+
+`lfm3_duplex_ear_stream_matches_reference`: all four clips, in **both** the
+champion and the bc-lowline goldens (their ear rows and RMS are identical),
+pushed in chunks of 1, 160 (10 ms), 320 (20 ms), 1280 (80 ms), {160, 320}
+and a fixed random sequence of 1–4000 samples:
+
+| clip | tokens | rows (max rel) | chunk RMS |
+| --- | --- | --- | --- |
+| q1 | 130 | 1.0e-6 | 1.2e-7 |
+| long-pauses | 277 | 1.9e-6 | 1.2e-7 |
+| barge-in | 223 | 2.0e-6 | 1.2e-7 |
+| monologue | 183 | 7.7e-7 | 1.2e-7 |
+
+Every token appears exactly in the push that first brings sample
+1280·j + 1519 — checked against the cumulative push counts for every
+chunking, so no row is early or late.
+
+`lfm3_duplex_ear_stream_equals_whole_clip`: the streamed 130/277/223/183
+tokens against our own whole-clip `encode` (the engine, not the reference):
+**≤ 9.5e-7** relative. The whole clip's extra padded tail is not compared.
+
+`lfm3_duplex_ear_stream_state_is_bounded`: a 10-minute loop of `monologue`
+(7350 tokens). The stream's own bytes are **5,417,344 at 20 s and at 10 min**
+— flat; the carried state keeps ≤ 31 keys and values per attention layer
+and ≤ 6 conv rows. Every repetition after the first repeats its rows to
+**3.2e-5** (the f32 RoPE at positions ~180 apart; the same evaluation the
+reference does). A fresh stream fed the last 12 s reproduces the looped
+stream's last 30 rows to **8.4e-4** — again the position, not the state: at
+position ~7000 a f32 rotation differs from one at ~0 by that much, while two
+repetitions' rows (positions 183 apart) agree to 3.2e-5.
+
+`lfm3_duplex_ear_stream_does_not_allocate`: after two warm passes, one full
+clip costs **0 allocations** (a test-only global allocator counts them; run
+the model tests single-threaded).
+
+### Time (PC, informative; the budget is D6)
+
+One ear token over the `long-pauses` clip, 8 threads: **13.8 ms** with the
+F16 mmproj widened to f32, **11.5 ms** with the Q8_0 mmproj's stored types.
+At an 80 ms step that is 17% and 14% of the budget before the LM, depth
+decoder, codec and head. The downsampler's pointwise convolutions over the
+whole 16-frame window (it needs only the last two columns per level) are the
+obvious D6 lever.
 
 ## 5. Things that must match exactly (from the reference)
 
