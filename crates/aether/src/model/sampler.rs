@@ -263,6 +263,23 @@ impl Sampler {
     /// [`Sampler::sample`] without the check: `logits` is not empty.
     pub(crate) fn pick(&mut self, logits: &mut [f32]) -> usize {
         self.shape(logits);
+        self.draw(logits)
+    }
+
+    /// [`Sampler::pick`] with `suppress` set to −∞ after the penalties and
+    /// before the temperature, as the reference's `_sample` does (the audio
+    /// placeholder, the end-of-audio code).
+    pub(crate) fn pick_suppressed(&mut self, logits: &mut [f32], suppress: &[usize]) -> usize {
+        self.shape(logits);
+        for &t in suppress {
+            if let Some(l) = logits.get_mut(t) {
+                *l = f32::NEG_INFINITY;
+            }
+        }
+        self.draw(logits)
+    }
+
+    fn draw(&mut self, logits: &mut [f32]) -> usize {
         if self.temperature == 0.0 {
             return argmax(logits);
         }

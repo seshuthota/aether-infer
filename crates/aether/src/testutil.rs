@@ -55,6 +55,32 @@ fn required(rel: &str) -> bool {
 /// `hostdata/<rel>` if it exists: large reference files that only host
 /// tests use (f32 GGUF conversions), kept out of `testdata/` so the cargo
 /// runner does not copy them to the phone.
+/// A 16 kHz mono 16-bit PCM WAV's samples in [-1, 1) (the duplex clips).
+pub fn wav16(path: &std::path::Path) -> Vec<f32> {
+    let b = std::fs::read(path).unwrap();
+    assert_eq!(&b[..4], b"RIFF", "{}", path.display());
+    assert_eq!(&b[8..12], b"WAVE", "{}", path.display());
+    let (mut at, mut fmt, mut data) = (12, None, None);
+    while at + 8 <= b.len() {
+        let id = &b[at..at + 4];
+        let n = u32::from_le_bytes(b[at + 4..at + 8].try_into().unwrap()) as usize;
+        let q = at + 8;
+        match id {
+            b"fmt " => {
+                let ch = u16::from_le_bytes(b[q + 2..q + 4].try_into().unwrap());
+                let rate = u32::from_le_bytes(b[q + 4..q + 8].try_into().unwrap());
+                let bits = u16::from_le_bytes(b[q + 14..q + 16].try_into().unwrap());
+                fmt = Some((ch, rate, bits));
+            }
+            b"data" => data = Some(&b[q..q + n]),
+            _ => {}
+        }
+        at = q + n + (n & 1);
+    }
+    assert_eq!(fmt, Some((1, 16000, 16)), "{}", path.display());
+    data.unwrap().chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect()
+}
+
 pub fn host_golden(rel: &str) -> Option<PathBuf> {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join("hostdata").join(rel);
     if p.exists() && std::env::var_os("AETHER_TESTDATA").is_none() {

@@ -617,6 +617,12 @@ impl DepthDecoder {
         self.codebook_size - 1
     }
 
+    /// The LM's hidden width (the frame embeddings' width).
+    #[allow(dead_code)] // D5's API is the first caller outside the tests
+    pub(crate) fn width(&self) -> usize {
+        self.lm_dim
+    }
+
     /// The logits of every codebook (`[codebooks][codebook_size]`) for the
     /// hidden state `h`, with `codes[c]` known where `!masked[c]`.
     pub(crate) fn logits(&self, h: &[f32], codes: &[usize], masked: &[bool], pool: Option<&ThreadPool>) -> Vec<f32> {
@@ -643,19 +649,60 @@ impl DepthDecoder {
         logits
     }
 
+    /// The first decoding pass's raw logits (`[12][2017]`) for `h`: every
+    /// codebook masked, the state the stop score `r` is read from
+    /// (`decide.first_pass`). MaskGIT's first pass is this same computation,
+    /// so [`DepthDecoder::frame_with`] takes them back instead of repeating it.
+    #[allow(dead_code)] // D5's API is the first caller outside the tests
+    pub(crate) fn stop_logits(&self, h: &[f32], pool: Option<&ThreadPool>) -> Vec<f32> {
+        let codes = vec![0usize; self.codebooks];
+        let masked = vec![true; self.codebooks];
+        self.logits(h, &codes, &masked, pool)
+    }
+
+    /// The stop score: the mean over the codebooks of `softmax(logits)[2016]`
+    /// in f32, from [`DepthDecoder::stop_logits`] (`decide.read`).
+    #[allow(dead_code)] // D5's API is the first caller outside the tests
+    pub(crate) fn stop_score(&self, logits: &[f32]) -> f32 {
+        let cs = self.codebook_size;
+        let mut r = 0f32;
+        for c in 0..self.codebooks {
+            let row = &logits[c * cs..(c + 1) * cs];
+            let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sum: f32 = row.iter().map(|&l| (l - mx).exp()).sum();
+            r += (row[self.eos_code()] - mx).exp() / sum;
+        }
+        r / self.codebooks as f32
+    }
+
     /// MaskGIT over one frame: the codebooks revealed in `order` over
     /// `MASKGIT_STEPS` passes (4, 4, 4 for 12), each pass running the
     /// decoder with the codebooks not yet revealed masked. `pick` chooses a
     /// codebook's code from its logits (it may change them: penalties,
-    /// temperature).
-    pub(crate) fn frame(&self, h: &[f32], order: &[usize], pick: &mut dyn FnMut(usize, &mut [f32]) -> usize, pool: Option<&ThreadPool>) -> Vec<usize> {
+    /// temperature). `first`, when given, is the already-computed first
+    /// pass ([`DepthDecoder::stop_logits`]) and saves that pass.
+    pub(crate) fn frame(
+        &self,
+        h: &[f32],
+        order: &[usize],
+        mut first: Option<&mut [f32]>,
+        pick: &mut dyn FnMut(usize, &mut [f32]) -> usize,
+        pool: Option<&ThreadPool>,
+    ) -> Vec<usize> {
         let (nc, cs) = (self.codebooks, self.codebook_size);
         assert_eq!(order.len(), nc);
         let mut codes = vec![0usize; nc];
         let mut masked = vec![true; nc];
         let mut start = 0;
-        for size in schedule(nc, MASKGIT_STEPS) {
-            let mut logits = self.logits(h, &codes, &masked, pool);
+        for (pass, size) in schedule(nc, MASKGIT_STEPS).into_iter().enumerate() {
+            let mut computed;
+            let logits: &mut [f32] = match pass {
+                0 if first.is_some() => first.take().expect("the first pass"),
+                _ => {
+                    computed = self.logits(h, &codes, &masked, pool);
+                    &mut computed
+                }
+            };
             for &c in &order[start..start + size] {
                 codes[c] = pick(c, &mut logits[c * cs..(c + 1) * cs]);
             }
@@ -997,6 +1044,14 @@ pub(crate) enum Slot<'a> {
 pub(crate) const INTERLEAVED_TEXT: usize = 6;
 pub(crate) const INTERLEAVED_AUDIO: usize = 12;
 
+/// One row of a duplex step: a text token, an ear row, a frame's embedding.
+#[allow(dead_code)] // D5's API is the first caller outside the tests
+#[derive(Clone, Copy)]
+pub(crate) enum Input<'a> {
+    Token(usize),
+    Embed(&'a [f32]),
+}
+
 /// The LM a speech reply runs on: the CPU's [`super::Transformer`], or a
 /// device's (`api.rs`). Each step leaves the hidden state after the final
 /// norm in [`SpeechLm::hidden`], for the depth decoder.
@@ -1008,6 +1063,30 @@ pub(crate) trait SpeechLm {
     fn hidden(&self) -> &[f32];
     /// Threads for the depth decoder and the codec.
     fn pool(&self) -> Option<&ThreadPool>;
+
+    /// One pass over `inputs` at positions `pos ..` (the duplex step's
+    /// chunking: one call per pending group); the logits after the last row,
+    /// whose hidden [`SpeechLm::hidden`] returns. The CPU runs them as one
+    /// batched pass; a device backend may step them one by one, which is the
+    /// same arithmetic for a causal model.
+    #[allow(dead_code)] // D5's API is the first caller outside the tests
+    fn step_inputs(&mut self, inputs: &[Input<'_>], pos: usize) -> Result<&[f32], String> {
+        let last = inputs.len() - 1;
+        for (i, input) in inputs.iter().enumerate().take(last) {
+            match input {
+                Input::Token(t) => {
+                    self.step(*t, pos + i)?;
+                }
+                Input::Embed(row) => {
+                    self.step_embed(row, pos + i)?;
+                }
+            }
+        }
+        match inputs[last] {
+            Input::Token(t) => self.step(t, pos + last),
+            Input::Embed(row) => self.step_embed(row, pos + last),
+        }
+    }
 }
 
 impl SpeechLm for super::Transformer {
@@ -1025,6 +1104,21 @@ impl SpeechLm for super::Transformer {
 
     fn pool(&self) -> Option<&ThreadPool> {
         super::Transformer::pool(self)
+    }
+
+    /// The duplex step's chunks as one batched embed pass
+    /// ([`Transformer::forward_batch_with`]).
+    #[allow(dead_code)] // D5's API is the first caller outside the tests
+    fn step_inputs(&mut self, inputs: &[Input<'_>], pos: usize) -> Result<&[f32], String> {
+        let mut tokens = vec![0usize; inputs.len()];
+        let mut embeds: Vec<(usize, &[f32])> = Vec::new();
+        for (i, input) in inputs.iter().enumerate() {
+            match input {
+                Input::Token(t) => tokens[i] = *t,
+                Input::Embed(row) => embeds.push((pos + i, row)),
+            }
+        }
+        Ok(self.forward_batch_with(&tokens, pos, &embeds))
     }
 }
 
@@ -1078,7 +1172,7 @@ pub(crate) fn generate(
             let pool = lm.pool();
             // `pick` applies the codebook's penalties itself.
             let mut pick = |c: usize, l: &mut [f32]| audio[c].pick(l);
-            let mut codes = depth.frame(&hidden, &order(), &mut pick, pool);
+            let mut codes = depth.frame(&hidden, &order(), None, &mut pick, pool);
             if codes.contains(&eos_code) {
                 codes.fill(eos_code);
                 mode = Mode::Text;
@@ -1259,7 +1353,7 @@ mod tests {
                     k::argmax(l)
                 };
                 // Teacher forced: the reference's frames are the history.
-                let got = dd.frame(&hidden[f * 2048..(f + 1) * 2048], &order[f * nc..(f + 1) * nc], &mut pick, Some(&pool));
+                let got = dd.frame(&hidden[f * 2048..(f + 1) * 2048], &order[f * nc..(f + 1) * nc], None, &mut pick, Some(&pool));
                 let want = &codes[f * nc..(f + 1) * nc];
                 // The reference stores an end-of-audio frame as all 2016.
                 equal += usize::from(if want.contains(&2016) { got.contains(&2016) } else { got == want });
@@ -1672,28 +1766,7 @@ mod tests {
 
     /// A 16 kHz mono 16-bit PCM WAV (the duplex clips' format).
     fn wav(path: &std::path::Path) -> Vec<f32> {
-        let b = std::fs::read(path).unwrap();
-        assert_eq!(&b[..4], b"RIFF");
-        assert_eq!(&b[8..12], b"WAVE");
-        let (mut at, mut fmt, mut data) = (12, None, None);
-        while at + 8 <= b.len() {
-            let id = &b[at..at + 4];
-            let n = u32::from_le_bytes(b[at + 4..at + 8].try_into().unwrap()) as usize;
-            let q = at + 8;
-            match id {
-                b"fmt " => {
-                    let ch = u16::from_le_bytes(b[q + 2..q + 4].try_into().unwrap());
-                    let rate = u32::from_le_bytes(b[q + 4..q + 8].try_into().unwrap());
-                    let bits = u16::from_le_bytes(b[q + 14..q + 16].try_into().unwrap());
-                    fmt = Some((ch, rate, bits));
-                }
-                b"data" => data = Some(&b[q..q + n]),
-                _ => {}
-            }
-            at = q + n + (n & 1);
-        }
-        assert_eq!(fmt, Some((1, 16000, 16)), "{}", path.display());
-        data.unwrap().chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect()
+        crate::testutil::wav16(path)
     }
 
     /// Stream `x` in `chunks` (cycled) through a fresh ear; returns the rows

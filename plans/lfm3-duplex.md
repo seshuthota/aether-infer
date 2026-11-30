@@ -420,10 +420,10 @@ listening step and 3 after a stop, 1 per text slot).
 | log-mel 128 bins, 16 kHz | `audio.rs` `LogMel::lfm3_audio`, `LogMelStream` | have (whole clip and streaming, D2) |
 | Ear encoder (downsampler, 17 LFM2 blocks, window 32, projector) | `model/lfm3_audio.rs` `AudioEncoder`, `EarStream` | have (whole clip and streaming, D2); `StackState` carries the scratch |
 | LM, LFM3 2B (conv / full / sliding) | `model/transformer.rs` | have; `forward_batch_embeds` and `forward_batch_with` take multi-row embeds |
-| Depth decoder, MaskGIT, frame embedding | `lfm3_audio.rs` `DepthDecoder` | have; **new: first-pass `r` read, eos suppression** |
+| Depth decoder, MaskGIT, frame embedding | `lfm3_audio.rs` `DepthDecoder` | have; first-pass `r` read and 2016 suppression (D3) |
 | Codec decoder, streaming | `lfm3_audio.rs` `CodecDecoder::stream/decode_next/finish` | have; **new: two streams at once (overlay)** |
 | Speech ids (`<|audio_out|>`, `<|mixed_start|>`, …) | `lfm3_audio.rs` `SpeechIds` | have |
-| Interleaved generate loop | `lfm3_audio.rs` `generate` | have (turn-based); duplex needs **its own step loop**, not a patch to `generate` |
+| Interleaved generate loop | `lfm3_audio.rs` `generate` | have (turn-based); duplex has its own `model/lfm3_duplex.rs` step loop (D3) |
 | LoRA | `tools/merge_lfm3_duplex.py` | have: offline F32 merge into the GGUFs (D1); runtime LoRA later |
 | Ear head | none | **new** |
 | Duplex session, API, CLI, C ABI, AAR | none | **new** |
@@ -859,6 +859,86 @@ At an 80 ms step that is 17% and 14% of the budget before the LM, depth
 decoder, codec and head. The downsampler's pointwise convolutions over the
 whole 16-frame window (it needs only the last two columns per level) are the
 obvious D6 lever.
+
+## 4c. D3 results (2026-11-30)
+
+`model/lfm3_duplex.rs` is the step loop: `Duplex` takes the ear row `u(k−o)`
+for one 80 ms step and gives back the step's text tokens, 24 kHz samples, the
+frame it decided, and turn events. It ports `duplex/sequence.py`'s slot
+machine (text / mixed / speech, 6 text slots and 12 frames, `<|text_end|>`,
+`<|im_end|>`), the `Session` of `duplex/runtime.py` (one LM call per pending
+group: `[u, silence]`, `[a(k−1), u]`, `[text]`), and `duplex/conversation.py`'s
+`converse`. The thresholds are the reference's and each comparison says why:
+
+- `p_start > start_over` **strict** (`conversation.py`'s `p > start_over`;
+  the card's `>=` is wrong);
+- `p_audio_start > bc_over` **strict**, and when both readings pass the
+  larger wins (`started, bc = p >= p_bc, p_bc > p` — so exactly one fires);
+- `r >= end_over` **non-strict** (`decide.fires`);
+- the start reading is a softmax over raw f32 logits with the two
+  placeholders at −∞; text is greedy through the 1.12/32 penalty with the
+  placeholders suppressed; speech is 1.0 / top-k 128 / 1.1 over 4096 listed
+  frames, 2016 suppressed in every MaskGIT pass.
+
+Supporting pieces: `SpeechLm::step_inputs` (one batched embed pass on the
+CPU; the trait's default steps rows one by one, for the device backends),
+`DepthDecoder::stop_logits`/`stop_score` and `frame(..., first, ...)` (the
+fully masked first pass is reused as MaskGIT's pass 0, saving a depth pass),
+`Sampler::pick_suppressed` (penalty, then suppression, then temperature and
+top-k, the reference's `_sample` order), and `Duplex::finish` (the codec
+flush at the end of the audio). The sidecar is
+`hostdata/lfm3-duplex/gguf/duplex.json`, made by
+`tools/make_lfm3_duplex_sidecar.py` from the reference's own thresholds, the
+203 quiet frames, the three approved clips and the checkpoint's ear-head
+values; nothing is compiled in.
+
+### Teacher-forced numbers
+
+The champion golden's own rows (its `row.kind`/`value`/`codes`, ear rows and
+frame embeddings) replayed through `SpeechLm::step_inputs`, one call per
+recorded group, against the reference: every read's hidden, every listening
+read's `p_start`, every frame's `r` and first-pass logits:
+
+| clip | LM calls | hidden (rel) | p_start (abs) | r (abs) | pass-0 logits (rel) |
+| --- | --- | --- | --- | --- | --- |
+| q1 | 146 | 7.3e-6 | 6.2e-6 | 1.8e-7 | 3.1e-6 |
+| long-pauses | 337 | 1.2e-5 | 2.3e-5 | 5.7e-6 | 2.7e-6 |
+| barge-in | 278 | 9.0e-6 | 8.6e-6 | 1.0e-5 | 2.6e-6 |
+| monologue | 189 | 6.7e-6 | 3.2e-5 | 2.4e-11 | 1.3e-6 |
+
+The drift grows with the context (absolute-position RoPE in f32, as in the
+reference); all are far from the 0.4 and 0.5 bars.
+
+### Greedy end to end
+
+The reference's `greedy` dump is audio top-k 1, so every code is an argmax of
+the penalized logits — *except* that MaskGIT's random order decides which
+codebooks are revealed in pass 0 and so which logits passes 1 and 2 use.
+Greedy codes are therefore **not** order-independent: with our own RNG the
+first frame whose pass partition matters parts (q1 frame 63, codebooks 3 and
+9: 705/697 and 1435/1387), and the run ends after 41 frames instead of 69.
+That is the RNG's only reach.
+
+Fed the reference's own orders (`frame.order` in the golden; a test-only
+hook), the whole loop agrees exactly:
+
+| clip | frames | text tokens | audio | audio (rel) | decisions within 1e-3 of a line |
+| --- | --- | --- | --- | --- | --- |
+| q1 | 69 | 17 | 5.52 s | 2.0e-6 | 0 (nearest p_start 3.0e-3, r 0.50) |
+| long-pauses | 101 | 60 | 7.84 s | 3.6e-6 | 0 (1.4e-3, 0.23) |
+| barge-in | 143 | 44 | 11.36 s | 4.1e-6 | 0 (1.9e-2, 0.22) |
+| monologue | 2 | 6 | 0.16 s | 7.6e-6 | 0 (0.17, 0.50) |
+
+Every frame's `k`, codes (stop frames included), end flag and `r` is the
+reference's, the text token sequence is the reference's, the turn events
+count and close where the reference's turns do, and the streamed codec
+samples are the golden's to 4e-6.
+
+Two small deviations, both noted in the code: a turn the model closes at a
+text slot hands its 480-sample codec flush to that step (the reference's live
+loop drops it; its demo, which we compare with, decodes whole turns), and
+`finish()` flushes the last open turn at the end of the audio (the golden
+streams and closes every turn).
 
 ## 5. Things that must match exactly (from the reference)
 

@@ -10,6 +10,8 @@ pub mod gpu;
 pub mod hf;
 pub mod kvcache;
 pub mod lfm3_audio;
+#[allow(dead_code)] // D5's API is the first caller outside the tests
+pub mod lfm3_duplex;
 pub mod lfm_stack;
 pub mod llama2c;
 pub mod moonshine;
