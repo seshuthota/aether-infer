@@ -22,6 +22,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from safetensors.numpy import save_file
 
 REPO = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path("hostdata/lfm3-duplex")
 OUT = Path(sys.argv[2]) if len(sys.argv) > 2 else REPO / "gguf" / "duplex.json"
@@ -76,5 +77,11 @@ sidecar = {
 
 OUT.parent.mkdir(parents=True, exist_ok=True)
 OUT.write_text(json.dumps(sidecar, indent=1, ensure_ascii=False))
+
+# the head's weights, as safetensors next to the sidecar (the line and gates
+# are in duplex.json); the state dict's names are kept
+weights = {k: v.detach().float().cpu().contiguous().numpy() for k, v in blob["state"].items()}
+save_file(weights, str(OUT.parent / "earhead.safetensors"))
+print(f"{OUT.parent / 'earhead.safetensors'}: {len(weights)} tensors, {sum(v.size for v in weights.values())} values")
 print(f"{OUT}: {len(silence)} quiet frames, {len(clips)} clips {ids}, line {head['line']}, "
       f"start {CV.START_OVER} end {CV.END_OVER} bc {CV.BC_OVER}, speech {speech}")

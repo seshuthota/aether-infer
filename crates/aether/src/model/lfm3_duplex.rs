@@ -68,14 +68,32 @@ pub(crate) struct FrameOut {
     pub ended: bool,
 }
 
+/// A listening step's readings, the reference's `Listen` row and log.
+#[derive(Clone, Debug)]
+pub(crate) struct ListenOut {
+    pub p_start: f32,
+    pub p_audio_start: f32,
+    /// The backchannel reading actually used (the head's after its gates, or
+    /// the model's `<|audio_start|>`).
+    pub p_bc: f32,
+    /// The head's own reading (before the conversation's RMS gate), if a head
+    /// is loaded.
+    pub head_p: Option<f32>,
+    /// The rows the head saw.
+    pub head_rows: usize,
+    pub started: bool,
+    pub backchannel: bool,
+}
+
 /// A step's output: 24 kHz samples (0 while listening), text tokens, the
-/// frame if one was decided, and the turn events.
+/// frame if one was decided, the turn events, and a listening step's readings.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StepOut {
     pub audio: Vec<f32>,
     pub text: Vec<u32>,
     pub frame: Option<FrameOut>,
     pub events: Vec<Event>,
+    pub listening: Option<ListenOut>,
 }
 
 /// Every threshold the reference has, the champion's as defaults.
@@ -246,14 +264,224 @@ fn frames_of(j: &Json) -> Result<Vec<Vec<usize>>, String> {
     Ok(out)
 }
 
+/// The backchannel head's geometry (`duplex/bc_head.py`).
+const HEAD_WIDTH: usize = 64;
+const HEAD_KERNEL: usize = 5;
+const HEAD_DILATIONS: [usize; 4] = [1, 2, 4, 8];
+const HEAD_COMPONENTS: usize = 128;
+const HEAD_CHANNELS: usize = HEAD_COMPONENTS + 1;
+/// Rows the head reads (`FIELD`): 1 + (kernel − 1) · Σ dilations.
+pub(crate) const HEAD_FIELD: usize = 1 + (HEAD_KERNEL - 1) * (1 + 2 + 4 + 8);
+
+/// The backchannel head (`duplex/bc_head.py`, `head-isolated-v4.pt`): the
+/// standardising projection (128 PCA components plus the L2 norm as a 129th
+/// channel) and the causal Conv1D (129 → 64, four residual kernel-5 blocks at
+/// dilations 1, 2, 4, 8, 64 → 1). Its gates are the checkpoint's:
+/// `min_voiced_frames` of the last `voiced_window` rows with
+/// `sign · PC0 > voiced_over` must be voiced, else it reads 0.
+pub(crate) struct Head {
+    mean: Vec<f32>,
+    std: Vec<f32>,
+    components: Vec<f32>,
+    norm_mean: f32,
+    norm_std: f32,
+    inp_w: Vec<f32>,
+    inp_b: Vec<f32>,
+    blocks: Vec<(Vec<f32>, Vec<f32>)>,
+    out_w: Vec<f32>,
+    out_b: f32,
+    pub params: HeadParams,
+}
+
+impl Head {
+    /// The head from the safetensors `make_lfm3_duplex_sidecar.py` writes,
+    /// with the line and gates from `duplex.json`.
+    pub(crate) fn load(path: &std::path::Path, params: HeadParams) -> io::Result<Head> {
+        use crate::format::safetensors::SafeTensors;
+
+        let st = SafeTensors::open(path)?;
+        let one = |name: &str| -> io::Result<Vec<f32>> {
+            let v = st.get(name).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("ear head: no {name}")))?;
+            let mut out = vec![0f32; v.numel()];
+            v.to_f32(&mut out);
+            Ok(out)
+        };
+        let scalar = |name: &str| -> io::Result<f32> {
+            let v = one(name)?;
+            v.first().copied().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("ear head: empty {name}")))
+        };
+        let mut blocks = Vec::new();
+        for b in 0..HEAD_DILATIONS.len() {
+            blocks.push((one(&format!("blocks.{b}.conv.weight"))?, one(&format!("blocks.{b}.conv.bias"))?));
+        }
+        let (mean, std, components) = (one("projection.mean")?, one("projection.std")?, one("projection.components")?);
+        if mean.len() != 2048 || std.len() != 2048 || components.len() != HEAD_COMPONENTS * 2048 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "ear head: the projection's shape"));
+        }
+        // The conv kernels are [out][in][kernel] (the 1 × 1 input conv is
+        // [64][129][1]); keep them [kernel][in][out] so the inner loop runs
+        // down the outputs.
+        let w = one("inp.weight")?;
+        let mut inp_w = vec![0f32; w.len()];
+        for c in 0..HEAD_WIDTH {
+            for k in 0..HEAD_CHANNELS {
+                inp_w[k * HEAD_WIDTH + c] = w[c * HEAD_CHANNELS + k];
+            }
+        }
+        let blocks: Vec<(Vec<f32>, Vec<f32>)> = blocks
+            .into_iter()
+            .map(|(w, b)| {
+                let mut t = vec![0f32; w.len()];
+                for c in 0..HEAD_WIDTH {
+                    for ch in 0..HEAD_WIDTH {
+                        for j in 0..HEAD_KERNEL {
+                            t[(j * HEAD_WIDTH + ch) * HEAD_WIDTH + c] = w[(c * HEAD_WIDTH + ch) * HEAD_KERNEL + j];
+                        }
+                    }
+                }
+                (t, b)
+            })
+            .collect();
+        Ok(Head {
+            mean,
+            std,
+            components,
+            norm_mean: scalar("projection.norm_mean")?,
+            norm_std: scalar("projection.norm_std")?,
+            inp_w,
+            inp_b: one("inp.bias")?,
+            blocks,
+            out_w: one("out.weight")?,
+            out_b: scalar("out.bias")?,
+            params,
+        })
+    }
+
+    pub(crate) fn line(&self) -> f32 {
+        self.params.line
+    }
+
+    /// One ear row's 129 features: `(x − mean)/std` on 128 principal
+    /// components, plus `(‖x‖ − norm_mean)/norm_std`.
+    pub(crate) fn features(&self, x: &[f32]) -> Vec<f32> {
+        let mut z = vec![0f32; x.len()];
+        let mut norm = 0f64;
+        for i in 0..x.len() {
+            z[i] = (x[i] - self.mean[i]) / self.std[i];
+            norm += (x[i] as f64) * (x[i] as f64);
+        }
+        let mut f = vec![0f32; HEAD_CHANNELS];
+        for c in 0..HEAD_COMPONENTS {
+            let row = &self.components[c * 2048..(c + 1) * 2048];
+            let mut s = 0f32;
+            for (a, b) in row.iter().zip(&z) {
+                s += a * b;
+            }
+            f[c] = s;
+        }
+        f[HEAD_COMPONENTS] = (norm.sqrt() as f32 - self.norm_mean) / self.norm_std;
+        f
+    }
+
+    /// The chance at the last of `rows` (one feature vector per heard ear
+    /// row, oldest first), from the last [`HEAD_FIELD`] of them: the voiced
+    /// gate first, then the net.
+    pub(crate) fn probability(&self, rows: &VecDeque<Vec<f32>>) -> f32 {
+        let n = rows.len();
+        if n == 0 {
+            return 0.0;
+        }
+        let p = &self.params;
+        if p.min_voiced_frames > 0 && p.pc0_speech_sign != 0.0 {
+            let counted = rows.range(n.saturating_sub(p.voiced_window.max(1))..).collect::<Vec<_>>();
+            if counted.len() < p.min_voiced_frames {
+                return 0.0;
+            }
+            let voiced = counted.iter().filter(|f| f[0] * p.pc0_speech_sign > p.voiced_over).count();
+            if voiced < p.min_voiced_frames {
+                return 0.0;
+            }
+        }
+        let t = n.min(HEAD_FIELD);
+        let tail: Vec<&[f32]> = rows.range(n - t..).map(|v| v.as_slice()).collect();
+        let logits = self.logits(&tail);
+        sigmoid(logits[t - 1])
+    }
+
+    /// The net over `rows` (≤ FIELD features each): one logit per row.
+    fn logits(&self, rows: &[&[f32]]) -> Vec<f32> {
+        let t = rows.len();
+        let mut h = vec![0f32; t * HEAD_WIDTH];
+        for (i, f) in rows.iter().enumerate() {
+            let acc = &mut h[i * HEAD_WIDTH..(i + 1) * HEAD_WIDTH];
+            acc.copy_from_slice(&self.inp_b);
+            for (k, &x) in f.iter().enumerate() {
+                let w = &self.inp_w[k * HEAD_WIDTH..(k + 1) * HEAD_WIDTH];
+                for (a, b) in acc.iter_mut().zip(w) {
+                    *a += b * x;
+                }
+            }
+        }
+        let mut prev = vec![0f32; t * HEAD_WIDTH];
+        for (block, &d) in HEAD_DILATIONS.iter().enumerate() {
+            let (bw, bb) = &self.blocks[block];
+            prev.copy_from_slice(&h);
+            h.fill(0f32);
+            for j in 0..HEAD_KERNEL {
+                // The reference's left padding of (kernel − 1) · d.
+                let shift = (HEAD_KERNEL - 1 - j) * d;
+                for i in shift..t {
+                    let at = &prev[(i - shift) * HEAD_WIDTH..][..HEAD_WIDTH];
+                    let acc = &mut h[i * HEAD_WIDTH..][..HEAD_WIDTH];
+                    for ch in 0..HEAD_WIDTH {
+                        let x = at[ch];
+                        let w = &bw[(j * HEAD_WIDTH + ch) * HEAD_WIDTH..][..HEAD_WIDTH];
+                        for (a, b) in acc.iter_mut().zip(w) {
+                            *a += b * x;
+                        }
+                    }
+                }
+            }
+            for i in 0..t {
+                for c in 0..HEAD_WIDTH {
+                    let v = h[i * HEAD_WIDTH + c] + bb[c];
+                    h[i * HEAD_WIDTH + c] = prev[i * HEAD_WIDTH + c] + crate::model::vision::gelu_erf(v);
+                }
+            }
+        }
+        let mut out = vec![0f32; t];
+        for i in 0..t {
+            let mut s = self.out_b;
+            for c in 0..HEAD_WIDTH {
+                s += self.out_w[c] * h[i * HEAD_WIDTH + c];
+            }
+            out[i] = s;
+        }
+        out
+    }
+}
+
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
 /// One row waiting for the next LM call.
 enum Row {
     Token(usize),
     Embed(Vec<f32>),
 }
 
+/// A KV-isolated backchannel: the clip plays on its own codec stream, scaled
+/// by `bc_gain`, while the LM keeps listening.
+struct Overlay {
+    start: usize,
+    codes: Vec<Vec<usize>>,
+    remaining: VecDeque<Vec<usize>>,
+    stream: Option<CodecStream>,
+}
+
 /// A duplex conversation: the step machine bound to one LM, depth decoder
-/// and (optionally) codec.
+/// and (optionally) codec and backchannel head.
 pub(crate) struct Duplex<'a> {
     lm: &'a mut dyn SpeechLm,
     depth: &'a DepthDecoder,
@@ -285,8 +513,12 @@ pub(crate) struct Duplex<'a> {
     open: Option<(usize, bool)>,
     // the codec
     voice: Option<CodecStream>,
-    // the ear rows heard (the head's input, D4)
-    ear_rows: VecDeque<Vec<f32>>,
+    // the backchannel head and what it reads
+    head: Option<Head>,
+    ear_feats: VecDeque<Vec<f32>>,
+    rms: VecDeque<f32>,
+    quiet_run: usize,
+    overlay: Option<Overlay>,
     // A test's MaskGIT orders: the reference's own randperm decides which
     // codebooks each pass reveals, so a greedy run can only be compared with
     // the reference's order fed in.
@@ -305,6 +537,7 @@ impl<'a> Duplex<'a> {
         ids: SpeechIds,
         opt: DuplexOptions,
         tables: DuplexTables,
+        head: Option<Head>,
         prompt: &[usize],
     ) -> Duplex<'a> {
         let mut text = Sampler::unchecked(0.0, 1.0, 0, opt.seed ^ 0x9e37_79b9_7f4a_7c15);
@@ -342,7 +575,11 @@ impl<'a> Duplex<'a> {
             played: 0,
             open: None,
             voice: None,
-            ear_rows: VecDeque::new(),
+            head,
+            ear_feats: VecDeque::new(),
+            rms: VecDeque::new(),
+            quiet_run: 0,
+            overlay: None,
             #[cfg(test)]
             orders: VecDeque::new(),
         };
@@ -374,7 +611,11 @@ impl<'a> Duplex<'a> {
     /// returns no audio unless a backchannel plays; a speaking step returns
     /// the block's text slots' tokens and the frame's 1920 samples (1440 on a
     /// turn's first frame, 480 when the stop frame flushes the codec).
-    pub(crate) fn step(&mut self, ear_row: &[f32], pool: Option<&ThreadPool>) -> Result<StepOut, String> {
+    pub(crate) fn step(&mut self, ear_row: &[f32], chunk_rms: f32, pool: Option<&ThreadPool>) -> Result<StepOut, String> {
+        if self.rms.len() == 16 {
+            self.rms.pop_front();
+        }
+        self.rms.push_back(chunk_rms);
         let mut out = StepOut::default();
         loop {
             match self.next_slot() {
@@ -404,6 +645,14 @@ impl<'a> Duplex<'a> {
         let mut out = StepOut::default();
         if let (Some(codec), Some(mut stream)) = (self.codec, self.voice.take()) {
             out.audio.extend(codec.finish(&mut stream));
+        }
+        if let Some(mut o) = self.overlay.take() {
+            if let (Some(codec), Some(s)) = (self.codec, o.stream.as_mut()) {
+                out.audio.extend(codec.finish(s).iter().map(|v| v * self.opt.bc_gain));
+            }
+            if !o.codes.is_empty() {
+                out.events.push(Event::TurnEnd { start: o.start, end: None, backchannel: true, by_itself: false, r: f32::NAN });
+            }
         }
         if let Some((start, backchannel)) = self.open.take() {
             out.events.push(Event::TurnEnd { start, end: None, backchannel, by_itself: false, r: f32::NAN });
@@ -485,28 +734,112 @@ impl<'a> Duplex<'a> {
     /// The listening step: `u(k − offset)`, the quiet frame, one LM call, the
     /// start readings and the decision.
     fn listen(&mut self, ear_row: &[f32], pool: Option<&ThreadPool>, out: &mut StepOut) -> Result<(), String> {
+        let k = self.k;
         self.hear(ear_row)?;
         let codes = self.tables.silence[self.quiet % self.tables.silence.len()].clone();
         self.put_silence(&codes)?;
         self.quiet += 1;
-        let _ = pool;
+        // The overlay's next row plays before this step's reading.
+        self.play_overlay(k, pool, out)?;
         self.read()?;
         let (p_start, p_audio) = self.start_readings();
         // `p > start_over`: the reference's `started = p > start_over` (the
         // model card's `>=` is wrong).
         let mut started = p_start > self.opt.start_over;
-        // `p_bc > bc_over`, and when both fire the larger reading wins (`p >= p_bc`).
-        let mut bc = self.opt.bc_over.is_some_and(|over| p_audio > over);
-        if started && bc {
-            started = p_start >= p_audio;
-            bc = p_audio > p_start;
+        let (mut p_bc, mut head_p, mut head_rows) = (p_audio, None, 0);
+        let mut bc;
+        if let Some(head) = &self.head {
+            let (reset, rms_min) = (head.params.quiet_reset_tokens, head.params.rms_min);
+            if reset > 0 && rms_min > 0.0 && !self.rms.is_empty() {
+                // Stage E: an unanswered pause drops what was heard before it.
+                self.quiet_run = if *self.rms.back().expect("a chunk") < rms_min { self.quiet_run + 1 } else { 0 };
+                if self.quiet_run >= reset {
+                    self.ear_feats.clear();
+                    self.quiet_run = 0;
+                }
+            }
+            let mut p = head.probability(&self.ear_feats);
+            head_p = Some(p);
+            head_rows = self.ear_feats.len();
+            if rms_min > 0.0 && !self.rms.is_empty() {
+                let recent = self.rms.range(self.rms.len().saturating_sub(head.params.rms_window.max(1))..);
+                if recent.fold(f32::NEG_INFINITY, |m, &v| m.max(v)) < rms_min {
+                    p = 0.0;
+                }
+            }
+            let resting = self.overlay.is_some() || self.last_own.is_some_and(|l| k.saturating_sub(l) <= self.opt.bc_refractory);
+            p_bc = p;
+            // `p_bc > line` strict: `conversation.py`'s `p_bc > bc_head.line`.
+            bc = !started && !resting && p > head.line();
+        } else {
+            // `p_bc > bc_over` strict, and when both fire the larger reading wins (`p >= p_bc`).
+            bc = self.opt.bc_over.is_some_and(|over| p_audio > over);
+            if started && bc {
+                started = p_start >= p_audio;
+                bc = p_audio > p_start;
+            }
         }
         if started {
+            self.cancel_overlay(k, out);
             self.open_reply(out)?;
         } else if bc {
-            self.open_backchannel(out)?;
+            let isolate = self.head.as_ref().is_some_and(|h| h.params.isolate_kv);
+            if isolate && !self.tables.clips.is_empty() {
+                self.start_overlay(self.k, out);
+            } else {
+                self.open_backchannel(out)?;
+            }
+        }
+        out.listening = Some(ListenOut { p_start, p_audio_start: p_audio, p_bc, head_p, head_rows, started, backchannel: bc });
+        Ok(())
+    }
+
+    /// The overlay's next row: decode it on its own stream at `bc_gain`, or
+    /// close it on the end row. `last_own` moves to every row played.
+    fn play_overlay(&mut self, k: usize, pool: Option<&ThreadPool>, out: &mut StepOut) -> Result<(), String> {
+        let Some(mut o) = self.overlay.take() else { return Ok(()) };
+        let Some(row) = o.remaining.pop_front() else {
+            self.overlay = Some(o);
+            return Ok(());
+        };
+        self.last_own = Some(k);
+        let ended = row.contains(&self.depth.eos_code());
+        let mut audio = Vec::new();
+        if let (Some(codec), Some(stream)) = (self.codec, o.stream.as_mut()) {
+            audio = if ended { codec.finish(stream) } else { codec.decode_next(stream, &row, pool) };
+        }
+        out.audio.extend(audio.iter().map(|v| v * self.opt.bc_gain));
+        if ended {
+            if !o.codes.is_empty() {
+                out.events.push(Event::TurnEnd { start: o.start, end: Some(k), backchannel: true, by_itself: false, r: f32::NAN });
+            }
+        } else {
+            o.codes.push(row);
+            self.overlay = Some(o);
         }
         Ok(())
+    }
+
+    /// A reply opens: the overlay's played rows stay as a backchannel and its
+    /// stream is dropped (the reference abandons it without a flush).
+    fn cancel_overlay(&mut self, k: usize, out: &mut StepOut) {
+        if let Some(o) = self.overlay.take()
+            && !o.codes.is_empty()
+        {
+            out.events.push(Event::TurnEnd { start: o.start, end: Some(k), backchannel: true, by_itself: false, r: f32::NAN });
+        }
+    }
+
+    /// Start a KV-isolated backchannel: the next clip (`played % n`) and an
+    /// end row on a second codec stream; the LM keeps listening.
+    fn start_overlay(&mut self, k: usize, out: &mut StepOut) {
+        let clip = self.tables.clips[self.played % self.tables.clips.len()].clone();
+        self.played += 1;
+        let mut remaining: VecDeque<Vec<usize>> = clip.into_iter().collect();
+        remaining.push_back(vec![self.depth.eos_code(); self.depth.codebooks]);
+        let stream = self.codec.map(|c| c.stream());
+        self.overlay = Some(Overlay { start: k, codes: Vec::new(), remaining, stream });
+        out.events.push(Event::TurnStart { frame: k, backchannel: true });
     }
 
     /// `(p_start, p_audio_start)`: the softmax of the last read's logits with
@@ -544,9 +877,11 @@ impl<'a> Duplex<'a> {
         }
         let j = self.k.checked_sub(self.opt.offset).ok_or("duplex: an ear row before the offset")?;
         self.pending.push(Row::Embed(ear_row.to_vec()));
-        self.ear_rows.push_back(ear_row.to_vec());
-        if self.ear_rows.len() > EAR_KEEP {
-            self.ear_rows.pop_front();
+        if let Some(head) = &self.head {
+            self.ear_feats.push_back(head.features(ear_row));
+            if self.ear_feats.len() > EAR_KEEP {
+                self.ear_feats.pop_front();
+            }
         }
         self.user_due = false;
         Ok(j)
@@ -842,10 +1177,22 @@ mod tests {
         text: Vec<usize>,
         audio: Vec<f32>,
         events: Vec<Event>,
-        margins: Vec<(usize, &'static str, f32)>,
+        margins: Vec<(usize, f32)>,
+        steps: Vec<(usize, StepOut)>,
     }
 
-    fn run_clip(lm: &Path, mm: &Path, clip: &str, opt: DuplexOptions, tables: DuplexTables, orders: Vec<Vec<usize>>) -> Option<Run> {
+    /// The head from the sidecar's weights, with an optional test-only line.
+    fn head_from(side: &Path, line: Option<f32>) -> Option<Head> {
+        let (_, mut tables) = load_sidecar(side).ok()?;
+        let mut params = tables.head.take()?;
+        if let Some(l) = line {
+            params.line = l;
+        }
+        Some(Head::load(&host_golden("lfm3-duplex/gguf/earhead.safetensors")?, params).unwrap())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_clip(lm: &Path, mm: &Path, clip: &str, opt: DuplexOptions, tables: DuplexTables, head: Option<Head>, orders: Vec<Vec<usize>>) -> Option<Run> {
         let st = SafeTensors::open(golden(&format!("lfm3-duplex/champion/{clip}.safetensors"))?).unwrap();
         let prompt = ints(&st, "prompt");
         let cores: Vec<usize> = (0..std::thread::available_parallelism().map_or(4, |n| n.get()).min(8)).collect();
@@ -856,32 +1203,35 @@ mod tests {
         let enc = AudioEncoder::open(mm).unwrap();
         let ids = SpeechIds::find(&|t| s.text.token_id(t)).unwrap();
         let end_over = opt.end_over;
-        let mut d = Duplex::new(&mut s.model, &depth, Some(&codec), ids, opt, tables, &prompt);
+        let mut d = Duplex::new(&mut s.model, &depth, Some(&codec), ids, opt, tables, head, &prompt);
         d.force_orders(orders);
         let x = wav16(&golden(&format!("lfm3-duplex/clips/{clip}.wav"))?);
         let mel = LogMel::lfm3_audio();
         let mut ear = enc.ear_stream();
         let steps = (x.len() - 1520) / 1280 + 1;
         let mut rows: Vec<Vec<f32>> = Vec::new();
+        let mut rms: Vec<f32> = Vec::new();
         let mut pushed = 0usize;
-        let mut run = Run { frames: Vec::new(), text: Vec::new(), audio: Vec::new(), events: Vec::new(), margins: Vec::new() };
+        let mut run = Run { frames: Vec::new(), text: Vec::new(), audio: Vec::new(), events: Vec::new(), margins: Vec::new(), steps: Vec::new() };
         for k in 1..=steps {
             while rows.len() < k {
                 let end = (pushed + 1280).min(x.len());
-                ear.push(&mel, &enc, &x[pushed..end], None, &mut |j, row, _| {
+                ear.push(&mel, &enc, &x[pushed..end], None, &mut |j, row, r| {
                     assert_eq!(j, rows.len(), "ear rows in order");
                     rows.push(row.to_vec());
+                    rms.push(r);
                 });
                 pushed = end;
             }
-            let out = d.step(&rows[k - 1], None).unwrap();
+            let out = d.step(&rows[k - 1], rms[k - 1], None).unwrap();
             if let Some(f) = &out.frame {
-                run.margins.push((f.k, "r", (f.r - end_over).abs()));
+                run.margins.push((f.k, (f.r - end_over).abs()));
                 run.frames.push(f.clone());
             }
             run.text.extend(out.text.iter().map(|&t| t as usize));
             run.audio.extend_from_slice(&out.audio);
-            run.events.extend(out.events);
+            run.events.extend(out.events.clone());
+            run.steps.push((k, out));
         }
         let tail = d.finish();
         run.audio.extend_from_slice(&tail.audio);
@@ -904,7 +1254,7 @@ mod tests {
         let (opt, tables) = load_sidecar(&side).unwrap();
         let opt = DuplexOptions { speech_top_k: 1, ..opt };
         let clip = "q1";
-        let Some(run) = run_clip(&lm, &mm, clip, opt, tables, Vec::new()) else { return };
+        let Some(run) = run_clip(&lm, &mm, clip, opt, tables, head_from(&side, None), Vec::new()) else { return };
         let st = SafeTensors::open(golden(&format!("lfm3-duplex/greedy/{clip}.safetensors")).unwrap()).unwrap();
         let want_k = ints(&st, "frame.k");
         let want_codes = ints(&st, "frame.codes");
@@ -923,6 +1273,198 @@ mod tests {
         }
         // The loop runs and decides by itself; the divergence is the point.
         assert!(run.frames.len() > 10, "{clip}: the loop ran ({} frames)", run.frames.len());
+    }
+
+    // ---------------------------------------------------------------- D4
+
+    /// D4: the ear head against the reference, from the golden's recorded
+    /// rows and deque lengths: every listening step's raw `p_bc`.
+    #[test]
+    fn lfm3_duplex_head_matches_reference() {
+        let Some(side) = host_golden("lfm3-duplex/gguf/duplex.json") else { return };
+        let Some(head) = head_from(&side, None) else { return };
+        for clip in ["q1", "long-pauses", "barge-in", "monologue"] {
+            let Some(g) = golden(&format!("lfm3-duplex/champion/{clip}.safetensors")) else { return };
+            let st = SafeTensors::open(&g).unwrap();
+            let ear = get(&st, "ear.rows");
+            let tokens = ear.len() / 2048;
+            let feats: Vec<Vec<f32>> = (0..tokens).map(|j| head.features(&ear[j * 2048..(j + 1) * 2048])).collect();
+            // The starts (and head readings) are one fewer than the listen
+            // steps when the last step is a listen that is never read.
+            let (k, n, p) = (ints(&st, "listen.k"), ints(&st, "listen.head_rows"), get(&st, "listen.head_p"));
+            let mut worst = 0f32;
+            for i in 0..p.len() {
+                let len = n[i].min(k[i]);
+                let deque: VecDeque<Vec<f32>> = feats[k[i] - len..k[i]].iter().cloned().collect();
+                worst = worst.max((head.probability(&deque) - p[i]).abs());
+            }
+            // The head's cost per listening step: one new row's features and
+            // the net over the last 61.
+            let deque: VecDeque<Vec<f32>> = feats[feats.len().saturating_sub(61)..].iter().cloned().collect();
+            let row = &ear[..2048];
+            let t = std::time::Instant::now();
+            for _ in 0..100 {
+                std::hint::black_box(head.features(row));
+            }
+            let feats_ms = t.elapsed().as_secs_f64() * 10.0;
+            let tail: Vec<&[f32]> = deque.iter().map(|v| v.as_slice()).collect();
+            let t = std::time::Instant::now();
+            for _ in 0..100 {
+                let l = head.logits(&tail);
+                std::hint::black_box(l[tail.len() - 1]);
+            }
+            let net_ms = t.elapsed().as_secs_f64() * 10.0;
+            eprintln!(
+                "{clip}: {} listening steps, head reading off by {worst:.1e}, {:.2} ms per step ({feats_ms:.2} features + {net_ms:.2} net)",
+                k.len(),
+                feats_ms + net_ms
+            );
+            assert!(worst < 1e-4, "{clip}: head reading off by {worst:.2e}");
+        }
+    }
+
+    /// The overlay steps' audio of a greedy run against a golden's own
+    /// streamed overlay events (`codec.kind` 1, pre-gain).
+    fn overlay_audio(run: &Run, gold: &Path, gain: f32) -> (Vec<f32>, Vec<f32>) {
+        let st = SafeTensors::open(gold).unwrap();
+        let (kind, off, audio) = (ints(&st, "codec.kind"), ints(&st, "codec.offset"), get(&st, "codec.audio"));
+        let mut want = Vec::new();
+        for i in 0..kind.len() {
+            if kind[i] == 1 {
+                want.extend_from_slice(&audio[off[i]..off[i + 1]]);
+            }
+        }
+        let want: Vec<f32> = want.iter().map(|v| v * gain).collect();
+        let mut ours = Vec::new();
+        for (_, o) in &run.steps {
+            if o.listening.is_some() {
+                ours.extend_from_slice(&o.audio);
+            }
+        }
+        (ours, want)
+    }
+
+    /// D4: the KV-isolated overlay on monologue (the head at 0.35): the
+    /// murmur at 5.52 s, its six-frame clip at gain 0.5, and the samples
+    /// against the reference's second codec stream.
+    #[test]
+    fn lfm3_duplex_overlay_matches_reference() {
+        let (Some(lm), Some(mm), Some(side)) = (
+            host_golden("lfm3-duplex/gguf/LFM3-Duplex-2B-F32.gguf"),
+            host_golden("lfm3-duplex/gguf/mmproj-LFM3-Duplex-F32.gguf"),
+            host_golden("lfm3-duplex/gguf/duplex.json"),
+        ) else {
+            return;
+        };
+        let (opt, tables) = load_sidecar(&side).unwrap();
+        let opt = DuplexOptions { speech_top_k: 1, ..opt };
+        let Some(head) = head_from(&side, Some(0.35)) else { return };
+        let Some(run) = run_clip(&lm, &mm, "monologue", opt, tables, Some(head), Vec::new()) else { return };
+        let (_, out) = run.steps.iter().find(|(k, _)| *k == 69).expect("the murmur's listening step");
+        let l = out.listening.as_ref().unwrap();
+        assert!(l.backchannel && !l.started, "the murmur fires at 5.52 s: {l:?}");
+        assert!((l.p_bc - 0.3846).abs() < 1e-3, "p_bc {:.4}", l.p_bc);
+        let (ours, want) = overlay_audio(&run, &golden("lfm3-duplex/bc-lowline/monologue.safetensors").unwrap(), 0.5);
+        assert_eq!(ours.len(), want.len(), "{} overlay samples, the reference {}", ours.len(), want.len());
+        let rel = rel(&ours, &want);
+        let bc: Vec<_> = run.events.iter().filter(|e| matches!(e, Event::TurnEnd { backchannel: true, .. })).collect();
+        eprintln!("overlay: p_bc {:.4}, {} samples at gain 0.5, rel {rel:.1e}, turn {bc:?}", l.p_bc, ours.len());
+        assert!(rel < 1e-5, "the overlay audio is off by {rel:.2e}");
+        assert_eq!(bc.len(), 1, "the reference records one backchannel on this clip");
+        assert!(matches!(bc[0], Event::TurnEnd { start: 70, end: Some(76), .. }), "the backchannel turn 70..76");
+    }
+
+    /// D4: an answer starting while an overlay plays (`bc-overlap`: q1 with
+    /// the head's line at 0, its gates off and the start bar at 0.02, which
+    /// puts a murmur at the first step and the answer at the third, inside
+    /// the six-frame clip).
+    #[test]
+    fn lfm3_duplex_overlap_start_matches_reference() {
+        let (Some(lm), Some(mm), Some(side)) = (
+            host_golden("lfm3-duplex/gguf/LFM3-Duplex-2B-F32.gguf"),
+            host_golden("lfm3-duplex/gguf/mmproj-LFM3-Duplex-F32.gguf"),
+            host_golden("lfm3-duplex/gguf/duplex.json"),
+        ) else {
+            return;
+        };
+        let (opt, mut tables) = load_sidecar(&side).unwrap();
+        // The degenerate head the golden used, recorded in its JSON.
+        let mut hp = tables.head.take().expect("a head");
+        hp.line = 0.0;
+        hp.min_voiced_frames = 0;
+        hp.pc0_speech_sign = 0.0;
+        hp.rms_min = 0.0;
+        hp.quiet_reset_tokens = 0;
+        let Some(w) = host_golden("lfm3-duplex/gguf/earhead.safetensors") else { return };
+        let head = Head::load(&w, hp).unwrap();
+        let opt = DuplexOptions { speech_top_k: 1, start_over: 0.02, ..opt };
+        let Some(g) = golden("lfm3-duplex/bc-overlap/q1.safetensors") else { return };
+        let st = SafeTensors::open(&g).unwrap();
+        let flat = get(&st, "frame.order");
+        let orders: Vec<Vec<usize>> = flat.chunks_exact(12).filter(|o| o[0] >= 0.0).map(|o| o.iter().map(|&v| v as usize).collect()).collect();
+        let Some(run) = run_clip(&lm, &mm, "q1", opt, tables, Some(head), orders) else { return };
+        // The reference's frames and text, exactly.
+        let (want_k, want_codes, want_ended) = (ints(&st, "frame.k"), ints(&st, "frame.codes"), ints(&st, "frame.ended"));
+        assert_eq!(run.frames.len(), want_k.len(), "{} frames, the reference {}", run.frames.len(), want_k.len());
+        for (i, f) in run.frames.iter().enumerate() {
+            assert_eq!(f.k, want_k[i], "frame {i}");
+            assert_eq!(f.codes.as_slice(), &want_codes[i * 12..(i + 1) * 12], "frame {} codes", f.k);
+            assert_eq!(f.ended, want_ended[i] != 0, "frame {} end", f.k);
+        }
+        assert_eq!(run.text, ints(&st, "text.token"), "text");
+        // The murmur at 1, the answer at 3: the played rows stay a backchannel.
+        let l1 = run.steps.iter().find(|(k, _)| *k == 1).unwrap().1.listening.as_ref().unwrap();
+        assert!(l1.backchannel && !l1.started, "the murmur fires at the first step: {l1:?}");
+        let l3 = run.steps.iter().find(|(k, _)| *k == 3).unwrap().1.listening.as_ref().unwrap();
+        assert!(l3.started && !l3.backchannel, "the answer starts at the third: {l3:?}");
+        let bc: Vec<_> = run.events.iter().filter(|e| matches!(e, Event::TurnEnd { backchannel: true, .. })).collect();
+        eprintln!("overlap: murmur at 1, answer at 3, {} played rows kept: {bc:?}", 2);
+        assert!(bc.iter().any(|e| matches!(e, Event::TurnEnd { start: 2, end: Some(3), .. })), "the cancelled overlay's turn");
+    }
+
+    /// REVIEW B: the Q4_K_M LM's drift from the f32 run on the greedy clips
+    /// (the reference's orders kept, so the sampler is not the variable).
+    #[test]
+    fn lfm3_duplex_greedy_q4_k_m() {
+        let (Some(lm), Some(mm), Some(side)) = (
+            host_golden("lfm3-duplex/gguf/LFM3-Duplex-2B-Q4_K_M.gguf"),
+            host_golden("lfm3-duplex/gguf/mmproj-LFM3-Duplex-F32.gguf"),
+            host_golden("lfm3-duplex/gguf/duplex.json"),
+        ) else {
+            return;
+        };
+        let (opt, tables) = load_sidecar(&side).unwrap();
+        let opt = DuplexOptions { speech_top_k: 1, ..opt };
+        for clip in ["q1", "long-pauses", "barge-in", "monologue"] {
+            let Some(g) = golden(&format!("lfm3-duplex/greedy/{clip}.safetensors")) else { return };
+            let st = SafeTensors::open(&g).unwrap();
+            let flat = get(&st, "frame.order");
+            let orders: Vec<Vec<usize>> = flat.chunks_exact(12).filter(|o| o[0] >= 0.0).map(|o| o.iter().map(|&v| v as usize).collect()).collect();
+            let Some(run) = run_clip(&lm, &mm, clip, opt.clone(), tables.clone(), head_from(&side, None), orders) else { return };
+            let (want_k, want_codes, want_ended) = (ints(&st, "frame.k"), ints(&st, "frame.codes"), ints(&st, "frame.ended"));
+            let mut common = 0;
+            for i in 0..run.frames.len().min(want_k.len()) {
+                if run.frames[i].k == want_k[i]
+                    && run.frames[i].codes.as_slice() == &want_codes[i * 12..(i + 1) * 12]
+                    && run.frames[i].ended == (want_ended[i] != 0)
+                {
+                    common += 1;
+                } else {
+                    break;
+                }
+            }
+            let want_text = ints(&st, "text.token");
+            let text_common = run.text.iter().zip(&want_text).take_while(|(a, b)| a == b).count();
+            let first = run.frames.first().map(|f| f.k);
+            let want_first = want_k.first().copied();
+            eprintln!(
+                "{clip}: Q4_K_M {} frames (f32 {}), first frame {first:?} ({want_first:?}), {common} frames and {text_common} text tokens identical from the start ({} text)",
+                run.frames.len(),
+                want_k.len(),
+                run.text.len(),
+            );
+            assert!(!run.frames.is_empty(), "{clip}: the quantized run speaks");
+        }
     }
 
     /// D3: the greedy end to end. The reference's `greedy` dump set audio
@@ -949,7 +1491,7 @@ mod tests {
             // RNG (the codes, greedy, are argmaxes).
             let flat = get(&st, "frame.order");
             let orders: Vec<Vec<usize>> = flat.chunks_exact(12).filter(|o| o[0] >= 0.0).map(|o| o.iter().map(|&v| v as usize).collect()).collect();
-            let Some(run) = run_clip(&lm, &mm, clip, opt.clone(), tables.clone(), orders) else { return };
+            let Some(run) = run_clip(&lm, &mm, clip, opt.clone(), tables.clone(), head_from(&side, None), orders) else { return };
             let want_k = ints(&st, "frame.k");
             let want_codes = ints(&st, "frame.codes");
             let want_ended = ints(&st, "frame.ended");
@@ -973,13 +1515,16 @@ mod tests {
             assert_eq!(run.audio.len(), want_audio.len(), "{clip}: {} audio samples, the reference {}", run.audio.len(), want_audio.len());
             let audio_rel = rel(&run.audio, &want_audio);
             assert!(audio_rel < 1e-5, "{clip}: streamed audio off by {audio_rel:.2e}");
+            // The champion's head at its own line fires no murmur on any of
+            // the four clips (the reference's JSON has none).
+            assert!(!run.events.iter().any(|e| matches!(e, Event::TurnEnd { backchannel: true, .. })), "{clip}: a murmur the reference does not have");
             // The turn events, from the frames: a stop closes one, the next frame starts one.
             let starts = run.events.iter().filter(|e| matches!(e, Event::TurnStart { .. })).count();
             let ends: Vec<&Event> = run.events.iter().filter(|e| matches!(e, Event::TurnEnd { .. })).collect();
             let stops = run.frames.iter().filter(|f| f.ended).count();
             assert_eq!(starts, ends.len(), "{clip}: {starts} starts and {} ends", ends.len());
             assert_eq!(stops, ends.iter().filter(|e| matches!(e, Event::TurnEnd { by_itself: true, .. })).count());
-            let near: Vec<_> = run.margins.iter().filter(|m| m.2 < 1e-3).collect();
+            let near: Vec<_> = run.margins.iter().filter(|m| m.1 < 1e-3).collect();
             let ps = get(&st, "listen.p_start");
             let min_p = ps.iter().fold(f32::INFINITY, |m, &p| m.min((p - opt.start_over).abs()));
             let min_r = want_r.iter().fold(f32::INFINITY, |m, &r| m.min((r - opt.end_over).abs()));
@@ -991,7 +1536,7 @@ mod tests {
                 run.audio.len() as f32 / 24000.0,
             );
             for m in near {
-                eprintln!("   frame {}: |r - 0.5| = {:.1e}", m.0, m.2);
+                eprintln!("   frame {}: |r - 0.5| = {:.1e}", m.0, m.1);
             }
         }
     }

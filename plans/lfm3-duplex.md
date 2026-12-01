@@ -425,7 +425,7 @@ listening step and 3 after a stop, 1 per text slot).
 | Speech ids (`<|audio_out|>`, `<|mixed_start|>`, …) | `lfm3_audio.rs` `SpeechIds` | have |
 | Interleaved generate loop | `lfm3_audio.rs` `generate` | have (turn-based); duplex has its own `model/lfm3_duplex.rs` step loop (D3) |
 | LoRA | `tools/merge_lfm3_duplex.py` | have: offline F32 merge into the GGUFs (D1); runtime LoRA later |
-| Ear head | none | **new** |
+| Ear head | `model/lfm3_duplex.rs` `Head` | have (D4) |
 | Duplex session, API, CLI, C ABI, AAR | none | **new** |
 
 The local llama.cpp (`~/llama.cpp` at d02b4c0d6) has **no LFM3 or LFM3-Audio
@@ -939,6 +939,88 @@ text slot hands its 480-sample codec flush to that step (the reference's live
 loop drops it; its demo, which we compare with, decodes whole turns), and
 `finish()` flushes the last open turn at the end of the audio (the golden
 streams and closes every turn).
+
+## 4d. D4 results (2026-11-30) — the ear head and the overlay
+
+`Head` in `model/lfm3_duplex.rs`: the 129-feature projection (standardise, 128
+PCA components, the L2 norm; cached once per ear row — the reference projects
+the same rows again at every step) and the causal Conv1D (1×1 129 → 64, four
+residual kernel-5 blocks at dilations 1, 2, 4, 8, 64 → 1), read over the last
+61 rows, with the checkpoint's voiced gate (52 of the last 96 rows with
+−PC0 > 12.5). The weights are
+`hostdata/lfm3-duplex/gguf/earhead.safetensors`, written by
+`make_lfm3_duplex_sidecar.py` from the `.pt` (weights_only) next to the line
+and gates in `duplex.json`; the plan said D0's tool, but the sidecar maker is
+where the `.pt` is read now.
+
+The conversation's gates are ported in order: the quiet-reset counter (19
+consecutive listening steps below 0.0025 chunk RMS clear the rows), the RMS
+gate (max of the last 2 chunk RMS), `resting` (an overlay, or
+`k − last_own ≤ 31`), then `bc = not started and not resting and p_bc > line`.
+The overlay is a second `CodecStream` at `bc_gain` 0.5: one clip row per
+listening step (the LM keeps listening, the rows never enter the KV), the clip
+cycled `played % 3`, `last_own` on every row, the end row closing the stream
+into a backchannel turn; a start that fires while it plays keeps the played
+rows as a turn and drops the stream without a flush.
+
+### Checks
+
+- **The head against the reference**, every listening step of the four
+  champion goldens, rebuilt from the golden's own ear rows and deque lengths:
+  max |p_bc − reference| **0.0 / 4.8e-7 / 4.6e-7 / 8.0e-7** (q1,
+  long-pauses, barge-in, monologue), every one of the 503 listening steps.
+- **The head's cost** (PC, informative; the budget is D6): **0.66–0.72 ms per
+  listening step** — a row's 129 features 0.11 ms, the net over the last 61
+  rows 0.55–0.60 ms. The plan's "61 × 90K MACs" is what the checkpoint asks
+  for: the four blocks are full `[64][64][5]` kernels, not depthwise
+  (4 · 64 · 64 · 5 + 64 · 129 = 90K per row, 5.5M per step). The layout is
+  what cost us: stored as loaded (`[out][in][kernel]`) the net took **3.0 ms**
+  because the inner loop strides 320 floats per multiply; transposing the six
+  kernels to `[kernel][in][out]` at load brings it to 0.6 ms, the reading
+  unchanged (≤ 8.0e-7 either way). Caching a row's features is worth about
+  **6.7 ms** per step: the reference re-projects all 61 deque rows at every
+  step.
+- **The overlay** (`monologue`, the head at line 0.35, a test input): the
+  murmur fires at 5.52 s with `p_bc` 0.3846, plays `voice_chat_mmhmm_22` from
+  5.60 to 6.08 s — 11,520 samples at gain 0.5 — and the backchannel turn is
+  70..76. The samples are the reference's second codec stream to **2.2e-6**.
+- **An answer starting while an overlay plays**: no natural clip reaches it.
+  The head fires at pauses (where its RMS gate mutes it) or at low `p_bc`
+  during speech, and the start reading rises 0.2–1.2 s after the question's
+  end while the overlay lasts 0.48–0.64 s; every start window found in the
+  goldens either follows the murmur or sits in a refractory period. A
+  test-only reference variant, `bc-overlap` (q1, head line 0, its gates off,
+  start bar 0.02), puts a murmur at the first listening step (`p_bc` 0.116)
+  and the answer at the third (`p_start` 0.0486), inside the six-frame clip:
+  our run reproduces every frame's `k`, codes and end flag and the text
+  tokens, and keeps the two played rows as a backchannel turn 2..3.
+- **Q4_K_M** (REVIEW B): `lfm3_duplex_greedy_q4_k_m` runs the four greedy
+  clips with the LM on `LFM3-Duplex-2B-Q4_K_M.gguf` — the mmproj, the codec
+  and the ear head stay f32 — and the reference's own MaskGIT orders, so the
+  sampler is not the variable:
+
+  | clip | frames Q4 / f32 | first frame Q4 / f32 | same from the start | text same / total |
+  | --- | --- | --- | --- | --- |
+  | q1 | 61 / 69 | 62 / 62 | 3 frames, 17 tokens | 17 / 17 |
+  | long-pauses | 112 / 101 | 86 / 87 | 0 frames, 3 tokens | 3 / 66 |
+  | barge-in | 133 / 143 | 48 / 53 | 0 frames, 8 tokens | 8 / 44 |
+  | monologue | 2 / 2 | 182 / 182 | 2 frames, 6 tokens | 6 / 6 |
+
+  Quantization moves the decisions that sit near their bars: barge-in's
+  start comes five steps early (48 vs 53), long-pauses' one step late (86 vs
+  87), and one different code is carried forward by the answer's own
+  embeddings, so only the clips whose early readings are far from their bars
+  stay identical (q1's text 17/17, monologue's two frames). Every clip still
+  answers; Q4_K_M is a different conversation, not a cheaper copy of the f32
+  one. D5's default stays f32, and D6 measures what Q4_K_M buys.
+
+### Notes
+
+- The plan's `isolate_kv = false` path (a clip forced into the KV through
+  `<|audio_start|>`) is not implemented: the shipped head has
+  `isolate_kv = true`, and the no-head goldens carry no clips.
+- A backchannel cancelled by a start keeps its played rows but, as the
+  reference does, never flushes them (the last 480 samples are dropped).
 
 ## 5. Things that must match exactly (from the reference)
 

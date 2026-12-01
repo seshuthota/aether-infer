@@ -48,17 +48,22 @@ rebuilds `two_sided`'s stereo mix (<= 1e-5), that the written WAV is
 that mix rounded to int16, that the JSON's turn and step rows are the recorded
 ones, and that the recorded `p_start` is the JSON's.
 
-`no-adapter` runs the champion's settings on the untouched base (D1's
-"loader unchanged" reference), and `bc-lowline` runs the champion with the
-ear head's line lowered to 0.35 (the
-checkpoint's 0.51 is never crossed on the test clips; this exercises the
-KV-isolated overlay). It is a test input, not a setting we ship; the JSON
-records the line used.
-
 The variants: `champion` (adapter, ear head, clips, text penalty 1.12),
 `greedy` (the same with audio top-k 1: a deterministic argmax per codebook, as
 `_sample` reads it), `no-head` (the model's own `<|audio_start|>` rule and its
-own sampled backchannel frames) and `bc-lowline`.
+own sampled backchannel frames), `no-adapter` (the champion's settings on the
+untouched base, D1's "loader unchanged" reference) and two test inputs:
+
+- `bc-lowline`: the champion with the ear head's line at 0.35, to reach the
+  KV-isolated overlay (the checkpoint's 0.51 is never crossed on the clips).
+- `bc-overlap`: audio top-k 1, the line at 0.0 and the head's gates off, the
+  start bar at 0.02. q1's first three listening steps then read 0.0063,
+  0.0005 and 0.0486: a murmur at the first, the answer at the third, both
+  inside the six-frame clip. It is the only way found to reach "an answer
+  starts while an overlay plays" (no natural clip does).
+
+Both are test inputs, not settings we ship; their JSON records the line and
+gates used.
 """
 
 import argparse
@@ -72,7 +77,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-VARIANTS = ("champion", "greedy", "no-head", "bc-lowline", "no-adapter")
+VARIANTS = ("champion", "greedy", "no-head", "bc-lowline", "bc-overlap", "no-adapter")
 DEPTH_FRAMES = 6          # drawn frames whose three MaskGIT passes are kept
 FRAME_SAMPLES = 1920
 LOWLINE = 0.35
@@ -397,7 +402,7 @@ def variant_setup(name, ref, demo):
     if name == "no-adapter":
         ns["adapter"] = "none"
     undo = []
-    if name == "greedy":
+    if name in ("greedy", "bc-overlap"):
         orig = RT.shipped_speech
 
         def speech():
@@ -410,18 +415,34 @@ def variant_setup(name, ref, demo):
         old = demo.CHAMPION_BC_CLIPS
         demo.CHAMPION_BC_CLIPS = "none"
         undo.append(lambda: setattr(demo, "CHAMPION_BC_CLIPS", old))
-    if name == "bc-lowline":
+    if name in ("bc-lowline", "bc-overlap"):
         orig_head = demo.bc_head_of
 
         def bc_head_of(path, clips):
             head, log = orig_head(path, clips)
-            if head is not None:
+            if head is None:
+                return head, log
+            if name == "bc-lowline":
                 head.line = LOWLINE
-                log = dict(log, line=LOWLINE, line_note=f"test-only; the checkpoint's line is 0.51")
+                log = dict(log, line=LOWLINE, line_note="test-only; the checkpoint's line is 0.51")
+            else:
+                # Force the "answer starts while an overlay plays" branch: any
+                # net reading starts a murmur at the first listening step, and
+                # the 0.02 start bar waits for the third (q1: 0.0063, 0.0005,
+                # 0.0486), inside the six-frame clip. The gates are off so the
+                # murmur is not muted.
+                head.line = 0.0
+                head.min_voiced_frames = 0
+                head.pc0_speech_sign = 0.0
+                head.recent_rms_min = 0.0
+                head.quiet_reset_tokens = 0
+                log = dict(log, line=0.0, line_note="test-only; forces the overlay/start overlap on q1")
             return head, log
 
         demo.bc_head_of = bc_head_of
         undo.append(lambda: setattr(demo, "bc_head_of", orig_head))
+    if name == "bc-overlap":
+        ns["start_over"] = 0.02
     return ns, undo
 
 
@@ -431,8 +452,10 @@ def run_one(demo, clip, out_dir, ns_kw, seed=0):
         (out_dir / (clip.stem + suffix)).unlink(missing_ok=True)
     T.reset()
     T.on = False
-    ns = argparse.Namespace(wav_in=clip, user=None, out=out_dir, name=clip.stem, device="cpu", mode="r_rule", bar=None,
-                            start_over=None, bc_over=None, seed=seed, seconds=None, transcribe=False, **ns_kw)
+    kw = dict(wav_in=clip, user=None, out=out_dir, name=clip.stem, device="cpu", mode="r_rule", bar=None,
+              start_over=None, bc_over=None, seed=seed, seconds=None, transcribe=False)
+    kw.update(ns_kw)
+    ns = argparse.Namespace(**kw)
     t0 = time.time()
     T.on = True
     try:
