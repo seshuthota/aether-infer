@@ -8,7 +8,8 @@
 //!
 //! The input is 16 kHz mono, the output 24 kHz stereo. Each turn sounds at
 //! its start frame's place in the output, as the reference's `two_sided`
-//! mixes it.
+//! mixes it. The engine hands backchannel samples over at `bc_gain` already
+//! (`on_step`'s contract), so the mix adds them as they are.
 
 use crate::args::{Args, Device, Kind};
 use crate::wav;
@@ -33,15 +34,15 @@ duplex release: see docs/duplex.md and the model's license.
   -o, --output FILE       the stereo WAV (default out.wav)
   --json FILE             also write the turn, murmur and listening rows
   --start-over F          an answer opens above this p_start (default: the sidecar's 0.4)
-  --end-over F            a frame ends the speech at this r (default: 0.5)
+  --end-over F            a frame ends the speech at this r (default: the sidecar's 0.5)
   --bc on|off             murmurs at all (default: on)
-  --bc-gain F             a murmur's gain (default: 0.5)
-  --text-penalty F        the text sampler's repetition penalty (default: 1.12)
+  --bc-gain F             a murmur's gain (default: the sidecar's 0.5)
+  --text-penalty F        the text sampler's repetition penalty (default: the sidecar's 1.12)
   --speech-top-k N        the speech samplers' top-k (default: the sidecar's 128; 1 is
                           greedy, the reference's test input)
   -s, --seed N            the sampler's seed (default: the sidecar's 0, a seed)
   -c, --ctx-size N        the conversation's context in tokens (default 4096)
-  -t, --threads N         CPU threads, one per core
+  -t, --threads N         the LM's CPU threads, one per core
   -C, --cpu-mask M        the cores, as a hex mask
   --cores LIST            the cores as a list (2-7)
   -dev, --device DEV      cpu (the duplex session runs on the CPU for now)
@@ -81,8 +82,8 @@ pub fn main(items: Vec<String>) {
             "-f" | "--file" => input = Some(args.value(&flag).into()),
             "-o" | "--output" => out = args.value(&flag).into(),
             "--json" => json = Some(args.value(&flag).into()),
-            "--start-over" => opts.start_over = Some(args.parse(&flag)),
-            "--end-over" => opts.end_over = Some(args.parse(&flag)),
+            "--start-over" => opts.start_over = Some(finite(&mut args, &flag)),
+            "--end-over" => opts.end_over = Some(finite(&mut args, &flag)),
             "--bc" => {
                 opts.backchannels = match args.value(&flag).as_str() {
                     "on" | "yes" | "true" => true,
@@ -90,8 +91,14 @@ pub fn main(items: Vec<String>) {
                     v => args.fail(&format!("--bc {v}: on or off")),
                 }
             }
-            "--bc-gain" => opts.bc_gain = Some(args.parse(&flag)),
-            "--text-penalty" => opts.text_penalty = Some(args.parse(&flag)),
+            "--bc-gain" => opts.bc_gain = Some(finite(&mut args, &flag)),
+            "--text-penalty" => {
+                let v: f32 = args.parse(&flag);
+                if !(v.is_finite() && v > 0.0) {
+                    args.fail(&format!("--text-penalty {v}: finite and > 0"));
+                }
+                opts.text_penalty = Some(v);
+            }
             "--speech-top-k" => opts.speech_top_k = Some(args.parse(&flag)),
             "-s" | "--seed" => opts.seed = Some(args.parse(&flag)),
             "-c" | "--ctx-size" => context = args.parse(&flag),
@@ -99,7 +106,7 @@ pub fn main(items: Vec<String>) {
         }
     }
     if dev.kind != Kind::Cpu {
-        args.fail("-dev: the duplex session runs on the CPU for now");
+        args.fail("the duplex session runs on the CPU for now");
     }
     let model = model.unwrap_or_else(|| args.fail("-m MODEL is required"));
     let mmproj = mmproj.unwrap_or_else(|| args.fail("--mmproj is required (LFM3-Audio's audio mmproj)"));
@@ -114,6 +121,10 @@ pub fn main(items: Vec<String>) {
         Model::load(&model, &LoadOptions { backend: dev.backend(), context, mmproj: Some(mmproj), ..Default::default() }).unwrap_or_else(|e| crate::die(e));
     let mut session = DuplexSession::open(&model, &sidecar, &opts).unwrap_or_else(|e| crate::die(e));
     let settings = session.settings();
+    // The offline loop's `last`: the last listening row is heard, not read.
+    let steps = if audio.samples.len() >= 1_520 { (audio.samples.len() - 1_520) / 1_280 + 1 } else { 0 };
+    let last = steps + settings.offset;
+    session.set_audio_end(last);
     let (mut turns, mut murmurs) = (Vec::<Turn>::new(), Vec::<Turn>::new());
     let mut listening: Vec<aether::Listening> = Vec::new();
     // The turn the events belong to: the one opened last.
@@ -129,19 +140,20 @@ pub fn main(items: Vec<String>) {
 
     // The two sides: the input at 24 kHz, and every turn at its start frame
     // (`two_sided`'s placement).
-    let steps = if audio.samples.len() > 1_520 { (audio.samples.len() - 1_520) / 1_280 + 1 } else { 0 };
-    let last = steps + settings.offset;
     let n = last * 1_920;
     let left = upsample(&audio.samples, n);
     let mut right = vec![0f32; n];
-    for (turn, gain) in turns.iter().map(|t| (t, 1.0)).chain(murmurs.iter().map(|t| (t, settings.bc_gain))) {
+    // The engine's backchannel samples are already at `bc_gain`
+    // (`conversation.py`'s `on_step` contract), so the mix adds them as they
+    // are, as `two_sided` does with a codec-less session.
+    for turn in turns.iter().chain(&murmurs) {
         let at = turn.start * 1_920;
         if at >= n {
             continue;
         }
         let len = turn.audio.len().min(n - at);
         for (r, &s) in right[at..at + len].iter_mut().zip(&turn.audio[..len]) {
-            *r += s * gain;
+            *r += s;
         }
     }
     std::fs::write(&out, wav::write_stereo(24_000, &left, &right)).unwrap_or_else(|e| args.fail(&format!("{}: {e}", out.display())));
@@ -152,7 +164,7 @@ pub fn main(items: Vec<String>) {
     if let Some(path) = &json {
         let doc = format!(
             "{{\n \"name\": {},\n \"input\": {},\n \"seconds\": {:.2},\n \"frames\": {},\n \"start_over\": {},\n \"end_over\": {},\n \
-             \"bc_over\": {},\n \"bc_gain\": {},\n \"bc_refractory\": {},\n \"text_penalty\": {},\n \"seed\": {},\n \"offset\": {},\n \
+             \"bc_over\": {},\n \"bc_gain\": {},\n \"bc_refractory\": {},\n \"text_penalty\": {},\n \"speech_top_k\": {},\n \"seed\": {},\n \"offset\": {},\n \
              \"bc_on\": {},\n \"ended\": \"{}\",\n \"turns\": {},\n \"backchannels\": {},\n \"listening\": {},\n \
              \"seconds_per_step\": {:.4},\n \"device\": \"cpu\",\n \"dtype\": \"float32\",\n \"engine\": \"aether\"\n}}",
             quote(&input.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()),
@@ -165,6 +177,7 @@ pub fn main(items: Vec<String>) {
             num(settings.bc_gain),
             settings.bc_refractory,
             num(settings.text_penalty),
+            settings.speech_top_k,
             settings.seed,
             settings.offset,
             settings.backchannels,
@@ -184,7 +197,7 @@ pub fn main(items: Vec<String>) {
         if turns.len() == 1 { "" } else { "s" },
         murmurs.len(),
         if murmurs.len() == 1 { "" } else { "s" },
-        turns.iter().chain(&murmurs).map(|t| t.audio.len() / 1_920).sum::<usize>(),
+        turns.iter().chain(&murmurs).map(|t| t.audio.len().div_ceil(1_920)).sum::<usize>(),
         took,
         (last as f64 * 0.08) / took.max(1e-9),
     );
@@ -224,10 +237,23 @@ fn absorb(events: Vec<DuplexEvent>, turns: &mut Vec<Turn>, murmurs: &mut Vec<Tur
                     t.by_itself = by_itself;
                     t.r = r;
                 }
-                *open = None;
+                // A murmur's end in the step an answer opens must not close
+                // the answer (`bc-overlap`: the start comes first).
+                if open.is_some_and(|(bc, _)| bc == backchannel) {
+                    *open = None;
+                }
             }
         }
     }
+}
+
+/// A flag's value, refused unless it is a finite number.
+fn finite(args: &mut Args, flag: &str) -> f32 {
+    let v: f32 = args.parse(flag);
+    if !v.is_finite() {
+        args.fail(&format!("{flag} {v}: a finite number"));
+    }
+    v
 }
 
 /// `eval/demo.py`'s `turn_rows`: `ended_by_itself` is "the turn closed on its
@@ -293,7 +319,7 @@ fn upsample(x: &[f32], n: usize) -> Vec<f32> {
 }
 
 fn num(v: f32) -> String {
-    format!("{v}")
+    if v.is_finite() { format!("{v}") } else { "null".to_string() }
 }
 
 fn quote(s: &str) -> String {
@@ -323,6 +349,39 @@ mod tests {
         assert_eq!(quote("a \"b\" \\ c\n"), "\"a \\\"b\\\" \\\\ c\\n\"");
         assert_eq!(quote("\u{1}"), "\"\\u0001\"");
         assert_eq!(num(0.1), "0.1");
+    }
+
+    /// The event order of `bc-overlap`: an overlay's last row, the murmur's
+    /// end, then the answer's start in the same step. The answer keeps its
+    /// text and audio; the murmur keeps its row.
+    #[test]
+    fn a_murmur_ending_as_an_answer_opens_keeps_the_answer() {
+        let (mut turns, mut murmurs, mut listening, mut open) = (Vec::new(), Vec::new(), Vec::new(), None);
+        let ev = |e| vec![e];
+        absorb(ev(DuplexEvent::TurnStart { frame: 1, backchannel: true }), &mut turns, &mut murmurs, &mut listening, &mut open);
+        absorb(ev(DuplexEvent::Audio(vec![0.5; 1_920])), &mut turns, &mut murmurs, &mut listening, &mut open);
+        absorb(ev(DuplexEvent::Audio(vec![0.5; 480])), &mut turns, &mut murmurs, &mut listening, &mut open);
+        absorb(
+            ev(DuplexEvent::TurnEnd { start: 1, end: Some(3), backchannel: true, by_itself: false, r: f32::NAN }),
+            &mut turns,
+            &mut murmurs,
+            &mut listening,
+            &mut open,
+        );
+        absorb(ev(DuplexEvent::TurnStart { frame: 3, backchannel: false }), &mut turns, &mut murmurs, &mut listening, &mut open);
+        absorb(vec![DuplexEvent::Text(7), DuplexEvent::Audio(vec![0.25; 1_920])], &mut turns, &mut murmurs, &mut listening, &mut open);
+        absorb(
+            ev(DuplexEvent::TurnEnd { start: 3, end: None, backchannel: false, by_itself: false, r: f32::NAN }),
+            &mut turns,
+            &mut murmurs,
+            &mut listening,
+            &mut open,
+        );
+        assert_eq!(murmurs.len(), 1);
+        assert_eq!((murmurs[0].audio.len(), murmurs[0].start, murmurs[0].end), (2_400, 1, Some(3)));
+        assert_eq!(turns.len(), 1, "the answer is one turn");
+        assert_eq!((turns[0].tokens.clone(), turns[0].audio.len()), (vec![7], 1_920));
+        assert_eq!((turns[0].start, turns[0].end), (3, None));
     }
 
     #[test]

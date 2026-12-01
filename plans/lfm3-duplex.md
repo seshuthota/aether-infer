@@ -599,10 +599,16 @@ merge is checked against `peft`'s `merge_and_unload` (D1).
   by_itself, r }`, and `Listening` for the reference's per-step log), and
   `finish()`. `DuplexOptions` holds seed, start/stop bars, bc on/off/gain,
   text penalty, the speech samplers' top-k and offset (the reference's 1),
-  each defaulting to the sidecar's (the champion's); `settings()` reports
-  the values used. Errors: `Unsupported` when the model lacks the parts.
+  each defaulting to the sidecar's (the champion's) except the two that are
+  not a model default: `backchannels` (on) and `offset` (1). `settings()`
+  reports the values used. Errors: `Unsupported` when the model lacks the
+  parts, `InvalidInput` for a value the samplers cannot take (a penalty of
+  0, a NaN bar) and for a conversation past its context.
 - CLI: `aether duplex -m LM.gguf --mmproj MM.gguf --duplex duplex.json -f in.wav -o out.wav [--json out.json]`
-  writes the same stereo WAV and JSON shape as `eval/demo.py`.
+  writes the same stereo WAV and JSON shape as `eval/demo.py`. (The WAV and
+  the rows match; a *sampled* run's speech cannot be sample-identical,
+  because the MaskGIT order is the RNG's: the identical comparison is the
+  API's, with the reference's orders fed in.)
 - `docs/duplex.md`: what it is, the license warning, the commands, how it
   is checked (the tables from D3 and D4), the limits (headphones only, no echo
   cancellation, English, research use).
@@ -1086,8 +1092,11 @@ flags. The input's left channel is resampled linearly (the reference's
 ### Checks
 
 - **The API end to end** (`duplex_session_matches_the_reference`): q1 on the
-  F32 model with the reference's own MaskGIT orders, through the public
-  surface: its turn opens on frame 62 and the audio closes it, its 17 text
+  F32 model with the reference's own MaskGIT orders fed through the engine's
+  test-only hook (the pass partition is torch's RNG, so this is the only way
+  to compare the sampled path), the rest through the public surface: its
+  turn opens on frame 62 and the audio closes it (no stop frame, as the
+  reference's own log has it), its 17 text
   tokens are the reference's, its 5.52 s of audio is the reference's
   streamed audio to **2.0e-6**, and all 61 listening steps' `p_start`,
   `p_bc`, `started` and `backchannel` are the reference's log's (to
@@ -1106,8 +1115,11 @@ flags. The input's left channel is resampled linearly (the reference's
   The sampled speech is not the reference's: the CLI cannot be fed the
   reference's MaskGIT orders (their pass partition is torch's RNG), so where
   the sampled words differ the next turn starts elsewhere (long-pauses) or
-  splits (barge-in). The listening readings before the first answer are the
-  reference's to 1e-6 (checked at the API level).
+  splits (barge-in). The CLI's listening rows are demo's shape and, with the
+  same settings, its last row is the reference's (10.32 s on q1), because
+  the session is told where the audio ends and does not read the last
+  listening row (`converse` breaks before `start_readings`); the per-row
+  values agree to 6.2e-6 where the conversation has not yet diverged.
 - **The greedy CLI run cannot be sample-identical**: with `--speech-top-k 1`
   and the engine's own order, q1's reply stops earlier (40 frames) than the
   reference's 69 — D3's divergence at the 63rd frame, now visible in a turn.
@@ -1115,12 +1127,19 @@ flags. The input's left channel is resampled linearly (the reference's
 - **The JSON shape** is demo.py's: `turns` and `backchannels` with
   `start_s`, `end_s`, `speech_frames`, `ended_by_itself`, `r_end`, `text`;
   `listening` with `t`, `p_start`, `started`, `p_bc`, `backchannel` and
-  `p_audio_start` with a head; the top-level settings. It drops the
-  Python-only fields (`torch`, `code_sha256`, `adapter`, `dtype`'s
-  provenance) and adds `engine`.
+  `p_audio_start` with a head; the top-level settings (the two bars, gain,
+  penalties, speech top-k, seed, offset, the frame count). It drops what
+  the engine does not log (`adapter`, `bar`, `mode`, `bc_clips`, the head's
+  path and sha, `input_sha256`, `torch`, `code_sha256`, `dtype`'s
+  provenance), renames `text_repetition_penalty` to `text_penalty`, and adds
+  `engine`.
 - **Speed** (PC, 8 cores, informative; the budget is D6): the f32 model runs
   about **0.25–0.35x real time** on the four clips (34–83 s for 10–22 s of
-  audio), the codec and the head included.
+  audio), the codec and the head included. Q4_K_M on this x86 PC is
+  **slower**, 0.16x on q1 (65 s): the quantized kernels are written for
+  NEON/smmla and the x86 build falls back to scalar paths for them, while
+  its f32 matmuls are AVX2. The phone is where Q4_K_M is meant to pay, and
+  D6 measures it there.
 
 ### Notes
 
@@ -1132,6 +1151,13 @@ flags. The input's left channel is resampled linearly (the reference's
   refused at load (D4).
 - The CLI does not expose the reference's `bar`/`mode` or the text
   temperature (greedy at 0) — the champion's values are all it runs.
+- A backchannel's samples leave the engine at `bc_gain` already (the
+  reference's `on_step` contract, and the overlay's own decode), so the CLI's
+  mix adds them as they are; `bc_gain` is still logged as a setting.
+- A conversation past its context, a penalty of 0 or a non-finite bar is
+  `InvalidInput` at the API (the sidecar's own values are checked at load);
+  the session takes the model's idle engine (its KV cache and pool) and
+  gives it back on drop, rather than allocating a second one.
 
 ## 5. Things that must match exactly (from the reference)
 

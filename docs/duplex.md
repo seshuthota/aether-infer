@@ -5,19 +5,29 @@ answers in speech and text when it hears a question, and murmurs ("mm-hmm")
 while it listens. Everything runs in one stream of 80 ms steps, on the CPU.
 
 The model is `MAdel121/LFM3-Audio-2B-Full-Duplex` (LiquidAI's LFM3-Audio-2B
-with a LoRA adapter and an ear head), on reference commit `6e1cdbc`. **Its
-weights, its backchannel clips and the ear head are released for
-non-commercial use only.** They live in `hostdata/` (gitignored) and are
-never bundled: not in the AAR, not in a release, not in a fetch default.
-Re-read the model's license before you ship anything built on this.
+with a LoRA adapter and an ear head), on reference commit `6e1cdbc`. The base
+model's LFM Open License allows commercial use below its revenue threshold,
+but **the adapter and the ear head it adds are released non-commercially**
+(see the two license texts in the reference's `LICENSE`), and the backchannel
+clips are its voice. Treat the merged model, the clips and the head as
+non-commercial. They live in `hostdata/` (gitignored) and are never bundled:
+not in the AAR, not in a release, not in a fetch default. Re-read the
+licenses before you ship anything built on this.
 
 ```
 hostdata/lfm3-duplex/fetch.sh       # the reference checkout at 6e1cdbc: adapter, ear head, clips
-tools/merge_lfm3_duplex.py          # the LoRA merged into the base's tensors (F32)
+LFM3_WEIGHTS=hostdata/lfm3-audio/hf \
+  tools/.venv/bin/python tools/merge_lfm3_duplex.py hostdata/lfm3-duplex hostdata/lfm3-duplex/gguf
 aether quantize hostdata/lfm3-duplex/gguf/LFM3-Duplex-2B-F32.gguf \
     hostdata/lfm3-duplex/gguf/LFM3-Duplex-2B-Q4_K_M.gguf Q4_K_M
-tools/make_lfm3_duplex_sidecar.py   # duplex.json and earhead.safetensors
+LFM3_WEIGHTS=hostdata/lfm3-audio/hf \
+  tools/.venv/bin/python tools/make_lfm3_duplex_sidecar.py \
+      hostdata/lfm3-duplex hostdata/lfm3-duplex/gguf/duplex.json
 ```
+
+`hostdata/lfm3-audio/hf` is the base checkpoint's Hugging Face directory (the
+tokenizer and the chat template the reference reads); the merge tool's
+arguments are the reference checkout and the directory to write into.
 
 The sidecar (`duplex.json`) is the reference's own numbers and data: the
 quiet frames a listening step puts in the speech slot, the three approved
@@ -31,7 +41,7 @@ $ aether duplex -m LFM3-Duplex-2B-Q4_K_M.gguf \
       --mmproj mmproj-LFM3-Duplex-F32.gguf \
       --duplex duplex.json \
       -f question.wav -o answer.wav --json answer.json
-duplex: question.wav: 10.48 s of audio, 1 turn, 0 murmurs, 54 speech frames in 9.1 s (1.2x real time)
+duplex: question.wav: 10.48 s of audio, 1 turn, 0 murmurs, 54 speech frames in 34.2 s (0.31x real time)
 ```
 
 The input is a 16 kHz mono WAV (more channels are averaged); anything else
@@ -45,8 +55,12 @@ is for listening, not for measuring.
 `start_s`, `end_s`, `speech_frames`, `ended_by_itself`, `r_end` and `text`,
 and `listening` with each step's `p_start`, `p_start`'s decision, `p_bc`
 and its decision (`p_audio_start` too when the sidecar has the ear head).
-The top-level fields are the settings the run used; there is no `adapter`,
-`code_sha256` or `torch` (the Python-only ones), and `engine` is `aether`.
+The top-level fields are the settings the run used (the two bars, the gain,
+the penalties, the speech top-k, the seed, the offset, the context's frame
+count). It drops what demo.py knows and the engine does not log: `adapter`,
+`bar`, `mode`, `bc_clips`, `bc_head`'s path and sha, `input_sha256`,
+`text_repetition_penalty` (here `text_penalty`), `torch`, `code_sha256` and
+the dtype's provenance; it adds `engine`.
 
 Flags: `--start-over`, `--end-over`, `--bc on|off`, `--bc-gain`,
 `--text-penalty`, `--speech-top-k`, `-s/--seed`, `-c/--ctx-size` and the
@@ -54,7 +68,12 @@ thread flags of the other subcommands. Every threshold defaults to the
 sidecar's, which is the reference's champion.
 
 `--bc off` keeps the model's readings but never opens a murmur. `--bc-gain`
-scales a murmur's clip; the champion's is 0.5.
+scales a murmur's clip (the champion's 0.5); the audio the API and the WAV
+carry for a murmur is already at that gain, as the reference's `on_step`
+hands it over, so a player must not apply it again.
+
+`-t` threads the LM only: the ear encoder, the depth decoder and the codec
+run on the calling thread for now (D6 measures threading them).
 
 ## The library
 
@@ -87,12 +106,16 @@ let text = chat.detokenize(&tokens)?;             // a turn's text
 
 `push` takes any number of samples (the front end buffers its 80 ms) and
 returns the events of every step it completed, in order: the listening
-reading, the turns that open, the text, the audio, then the turns that
-close. `finish` flushes the codec's held-back tail and closes what is still
-open. `settings()` reports the values the session runs with;
-`detokenize` turns a turn's tokens into text with the model's own
-tokenizer, dropping the speech markers as the reference does. The session
-runs on the CPU; the GPU and the DSP refuse it (`Unsupported`) for now.
+reading, then the audio, the text and the turn events of the step (a step's
+audio is made before its turns are decided, so it comes first: an overlay's
+last row plays while its murmur is still open). `finish` flushes the codec's
+held-back tail and closes what is still open. `set_audio_end(last)` tells an
+offline run where the audio ends, so its last listening row is heard but not
+read, as the reference's offline loop does; a live stream leaves it unset.
+`settings()` reports the values the session runs with; `detokenize` turns a
+turn's tokens into text, dropping the speech markers (the reference's
+`skip_special_tokens`). The session runs on the CPU; the GPU and the DSP
+refuse it (`Unsupported`) for now.
 
 ## How it is checked
 
@@ -118,10 +141,10 @@ The reference is the only oracle: its Python (`duplex/conversation.py`,
 - **The API** (D5): `DuplexSession` on q1 with the reference's orders gives
   its turn's start and stop frames, its 17 text tokens, its 5.52 s of audio
   (≤ 2.0e-6) and all 61 listening steps (≤ 6.2e-6).
-- **The CLI** (D5): on the four clips with the champion's own sampling (the
-  engine's RNG is not torch's, so the sampled speech differs), the turns
-  still start where the reference's do and the text is the same; the table
-  is in `plans/lfm3-duplex.md`.
+- **The CLI** (D5): on the four clips with the champion's own sampling, the
+  engine's RNG is not torch's, so the sampled speech differs. The turn
+  starts agree in 5 of the reference's 8 turns, and q1's and monologue's
+  text is identical; the whole table is in `plans/lfm3-duplex.md`.
 
 ## Limits
 
@@ -131,7 +154,9 @@ The reference is the only oracle: its Python (`duplex/conversation.py`,
 - **English, research use.** The reference's prompt and clips are English;
   the license is non-commercial.
 - **CPU only for now**, and the real-time budget is the next plan phase
-  (D6): the PC runs the f32 model at about 0.3x real time with 8 cores, the
-  Q4_K_M model faster; the phone numbers come with D6.
-- **One conversation per session.** The KV cache only grows; a long
-  conversation fills `-c` (4096 tokens, about 5 minutes).
+  (D6): the PC runs the f32 model at about 0.25-0.35x real time with 8
+  cores. Q4_K_M is slower on an x86 PC (its quantized kernels are written
+  for NEON); the phone numbers are D6's measurements, not guesses.
+- **One conversation per session.** The KV cache only grows: `-c` 4096 is
+  about 2.7 minutes of conversation (about 25 rows a second), and a longer
+  one stops with `InvalidInput` rather than corrupting the run.

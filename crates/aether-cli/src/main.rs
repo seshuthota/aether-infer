@@ -155,7 +155,7 @@ fn help() {
   aether decide -m MODEL -f REQUEST.json        typed answers from a decision model (JSON)
   aether transcribe -m MODEL -f AUDIO.wav       speech to text (whisper.cpp's flags; Whisper, Moonshine, LFM3-Audio)
   aether speak -m TTS -p TEXT -o OUT.wav        text to speech (Qwen3-TTS, LFM3-Audio)
-  aether duplex -m MODEL --mmproj MM -f IN.wav  full-duplex voice chat (LFM3-Audio; docs/duplex.md)
+  aether duplex -m MODEL --mmproj MM --duplex SIDECAR -f IN.wav   full-duplex voice chat (LFM3-Audio; docs/duplex.md)
   aether imatrix -m MODEL -f TEXT -o OUT        importance matrix (llama-imatrix's)
   aether MODEL [-i PROMPT] [-t temp] ...        the llama2.c-style form (its flags: see main.rs)
 

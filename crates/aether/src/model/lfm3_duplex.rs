@@ -21,8 +21,8 @@
 //!   samples it with 2016 suppressed and the codec streams it.
 //!
 //! The KV only grows, and every row takes one position; an overlay's rows
-//! never enter it. The sidecar (`duplex.json`) holds the quiet frames, the
-//! clips, the head's line and gates, and every threshold.
+//! never enter it. The sidecar (`duplex.json`) holds the prompt's ids, the
+//! quiet frames, the clips, the head's line and gates, and every threshold.
 
 use std::collections::VecDeque;
 use std::io;
@@ -533,6 +533,13 @@ pub(crate) struct Duplex {
     ids: SpeechIds,
     opt: DuplexOptions,
     tables: DuplexTables,
+    /// The LM's positions: the conversation is refused past them.
+    context: usize,
+    /// The frame the audio ends at, when the caller knows it (the
+    /// reference's offline `last`): the listening step at `last - 1` hears
+    /// its row but does not read it, as `converse` breaks before
+    /// `start_readings`.
+    last: Option<usize>,
     dim: usize,
     // the slot machine (`sequence.py`)
     mode: Mode,
@@ -574,7 +581,16 @@ impl Duplex {
     /// A conversation at frame 1, after `prompt` (an open assistant turn in
     /// text mode). `audio` must carry the speech generator (`speech`).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(audio: Arc<Lfm3Audio>, ids: SpeechIds, opt: DuplexOptions, tables: DuplexTables, head: Option<Head>, prompt: &[usize]) -> Duplex {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        audio: Arc<Lfm3Audio>,
+        ids: SpeechIds,
+        opt: DuplexOptions,
+        tables: DuplexTables,
+        head: Option<Head>,
+        prompt: &[usize],
+        context: usize,
+    ) -> Duplex {
         let codebooks = speech_of(&audio).0.codebooks;
         let width = speech_of(&audio).0.width();
         let mut text = Sampler::unchecked(0.0, 1.0, 0, opt.seed ^ 0x9e37_79b9_7f4a_7c15);
@@ -591,6 +607,8 @@ impl Duplex {
             ids,
             opt,
             tables,
+            context,
+            last: None,
             dim: width,
             mode: Mode::Text,
             slots: TEXT_SLOTS,
@@ -623,6 +641,12 @@ impl Duplex {
             d.pending.push(Row::Token(t));
         }
         d
+    }
+
+    /// The frame the audio ends at (the reference's offline `last`): the last
+    /// listening step is heard but not read.
+    pub(crate) fn set_last(&mut self, last: usize) {
+        self.last = Some(last);
     }
 
     /// Feed the MaskGIT orders a reference run used (tests only).
@@ -690,10 +714,11 @@ impl Duplex {
         let mut out = StepOut::default();
         let voice = self.voice.take();
         let overlay = self.overlay.take();
+        let gain = self.turn_gain();
         let media = Arc::clone(&self.audio);
         let codec = &speech_of(&media).1;
         if let Some(mut stream) = voice {
-            out.audio.extend(codec.finish(&mut stream));
+            out.audio.extend(codec.finish(&mut stream).iter().map(|v| v * gain));
         }
         if let Some(mut o) = overlay {
             if let Some(s) = o.stream.as_mut() {
@@ -707,6 +732,12 @@ impl Duplex {
             out.events.push(Event::TurnEnd { start, end: None, backchannel, by_itself: false, r: f32::NAN });
         }
         out
+    }
+
+    /// The current turn's gain: a backchannel's samples are scaled by
+    /// `bc_gain` as they are made, as the reference's `on_step` receives them.
+    fn turn_gain(&self) -> f32 {
+        if self.open.is_some_and(|(_, backchannel)| backchannel) { self.opt.bc_gain } else { 1.0 }
     }
 
     // ------------------------------------------------------------- the slots
@@ -763,6 +794,9 @@ impl Duplex {
             })
             .collect();
         let (pos, n) = (self.pos, inputs.len());
+        if pos + n > self.context {
+            return Err(format!("the conversation passed its context ({pos} + {n} > {} positions): widen it", self.context));
+        }
         let logits = lm.step_inputs(&inputs, pos)?.to_vec();
         self.pos += n;
         self.pending.clear();
@@ -788,6 +822,11 @@ impl Duplex {
         // The overlay's next row plays before this step's reading.
         self.play_overlay(k, pool, out)?;
         self.read(lm)?;
+        if self.last.is_some_and(|l| k + 1 >= l) {
+            // `converse` breaks here (`if s.seq.k >= last`), before
+            // `start_readings`: the row is heard, nothing is decided.
+            return Ok(());
+        }
         let (p_start, p_audio) = self.start_readings();
         // `p > start_over`: the reference's `started = p > start_over` (the
         // model card's `>=` is wrong).
@@ -984,10 +1023,11 @@ impl Duplex {
             // The reference closes the voice at a text slot (`Session._put_text`);
             // its live loop drops the flush, we hand it to this step.
             let voice = self.voice.take();
+            let gain = self.turn_gain();
             let media = Arc::clone(&self.audio);
             let codec = &speech_of(&media).1;
             if let Some(mut stream) = voice {
-                out.audio.extend(codec.finish(&mut stream));
+                out.audio.extend(codec.finish(&mut stream).iter().map(|v| v * gain));
             }
             self.close_turn(None, false, f32::NAN, out);
         }
@@ -1070,14 +1110,15 @@ impl Duplex {
                 None => self.voice.insert(codec.stream()),
             };
             if ended {
-                let a = codec.finish(stream);
+                let a = codec.finish(stream).iter().map(|v| v * self.turn_gain()).collect();
                 self.voice = None;
                 a
             } else {
                 codec.decode_next(stream, &codes, pool)
             }
         };
-        out.audio.extend_from_slice(&samples);
+        let gain = self.turn_gain();
+        out.audio.extend(samples.iter().map(|&s| s * gain));
         out.frame = Some(FrameOut { k, codes, r, ended });
         if ended {
             self.close_turn(Some(k), true, r, out);
@@ -1256,7 +1297,7 @@ mod tests {
         let audio = Arc::new(Lfm3Audio::load(&Gguf::open(mm).unwrap()).unwrap());
         let ids = SpeechIds::find(&|t| s.text.token_id(t)).unwrap();
         let end_over = opt.end_over;
-        let mut d = Duplex::new(Arc::clone(&audio), ids, opt, tables, head, &prompt);
+        let mut d = Duplex::new(Arc::clone(&audio), ids, opt, tables, head, &prompt, 4096);
         d.force_orders(orders);
         let x = wav16(&golden(&format!("lfm3-duplex/clips/{clip}.wav"))?);
         let mut ear = audio.encoder.ear_stream();

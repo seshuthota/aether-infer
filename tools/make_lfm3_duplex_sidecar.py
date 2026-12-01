@@ -76,7 +76,7 @@ ids = list(DM.APPROVED_TIGHT[1])
 speech = RT.shipped_speech()
 
 sidecar = {
-    "version": 1,
+    "version": 2,
     "offset": DM.OFFSET,
     "start_over": CV.START_OVER,
     "end_over": CV.END_OVER,
