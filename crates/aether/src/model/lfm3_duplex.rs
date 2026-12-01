@@ -820,7 +820,9 @@ impl Duplex {
         let codes = self.tables.silence[self.quiet % self.tables.silence.len()].clone();
         self.put_silence(&codes)?;
         self.quiet += 1;
-        // The overlay's next row plays before this step's reading.
+        // The overlay's next row plays before this step's reading, on the
+        // LM's threads (a device session may have none).
+        let pool = pool.or_else(|| lm.pool());
         self.play_overlay(k, pool, out)?;
         self.read(lm)?;
         if self.last.is_some_and(|l| k + 1 >= l) {
@@ -1079,6 +1081,8 @@ impl Duplex {
     fn own(&mut self, lm: &mut dyn SpeechLm, pool: Option<&ThreadPool>, out: &mut StepOut) -> Result<(), String> {
         let k = self.k;
         self.read(lm)?;
+        // The depth decoder and the codec run on the LM's threads.
+        let pool = pool.or_else(|| lm.pool());
         let h: Vec<f32> = lm.hidden().to_vec();
         let first = self.depth().stop_logits(&h, pool);
         let r = self.depth().stop_score(&first);
@@ -1258,15 +1262,16 @@ pub fn bench(
         let h: Vec<f32> = s.model.hidden().to_vec();
         let mut samplers: Vec<Sampler> = (0..codebooks).map(|c| Sampler::unchecked(1.0, 1.0, 1, 7 + c as u64)).collect();
         let mut rng = 7u64;
+        let pool = s.model.pool();
         let mut d = Vec::with_capacity(runs);
         for _ in 0..runs {
             let t0 = Instant::now();
-            let first = depth_dec.stop_logits(&h, None);
+            let first = depth_dec.stop_logits(&h, pool);
             std::hint::black_box(depth_dec.stop_score(&first));
             let order = random_order(codebooks, &mut rng);
             let mut pick = |c: usize, l: &mut [f32]| samplers[c].pick_suppressed(l, &[eos]);
             let mut logits = first;
-            std::hint::black_box(depth_dec.frame(&h, &order, Some(logits.as_mut_slice()), &mut pick, None));
+            std::hint::black_box(depth_dec.frame(&h, &order, Some(logits.as_mut_slice()), &mut pick, pool));
             d.push(t0.elapsed());
         }
         summarize(depth, "r + 2 MaskGIT passes + sampling", d, &mut parts);
@@ -1276,7 +1281,7 @@ pub fn bench(
         let codes = tables.silence[0].clone();
         for _ in 0..runs {
             let t0 = Instant::now();
-            std::hint::black_box(codec.decode_next(&mut stream, &codes, None));
+            std::hint::black_box(codec.decode_next(&mut stream, &codes, pool));
             d.push(t0.elapsed());
         }
         summarize(depth, "codec (1 frame)", d, &mut parts);
