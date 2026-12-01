@@ -305,6 +305,7 @@ pub(crate) const HEAD_FIELD: usize = 1 + (HEAD_KERNEL - 1) * (1 + 2 + 4 + 8);
 /// dilations 1, 2, 4, 8, 64 → 1). Its gates are the checkpoint's:
 /// `min_voiced_frames` of the last `voiced_window` rows with
 /// `sign · PC0 > voiced_over` must be voiced, else it reads 0.
+#[derive(Clone)]
 pub(crate) struct Head {
     mean: Vec<f32>,
     std: Vec<f32>,
@@ -1125,6 +1126,162 @@ impl Duplex {
         }
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------- the bench
+
+/// One part's cost in [`bench`] (D6's 80 ms budget): nanoseconds, from a
+/// sorted sample of `runs`.
+#[cfg(feature = "internals")]
+#[derive(Debug, Clone, Copy)]
+pub struct BenchPart {
+    /// The KV positions the measurement ran at.
+    pub depth: usize,
+    pub part: &'static str,
+    pub runs: usize,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub max_ms: f64,
+}
+
+/// Times the parts of a duplex step at several KV depths, for
+/// `aether duplex --bench` (`plans/lfm3-duplex.md`, D6): the front end, a
+/// listening step (the LM over its two rows and the ear head), the depth
+/// decoder's three passes, and a codec frame.
+///
+/// Each depth gets a fresh engine at that depth (silence steps to fill the
+/// KV, untimed), then `runs` samples of each part. The engine's
+/// `start_over` is put out of reach so every step is a listening step and
+/// every frame of the sample is comparable.
+#[cfg(feature = "internals")]
+pub fn bench(
+    lm: &std::path::Path,
+    mm: &std::path::Path,
+    sidecar: &std::path::Path,
+    depths: &[usize],
+    runs: usize,
+    cores: Option<&[usize]>,
+) -> io::Result<Vec<BenchPart>> {
+    use std::time::Instant;
+
+    let g = crate::format::gguf::Gguf::open(mm)?;
+    let audio = Arc::new(Lfm3Audio::load(&g)?);
+    let (opt, mut tables) = load_sidecar(sidecar)?;
+    if tables.prompt.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "the sidecar has no prompt"));
+    }
+    let head = match tables.head.take() {
+        Some(params) => {
+            let path = sidecar.parent().unwrap_or_else(|| std::path::Path::new(".")).join("earhead.safetensors");
+            Some(Head::load(&path, params)?)
+        }
+        None => None,
+    };
+    let prompt = std::mem::take(&mut tables.prompt);
+    // A bench conversation listens only: nothing to murmur, no answer.
+    let opt = DuplexOptions { backchannels: false, start_over: 2.0, ..opt };
+    let (depth_dec, codec) = speech_of(&audio);
+    let (codebooks, eos) = (depth_dec.codebooks, depth_dec.eos_code());
+    let mut parts = Vec::new();
+    let summarize = |depth: usize, part: &'static str, mut d: Vec<std::time::Duration>, parts: &mut Vec<BenchPart>| {
+        d.sort_unstable();
+        let at = |q: f64| d[((d.len() - 1) as f64 * q).round() as usize].as_secs_f64() * 1e3;
+        parts.push(BenchPart { depth, part, runs: d.len(), p50_ms: at(0.5), p95_ms: at(0.95), max_ms: d[d.len() - 1].as_secs_f64() * 1e3 });
+    };
+    for &depth in depths {
+        let context = depth + 3 * runs + 4096;
+        let mut s = crate::session::Session::open(lm, None, context, crate::weight::Format::F32, cores)?;
+        let ids = SpeechIds::find(&|t| s.text.token_id(t)).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let mut engine = Duplex::new(Arc::clone(&audio), ids, opt.clone(), tables.clone(), head.clone(), &prompt, context);
+        let mut ear = audio.encoder.ear_stream();
+        let chunk = vec![0f32; 1280];
+        let (mut rows, mut rms) = (Vec::new(), Vec::new());
+        let feed = |ear: &mut crate::model::lfm3_audio::EarStream, rows: &mut Vec<Vec<f32>>, rms: &mut Vec<f32>| {
+            ear.push(&audio.mel, &audio.encoder, &chunk, None, &mut |_, row, r| {
+                rows.push(row.to_vec());
+                rms.push(r);
+            });
+        };
+        // Fill the KV to `depth` with silence steps (untimed).
+        while engine.frame() < depth / 2 + 1 {
+            while rows.is_empty() {
+                feed(&mut ear, &mut rows, &mut rms);
+            }
+            let (row, r) = (rows.remove(0), rms.remove(0));
+            engine.step(&mut s.model, &row, r, None).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        }
+        // One more row for the timed listening steps.
+        while rows.is_empty() {
+            feed(&mut ear, &mut rows, &mut rms);
+        }
+        let row = rows.remove(0);
+
+        let mut d = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let t0 = Instant::now();
+            ear.push(&audio.mel, &audio.encoder, &chunk, None, &mut |_, _, _| {});
+            d.push(t0.elapsed());
+        }
+        // The ear's own pushes above do not feed the engine; its row stream
+        // is separate and only timed.
+        summarize(depth, "ear (mel + encode)", d, &mut parts);
+
+        let mut d = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let t0 = Instant::now();
+            let out = engine.step(&mut s.model, &row, 0.02, None).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            std::hint::black_box(&out);
+            d.push(t0.elapsed());
+        }
+        summarize(depth, "listen step (LM 2 rows + head)", d, &mut parts);
+
+        let mut d = Vec::with_capacity(runs);
+        if let Some(head) = &head {
+            // Rows the voiced gate opens on (its sign flips the channel), so
+            // the net runs rather than the gate's early return.
+            let deque: VecDeque<Vec<f32>> = (0..HEAD_FIELD)
+                .map(|_| {
+                    let mut f = vec![0f32; HEAD_CHANNELS];
+                    f[0] = 20.0 * head.params.pc0_speech_sign;
+                    f
+                })
+                .collect();
+            for _ in 0..runs {
+                let t0 = Instant::now();
+                std::hint::black_box(head.probability(&deque));
+                d.push(t0.elapsed());
+            }
+            summarize(depth, "ear head (1 row + 61)", d, &mut parts);
+        }
+
+        // The speaking frame's parts, on the hidden state just read.
+        let h: Vec<f32> = s.model.hidden().to_vec();
+        let mut samplers: Vec<Sampler> = (0..codebooks).map(|c| Sampler::unchecked(1.0, 1.0, 1, 7 + c as u64)).collect();
+        let mut rng = 7u64;
+        let mut d = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let t0 = Instant::now();
+            let first = depth_dec.stop_logits(&h, None);
+            std::hint::black_box(depth_dec.stop_score(&first));
+            let order = random_order(codebooks, &mut rng);
+            let mut pick = |c: usize, l: &mut [f32]| samplers[c].pick_suppressed(l, &[eos]);
+            let mut logits = first;
+            std::hint::black_box(depth_dec.frame(&h, &order, Some(logits.as_mut_slice()), &mut pick, None));
+            d.push(t0.elapsed());
+        }
+        summarize(depth, "r + 2 MaskGIT passes + sampling", d, &mut parts);
+
+        let mut d = Vec::with_capacity(runs);
+        let mut stream = codec.stream();
+        let codes = tables.silence[0].clone();
+        for _ in 0..runs {
+            let t0 = Instant::now();
+            std::hint::black_box(codec.decode_next(&mut stream, &codes, None));
+            d.push(t0.elapsed());
+        }
+        summarize(depth, "codec (1 frame)", d, &mut parts);
+    }
+    Ok(parts)
 }
 
 fn opt_seed(o: &DuplexOptions) -> u64 {

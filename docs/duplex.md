@@ -67,6 +67,12 @@ Flags: `--start-over`, `--end-over`, `--bc on|off`, `--bc-gain`,
 thread flags of the other subcommands. Every threshold defaults to the
 sidecar's, which is the reference's champion.
 
+`--bench` times the parts of a step instead of running a conversation
+(`--depths 0,2000,6000`, `--steps N`, `--json out`): the ear's row, a
+listening step (the LM's two rows and the ear head), the depth decoder's
+three passes, and a codec frame, at KV depths, as p50/p95/max. It is D6's
+instrument for the 80 ms budget.
+
 `--bc off` keeps the model's readings but never opens a murmur. `--bc-gain`
 scales a murmur's clip (the champion's 0.5); the audio the API and the WAV
 carry for a murmur is already at that gain, as the reference's `on_step`

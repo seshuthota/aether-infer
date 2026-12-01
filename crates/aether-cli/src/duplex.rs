@@ -13,8 +13,8 @@
 
 use crate::args::{Args, Device, Kind};
 use crate::wav;
-use aether::{DuplexEvent, DuplexOptions, DuplexSession, LoadOptions, Model};
-use std::path::PathBuf;
+use aether::{Backend, DuplexEvent, DuplexOptions, DuplexSession, LoadOptions, Model};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const HELP: &str = "usage: aether duplex -m MODEL --mmproj MMPROJ --duplex SIDECAR -f IN.wav [-o OUT.wav] [flags]
@@ -40,6 +40,10 @@ duplex release: see docs/duplex.md and the model's license.
   --text-penalty F        the text sampler's repetition penalty (default: the sidecar's 1.12)
   --speech-top-k N        the speech samplers' top-k (default: the sidecar's 128; 1 is
                           greedy, the reference's test input)
+  --bench                 time the parts of a listening step at several KV depths
+                          (D6's 80 ms budget) instead of running a conversation
+  --depths LIST           with --bench: the KV depths (default 0,2000,6000)
+  --steps N               with --bench: timed runs per part (default 100)
   -s, --seed N            the sampler's seed (default: the sidecar's 0, a seed)
   -c, --ctx-size N        the conversation's context in tokens (default 4096)
   -t, --threads N         the LM's CPU threads, one per core
@@ -67,6 +71,7 @@ pub fn main(items: Vec<String>) {
     let (mut out, mut json) = (PathBuf::from("out.wav"), None::<PathBuf>);
     let mut opts = DuplexOptions::default();
     let mut context = 4096usize;
+    let (mut bench, mut depths, mut runs) = (false, vec![0usize, 2_000, 6_000], 100usize);
     while let Some(flag) = args.next() {
         if dev.take(&flag, &mut args) {
             continue;
@@ -102,6 +107,9 @@ pub fn main(items: Vec<String>) {
             "--speech-top-k" => opts.speech_top_k = Some(args.parse(&flag)),
             "-s" | "--seed" => opts.seed = Some(args.parse(&flag)),
             "-c" | "--ctx-size" => context = args.parse(&flag),
+            "--bench" => bench = true,
+            "--depths" => depths = args.list(&flag),
+            "--steps" => runs = args.parse(&flag),
             _ => args.unknown(&flag),
         }
     }
@@ -111,6 +119,10 @@ pub fn main(items: Vec<String>) {
     let model = model.unwrap_or_else(|| args.fail("-m MODEL is required"));
     let mmproj = mmproj.unwrap_or_else(|| args.fail("--mmproj is required (LFM3-Audio's audio mmproj)"));
     let sidecar = sidecar.unwrap_or_else(|| args.fail("--duplex is required (duplex.json)"));
+    if bench {
+        let Backend::Cpu { cores } = dev.backend() else { args.fail("the duplex bench runs on the CPU") };
+        return run_bench(&args, &model, &mmproj, &sidecar, &depths, runs, cores.as_deref(), json.as_deref());
+    }
     let input = input.unwrap_or_else(|| args.fail("-f IN.wav is required"));
     let bytes = std::fs::read(&input).unwrap_or_else(|e| args.fail(&format!("{}: {e}", input.display())));
     let audio = wav::read(&bytes).unwrap_or_else(|e| args.fail(&format!("{}: {e}", input.display())));
@@ -244,6 +256,41 @@ fn absorb(events: Vec<DuplexEvent>, turns: &mut Vec<Turn>, murmurs: &mut Vec<Tur
                 }
             }
         }
+    }
+}
+
+/// `--bench`: the per-part numbers, printed as a table.
+fn run_bench(args: &Args, lm: &Path, mm: &Path, sidecar: &Path, depths: &[usize], runs: usize, cores: Option<&[usize]>, json: Option<&Path>) {
+    if runs == 0 {
+        args.fail("--steps 0: no timed runs");
+    }
+    let parts = aether::model::lfm3_duplex::bench(lm, mm, sidecar, depths, runs, cores)
+        .unwrap_or_else(|e| args.fail(&format!("{} / {} / {}: {e}", lm.display(), mm.display(), sidecar.display())));
+    println!("{:>6}  {:<34} {:>7} {:>7} {:>7}", "depth", "part", "p50 ms", "p95 ms", "max ms");
+    let mut depth = usize::MAX;
+    for p in &parts {
+        if p.depth != depth {
+            depth = p.depth;
+        }
+        println!("{:>6}  {:<34} {:>7.2} {:>7.2} {:>7.2}", p.depth, p.part, p.p50_ms, p.p95_ms, p.max_ms);
+    }
+    if let Some(path) = json {
+        let rows: Vec<String> = parts
+            .iter()
+            .map(|p| {
+                format!(
+                    "{{\"depth\": {}, \"part\": {}, \"runs\": {}, \"p50_ms\": {:.3}, \"p95_ms\": {:.3}, \"max_ms\": {:.3}}}",
+                    p.depth,
+                    quote(p.part),
+                    p.runs,
+                    p.p50_ms,
+                    p.p95_ms,
+                    p.max_ms
+                )
+            })
+            .collect();
+        let doc = format!("{{\n \"runs\": {runs},\n \"parts\": [\n  {}\n ]\n}}", rows.join(",\n  "));
+        std::fs::write(path, doc).unwrap_or_else(|e| args.fail(&format!("{}: {e}", path.display())));
     }
 }
 

@@ -1159,6 +1159,44 @@ flags. The input's left channel is resampled linearly (the reference's
   the session takes the model's idle engine (its KV cache and pool) and
   gives it back on drop, rather than allocating a second one.
 
+## 4f. D6 results (2026-12-01) — the bench and the PC's budget
+
+`aether duplex --bench [--depths 0,2000,6000] [--steps N] [--json out]` times
+the parts of a step at KV depths, with `runs` samples each: the ear's row
+(mel + encode), a whole listening step (the LM over its two rows and the ear
+head), the ear head alone, the depth decoder's three passes plus sampling,
+and one codec frame. Each depth gets a fresh engine filled to that depth by
+untimed silence steps; `start_over` is put out of reach so every step is a
+listening one. The head is timed on rows its gate opens (the first D6 run
+timed the gate's early return, 0.00 ms, and was thrown away).
+
+### The PC (informative; not the target)
+
+i7-13620H, 16 threads, 23 GB, `powersave` governor, F32 GGUF, 100 runs per
+part (the whole table is in `../Aether/results/lfm3-duplex/pc-2026-12-01.md`):
+
+| depth | ear | listening step (LM + head) | head | r + 2 passes | codec |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 17.8 | **208.1** | 0.63 | 53.7 | 9.4 |
+| 2000 | 17.9 | **212.7** | 0.65 | 55.8 | 9.3 |
+| 6000 | 18.6 | **227.5** | 0.58 | 53.4 | 8.9 |
+
+p50 ms. Listening = ear + step (**227 ms**, 0.35x real time); speaking =
+that + r/passes + codec (**290 ms**, 0.28x). Depth costs little (0 → 6000:
++9% on the LM step, flat on the depth passes): the LM's two rows are the
+whole budget, and at batch 2 they read every weight, 9 GB of f32 at the PC's
+effective ~45 GB/s. Threading does not change it (8 threads measured the
+same 200 ms). Q4_K_M on this x86 PC is *slower* (0.16x end to end): its
+kernels are written for NEON/smmla and the x86 path is scalar.
+
+### The phone
+
+Pending: no device was attached when D6 ran on the PC. The phone's Q4_K_M
+(~1.6 GB a pass, NEON/smmla) is where the 80 ms question is answered;
+`scripts/duplex-phone.sh` pushes the CLI, the model and the sidecar and runs
+the same table with the screen on and the temperatures recorded, into
+`../Aether/results/lfm3-duplex/`.
+
 ## 5. Things that must match exactly (from the reference)
 
 1. Chunking: one LM call per pending-row group (`[a(k−1), u(k−o)]`, or
