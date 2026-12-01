@@ -14,8 +14,8 @@
 //!   and are only read during the call.
 
 use aether::{
-    Audio, Backend, Error, ErrorKind, Finish, Format, GenerateOptions, KvCache, LoadOptions, Message, Model, Penalties, Role, Session, SpeakOptions,
-    SpeechEvent, Stats, Synthesizer, SynthesizerOptions, Tool, TranscribeOptions, Transcriber,
+    Audio, Backend, DuplexEvent, DuplexOptions, DuplexSession, Error, ErrorKind, Finish, Format, GenerateOptions, KvCache, LoadOptions, Message, Model,
+    Penalties, Role, Session, SpeakOptions, SpeechEvent, Stats, Synthesizer, SynthesizerOptions, Tool, TranscribeOptions, Transcriber,
 };
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -2431,6 +2431,410 @@ pub unsafe extern "C" fn aether_close(session: *mut AetherSession) {
         if !session.is_null() {
             // SAFETY: created by Box::into_raw in `open`, freed once.
             drop(unsafe { Box::from_raw(session) });
+        }
+        AETHER_OK
+    });
+}
+
+// ------------------------------------------------------------------ duplex
+
+/// A full-duplex conversation ([`aether_duplex_open`]): 16 kHz mono in,
+/// 24 kHz out, one 80 ms step at a time, on the CPU.
+pub struct AetherDuplex {
+    session: DuplexSession,
+    /// The callback returned 0: the caller stopped it.
+    stopped: bool,
+}
+
+/// What [`aether_duplex_open`] runs with. Fill it with
+/// [`aether_duplex_options_default`], then change fields; `size` says how
+/// many bytes the caller has, so fields can be added at the end.
+#[repr(C)]
+pub struct AetherDuplexOptions {
+    pub size: usize,
+    /// The conversation's context in tokens; 0: 4096 (about 2.7 minutes at
+    /// 25 rows a second; `-c`/`--ctx-size` in the CLI).
+    pub context: u32,
+    /// `AETHER_KV_F32` or `AETHER_KV_F16`.
+    pub kv_cache: c_int,
+    /// The cores, as [`aether_open`]'s `cores`; null or "" leaves it to the
+    /// model (one unpinned thread).
+    pub cores: *const c_char,
+    /// The sampler's seed; -1 (default): the sidecar's, which is the
+    /// reference's 0 (a seed too); 0 or more: that seed.
+    pub seed: i64,
+    /// An answer opens above this `p_start`; negative: the sidecar's.
+    pub start_over: f32,
+    /// A frame ends the speech at this `r` or above; negative: the sidecar's.
+    pub end_over: f32,
+    /// A murmur's gain; negative: the sidecar's.
+    pub bc_gain: f32,
+    /// The text sampler's repetition penalty; negative: the sidecar's.
+    pub text_penalty: f32,
+    /// The speech samplers' top-k; -1: the sidecar's; 0 is the argmax, the
+    /// reference's test input.
+    pub speech_top_k: c_int,
+    /// Murmurs: -1 (default) the sidecar's (on), 0 off, 1 on.
+    pub backchannels: c_int,
+}
+
+impl Default for AetherDuplexOptions {
+    fn default() -> AetherDuplexOptions {
+        AetherDuplexOptions {
+            size: size_of::<AetherDuplexOptions>(),
+            context: 0,
+            kv_cache: AETHER_KV_F32,
+            cores: std::ptr::null(),
+            seed: -1,
+            start_over: -1.0,
+            end_over: -1.0,
+            bc_gain: -1.0,
+            text_penalty: -1.0,
+            speech_top_k: -1,
+            backchannels: -1,
+        }
+    }
+}
+
+/// Fills `out` with the defaults of [`AetherDuplexOptions`].
+///
+/// # Safety
+/// `out` null or writable for `size_of(AetherDuplexOptions)` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_duplex_options_default(out: *mut AetherDuplexOptions) {
+    if !out.is_null() {
+        // SAFETY: writable (caller's contract).
+        unsafe { out.write(AetherDuplexOptions::default()) };
+    }
+}
+
+/// The options argument: `null` is the defaults, else the caller's struct
+/// (read only up to its `size`, so an older header keeps working).
+///
+/// # Safety
+/// `o` null or pointing to at least `o.size` readable bytes.
+unsafe fn duplex_options_arg(o: *const AetherDuplexOptions) -> Result<AetherDuplexOptions, c_int> {
+    if o.is_null() {
+        return Ok(AetherDuplexOptions::default());
+    }
+    // SAFETY: the size field is readable (caller's contract).
+    let size = unsafe { o.cast::<usize>().read_unaligned() };
+    if size < size_of::<usize>() {
+        set_error(format!("options.size is {size}; set it to sizeof(AetherDuplexOptions)"));
+        return Err(AETHER_ERR_ARGUMENT);
+    }
+    let mut v = AetherDuplexOptions::default();
+    let n = size.min(size_of::<AetherDuplexOptions>());
+    // SAFETY: `n` <= both sizes; `o` holds `size` >= `n` readable bytes.
+    unsafe { std::ptr::copy_nonoverlapping(o.cast::<u8>(), (&mut v as *mut AetherDuplexOptions).cast::<u8>(), n) };
+    Ok(v)
+}
+
+/// One event of a step, as a JSON object, with the audio's samples when
+/// there are any (`pcm`, `n_pcm` at 24 kHz mono; null and 0 otherwise):
+///
+/// - `{"type":"listening","frame":F,"p_start":P,"p_audio_start":A,"p_bc":B,
+///   "started":x,"backchannel":x}`
+/// - `{"type":"audio","samples":N}` (the step's speech or murmur frame)
+/// - `{"type":"text","token":T}` (a reply token)
+/// - `{"type":"turn_start","frame":F,"backchannel":x}`
+/// - `{"type":"turn_end","start":S,"end":E|null,"backchannel":x,
+///   "by_itself":x,"r":R}` (`r` and `end` null when there is none)
+///
+/// `event` is only valid during the call; return non-zero to continue, 0 to
+/// stop the conversation (later pushes do nothing).
+pub type AetherDuplexCallback = extern "C" fn(event: *const c_char, pcm: *const f32, n_pcm: usize, user: *mut c_void) -> c_int;
+
+/// The JSON of one event ([`aether_duplex_push`]'s callback). Audio carries
+/// its sample count; the samples are the callback's `pcm`.
+fn duplex_event_json(e: &DuplexEvent) -> String {
+    let num = |v: f32| if v.is_finite() { format!("{v}") } else { "null".to_string() };
+    match e {
+        DuplexEvent::Audio(samples) => format!("{{\"type\":\"audio\",\"samples\":{}}}", samples.len()),
+        DuplexEvent::Text(token) => format!("{{\"type\":\"text\",\"token\":{token}}}"),
+        DuplexEvent::TurnStart { frame, backchannel } => {
+            format!("{{\"type\":\"turn_start\",\"frame\":{frame},\"backchannel\":{backchannel}}}")
+        }
+        DuplexEvent::TurnEnd { start, end, backchannel, by_itself, r } => format!(
+            "{{\"type\":\"turn_end\",\"start\":{start},\"end\":{},\"backchannel\":{backchannel},\"by_itself\":{by_itself},\"r\":{}}}",
+            end.map_or_else(|| "null".to_string(), |v| v.to_string()),
+            num(*r)
+        ),
+        DuplexEvent::Listening(l) => format!(
+            "{{\"type\":\"listening\",\"frame\":{},\"p_start\":{},\"p_audio_start\":{},\"p_bc\":{},\"started\":{},\"backchannel\":{}}}",
+            l.frame,
+            num(l.p_start),
+            num(l.p_audio_start),
+            num(l.p_bc),
+            l.started,
+            l.backchannel
+        ),
+    }
+}
+
+/// Hands `events` to `cb` in order; false when the callback asked to stop.
+fn duplex_deliver(events: Vec<DuplexEvent>, cb: AetherDuplexCallback, user: *mut c_void) -> bool {
+    for e in events {
+        let json = CString::new(duplex_event_json(&e)).unwrap_or_default();
+        let (pcm, n) = match &e {
+            DuplexEvent::Audio(samples) => (samples.as_ptr(), samples.len()),
+            _ => (std::ptr::null(), 0),
+        };
+        if cb(json.as_ptr(), pcm, n, user) == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// # Safety
+/// `d` null or a live handle from [`aether_duplex_open`].
+unsafe fn duplex_arg<'a>(d: *mut AetherDuplex) -> Result<&'a mut AetherDuplex, c_int> {
+    if d.is_null() {
+        set_error("duplex is null");
+        return Err(AETHER_ERR_ARGUMENT);
+    }
+    // SAFETY: caller's contract.
+    Ok(unsafe { &mut *d })
+}
+
+/// Opens a full-duplex conversation on an LFM3-Audio GGUF with its audio
+/// mmproj and the reference's sidecar (`duplex.json`, next to
+/// `earhead.safetensors`). On the CPU, one conversation per handle, one call
+/// at a time. The weights, the clips and the ear head are the reference's
+/// non-commercial duplex release (docs/duplex.md): an app must load the
+/// user's own files and bundle none.
+///
+/// # Safety
+/// `model`, `mmproj` and `sidecar` NUL-terminated UTF-8; `opts` null or as
+/// [`AetherDuplexOptions`]; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_duplex_open(
+    model: *const c_char,
+    mmproj: *const c_char,
+    sidecar: *const c_char,
+    opts: *const AetherDuplexOptions,
+    out: *mut *mut AetherDuplex,
+) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let path = match unsafe { str_arg(model, "model") } {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        // SAFETY: caller's contract.
+        let mmproj = match unsafe { str_arg(mmproj, "mmproj") } {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        // SAFETY: caller's contract.
+        let sidecar = match unsafe { str_arg(sidecar, "sidecar") } {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        if out.is_null() {
+            set_error("out is null");
+            return AETHER_ERR_ARGUMENT;
+        }
+        // SAFETY: caller's contract.
+        let o = match unsafe { duplex_options_arg(opts) } {
+            Ok(o) => o,
+            Err(code) => return code,
+        };
+        let kv_cache = match o.kv_cache {
+            AETHER_KV_F32 => KvCache::F32,
+            AETHER_KV_F16 => KvCache::F16,
+            v => {
+                set_error(format!("kv_cache {v}: AETHER_KV_F32 or AETHER_KV_F16"));
+                return AETHER_ERR_ARGUMENT;
+            }
+        };
+        // SAFETY: caller's contract.
+        let cores = match unsafe { cores_arg(o.cores) } {
+            Ok(c) => c,
+            Err(code) => return code,
+        };
+        let backend = Backend::Cpu { cores };
+        let context = if o.context == 0 { 4096 } else { o.context as usize };
+        let load = LoadOptions { backend, context, mmproj: Some(PathBuf::from(mmproj)), kv_cache, ..Default::default() };
+        let model = match Model::load(path, &load) {
+            Ok(m) => m,
+            Err(e) => return error_code(&e),
+        };
+        let dup = DuplexOptions {
+            seed: (o.seed >= 0).then_some(o.seed as u64),
+            start_over: (o.start_over >= 0.0).then_some(o.start_over),
+            end_over: (o.end_over >= 0.0).then_some(o.end_over),
+            backchannels: o.backchannels != 0,
+            bc_gain: (o.bc_gain >= 0.0).then_some(o.bc_gain),
+            text_penalty: (o.text_penalty >= 0.0).then_some(o.text_penalty),
+            speech_top_k: (o.speech_top_k >= 0).then_some(o.speech_top_k as usize),
+            offset: 1,
+        };
+        let session = match DuplexSession::open(&model, sidecar, &dup) {
+            Ok(s) => s,
+            Err(e) => return error_code(&e),
+        };
+        // SAFETY: writable (caller's contract).
+        unsafe { *out = Box::into_raw(Box::new(AetherDuplex { session, stopped: false })) };
+        AETHER_OK
+    })
+}
+
+/// Feeds `n` samples of 16 kHz mono PCM in [-1, 1] and hands every event of
+/// the 80 ms steps they complete to `cb`, in order (the contract is
+/// [`AetherDuplexCallback`]). A push may carry any number of samples; the
+/// session buffers its 80 ms rows. After the model closes the conversation
+/// ([`aether_duplex_done`]) later pushes do nothing. A failure past the
+/// context is `AETHER_ERR_ARGUMENT`, as the CLI's.
+///
+/// # Safety
+/// `d` as [`aether_duplex_open`]; `samples` `n` readable floats (null only
+/// when `n` is 0); `cb` a valid callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_duplex_push(d: *mut AetherDuplex, samples: *const f32, n: usize, cb: Option<AetherDuplexCallback>, user: *mut c_void) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let d = match unsafe { duplex_arg(d) } {
+            Ok(d) => d,
+            Err(code) => return code,
+        };
+        let Some(cb) = cb else {
+            set_error("cb is null");
+            return AETHER_ERR_ARGUMENT;
+        };
+        if n > 0 && samples.is_null() {
+            set_error("samples is null");
+            return AETHER_ERR_ARGUMENT;
+        }
+        if d.stopped {
+            return AETHER_OK;
+        }
+        // SAFETY: `n` readable samples (caller's contract).
+        let input = if n == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(samples, n) } };
+        let events = match d.session.push(input) {
+            Ok(e) => e,
+            Err(e) => return error_code(&e),
+        };
+        if !duplex_deliver(events, cb, user) {
+            d.stopped = true;
+        }
+        AETHER_OK
+    })
+}
+
+/// The end of the audio: the codec's held-back tail, the turns still open,
+/// and nothing after. Idempotent; the events go to `cb` as in
+/// [`aether_duplex_push`].
+///
+/// # Safety
+/// As [`aether_duplex_push`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_duplex_finish(d: *mut AetherDuplex, cb: Option<AetherDuplexCallback>, user: *mut c_void) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let d = match unsafe { duplex_arg(d) } {
+            Ok(d) => d,
+            Err(code) => return code,
+        };
+        let Some(cb) = cb else {
+            set_error("cb is null");
+            return AETHER_ERR_ARGUMENT;
+        };
+        if d.stopped {
+            return AETHER_OK;
+        }
+        let events = match d.session.finish() {
+            Ok(e) => e,
+            Err(e) => return error_code(&e),
+        };
+        if !duplex_deliver(events, cb, user) {
+            d.stopped = true;
+        }
+        AETHER_OK
+    })
+}
+
+/// The frame index of the next step (the reference's `seq.k`): after a run,
+/// the conversation's length in 80 ms frames. 0 for null.
+///
+/// # Safety
+/// `d` null or as [`aether_duplex_open`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_duplex_frame(d: *const AetherDuplex) -> u32 {
+    if d.is_null() {
+        return 0;
+    }
+    // SAFETY: caller's contract.
+    let d = unsafe { &*d };
+    d.session.frame().min(u32::MAX as usize) as u32
+}
+
+/// Whether the conversation is over (the model closed the turn, or the
+/// callback returned 0). 1 when it is, 0 otherwise or for null.
+///
+/// # Safety
+/// `d` null or as [`aether_duplex_open`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_duplex_done(d: *const AetherDuplex) -> c_int {
+    if d.is_null() {
+        return 0;
+    }
+    // SAFETY: caller's contract.
+    let d = unsafe { &*d };
+    c_int::from(d.stopped || d.session.is_closed())
+}
+
+/// A turn's tokens as text, as the CLI's `--json` writes it: the speech
+/// markers and the turn's end tokens dropped, the bytes UTF-8. `*n_bytes`
+/// is the length needed; `buf` of `cap` bytes receives them (`cap` smaller
+/// is `AETHER_ERR_ARGUMENT`).
+///
+/// # Safety
+/// `d` as [`aether_duplex_open`]; `tokens` `n` readable ids; `buf` null or
+/// `cap` writable bytes; `n_bytes` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_duplex_detokenize(d: *mut AetherDuplex, tokens: *const u32, n: usize, buf: *mut u8, cap: usize, n_bytes: *mut usize) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let d = match unsafe { duplex_arg(d) } {
+            Ok(d) => d,
+            Err(code) => return code,
+        };
+        if n_bytes.is_null() || (tokens.is_null() && n > 0) {
+            set_error(if n_bytes.is_null() { "n_bytes is null" } else { "tokens is null" });
+            return AETHER_ERR_ARGUMENT;
+        }
+        // SAFETY: `n` readable ids (caller's contract).
+        let ids = if n == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(tokens, n) } };
+        let text = match d.session.detokenize(ids) {
+            Ok(t) => t,
+            Err(e) => return error_code(&e),
+        };
+        let bytes = text.as_bytes();
+        // SAFETY: writable (caller's contract).
+        unsafe { *n_bytes = bytes.len() };
+        // SAFETY: caller's contract.
+        match unsafe { out_slice(buf, cap, bytes.len(), "buf") } {
+            Ok(out) => {
+                out.copy_from_slice(bytes);
+                AETHER_OK
+            }
+            Err(code) => code,
+        }
+    })
+}
+
+/// Frees a conversation. Null is allowed (does nothing).
+///
+/// # Safety
+/// `d` must come from [`aether_duplex_open`] and not have been closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_duplex_close(d: *mut AetherDuplex) {
+    let _ = guard(|| {
+        if !d.is_null() {
+            // SAFETY: created by Box::into_raw in `aether_duplex_open`, freed once.
+            drop(unsafe { Box::from_raw(d) });
         }
         AETHER_OK
     });

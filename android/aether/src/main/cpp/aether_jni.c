@@ -931,3 +931,163 @@ Java_dev_aether_Synthesizer_nativeClose(JNIEnv *env, jclass cls, jlong handle) {
     (void)cls;
     aether_synthesizer_close((AetherSynthesizer *)(intptr_t)handle);
 }
+
+/* Full duplex: dev.aether.Duplex. */
+
+typedef struct {
+    AetherDuplex *d;
+    JavaVM *vm;
+    jobject listener;   /* global ref */
+    jmethodID on_event; /* void onDuplexEvent(String, float[]) */
+} DuplexHandle;
+
+/* aether_duplex_push's callback: the Java listener gets the event's JSON and,
+ * for audio, the samples. The Kotlin engine thread is a Java thread, so the
+ * attach path is only a safety net. */
+static int duplex_event(const char *json, const float *pcm, size_t n, void *user) {
+    DuplexHandle *h = (DuplexHandle *)user;
+    JNIEnv *env = NULL;
+    int attached = 0;
+    if ((*h->vm)->GetEnv(h->vm, (void **)&env, JNI_VERSION_1_6) == JNI_EDETACHED) {
+        if ((*h->vm)->AttachCurrentThread(h->vm, &env, NULL) != JNI_OK) return 1;
+        attached = 1;
+    }
+    jstring e = (*env)->NewStringUTF(env, json);
+    jfloatArray a = NULL;
+    if (pcm && n > 0) {
+        a = (*env)->NewFloatArray(env, (jsize)n);
+        if (a) (*env)->SetFloatArrayRegion(env, a, 0, (jsize)n, pcm);
+    }
+    if (e) (*env)->CallVoidMethod(env, h->listener, h->on_event, e, a);
+    if (e) (*env)->DeleteLocalRef(env, e);
+    if (a) (*env)->DeleteLocalRef(env, a);
+    if (attached) (*h->vm)->DetachCurrentThread(h->vm);
+    return 1;
+}
+
+JNIEXPORT jlong JNICALL
+Java_dev_aether_Duplex_nativeOpen(JNIEnv *env, jclass cls, jbyteArray model, jbyteArray mmproj, jbyteArray sidecar, jint context,
+                                  jint kv_cache, jbyteArray cores, jlong seed, jfloat start_over, jfloat end_over, jfloat bc_gain,
+                                  jfloat text_penalty, jint speech_top_k, jint backchannels, jobject listener) {
+    (void)cls;
+    if (!listener) {
+        (*env)->ThrowNew(env, (*env)->FindClass(env, "java/io/IOException"), "duplex: no listener");
+        return 0;
+    }
+    char *m = cstr(env, model), *p = cstr(env, mmproj), *s = cstr(env, sidecar), *c = cstr(env, cores);
+    AetherDuplexOptions o;
+    aether_duplex_options_default(&o);
+    o.context = (uint32_t)context;
+    o.kv_cache = kv_cache;
+    o.cores = c;
+    o.seed = seed;
+    o.start_over = start_over;
+    o.end_over = end_over;
+    o.bc_gain = bc_gain;
+    o.text_penalty = text_penalty;
+    o.speech_top_k = speech_top_k;
+    o.backchannels = backchannels;
+    AetherDuplex *d = NULL;
+    int code = aether_duplex_open(m, p, s, &o, &d);
+    free(m);
+    free(p);
+    free(s);
+    free(c);
+    if (code != AETHER_OK) {
+        throw_error(env);
+        return 0;
+    }
+    DuplexHandle *h = calloc(1, sizeof(*h));
+    if (!h) {
+        aether_duplex_close(d);
+        (*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/OutOfMemoryError"), "duplex handle");
+        return 0;
+    }
+    h->d = d;
+    if ((*env)->GetJavaVM(env, &h->vm) != JNI_OK || !(h->listener = (*env)->NewGlobalRef(env, listener))) {
+        aether_duplex_close(d);
+        free(h);
+        (*env)->ThrowNew(env, (*env)->FindClass(env, "java/io/IOException"), "duplex: no Java VM or listener");
+        return 0;
+    }
+    jclass lc = (*env)->GetObjectClass(env, listener);
+    h->on_event = (*env)->GetMethodID(env, lc, "onDuplexEvent", "(Ljava/lang/String;[F)V");
+    (*env)->DeleteLocalRef(env, lc);
+    if (!h->on_event) {
+        aether_duplex_close(d);
+        (*env)->DeleteGlobalRef(env, h->listener);
+        free(h);
+        return 0;
+    }
+    return (jlong)(intptr_t)h;
+}
+
+JNIEXPORT void JNICALL
+Java_dev_aether_Duplex_nativePush(JNIEnv *env, jclass cls, jlong handle, jfloatArray samples) {
+    (void)cls;
+    DuplexHandle *h = (DuplexHandle *)(intptr_t)handle;
+    jsize n = (*env)->GetArrayLength(env, samples);
+    jfloat *s = (*env)->GetFloatArrayElements(env, samples, NULL);
+    int code = aether_duplex_push(h->d, (const float *)s, (size_t)n, duplex_event, h);
+    (*env)->ReleaseFloatArrayElements(env, samples, s, JNI_ABORT);
+    if (code != AETHER_OK) throw_error(env);
+}
+
+JNIEXPORT void JNICALL
+Java_dev_aether_Duplex_nativeFinish(JNIEnv *env, jclass cls, jlong handle) {
+    (void)cls;
+    DuplexHandle *h = (DuplexHandle *)(intptr_t)handle;
+    if (aether_duplex_finish(h->d, duplex_event, h) != AETHER_OK) throw_error(env);
+}
+
+JNIEXPORT jint JNICALL
+Java_dev_aether_Duplex_nativeFrame(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    return (jint)aether_duplex_frame(((DuplexHandle *)(intptr_t)handle)->d);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_dev_aether_Duplex_nativeDone(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    return aether_duplex_done(((DuplexHandle *)(intptr_t)handle)->d) ? JNI_TRUE : JNI_FALSE;
+}
+
+/* The turn's text as UTF-8 bytes (Kotlin decodes them; real UTF-8, unlike
+ * JNI's modified UTF-8). */
+JNIEXPORT jbyteArray JNICALL
+Java_dev_aether_Duplex_nativeDetokenize(JNIEnv *env, jclass cls, jlong handle, jintArray tokens, jint n) {
+    (void)cls;
+    DuplexHandle *h = (DuplexHandle *)(intptr_t)handle;
+    jint *t = n > 0 ? (*env)->GetIntArrayElements(env, tokens, NULL) : NULL;
+    size_t need = 0;
+    int code = aether_duplex_detokenize(h->d, (const uint32_t *)t, (size_t)n, NULL, 0, &need);
+    jbyteArray out = NULL;
+    if (tokens != NULL && n > 0 && t == NULL) code = AETHER_ERR_ARGUMENT;
+    if (code == AETHER_OK || code == AETHER_ERR_ARGUMENT) {
+        out = (*env)->NewByteArray(env, (jsize)need);
+        if (out && need > 0) {
+            char *buf = malloc(need);
+            code = buf ? aether_duplex_detokenize(h->d, (const uint32_t *)t, (size_t)n, buf, need, &need) : AETHER_ERR_PANIC;
+            if (code == AETHER_OK) (*env)->SetByteArrayRegion(env, out, 0, (jsize)need, (const jbyte *)buf);
+            free(buf);
+        }
+    }
+    if (t) (*env)->ReleaseIntArrayElements(env, tokens, t, JNI_ABORT);
+    if (code != AETHER_OK) {
+        if (out) (*env)->DeleteLocalRef(env, out);
+        throw_error(env);
+        return NULL;
+    }
+    return out;
+}
+
+JNIEXPORT void JNICALL
+Java_dev_aether_Duplex_nativeClose(JNIEnv *env, jclass cls, jlong handle) {
+    (void)cls;
+    DuplexHandle *h = (DuplexHandle *)(intptr_t)handle;
+    aether_duplex_close(h->d);
+    if (h->listener) (*env)->DeleteGlobalRef(env, h->listener);
+    free(h);
+}

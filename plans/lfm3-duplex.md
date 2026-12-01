@@ -671,6 +671,8 @@ Today's turn-based speech reply runs at 1.1–1.5× real time on the phone CPU
   files.
 - **Check:** an instrumented test on the phone pushing a WAV through
   `Duplex`, giving the same turn list as the CLI on the phone.
+  (§4h: the options became a size-prefixed struct, not `opts_json`; the
+  host's C check passed, the phone's test is written and its APK builds.)
 
 ### D9. Aether Chat app (separate repo, optional)
 
@@ -1404,6 +1406,58 @@ behaviour:
   console's behind median is the same median as the JSON's, the microphone
   ring's `behind` is `mic.arrived`'s and is read after the step, and the
   real-time callback's error path distinguishes xruns from a lost device.
+
+## 4h. D8 results (2026-12-02) — the C ABI and the AAR
+
+The C ABI (`crates/aether-capi/src/lib.rs`, `include/aether.h`):
+`aether_duplex_open` (model, mmproj, sidecar, a size-prefixed
+`AetherDuplexOptions`, out), `aether_duplex_push` (16 kHz samples and a
+callback that receives each event as a JSON object plus the PCM when it is
+audio), `aether_duplex_finish`, `aether_duplex_frame` (the reference's
+`seq.k`), `aether_duplex_done`, `aether_duplex_detokenize`,
+`aether_duplex_close`. The options are a struct rather than the plan's
+`opts_json`: the C ABI has no JSON parser, and the header is a better
+schema for C; the callback's JSON is the plan's (listening, audio, text,
+turn_start, turn_end; a 0 return stops the conversation). One call at a
+time per handle, `catch_unwind` everywhere, the thread-local last error.
+
+**The host's check**: `crates/aether-capi/examples/c/duplex.c`, compiled
+against the header and `libaether.so`, pushes `q1.wav` in 1280-sample
+blocks with the deployment files (Q4_0, Q8_0 mmproj, f16 KV, `0-7`) and
+prints
+`turn 4.64-9.68 s, 63 frames: The capital of Australia is Canberra.
+Anything else you'd like to know?` and `frames 131, audio ended` — the
+CLI's turn list exactly (the D7 replay result, through the C surface).
+
+The AAR: `dev.aether.Duplex` (Kotlin) with the C ABI through
+`aether_jni.c`, and the live loop: `AudioRecord` (16 kHz mono float,
+`VOICE_COMMUNICATION`) fills a 64-block ring on its thread, the engine
+calls `push` on a second as each block arrives, the audio goes to a
+bounded queue drained by `AudioTrack` (24 kHz mono float) on a third;
+`stop` finishes the conversation, drains the track and reports the ring's
+drops and `AudioTrack.getUnderrunCount()`. `RECORD_AUDIO` is in the
+library manifest (granted at run time); the keep rules cover the class and
+its callback. `assembleRelease` gives a 1.75 MB AAR with the classes, the
+manifest, the keep rules and the two `.so` files and **no duplex file**
+(checked with `unzip -l`).
+
+**The phone check is pending**: the device left adb at 00:5x on
+2026-12-02 (no USB, no mDNS), so the instrumented test could not run. It
+is written and its APK builds (`DuplexTest`: pushes `q1.wav` through the
+Kotlin `Duplex`, asserts the CLI's turn list, `frame()` and the listening
+count). To run it when the phone is back:
+
+```
+adb push <the deployment files, duplex.json, earhead, q1.wav> /data/local/tmp/aether/duplex/
+adb shell "cd /data/local/tmp/aether/duplex && ./aether duplex -m LFM3-Duplex-2B-Q4_0.gguf \
+    --mmproj mmproj-LFM3-Duplex-Q8_0.gguf --duplex duplex.json -f q1.wav \
+    -o /dev/null --json q1-cli.json -c 8192 -t 8 -ctk f16 -ctv f16"
+adb push android/aether/build/outputs/apk/androidTest/debug/aether-debug-androidTest.apk /data/local/tmp/
+adb install -r /data/local/tmp/aether-debug-androidTest.apk
+adb shell am instrument -w -e class dev.aether.DuplexTest dev.aether.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+**→ REVIEW D** after the phone's turn list matches.
 
 ## 5. Things that must match exactly (from the reference)
 

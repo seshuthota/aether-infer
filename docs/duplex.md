@@ -197,6 +197,48 @@ turn's tokens into text, dropping the speech markers (the reference's
 `skip_special_tokens`). The session runs on the CPU; the GPU and the DSP
 refuse it (`Unsupported`) for now.
 
+## The AAR and the C ABI
+
+The C ABI (`crates/aether-capi/include/aether.h`) mirrors the Rust API:
+
+- `aether_duplex_open(model, mmproj, sidecar, opts, &d)`, with an
+  `AetherDuplexOptions` filled by `aether_duplex_options_default`: the
+  context, the KV cache's format, the cores, the seed, the two bars, a
+  murmur's gain, the text penalty, the speech top-k and murmurs. (A
+  size-prefixed struct, as `AetherOptions`, rather than the plan's
+  `opts_json`: the C ABI has no JSON parser, and C callers get the schema
+  in the header.)
+- `aether_duplex_push(d, samples, n, cb, user)` feeds 16 kHz mono and hands
+  every event of the completed 80 ms steps to `cb` as one JSON object, with
+  `pcm` (24 kHz, `n_pcm`) when it is audio: `listening` (the readings),
+  `audio`, `text` (a token id), `turn_start` and `turn_end`. The callback
+  returns 0 to stop the conversation. `aether_duplex_finish` flushes the
+  codec's tail and the open turns; `aether_duplex_frame` is the
+  conversation's length in frames (the reference's `seq.k`);
+  `aether_duplex_done` says whether the model closed the turn or the
+  callback stopped it; `aether_duplex_detokenize` turns a turn's tokens
+  into text; `aether_duplex_close` frees the handle.
+- `crates/aether-capi/examples/c/duplex.c` is the smoke test:
+  `cc -O2 -Iinclude examples/c/duplex.c -Ltarget/release -laether`; on
+  `q1.wav` it prints the CLI's turn (4.64-9.68 s, 63 frames, the same text)
+  and `frames 131, audio ended`.
+
+Kotlin `dev.aether.Duplex` in the AAR wraps it: `Duplex.open(model, mmproj,
+sidecar, cores, context, kvCache, ...)` and a `Listener` with the same
+events (`onListening`, `onText`, `onTurnStart`, `onTurnEnd`, `onAudio`).
+`push`/`finish` drive it from a file; `start()`/`stop()` run the
+microphone (`AudioRecord`, `VOICE_COMMUNICATION`, 16 kHz mono float) and
+the speaker (`AudioTrack`, 24 kHz mono float) on their own threads with the
+engine on a third, a bounded ring between each (the drops are counted), and
+`speakerUnderruns` from the track at `stop`. `RECORD_AUDIO` is in the
+library's manifest but must be granted by the app at run time; headphones
+only, as there is no echo cancellation.
+
+The AAR bundles nothing of the model: 1.7 MB, the classes, the manifest and
+the two `.so` files (`libaether.so`, the C ABI, and `libaether_jni.so`).
+The weights, the clips and the ear head are the user's own files, and the
+release's license is non-commercial.
+
 ## How it is checked
 
 The reference is the only oracle: its Python (`duplex/conversation.py`,
