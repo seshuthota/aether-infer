@@ -17,7 +17,10 @@ use aether::{Backend, DuplexEvent, DuplexOptions, DuplexSession, LoadOptions, Mo
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+mod live;
+
 const HELP: &str = "usage: aether duplex -m MODEL --mmproj MMPROJ --duplex SIDECAR -f IN.wav [-o OUT.wav] [flags]
+                        aether duplex ... --live [--replay IN.wav] [--seconds N] [flags]
 
 A full-duplex voice conversation with LFM3-Audio: the model listens to 16 kHz
 mono audio (IN.wav), answers in speech and text, and murmurs while it listens;
@@ -33,6 +36,21 @@ duplex release: see docs/duplex.md and the model's license.
   -f, --file FILE         the audio (a 16 kHz WAV, mono or more channels)
   -o, --output FILE       the stereo WAV (default out.wav)
   --json FILE             also write the turn, murmur and listening rows
+  --live                  talk through the microphone and the speaker instead
+                          of a file (needs the `live` feature: build with
+                          --features live; headphones only, there is no echo
+                          cancellation)
+  --replay FILE           with --live: the microphone is this 16 kHz WAV,
+                          played at real time (the same loop and log)
+  --seconds N             with --live: stop after N seconds (default: Enter)
+  --mic NAME              with --live: an input device (part of its name)
+  --speaker NAME          with --live: an output device (part of its name)
+  --devices               list the audio devices and exit
+  --silent                with --live: no speaker (the WAV still records)
+  --buffer MS             with --live: the speaker's jitter buffer (default 160)
+  --max-late MS           with --live: microphone audio kept while the model is
+                          behind; the oldest goes first and is counted
+                          (default 30000)
   --start-over F          an answer opens above this p_start (default: the sidecar's 0.4)
   --end-over F            a frame ends the speech at this r (default: the sidecar's 0.5)
   --bc on|off             murmurs at all (default: on)
@@ -74,6 +92,9 @@ pub fn main(items: Vec<String>) {
     let mut context = 4096usize;
     let mut cache = CacheType::default();
     let (mut bench, mut depths, mut runs) = (false, vec![0usize, 2_000, 6_000], 100usize);
+    let (mut live, mut list_devices, mut silent) = (false, false, false);
+    let (mut replay, mut mic, mut speaker) = (None::<PathBuf>, None::<String>, None::<String>);
+    let (mut seconds, mut buffer, mut max_late) = (None::<f64>, 160u32, 30_000u32);
     while let Some(flag) = args.next() {
         if dev.take(&flag, &mut args) || cache.take(&flag, &mut args) {
             continue;
@@ -89,6 +110,31 @@ pub fn main(items: Vec<String>) {
             "-f" | "--file" => input = Some(args.value(&flag).into()),
             "-o" | "--output" => out = args.value(&flag).into(),
             "--json" => json = Some(args.value(&flag).into()),
+            "--live" => live = true,
+            "--devices" => list_devices = true,
+            "--replay" => replay = Some(args.value(&flag).into()),
+            "--silent" => silent = true,
+            "--mic" => mic = Some(args.value(&flag)),
+            "--speaker" => speaker = Some(args.value(&flag)),
+            "--seconds" => {
+                let v: f64 = args.parse(&flag);
+                if !(v.is_finite() && v > 0.0) {
+                    args.fail(&format!("--seconds {v}: a positive number of seconds"));
+                }
+                seconds = Some(v);
+            }
+            "--buffer" => {
+                buffer = args.parse(&flag);
+                if buffer == 0 {
+                    args.fail("--buffer 0: the speaker needs a jitter buffer");
+                }
+            }
+            "--max-late" => {
+                max_late = args.parse(&flag);
+                if max_late == 0 {
+                    args.fail("--max-late 0: no microphone backlog would survive");
+                }
+            }
             "--start-over" => opts.start_over = Some(finite(&mut args, &flag)),
             "--end-over" => opts.end_over = Some(finite(&mut args, &flag)),
             "--bc" => {
@@ -115,6 +161,19 @@ pub fn main(items: Vec<String>) {
             _ => args.unknown(&flag),
         }
     }
+    if list_devices {
+        #[cfg(feature = "live")]
+        return live::devices().unwrap_or_else(|msg| args.fail(&msg));
+        #[cfg(not(feature = "live"))]
+        args.fail("--devices needs the `live` feature: cargo build --release -p aether-cli --features live");
+    }
+    if live && input.is_some() {
+        args.fail("-f is for a file conversation; --live takes --replay instead");
+    }
+    #[cfg(not(feature = "live"))]
+    if live {
+        args.fail("--live needs the `live` feature: cargo build --release -p aether-cli --features live");
+    }
     if dev.kind != Kind::Cpu {
         args.fail("the duplex session runs on the CPU for now");
     }
@@ -125,15 +184,23 @@ pub fn main(items: Vec<String>) {
         let Backend::Cpu { cores } = dev.backend() else { args.fail("the duplex bench runs on the CPU") };
         return run_bench(&args, &model, &mmproj, &sidecar, &depths, runs, cores.as_deref(), json.as_deref());
     }
+    let kv_cache = cache.get(&args, aether::KvCache::F32);
+    let model = Model::load(&model, &LoadOptions { backend: dev.backend(), context, mmproj: Some(mmproj), kv_cache, ..Default::default() })
+        .unwrap_or_else(|e| crate::die(e));
+    #[cfg(feature = "live")]
+    if live {
+        let config = live::Options { replay, silent, seconds, buffer_ms: buffer, max_late_ms: max_late, wav: out, json, mic, speaker };
+        return live::run(&model, &sidecar, &opts, &config).unwrap_or_else(|msg| args.fail(&msg));
+    }
+    if replay.is_some() || silent || mic.is_some() || speaker.is_some() || seconds.is_some() || buffer != 160 || max_late != 30_000 {
+        args.fail("--replay, --mic, --speaker, --silent, --seconds, --buffer and --max-late are for --live");
+    }
     let input = input.unwrap_or_else(|| args.fail("-f IN.wav is required"));
     let bytes = std::fs::read(&input).unwrap_or_else(|e| args.fail(&format!("{}: {e}", input.display())));
     let audio = wav::read(&bytes).unwrap_or_else(|e| args.fail(&format!("{}: {e}", input.display())));
     if audio.rate != 16_000 {
         args.fail(&format!("{}: {} Hz; the model takes 16 kHz (ffmpeg -i IN -ar 16000 -ac 1 OUT)", input.display(), audio.rate));
     }
-    let kv_cache = cache.get(&args, aether::KvCache::F32);
-    let model = Model::load(&model, &LoadOptions { backend: dev.backend(), context, mmproj: Some(mmproj), kv_cache, ..Default::default() })
-        .unwrap_or_else(|e| crate::die(e));
     let mut session = DuplexSession::open(&model, &sidecar, &opts).unwrap_or_else(|e| crate::die(e));
     let settings = session.settings();
     // The offline loop's `last`: the last listening row is heard, not read.
@@ -223,40 +290,46 @@ pub fn main(items: Vec<String>) {
 /// between its start and its end).
 fn absorb(events: Vec<DuplexEvent>, turns: &mut Vec<Turn>, murmurs: &mut Vec<Turn>, listening: &mut Vec<aether::Listening>, open: &mut Option<(bool, usize)>) {
     for e in events {
-        match e {
-            DuplexEvent::Listening(l) => listening.push(l),
-            DuplexEvent::TurnStart { frame, backchannel } => {
-                let t = Turn { start: frame, end: None, by_itself: false, r: f32::NAN, tokens: Vec::new(), audio: Vec::new() };
-                let list = if backchannel { &mut *murmurs } else { &mut *turns };
-                list.push(t);
-                *open = Some((backchannel, list.len() - 1));
+        absorb_one(e, turns, murmurs, listening, open);
+    }
+}
+
+/// One event, so a driver that also plays the audio (the live loop) does not
+/// have to take the batch apart.
+fn absorb_one(e: DuplexEvent, turns: &mut Vec<Turn>, murmurs: &mut Vec<Turn>, listening: &mut Vec<aether::Listening>, open: &mut Option<(bool, usize)>) {
+    match e {
+        DuplexEvent::Listening(l) => listening.push(l),
+        DuplexEvent::TurnStart { frame, backchannel } => {
+            let t = Turn { start: frame, end: None, by_itself: false, r: f32::NAN, tokens: Vec::new(), audio: Vec::new() };
+            let list = if backchannel { &mut *murmurs } else { &mut *turns };
+            list.push(t);
+            *open = Some((backchannel, list.len() - 1));
+        }
+        DuplexEvent::Text(token) => {
+            if let Some((false, i)) = *open {
+                turns[i].tokens.push(token);
             }
-            DuplexEvent::Text(token) => {
-                if let Some((false, i)) = *open {
-                    turns[i].tokens.push(token);
+        }
+        DuplexEvent::Audio(samples) => {
+            if let Some((backchannel, i)) = *open {
+                if backchannel {
+                    murmurs[i].audio.extend_from_slice(&samples);
+                } else {
+                    turns[i].audio.extend_from_slice(&samples);
                 }
             }
-            DuplexEvent::Audio(samples) => {
-                if let Some((backchannel, i)) = *open {
-                    if backchannel {
-                        murmurs[i].audio.extend_from_slice(&samples);
-                    } else {
-                        turns[i].audio.extend_from_slice(&samples);
-                    }
-                }
+        }
+        DuplexEvent::TurnEnd { start, end, backchannel, by_itself, r } => {
+            let list = if backchannel { &mut *murmurs } else { &mut *turns };
+            if let Some(t) = list.iter_mut().find(|t| t.start == start && t.end.is_none()) {
+                t.end = end;
+                t.by_itself = by_itself;
+                t.r = r;
             }
-            DuplexEvent::TurnEnd { start, end, backchannel, by_itself, r } => {
-                let list = if backchannel { &mut *murmurs } else { &mut *turns };
-                if let Some(t) = list.iter_mut().find(|t| t.start == start && t.end.is_none()) {
-                    t.end = end;
-                    t.by_itself = by_itself;
-                    t.r = r;
-                }
-                // A murmur's end in the step an answer opens must not close
-                // the answer (`bc-overlap`: the start comes first).
-                if open.is_some_and(|(bc, _)| bc == backchannel) {
-                    *open = None;
-                }
+            // A murmur's end in the step an answer opens must not close
+            // the answer (`bc-overlap`: the start comes first).
+            if open.is_some_and(|(bc, _)| bc == backchannel) {
+                *open = None;
             }
         }
     }

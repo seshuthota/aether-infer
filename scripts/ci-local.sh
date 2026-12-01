@@ -97,6 +97,7 @@ run() {
 run cargo fmt --all --check
 run cargo clippy -p aether-infer --all-targets -- -D warnings
 run cargo clippy --workspace --all-targets -- -D warnings
+run cargo clippy -p aether-cli --all-targets --features live -- -D warnings
 run cargo clippy --workspace --target aarch64-linux-android --all-targets -- -D warnings
 
 if [ "$quick" = 0 ]; then

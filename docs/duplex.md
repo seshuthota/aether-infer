@@ -90,6 +90,65 @@ hands it over, so a player must not apply it again.
 `-t` threads the LM only: the ear encoder, the depth decoder and the codec
 run on the calling thread for now (D6 measures threading them).
 
+## Live (microphone and speaker)
+
+```
+$ cargo build --release -p aether-cli --features live
+$ aether duplex -m LFM3-Duplex-2B-Q4_0.gguf \
+      --mmproj mmproj-LFM3-Duplex-Q8_0.gguf --duplex duplex.json \
+      --live -o talk.wav --json talk.json -c 8192 -t 8 -ctk f16 -ctv f16
+duplex: live on Default Audio Device -> Default Audio Device (16000 Hz in, 24000 Hz out); headphones only, there is no echo cancellation
+duplex: press Enter to stop
+duplex: answer at 4.64 s (63 frames): The capital of Australia is Canberra. Anything else you'd like to know?
+duplex: 10.40 s, 130 steps, AUDIO_ENDED: listening median 293.2 ms, p95 309.0 ms, slowest 413.2 ms (65 steps), speaking median 401.6 ms, p95 443.2 ms, slowest 1262.8 ms (64 steps); 129 steps over 80 ms; behind the microphone: median 17099.7 ms, 95th 37336.0 ms
+duplex: speaker: 596 underruns (23183 ms of silence while a turn was open), 220 ms high water; microphone dropped 0 ms; wrote talk.wav and talk.json
+```
+
+`--live` runs the same conversation from the microphone and the speaker
+instead of a file: 16 kHz mono in, 24 kHz out, one 80 ms step at a time.
+It is behind the `live` cargo feature (cpal), so the library and a default
+CLI build gain no dependency. The engine is paced by the microphone — a
+step starts when its ear row's last sample has arrived, as the reference's
+`eval/live.py` does — so the model never runs ahead of the talker, and a
+step that takes longer than 80 ms pushes the next one back.
+
+- `--devices` lists the input and output devices; `--mic NAME` /
+  `--speaker NAME` pick one by a substring of its name. The default device
+  is the host's.
+- The host converts when it can: a mono 16 kHz capture mode and a 24 kHz
+  playback mode are asked for directly, and the OS (PipeWire, PulseAudio,
+  ALSA's plug layer, CoreAudio) does the conversion. A device that offers
+  neither mode gets a linear resampler, named on stderr.
+- `--replay FILE` makes the microphone a 16 kHz WAV played at real time:
+  the same loop, rings and log, reproducible without a talker. `--silent`
+  runs without a speaker (the WAV still records). `--seconds N` stops after
+  N seconds; otherwise Enter does.
+- `--buffer MS` is the speaker's jitter buffer (160 ms by default: that
+  much is collected before the first sound, so a step boundary does not
+  starve the device). `--max-late MS` bounds the microphone's backlog
+  (30 s): while the model is behind, the oldest audio goes first and is
+  counted, never dropped silently.
+- The JSON has the offline log's `turns`, `backchannels`, `listening` and
+  settings, plus `timing` and `steps` exactly as `eval/live.py` writes them
+  (`frame`, `speaking`, `ms` — the engine's own time, microphone waits
+  excluded — and `behind_ms`, how long ago the step's last input sample
+  arrived), `late_steps` (over 80 ms), the speaker's `underruns` and
+  `underrun_ms` (frames played as silence while a turn was open), its
+  `high_water_ms`, and the microphone's `dropped_ms`. `ended` is
+  `AUDIO_ENDED`, `TURN_CLOSED`, `SECONDS`, `STOPPED` (Enter) or `CONTEXT`.
+- The WAV is the offline two-sided mix: the microphone on the left (what
+  was heard) and each turn at its start frame on the right. The step's
+  log goes to `--json`, the audio to `-o`.
+
+The caveat is the one the budget table has: the loop is exact and adds no
+time of its own (on the PC a replay of a clip gives the offline run's turns,
+readings and samples, and the step's `ms` matches the `--bench` parts), but
+a machine that cannot run a step in 80 ms cannot talk in real time. This
+PC's i7 takes 260–400 ms a step with the quantized files (the LM's two rows
+are 261 ms), so its speech lags and its speaker starves; the phone (D6:
+33–57 ms listening, 45–72 ms speaking) is where `--live`'s timing is meant
+to close. Headphones only: there is no echo cancellation.
+
 ## The library
 
 ```rust,no_run
