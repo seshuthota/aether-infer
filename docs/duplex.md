@@ -93,15 +93,15 @@ run on the calling thread for now (D6 measures threading them).
 ## Live (microphone and speaker)
 
 ```
-$ cargo build --release -p aether-cli --features live
+$ cargo build --release -p aether-cli --features live   # Linux: libasound2-dev
 $ aether duplex -m LFM3-Duplex-2B-Q4_0.gguf \
       --mmproj mmproj-LFM3-Duplex-Q8_0.gguf --duplex duplex.json \
       --live -o talk.wav --json talk.json -c 8192 -t 8 -ctk f16 -ctv f16
 duplex: live on Default Audio Device -> Default Audio Device (16000 Hz in, 24000 Hz out); headphones only, there is no echo cancellation
 duplex: press Enter to stop
 duplex: answer at 4.64 s (63 frames): The capital of Australia is Canberra. Anything else you'd like to know?
-duplex: 10.40 s, 130 steps, AUDIO_ENDED: listening median 293.2 ms, p95 309.0 ms, slowest 413.2 ms (65 steps), speaking median 401.6 ms, p95 443.2 ms, slowest 1262.8 ms (64 steps); 129 steps over 80 ms; behind the microphone: median 17099.7 ms, 95th 37336.0 ms
-duplex: speaker: 596 underruns (23183 ms of silence while a turn was open), 220 ms high water; microphone dropped 0 ms; wrote talk.wav and talk.json
+duplex: 10.48 s, 130 steps, AUDIO_ENDED: listening median 293.2 ms, p95 309.0 ms, slowest 413.2 ms (65 steps), speaking median 401.6 ms, p95 443.2 ms, slowest 1262.8 ms (64 steps); 129 steps over 80 ms; behind the microphone: median 17,376.3 ms, 95th 38,229.4 ms
+duplex: speaker: 596 underruns (23,183 ms of silence while a turn was open), 220 ms high water, 0 ms dropped; microphone dropped 0 ms; wrote talk.wav and talk.json
 ```
 
 `--live` runs the same conversation from the microphone and the speaker
@@ -134,15 +134,21 @@ step that takes longer than 80 ms pushes the next one back.
   excluded — and `behind_ms`, how long ago the step's last input sample
   arrived), `late_steps` (over 80 ms), the speaker's `underruns` and
   `underrun_ms` (frames played as silence while a turn was open), its
-  `high_water_ms`, and the microphone's `dropped_ms`. `ended` is
-  `AUDIO_ENDED`, `TURN_CLOSED`, `SECONDS`, `STOPPED` (Enter) or `CONTEXT`.
+  `high_water_ms`, its `dropped_ms` (an output stream that stalls must not
+  grow memory), and the microphone's `dropped_ms`. `ended` is
+  `AUDIO_ENDED`, `TURN_CLOSED`, `SECONDS`, `STOPPED` (Enter), `CONTEXT` or
+  `MIC_ERROR` (the device was lost; the run then exits non-zero).
 - The WAV is the offline two-sided mix: the microphone on the left (what
-  was heard) and each turn at its start frame on the right. The step's
-  log goes to `--json`, the audio to `-o`.
+  was heard, including what a stopped run never stepped through) and each
+  turn at its start frame on the right; `frames` in the JSON is the
+  conversation's length (`the session's next frame`), and the WAV is that
+  or the mic's length, whichever is longer. The step's log goes to
+  `--json`, the audio to `-o`.
 
 The caveat is the one the budget table has: the loop is exact and adds no
 time of its own (on the PC a replay of a clip gives the offline run's turns,
-readings and samples, and the step's `ms` matches the `--bench` parts), but
+readings and a byte-identical WAV, and the step's `ms` matches the
+`--bench` parts to 4 ms listening and 8 ms speaking), but
 a machine that cannot run a step in 80 ms cannot talk in real time. This
 PC's i7 takes 260–400 ms a step with the quantized files (the LM's two rows
 are 261 ms), so its speech lags and its speaker starves; the phone (D6:
@@ -232,10 +238,11 @@ The reference is the only oracle: its Python (`duplex/conversation.py`,
   33-57 ms and a speaking frame in 45-72 ms at 0-6000 positions: 1.2-1.8x
   real time end to end, depending on the phone's temperature. **Q4_K_M**
   misses the budget (0.5x; its k-quant blocks cost 3.6x a step on this CPU),
-  and the f32 model is 0.3x on a PC. The quantized mmproj changes the audio
-  (on `q1` the text and turn start are the same, the frame count 60 against
-  63); the f32 mmproj and KV are the reference-faithful configuration. The
-  numbers are in `plans/lfm3-duplex.md`, D6.
+  and the f32 model is 0.3x on a PC. The quantized mmproj changes the
+  audio: on the phone `q1` gave 60 frames against the f32 mmproj's 63 (the
+  same turn start and text; the PC's Q8_0 runs give 63, so it is drift, not
+  a fixed count). The f32 mmproj and KV are the reference-faithful
+  configuration. The numbers are in `plans/lfm3-duplex.md`, D6.
 - **One conversation per session.** The KV cache only grows: `-c` 4096 is
   about 2.7 minutes of conversation (about 25 rows a second), and a longer
   one stops with `InvalidInput` rather than corrupting the run.

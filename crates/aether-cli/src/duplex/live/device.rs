@@ -21,12 +21,14 @@ pub(crate) fn run(model: &Model, sidecar: &Path, dup: &DuplexOptions, cfg: &Opti
     if cfg.buffer_ms == 0 {
         return Err("--buffer 0: the speaker needs a jitter buffer (160 ms is the default)".into());
     }
-    if cfg.max_late_ms == 0 {
-        return Err("--max-late 0: no microphone backlog would survive".into());
+    let least_late = (FIRST * 1000).div_ceil(IN_RATE as usize) as u32;
+    if cfg.max_late_ms < least_late {
+        return Err(format!("--max-late {}: the first step reads {least_late} ms of microphone audio", cfg.max_late_ms));
     }
-    if cfg.seconds.is_some_and(|s| !(s.is_finite() && s > 0.0)) {
-        return Err("--seconds takes a positive number of seconds".into());
-    }
+    let seconds = match cfg.seconds {
+        Some(s) => Some(Duration::try_from_secs_f64(s).map_err(|_| format!("--seconds {s}: out of range"))?),
+        None => None,
+    };
     if cfg.seconds.is_none() && cfg.replay.is_none() && !std::io::stdin().is_terminal() {
         return Err("no terminal for the Enter prompt: give --seconds N, or --replay FILE".into());
     }
@@ -77,7 +79,7 @@ pub(crate) fn run(model: &Model, sidecar: &Path, dup: &DuplexOptions, cfg: &Opti
         });
     }
 
-    let until = cfg.seconds.map(|s| Instant::now() + Duration::from_secs_f64(s));
+    let until = seconds.map(|s| Instant::now() + s);
     let (mut turns, mut murmurs, mut listening, mut open) = (Vec::new(), Vec::new(), Vec::new(), None);
     let mut steps: Vec<Step> = Vec::new();
     let (mut mark, mut waited) = (None::<Instant>, Duration::ZERO);
@@ -111,6 +113,7 @@ pub(crate) fn run(model: &Model, sidecar: &Path, dup: &DuplexOptions, cfg: &Opti
             }
         };
         let now = Instant::now();
+        let behind_ms = taken.arrived.map_or(f64::NAN, |at| now.saturating_duration_since(at).as_secs_f64() * 1000.0);
         let (mut frame, mut speaking) = (None, false);
         for event in events {
             if let DuplexEvent::Listening(l) = &event {
@@ -148,15 +151,25 @@ pub(crate) fn run(model: &Model, sidecar: &Path, dup: &DuplexOptions, cfg: &Opti
         let frame = frame.unwrap_or(step + 1);
         step += 1;
         let ms = mark.map(|m| (now.saturating_duration_since(m) - waited).as_secs_f64() * 1000.0);
-        steps.push(Step { frame, speaking, ms, behind_ms: taken.behind_ms });
+        steps.push(Step { frame, speaking, ms, behind_ms });
         mark = Some(now);
         waited = Duration::ZERO;
     }
-    stop.store(true, Ordering::Relaxed);
-    mic.close();
     if session.is_closed() {
         ended = "TURN_CLOSED";
+    } else if let Some(e) = mic.device_error() {
+        ended = "MIC_ERROR";
+        if failure.is_none() {
+            failure = Some(format!("microphone: {e}"));
+        }
+    } else if ended == "AUDIO_ENDED" && stop.load(Ordering::Relaxed) {
+        ended = "STOPPED";
     }
+    stop.store(true, Ordering::Relaxed);
+    mic.close();
+    // The next step's frame (the reference's `seq.k`): after the run, the
+    // conversation's length, as live.py's `save` takes it from the session.
+    let frames = session.frame();
 
     // The tab, the turns still open and the checksum's tail, then let the
     // speaker play what it holds before its stream goes.
@@ -176,20 +189,20 @@ pub(crate) fn run(model: &Model, sidecar: &Path, dup: &DuplexOptions, cfg: &Opti
         }
     }
     speaker.owed(false);
-    let drain = Instant::now() + Duration::from_millis(1_500);
+    let drain = Duration::from_millis(speaker.queued_ms().ceil() as u64 + 200).min(Duration::from_secs(5));
+    let drain = Instant::now() + drain;
     while !speaker.empty() && Instant::now() < drain {
         std::thread::sleep(Duration::from_millis(10));
     }
     io.stop();
 
     // The two sides: the microphone at 24 kHz (what was heard), the model's
-    // turns at their start frames (`two_sided`'s placement).
+    // turns at their start frames (`two_sided`'s placement), and the
+    // reference's `n = frames * 1920`. A run stopped early (`--seconds`, a
+    // device error) heard more than it stepped through; the left channel
+    // keeps it.
     let heard = mic.heard();
-    let mut end = steps.len();
-    for t in turns.iter().chain(&murmurs) {
-        end = end.max(t.start + t.audio.len().div_ceil(FRAME));
-    }
-    let n = end * FRAME;
+    let n = (frames * FRAME).max(heard.len() * OUT_RATE as usize / IN_RATE as usize);
     let left = upsample(&heard, n);
     let mut right = vec![0f32; n];
     for turn in turns.iter().chain(&murmurs) {
@@ -204,14 +217,14 @@ pub(crate) fn run(model: &Model, sidecar: &Path, dup: &DuplexOptions, cfg: &Opti
     }
     std::fs::write(&cfg.wav, wav::write_stereo(OUT_RATE, &left, &right)).map_err(|e| format!("{}: {e}", cfg.wav.display()))?;
 
-    let (underruns, underrun_frames, _played, high_water) = speaker.report();
+    let report = speaker.report();
     let late = steps.iter().filter(|s| s.late()).count();
     if let Some(path) = &cfg.json {
         let step_rows: Vec<String> = steps
             .iter()
             .map(|s| {
                 let ms = s.ms.map_or_else(|| "null".to_string(), |v| format!("{v:.1}"));
-                format!("{{\"frame\": {}, \"speaking\": {}, \"ms\": {ms}, \"behind_ms\": {:.1}}}", s.frame, s.speaking, s.behind_ms)
+                format!("{{\"frame\": {}, \"speaking\": {}, \"ms\": {ms}, \"behind_ms\": {}}}", s.frame, s.speaking, num(s.behind_ms as f32))
             })
             .collect();
         let name = cfg.wav.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -220,14 +233,14 @@ pub(crate) fn run(model: &Model, sidecar: &Path, dup: &DuplexOptions, cfg: &Opti
              \"bc_over\": {},\n \"bc_gain\": {},\n \"bc_refractory\": {},\n \"text_penalty\": {},\n \"speech_top_k\": {},\n \"seed\": {},\n \"offset\": {},\n \
              \"bc_on\": {},\n \"ended\": \"{ended}\",\n \"turns\": {},\n \"backchannels\": {},\n \"listening\": {},\n \
              \"timing\": {},\n \"late_steps\": {late},\n \"steps\": [{}],\n \
-             \"speaker\": {{\"underruns\": {underruns}, \"underrun_ms\": {:.1}, \"high_water_ms\": {:.1}}},\n \
+             \"speaker\": {{\"underruns\": {}, \"underrun_ms\": {:.1}, \"high_water_ms\": {:.1}, \"dropped_ms\": {:.1}}},\n \
              \"microphone\": {{\"dropped_ms\": {:.1}}},\n \
              \"tick_ms\": 80,\n \"prefill_ms\": {},\n \"input_device\": {},\n \"output_device\": {},\n \"input_rate\": {},\n \"output_rate\": {},\n \
              \"replay\": {},\n \"device\": \"cpu\",\n \"dtype\": \"float32\",\n \"engine\": \"aether\"\n}}",
             quote(&name),
             quote(&io.input_name),
-            steps.len() as f64 * STEP_MS / 1000.0,
-            steps.len(),
+            frames as f64 * STEP_MS / 1000.0,
+            frames,
             num(settings.start_over),
             num(settings.end_over),
             settings.bc_over.map_or_else(|| "null".to_string(), num),
@@ -243,8 +256,10 @@ pub(crate) fn run(model: &Model, sidecar: &Path, dup: &DuplexOptions, cfg: &Opti
             listening_rows(&listening, settings.has_head),
             super::timing_json(&steps),
             step_rows.join(", "),
-            underrun_frames as f64 / OUT_RATE as f64 * 1000.0,
-            high_water,
+            report.underruns,
+            report.underrun_ms,
+            report.high_water_ms,
+            report.dropped_ms,
             mic.dropped() as f64 / IN_RATE as f64 * 1000.0,
             cfg.buffer_ms,
             quote(&io.input_name),
@@ -257,20 +272,21 @@ pub(crate) fn run(model: &Model, sidecar: &Path, dup: &DuplexOptions, cfg: &Opti
     }
 
     let mut behind: Vec<f64> = steps.iter().map(|s| s.behind_ms).collect();
-    behind.sort_by(|a, b| a.total_cmp(b));
+    let behind_median = if behind.is_empty() { f64::NAN } else { median_of(&mut behind) };
+    let p95 = behind.get(((0.95 * (behind.len().saturating_sub(1)) as f64) as usize).min(behind.len().saturating_sub(1))).copied().unwrap_or(f64::NAN);
     eprintln!(
-        "duplex: {:.2} s, {} steps, {ended}: {}; {} steps over 80 ms; behind the microphone: median {:.1} ms, 95th {:.1} ms",
-        steps.len() as f64 * STEP_MS / 1000.0,
+        "duplex: {:.2} s, {} steps, {ended}: {}; {} steps over 80 ms; behind the microphone: median {behind_median:.1} ms, 95th {p95:.1} ms",
+        frames as f64 * STEP_MS / 1000.0,
         steps.len(),
         timing_line(&steps),
         late,
-        behind.get(behind.len().saturating_sub(1) / 2).copied().unwrap_or(f64::NAN),
-        behind.get(((0.95 * (behind.len().saturating_sub(1)) as f64) as usize).min(behind.len().saturating_sub(1))).copied().unwrap_or(f64::NAN)
     );
     eprintln!(
-        "duplex: speaker: {underruns} underruns ({:.0} ms of silence while a turn was open), {:.0} ms high water; microphone dropped {:.0} ms; wrote {} and {}",
-        underrun_frames as f64 / OUT_RATE as f64 * 1000.0,
-        high_water,
+        "duplex: speaker: {} underruns ({:.0} ms of silence while a turn was open), {:.0} ms high water, {:.0} ms dropped; microphone dropped {:.0} ms; wrote {} and {}",
+        report.underruns,
+        report.underrun_ms,
+        report.high_water_ms,
+        report.dropped_ms,
         mic.dropped() as f64 / IN_RATE as f64 * 1000.0,
         cfg.wav.display(),
         cfg.json.as_ref().map_or_else(|| "no JSON".to_string(), |p| p.display().to_string()),
@@ -316,10 +332,13 @@ fn open_replay(path: &Path, mic: Arc<Mic>, stop: Arc<AtomicBool>) -> Result<std:
         return Err(format!("{}: {} Hz; --replay takes a 16 kHz WAV (ffmpeg -i IN -ar 16000 -ac 1 OUT)", path.display(), audio.rate));
     }
     Ok(std::thread::spawn(move || {
+        // 20 ms pieces, the reference's browser chunks (`live.py`'s PIECE),
+        // so the arrival timestamps are not quantised to the 80 ms step.
+        const PIECE: usize = 320;
         let t0 = Instant::now();
         let mut at = 0;
         while at < audio.samples.len() && !stop.load(Ordering::Relaxed) {
-            let due = t0 + Duration::from_millis(80 * (at / STEP + 1) as u64);
+            let due = t0 + Duration::from_millis(20 * (at / PIECE + 1) as u64);
             let now = Instant::now();
             if due > now {
                 std::thread::sleep(due - now);
@@ -327,7 +346,7 @@ fn open_replay(path: &Path, mic: Arc<Mic>, stop: Arc<AtomicBool>) -> Result<std:
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            let end = (at + STEP).min(audio.samples.len());
+            let end = (at + PIECE).min(audio.samples.len());
             mic.push(&audio.samples[at..end], Instant::now());
             at = end;
         }
@@ -391,10 +410,20 @@ fn pick(host: &cpal::Host, want: Option<&str>, dir: Direction) -> Result<cpal::D
     match want {
         Some(name) => {
             let needle = name.to_lowercase();
-            host.devices()
-                .map_err(|e| e.to_string())?
-                .find(|dev| dir.usable(dev) && dev.to_string().to_lowercase().contains(&needle))
-                .ok_or_else(|| format!("no {} device matches {name:?} (--devices lists them)", dir.noun()))
+            let mut named = host.devices().map_err(|e| e.to_string())?.filter(|dev| dev.to_string().to_lowercase().contains(&needle));
+            let Some(first) = named.next() else {
+                return Err(format!("no {} device matches {name:?} (--devices lists them)", dir.noun()));
+            };
+            if dir.usable(&first) {
+                return Ok(first);
+            }
+            // Another device with the same name may be the usable one.
+            for dev in named {
+                if dir.usable(&dev) {
+                    return Ok(dev);
+                }
+            }
+            Err(format!("{first}: it has no {} configuration", dir.noun()))
         }
         None => dir.default(host).filter(|dev| dir.usable(dev)).ok_or_else(|| format!("no default {} device (--devices lists them)", dir.noun())),
     }
@@ -523,7 +552,12 @@ where
         },
         move |e| {
             eprintln!("duplex: microphone: {e}");
-            on_error.close();
+            // An xrun or a route change is recovered by the backend; only a
+            // lost device ends the conversation.
+            use cpal::ErrorKind;
+            if matches!(e.kind(), ErrorKind::DeviceNotAvailable | ErrorKind::HostUnavailable | ErrorKind::PermissionDenied | ErrorKind::StreamInvalidated) {
+                on_error.fail(e.to_string());
+            }
         },
         None,
     )
@@ -558,24 +592,18 @@ where
         config.config(),
         move |data: &mut [T], _| {
             let mut st = speaker.state.lock().unwrap();
-            let mut silent = 0u64;
-            for frame in data.chunks_mut(channels) {
-                let value = match st.next() {
-                    Some(v) => v,
-                    None => {
-                        silent += 1;
-                        0.0
-                    }
-                };
+            let mut buf = std::mem::take(&mut st.frames);
+            let frames = data.len() / channels;
+            if buf.len() != frames {
+                buf.resize(frames, 0.0);
+            }
+            st.pull(&mut buf);
+            for (frame, value) in data.chunks_mut(channels).zip(buf.iter()) {
                 for sample in frame.iter_mut() {
-                    *sample = T::from_sample(value);
+                    *sample = T::from_sample(*value);
                 }
             }
-            st.played += (data.len() / channels) as u64;
-            if silent > 0 && st.owed {
-                st.underruns += 1;
-                st.underrun_frames += silent;
-            }
+            st.frames = buf;
         },
         |e| eprintln!("duplex: speaker: {e}"),
         None,

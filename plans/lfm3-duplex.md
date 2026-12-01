@@ -1280,15 +1280,19 @@ spent waiting for microphone audio excluded.
   sample for `behind_ms`. When the model is behind, the ring drops from the
   **old** end (the newest audio is what a talker wants answered) and counts
   what it dropped; nothing is dropped silently.
-- **Out**: a jitter buffer (`--buffer`, 160 ms of prefill) drained by the
-  output callback; it is resampled to the device's rate at enqueue time
-  when the device cannot take 24 kHz. A callback that finds the queue empty
-  while a turn is open counts an underrun and its frames of silence; between
-  turns silence is just silence.
+- **Out**: a jitter buffer (`--buffer`, 160 ms of prefill, a 2 s bound)
+  drained by the output callback; it is resampled to the device's rate at
+  enqueue time when the device cannot take 24 kHz. A callback that finds
+  the queue empty **after the prefill** and while a turn is open counts an
+  underrun and its frames of silence; between turns silence is just
+  silence, and a turn shorter than the prefill plays when it ends instead
+  of waiting for audio that will not come.
 - **Log**: the reference's `steps` and `timing` (`frame`, `speaking`, `ms`,
-  `behind_ms`; median/95th/slowest/over 80 ms per class and per minute)
-  plus the speaker's underruns and high water and the microphone's drops;
-  `--json` writes it and `-o` the stereo WAV.
+  `behind_ms`; the four keys and their median/95th/slowest/over 80 ms per
+  class and per minute, as `live.py` writes them) plus the speaker's
+  underruns, high water and drops and the microphone's drops; `--json`
+  writes it and `-o` the stereo WAV. `ended` names the exit: `AUDIO_ENDED`,
+  `TURN_CLOSED`, `SECONDS`, `STOPPED`, `CONTEXT` or `MIC_ERROR`.
 - `--devices`, `--mic NAME` / `--speaker NAME`, `--seconds N` or Enter,
   `--silent`, and `--replay FILE` (a 16 kHz WAV played at real time through
   the same rings: the reproducible way to check the loop).
@@ -1304,13 +1308,19 @@ CLI on the same files:
 | turns | 4.64–9.68 s, 63 frames, "The capital of Australia is Canberra. Anything else you'd like to know?" | the same, field for field |
 | `ended_by_itself` | true | true |
 | listening rows | 65 | 66 |
-| WAV | 131 frames | 130 frames |
+| frames | 131 | 131 |
+| WAV | 251,520 stereo frames | **byte-identical** (md5 `f761be837cc1`) |
 
 The 66th reading is the offline loop's last "heard, not read" row: a live
 stream does not know where the audio ends, so it reads every row (the
-reference's live loop does the same). Over the 130 frames both share, the
-stereo WAVs are **identical sample for sample** (max difference 0 on both
-channels, 249,600 frames), and the 65 shared readings are identical.
+reference's live loop does the same). `frames` is the session's next frame
+(the reference's `seq.k`, now an accessor on `DuplexSession`), so both runs
+report 131 and write 10.48 s; the WAVs and the 65 shared readings are
+identical, and the stereo mix is byte for byte the same file.
+
+A run stopped early (`--seconds`, Enter, a lost device) heard more than it
+stepped through: the left channel keeps the unheard tail (the WAV is
+`max(frames, heard)` long) while `frames` stays the conversation's length.
 
 ### The PC's timing
 
@@ -1322,16 +1332,23 @@ i7-13620H, 8 threads, Q4_0 + Q8_0 mmproj + f16 KV (D6's configuration):
 | speaking step | 401.6 | 443.2 | 1262.8 | 64 of 64 |
 | behind the microphone | 17,099.7 | 37,336.0 | (at the end) | |
 
-The step's own time is the D6 bench's: ear 36.2 + LM two rows 261.3 =
-297.5 ms against the live 293.2 listening, and + the depth passes 91.8 +
-codec 19.8 = 409.1 against 401.6 speaking (p50, same files, `--bench` at
-depth 0). So the loop adds no measurable time of its own; the machine is
-the limit. The microphone is fed in real time, the engine takes 3.7× as
-long per step, and the backlog grows to 37 s by the end — the JSON says so
-in `behind_ms` and `late_steps`, the WAV records what was heard, and with a
-speaker the callback counted 596 underruns (23.2 s of silence while a turn
-was open, 220 ms high water): the PC cannot converse in real time, as D6's
-0.24× already said.
+The step's own time is a D7 `--bench` on the deployment files (depth 0,
+30 runs): ear 36.2 + LM two rows 261.3 = 297.5 ms against the live 293.2
+listening (+4.3), and + the depth passes 91.8 + codec 19.8 = 409.1 against
+401.6 speaking (+7.5). So the loop adds no measurable time of its own; the
+machine is the limit. The microphone is fed in real time while the engine
+needs 3.7× listening and 5× speaking, so the delay behind the microphone
+grows to ~38 s by the end (the queued audio peaked at ~8 s, under the 30 s
+ring bound, so nothing was dropped) — the JSON says so in `behind_ms` and
+`late_steps`, and with a speaker the callback counted 596 underruns (23.2 s
+of silence while a turn was open, 220 ms high water): the PC cannot
+converse in real time, as D6's 0.16–0.28× and this replay's 0.21× already
+said.
+
+These timings are the quiet-machine run of 2026-12-02. The review round
+below moved `behind_ms`'s sampling point to the end of the step (as
+`live.py` does) and made the speaker count underruns only after its
+prefill; the refreshed numbers are in the results file with the run.
 
 A real-device run (the laptop's PipeWire default, `--seconds 12`) opens
 both streams at 16 kHz mono and 24 kHz mono, records 12 s of room noise and
@@ -1351,11 +1368,42 @@ subjective turn-taking note needs a talker with headphones, and this PC
 answers 3–4× late, so it belongs with the phone run too.
 
 The 3-minute talk itself was not run: a replay of it would take ~13 minutes
-of wall time here and say what the table says (every step late, the backlog
-at its bound), while the turn-taking question needs ears. The loop's
-long-run plumbing (the ring's bound, the recorder's growth, the log's size)
-is exercised by the 10.5 s replay and the 12 s device run; the phone's D8
-run is the 3-minute one.
+of wall time here and say what the table says (every step late, the delay
+growing), while the turn-taking question needs ears. The ring's drop path
+is covered only by the unit test (no recorded run reached the bound); the
+phone's D8 run is the 3-minute one.
+
+### Review fixes (two independent read-only reviews)
+
+Sixteen and thirty-one findings, many shared; the ones that changed
+behaviour:
+
+- `--max-late` under 95 ms could never take the first 1520-sample row (the
+  loop polled or ended empty): refused, and `Mic::new` clamps as a backstop.
+- Enter was logged `AUDIO_ENDED` when it arrived outside `take`'s wait:
+  `STOPPED` is set from the flag before teardown.
+- `frames`/`seconds`/the WAV's length were one 80 ms frame short (the step
+  count, not `seq.k`): `DuplexSession::frame()` now gives the reference's
+  number, and a stopped run's WAV keeps the tail it heard.
+- A transient ALSA xrun or a route change closed the microphone forever:
+  only `DeviceNotAvailable`/`HostUnavailable`/`PermissionDenied`/
+  `StreamInvalidated` do, and the run then ends `MIC_ERROR` (non-zero).
+- `underrun_ms` was converted at 24 kHz on a device at another rate.
+- A turn shorter than the prefill was never played (and the drain spun):
+  closing a turn starts the buffer.
+- An output stream that stalls grew the queue without bound: 2 s cap, the
+  drops counted (there is no way to stop the engine on a dead speaker yet).
+- The offline path loaded the model before validating `-f`/the WAV; the
+  live-only flags now fail before the load, and a default build names the
+  `live` feature for any of them.
+- `--bench` plus live flags, `--replay` plus `--mic`, `--silent` plus
+  `--speaker` are refused; `--seconds` is bounded (a day) and its huge
+  values no longer panic; `--replay` pushes 20 ms pieces (live.py's
+  chunks), not 80 ms, so its arrival times are not quantised.
+- `timing` dropped the extra `timed` key (four keys, as `live.py`), the
+  console's behind median is the same median as the JSON's, the microphone
+  ring's `behind` is `mic.arrived`'s and is read after the step, and the
+  real-time callback's error path distinguishes xruns from a lost device.
 
 ## 5. Things that must match exactly (from the reference)
 

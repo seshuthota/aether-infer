@@ -930,6 +930,14 @@ impl DuplexSession {
         self.closed
     }
 
+    /// The frame index of the next step (the reference's `seq.k`): after a
+    /// run it is the conversation's length in 80 ms frames, which the
+    /// reference's live log writes as `frames` (and `two_sided` as the
+    /// stereo WAV's length).
+    pub fn frame(&self) -> usize {
+        self.engine.frame()
+    }
+
     /// The step's length: 80 ms.
     pub fn step_seconds(&self) -> f32 {
         0.08

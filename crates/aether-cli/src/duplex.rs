@@ -118,8 +118,8 @@ pub fn main(items: Vec<String>) {
             "--speaker" => speaker = Some(args.value(&flag)),
             "--seconds" => {
                 let v: f64 = args.parse(&flag);
-                if !(v.is_finite() && v > 0.0) {
-                    args.fail(&format!("--seconds {v}: a positive number of seconds"));
+                if !(v.is_finite() && v > 0.0 && v <= 86_400.0) {
+                    args.fail(&format!("--seconds {v}: from 0 up to 86400 (a day)"));
                 }
                 seconds = Some(v);
             }
@@ -170,9 +170,23 @@ pub fn main(items: Vec<String>) {
     if live && input.is_some() {
         args.fail("-f is for a file conversation; --live takes --replay instead");
     }
+    if bench && (live || replay.is_some() || silent || seconds.is_some() || mic.is_some() || speaker.is_some() || buffer != 160 || max_late != 30_000) {
+        args.fail("--bench times the parts; it takes none of the --live flags");
+    }
+    if replay.is_some() && mic.is_some() {
+        args.fail("--replay is the microphone; drop --mic");
+    }
+    if silent && speaker.is_some() {
+        args.fail("--silent runs without a speaker; drop --speaker");
+    }
+    let live_flags = replay.is_some() || silent || mic.is_some() || speaker.is_some() || seconds.is_some() || buffer != 160 || max_late != 30_000;
     #[cfg(not(feature = "live"))]
-    if live {
-        args.fail("--live needs the `live` feature: cargo build --release -p aether-cli --features live");
+    if live || live_flags {
+        args.fail("live audio needs the `live` feature: cargo build --release -p aether-cli --features live");
+    }
+    #[cfg(feature = "live")]
+    if live_flags && !live {
+        args.fail("--replay, --mic, --speaker, --silent, --seconds, --buffer and --max-late are for --live");
     }
     if dev.kind != Kind::Cpu {
         args.fail("the duplex session runs on the CPU for now");
@@ -184,16 +198,13 @@ pub fn main(items: Vec<String>) {
         let Backend::Cpu { cores } = dev.backend() else { args.fail("the duplex bench runs on the CPU") };
         return run_bench(&args, &model, &mmproj, &sidecar, &depths, runs, cores.as_deref(), json.as_deref());
     }
-    let kv_cache = cache.get(&args, aether::KvCache::F32);
-    let model = Model::load(&model, &LoadOptions { backend: dev.backend(), context, mmproj: Some(mmproj), kv_cache, ..Default::default() })
-        .unwrap_or_else(|e| crate::die(e));
     #[cfg(feature = "live")]
     if live {
+        let kv_cache = cache.get(&args, aether::KvCache::F32);
+        let model = Model::load(&model, &LoadOptions { backend: dev.backend(), context, mmproj: Some(mmproj), kv_cache, ..Default::default() })
+            .unwrap_or_else(|e| crate::die(e));
         let config = live::Options { replay, silent, seconds, buffer_ms: buffer, max_late_ms: max_late, wav: out, json, mic, speaker };
         return live::run(&model, &sidecar, &opts, &config).unwrap_or_else(|msg| args.fail(&msg));
-    }
-    if replay.is_some() || silent || mic.is_some() || speaker.is_some() || seconds.is_some() || buffer != 160 || max_late != 30_000 {
-        args.fail("--replay, --mic, --speaker, --silent, --seconds, --buffer and --max-late are for --live");
     }
     let input = input.unwrap_or_else(|| args.fail("-f IN.wav is required"));
     let bytes = std::fs::read(&input).unwrap_or_else(|e| args.fail(&format!("{}: {e}", input.display())));
@@ -201,6 +212,9 @@ pub fn main(items: Vec<String>) {
     if audio.rate != 16_000 {
         args.fail(&format!("{}: {} Hz; the model takes 16 kHz (ffmpeg -i IN -ar 16000 -ac 1 OUT)", input.display(), audio.rate));
     }
+    let kv_cache = cache.get(&args, aether::KvCache::F32);
+    let model = Model::load(&model, &LoadOptions { backend: dev.backend(), context, mmproj: Some(mmproj), kv_cache, ..Default::default() })
+        .unwrap_or_else(|e| crate::die(e));
     let mut session = DuplexSession::open(&model, &sidecar, &opts).unwrap_or_else(|e| crate::die(e));
     let settings = session.settings();
     // The offline loop's `last`: the last listening row is heard, not read.

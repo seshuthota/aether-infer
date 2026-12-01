@@ -68,13 +68,28 @@ struct MicState {
     /// (what was said, not only what was stepped through).
     heard: Vec<f32>,
     closed: bool,
+    /// The device failed (not a transient xrun): the run ends with it.
+    error: Option<String>,
     dropped: u64,
 }
 
 impl Mic {
     fn new(cap: usize) -> Mic {
+        // A cap below the first row's 1520 samples would make `take`
+        // unsatisfiable; `run` refuses such a flag, this is the backstop.
+        let cap = cap.max(FIRST);
         Mic {
-            state: Mutex::new(MicState { queued: VecDeque::new(), head: 0, arrivals: VecDeque::new(), heard: Vec::new(), closed: false, dropped: 0 }),
+            state: Mutex::new(MicState {
+                queued: VecDeque::new(),
+                head: 0,
+                arrivals: VecDeque::new(),
+                // Two minutes of headroom: a reallocation inside the audio
+                // callback is a glitch, and the context bounds the run.
+                heard: Vec::with_capacity(IN_RATE as usize * 120),
+                closed: false,
+                error: None,
+                dropped: 0,
+            }),
             ready: Condvar::new(),
             cap,
         }
@@ -109,7 +124,7 @@ impl Mic {
         let t = Instant::now();
         let mut st = self.state.lock().unwrap();
         loop {
-            if st.queued.len() >= want || st.closed {
+            if st.queued.len() >= want {
                 break;
             }
             if st.closed || stop.load(Ordering::Relaxed) || until.is_some_and(|u| Instant::now() >= u) {
@@ -124,20 +139,35 @@ impl Mic {
             return None;
         }
         let last = st.head + want as u64 - 1;
-        let behind_ms =
-            st.arrivals.iter().find(|(end, _)| *end > last).map_or(f64::NAN, |(_, at)| Instant::now().saturating_duration_since(*at).as_secs_f64() * 1000.0);
+        // The chunk that brought the row's last sample (`live.py`'s
+        // `mic.arrived`): the driver reads its age after the step, as the
+        // reference does, not before it.
+        let arrived = st.arrivals.iter().find(|(end, _)| *end > last).map(|(_, at)| *at);
         let block: Vec<f32> = st.queued.drain(..want).collect();
         st.head += want as u64;
         while st.arrivals.front().is_some_and(|(end, _)| *end <= st.head) {
             st.arrivals.pop_front();
         }
-        Some(Taken { block, behind_ms })
+        Some(Taken { block, arrived })
     }
 
     fn close(&self) {
         let mut st = self.state.lock().unwrap();
         st.closed = true;
         self.ready.notify_all();
+    }
+
+    /// A device failure (as opposed to an xrun, which the backend recovers
+    /// from): the stream is gone.
+    fn fail(&self, msg: String) {
+        let mut st = self.state.lock().unwrap();
+        st.error = Some(msg);
+        st.closed = true;
+        self.ready.notify_all();
+    }
+
+    fn device_error(&self) -> Option<String> {
+        self.state.lock().unwrap().error.clone()
     }
 
     fn heard(&self) -> Vec<f32> {
@@ -151,7 +181,8 @@ impl Mic {
 
 struct Taken {
     block: Vec<f32>,
-    behind_ms: f64,
+    /// When the row's last sample reached the host.
+    arrived: Option<Instant>,
 }
 
 /// The speaker's jitter buffer: the engine enqueues a step's 24 kHz samples,
@@ -166,11 +197,15 @@ struct Speaker {
 struct Spk {
     queue: VecDeque<f32>,
     scratch: Vec<f32>,
+    /// The callback's mono frames, reused across callbacks.
+    frames: Vec<f32>,
     /// 24 kHz to the device's rate; `None` when they are the same.
     resample: Option<Linear>,
     /// The device's rate: the queue is at it, not at the codec's 24 kHz.
     rate: u32,
     prefill: usize,
+    /// A stalled output stream must not grow the queue forever.
+    cap: usize,
     started: bool,
     /// A turn is open: the model owes the next frame.
     owed: bool,
@@ -178,6 +213,15 @@ struct Spk {
     underrun_frames: u64,
     played: u64,
     high_water: usize,
+    dropped: u64,
+}
+
+/// What the speaker did, in the JSON's shape.
+struct SpkReport {
+    underruns: u64,
+    underrun_ms: f64,
+    high_water_ms: f64,
+    dropped_ms: f64,
 }
 
 impl Speaker {
@@ -186,15 +230,18 @@ impl Speaker {
             state: Mutex::new(Spk {
                 queue: VecDeque::new(),
                 scratch: Vec::new(),
+                frames: Vec::new(),
                 resample: (out_rate != OUT_RATE).then(|| Linear::new(OUT_RATE, out_rate)),
                 rate: out_rate,
                 prefill: buffer_ms as usize * out_rate as usize / 1000,
+                cap: 2 * out_rate as usize,
                 started: false,
                 owed: false,
                 underruns: 0,
                 underrun_frames: 0,
                 played: 0,
                 high_water: 0,
+                dropped: 0,
             }),
         }
     }
@@ -212,20 +259,43 @@ impl Speaker {
             }
         }
         st.high_water = st.high_water.max(st.queue.len());
+        let excess = st.queue.len().saturating_sub(st.cap);
+        if excess > 0 {
+            st.queue.drain(..excess);
+            st.dropped += excess as u64;
+        }
     }
 
+    /// A turn opened or closed. A turn that ends with less queued than the
+    /// prefill (a one-frame murmur, or the tail of the run) still plays: the
+    /// prefill is only there to survive a step boundary, and waiting for
+    /// more audio that will never come would drop it.
     fn owed(&self, owed: bool) {
-        self.state.lock().unwrap().owed = owed;
+        let mut st = self.state.lock().unwrap();
+        st.owed = owed;
+        if !owed && !st.queue.is_empty() {
+            st.started = true;
+        }
     }
 
     fn empty(&self) -> bool {
         self.state.lock().unwrap().queue.is_empty()
     }
 
-    /// What happened at the speaker, in the rates the JSON uses.
-    fn report(&self) -> (u64, u64, u64, f64) {
+    /// How much is waiting, in milliseconds at the device's rate.
+    fn queued_ms(&self) -> f64 {
         let st = self.state.lock().unwrap();
-        (st.underruns, st.underrun_frames, st.played, st.high_water as f64 / st.rate as f64 * 1000.0)
+        st.queue.len() as f64 / st.rate as f64 * 1000.0
+    }
+
+    fn report(&self) -> SpkReport {
+        let st = self.state.lock().unwrap();
+        SpkReport {
+            underruns: st.underruns,
+            underrun_ms: st.underrun_frames as f64 / st.rate as f64 * 1000.0,
+            high_water_ms: st.high_water as f64 / st.rate as f64 * 1000.0,
+            dropped_ms: st.dropped as f64 / st.rate as f64 * 1000.0,
+        }
     }
 }
 
@@ -239,6 +309,27 @@ impl Spk {
             self.started = true;
         }
         self.queue.pop_front()
+    }
+
+    /// One device callback's worth of mono frames. Silence before the
+    /// prefill is the buffer working, not a starve; a callback that runs
+    /// dry once started, while a turn is open, is counted.
+    fn pull(&mut self, out: &mut [f32]) {
+        let mut silent = 0u64;
+        for v in out.iter_mut() {
+            match self.next() {
+                Some(x) => *v = x,
+                None => {
+                    *v = 0.0;
+                    silent += 1;
+                }
+            }
+        }
+        self.played += out.len() as u64;
+        if silent > 0 && self.started && self.owed {
+            self.underruns += 1;
+            self.underrun_frames += silent;
+        }
     }
 }
 
@@ -308,28 +399,23 @@ impl Step {
 /// live.py's `timing`: per class of step and behind the microphone, with the
 /// median, the 95th percentile, the slowest, and how many went over 80 ms.
 fn timing_json(steps: &[Step]) -> String {
-    let ms: Vec<f64> = steps.iter().filter_map(|s| s.ms).collect();
     let listening: Vec<f64> = steps.iter().filter(|s| !s.speaking).filter_map(|s| s.ms).collect();
     let speaking: Vec<f64> = steps.iter().filter(|s| s.speaking).filter_map(|s| s.ms).collect();
     let behind: Vec<f64> = steps.iter().map(|s| s.behind_ms).collect();
-    let mut minutes: Vec<(u64, Vec<f64>)> = Vec::new();
+    let mut minutes: std::collections::BTreeMap<u64, Vec<f64>> = std::collections::BTreeMap::new();
     for s in steps.iter().filter(|s| s.speaking) {
         if let Some(ms) = s.ms {
             let minute = (s.frame as f64 * 0.08 / 60.0) as u64;
-            match minutes.last_mut() {
-                Some((m, v)) if *m == minute => v.push(ms),
-                _ => minutes.push((minute, vec![ms])),
-            }
+            minutes.entry(minute).or_default().push(ms);
         }
     }
     let by_minute: Vec<String> = minutes.iter_mut().map(|(m, v)| format!("\"{m}\": {}", one(median_of(v)))).collect();
     format!(
-        "{{\"ms per step, listening\": {}, \"ms per step, speaking\": {}, \"ms behind the microphone\": {}, \"ms per speaking step, median by minute\": {{{}}}, \"timed\": {}}}",
+        "{{\"ms per step, listening\": {}, \"ms per step, speaking\": {}, \"ms behind the microphone\": {}, \"ms per speaking step, median by minute\": {{{}}}}}",
         summary(&listening),
         summary(&speaking),
         summary(&behind),
-        by_minute.join(", "),
-        ms.len()
+        by_minute.join(", ")
     )
 }
 
@@ -412,40 +498,71 @@ mod tests {
         mic.push(&vec![0.5; 1_280], t0 + Duration::from_millis(80));
         let taken = mic.take(FIRST, &stop, None, &mut waited).unwrap();
         assert_eq!(taken.block.len(), FIRST);
-        assert!(taken.behind_ms >= 0.0 && taken.behind_ms < 1_000.0, "{}", taken.behind_ms);
+        // The row's last sample (1519) is in the second chunk, not the newest
+        // one the ring holds: the age is that chunk's, as `mic.arrived` is.
+        assert_eq!(taken.arrived, Some(t0 + Duration::from_millis(80)));
         // The ring drops the oldest, never the newest.
-        let small = Mic::new(1_000);
-        small.push(&[1.0; 600], Instant::now());
-        small.push(&[2.0; 600], Instant::now());
-        assert_eq!(small.dropped(), 200);
+        let small = Mic::new(2_000);
+        small.push(&[1.0; 1_500], Instant::now());
+        small.push(&[2.0; 1_500], Instant::now());
+        assert_eq!(small.dropped(), 1_000);
         let taken = small.take(1_000, &stop, None, &mut waited).unwrap();
-        assert!(taken.block[..400].iter().all(|v| *v == 1.0), "the oldest of the kept samples");
-        assert!(taken.block[400..].iter().all(|v| *v == 2.0), "the newest samples survive");
+        assert!(taken.block[..500].iter().all(|v| *v == 1.0), "the oldest of the kept samples");
+        assert!(taken.block[500..].iter().all(|v| *v == 2.0), "the newest samples survive");
         // Closed with a partial row left: heard, never read.
         small.push(&[3.0; 100], Instant::now());
         small.close();
         assert!(small.take(STEP, &stop, None, &mut waited).is_none());
-        assert_eq!(small.heard().len(), 1_300);
+        assert_eq!(small.heard().len(), 3_100);
+        // A cap below the first row cannot stall the loop.
+        let tiny = Mic::new(1);
+        tiny.push(&vec![0.5; FIRST], Instant::now());
+        assert!(tiny.take(FIRST, &stop, Some(Instant::now()), &mut waited).is_some());
     }
 
     #[test]
-    fn the_speaker_prefills_once_and_counts_silence_only_while_owed() {
+    fn the_speaker_prefills_but_never_holds_a_turn_short_of_the_prefill() {
         let spk = Speaker::new(160, OUT_RATE);
+        let mut cb = vec![0.0; 480];
         spk.enqueue(&vec![0.25; FRAME]);
-        // One frame is less than the 160 ms prefill: silence, not a starve.
-        assert_eq!(spk.state.lock().unwrap().next(), None);
-        spk.enqueue(&vec![0.25; FRAME]);
-        let mut st = spk.state.lock().unwrap();
-        assert_eq!(st.next(), Some(0.25));
-        // Once started, the queue drains and the device gets silence.
-        for _ in 0..2 * FRAME {
-            st.next();
+        // One frame is less than the 160 ms prefill: silence, and the prefill
+        // is not counted as a starve even though a turn is open.
+        spk.owed(true);
+        spk.state.lock().unwrap().pull(&mut cb);
+        assert_eq!(spk.report().underruns, 0);
+        assert_eq!(spk.report().underrun_ms, 0.0);
+        // A turn shorter than the prefill still plays when it ends.
+        spk.owed(false);
+        let mut heard = 0usize;
+        for _ in 0..(FRAME + 480) {
+            let mut one = [0.0f32];
+            spk.state.lock().unwrap().pull(&mut one);
+            if one[0] == 0.25 {
+                heard += 1;
+            }
         }
-        assert!(st.queue.is_empty());
-        drop(st);
-        let (underruns, frames, played, high) = spk.report();
-        assert_eq!((underruns, frames, played), (0, 0, 0), "the callback does the counting");
-        assert!((high - 160.0).abs() < 0.001, "{high}");
+        assert_eq!(heard, FRAME, "the whole frame plays after the turn closes");
+        // Once started, a dry callback while a turn is open is a starve;
+        // between turns it is not.
+        spk.owed(false);
+        spk.state.lock().unwrap().pull(&mut cb);
+        assert_eq!(spk.report().underruns, 0);
+        spk.owed(true);
+        spk.state.lock().unwrap().pull(&mut cb);
+        let report = spk.report();
+        assert_eq!(report.underruns, 1);
+        assert!((report.underrun_ms - 480.0 / OUT_RATE as f64 * 1000.0).abs() < 1e-6, "{}", report.underrun_ms);
+        // One frame was enqueued: the high water is 80 ms, below the prefill.
+        assert!((report.high_water_ms - 80.0).abs() < 0.001, "{}", report.high_water_ms);
+    }
+
+    #[test]
+    fn the_speaker_bounds_its_queue_and_counts_what_it_drops() {
+        let spk = Speaker::new(160, OUT_RATE);
+        spk.enqueue(&vec![0.5; 3 * OUT_RATE as usize]);
+        let report = spk.report();
+        assert!((report.dropped_ms - 1000.0).abs() < 1.0, "{}", report.dropped_ms);
+        assert!((report.high_water_ms - 3000.0).abs() < 1.0, "{}", report.high_water_ms);
     }
 
     #[test]
@@ -460,6 +577,6 @@ mod tests {
         // Listening [20, 90], speaking [10, 30, 100]; 95th at floor(0.95·(n−1)).
         assert!(t.contains("\"ms per step, listening\": {\"steps\": 2, \"median\": 55.0, \"95th\": 20.0, \"slowest\": 90.0, \"over 80 ms\": 1}"), "{t}");
         assert!(t.contains("\"ms per step, speaking\": {\"steps\": 3, \"median\": 30.0, \"95th\": 30.0, \"slowest\": 100.0, \"over 80 ms\": 1}"), "{t}");
-        assert!(t.contains("\"timed\": 5"), "{t}");
+        assert!(!t.contains("\"timed\""), "live.py's timing has four keys: {t}");
     }
 }
