@@ -1,4 +1,5 @@
-//! LFM3-Audio-2B full duplex, one 80 ms step at a time (plans/lfm3-duplex.md, D3).
+//! LFM3-Audio-2B full duplex, one 80 ms step at a time (plans/lfm3-duplex.md,
+//! D3 and D4).
 //!
 //! The reference is `duplex/conversation.py`'s `converse` driving the
 //! `Session` of `duplex/runtime.py` with the slot machine of
@@ -10,15 +11,18 @@
 //!   from the sidecar's pool (`silence[quiet % len]`), one LM call over the
 //!   pending rows; the last row's logits give `p_start` and
 //!   `p_audio_start`; a start writes `<|mixed_start|>` and the next step
-//!   speaks;
+//!   speaks. With an ear head loaded, the backchannel reading is the head's
+//!   (its gates, then the conversation's RMS gate and refractory rule) and a
+//!   murmur plays a clip on a second codec stream while the LM listens;
 //! - **speaking** (interleaved): the block's text slots first (6, one LM call
 //!   each), then `u(k − o)` and one LM call over `[last text row, u]`, then
 //!   the frame: the depth decoder's fully masked first pass gives `r`; at
 //!   `r >= 0.5` the frame is all 2016 and the speech ends, otherwise MaskGIT
 //!   samples it with 2016 suppressed and the codec streams it.
 //!
-//! The KV only grows, and every row takes one position. The sidecar
-//! (`duplex.json`) holds the quiet frames, the clips, and every threshold.
+//! The KV only grows, and every row takes one position; an overlay's rows
+//! never enter it. The sidecar (`duplex.json`) holds the quiet frames, the
+//! clips, the head's line and gates, and every threshold.
 
 use std::collections::VecDeque;
 use std::io;
@@ -154,7 +158,7 @@ impl Default for HeadParams {
     fn default() -> HeadParams {
         HeadParams {
             line: 0.51,
-            isolate_kv: true,
+            isolate_kv: false,
             min_voiced_frames: 0,
             pc0_speech_sign: 0.0,
             voiced_over: 0.0,
@@ -242,6 +246,12 @@ pub(crate) fn parse_sidecar(text: &str) -> Result<(DuplexOptions, DuplexTables),
     if t.silence.is_empty() {
         return Err("duplex.json: an empty silence pool".into());
     }
+    if t.head.is_some() && t.clips.is_empty() {
+        return Err("duplex.json: a backchannel head needs the clips: the reference refuses one without them (the frozen model never learned its own backchannel's frames)".into());
+    }
+    if t.head.as_ref().is_some_and(|h| !h.isolate_kv) {
+        return Err("duplex.json: isolate_kv = false is not implemented (the clip rows would have to enter the KV)".into());
+    }
     Ok((o, t))
 }
 
@@ -318,10 +328,23 @@ impl Head {
         if mean.len() != 2048 || std.len() != 2048 || components.len() != HEAD_COMPONENTS * 2048 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "ear head: the projection's shape"));
         }
+        let bad = |what: String| io::Error::new(io::ErrorKind::InvalidData, format!("ear head: {what}"));
+        for (b, (w, bias)) in blocks.iter().enumerate() {
+            if w.len() != HEAD_WIDTH * HEAD_WIDTH * HEAD_KERNEL || bias.len() != HEAD_WIDTH {
+                return Err(bad(format!("block {b}'s shape")));
+            }
+        }
         // The conv kernels are [out][in][kernel] (the 1 × 1 input conv is
         // [64][129][1]); keep them [kernel][in][out] so the inner loop runs
         // down the outputs.
         let w = one("inp.weight")?;
+        if w.len() != HEAD_WIDTH * HEAD_CHANNELS {
+            return Err(bad("the input conv's shape".into()));
+        }
+        let (inp_b, out_w) = (one("inp.bias")?, one("out.weight")?);
+        if inp_b.len() != HEAD_WIDTH || out_w.len() != HEAD_WIDTH {
+            return Err(bad("the input or output conv's bias".into()));
+        }
         let mut inp_w = vec![0f32; w.len()];
         for c in 0..HEAD_WIDTH {
             for k in 0..HEAD_CHANNELS {
@@ -349,9 +372,9 @@ impl Head {
             norm_mean: scalar("projection.norm_mean")?,
             norm_std: scalar("projection.norm_std")?,
             inp_w,
-            inp_b: one("inp.bias")?,
+            inp_b,
             blocks,
-            out_w: one("out.weight")?,
+            out_w,
             out_b: scalar("out.bias")?,
             params,
         })
@@ -752,7 +775,7 @@ impl<'a> Duplex<'a> {
             let (reset, rms_min) = (head.params.quiet_reset_tokens, head.params.rms_min);
             if reset > 0 && rms_min > 0.0 && !self.rms.is_empty() {
                 // Stage E: an unanswered pause drops what was heard before it.
-                self.quiet_run = if *self.rms.back().expect("a chunk") < rms_min { self.quiet_run + 1 } else { 0 };
+                self.quiet_run = if self.rms.back().is_some_and(|&r| r < rms_min) { self.quiet_run + 1 } else { 0 };
                 if self.quiet_run >= reset {
                     self.ear_feats.clear();
                     self.quiet_run = 0;
@@ -767,7 +790,9 @@ impl<'a> Duplex<'a> {
                     p = 0.0;
                 }
             }
-            let resting = self.overlay.is_some() || self.last_own.is_some_and(|l| k.saturating_sub(l) <= self.opt.bc_refractory);
+            // The reference reads `s.seq.k`, which its `listen` has already
+            // stepped past this row, so it is this step's k + 1.
+            let resting = self.overlay.is_some() || self.last_own.is_some_and(|l| (k + 1).saturating_sub(l) <= self.opt.bc_refractory);
             p_bc = p;
             // `p_bc > line` strict: `conversation.py`'s `p_bc > bc_head.line`.
             bc = !started && !resting && p > head.line();
@@ -785,6 +810,8 @@ impl<'a> Duplex<'a> {
         } else if bc {
             let isolate = self.head.as_ref().is_some_and(|h| h.params.isolate_kv);
             if isolate && !self.tables.clips.is_empty() {
+                // `self.k` is the frame after this listening row (`put_silence`
+                // has stepped); the reference opens on `s.seq.k` too.
                 self.start_overlay(self.k, out);
             } else {
                 self.open_backchannel(out)?;
@@ -1278,7 +1305,8 @@ mod tests {
     // ---------------------------------------------------------------- D4
 
     /// D4: the ear head against the reference, from the golden's recorded
-    /// rows and deque lengths: every listening step's raw `p_bc`.
+    /// rows and deque lengths: every read's raw reading (`listen.head_p`, the
+    /// head's before the conversation's RMS gate).
     #[test]
     fn lfm3_duplex_head_matches_reference() {
         let Some(side) = host_golden("lfm3-duplex/gguf/duplex.json") else { return };
@@ -1298,6 +1326,13 @@ mod tests {
                 let deque: VecDeque<Vec<f32>> = feats[k[i] - len..k[i]].iter().cloned().collect();
                 worst = worst.max((head.probability(&deque) - p[i]).abs());
             }
+            let nonzero = p.iter().filter(|&&v| v > 0.0).count();
+            // All-zero readings must be the voiced gate's doing, not a dead net.
+            let params = &head.params;
+            if nonzero == 0 {
+                let voiced = feats.iter().filter(|f| f[0] * params.pc0_speech_sign > params.voiced_over).count();
+                assert!(params.min_voiced_frames > 0 && voiced < params.min_voiced_frames, "{clip}: all readings 0 with {voiced} voiced rows");
+            }
             // The head's cost per listening step: one new row's features and
             // the net over the last 61.
             let deque: VecDeque<Vec<f32>> = feats[feats.len().saturating_sub(61)..].iter().cloned().collect();
@@ -1315,8 +1350,9 @@ mod tests {
             }
             let net_ms = t.elapsed().as_secs_f64() * 10.0;
             eprintln!(
-                "{clip}: {} listening steps, head reading off by {worst:.1e}, {:.2} ms per step ({feats_ms:.2} features + {net_ms:.2} net)",
-                k.len(),
+                "{clip}: {} reads ({} nonzero), head reading off by {worst:.1e}, {:.2} ms per step ({feats_ms:.2} features + {net_ms:.2} net)",
+                p.len(),
+                nonzero,
                 feats_ms + net_ms
             );
             assert!(worst < 1e-4, "{clip}: head reading off by {worst:.2e}");
@@ -1364,7 +1400,8 @@ mod tests {
         let l = out.listening.as_ref().unwrap();
         assert!(l.backchannel && !l.started, "the murmur fires at 5.52 s: {l:?}");
         assert!((l.p_bc - 0.3846).abs() < 1e-3, "p_bc {:.4}", l.p_bc);
-        let (ours, want) = overlay_audio(&run, &golden("lfm3-duplex/bc-lowline/monologue.safetensors").unwrap(), 0.5);
+        let Some(gold) = golden("lfm3-duplex/bc-lowline/monologue.safetensors") else { return };
+        let (ours, want) = overlay_audio(&run, &gold, 0.5);
         assert_eq!(ours.len(), want.len(), "{} overlay samples, the reference {}", ours.len(), want.len());
         let rel = rel(&ours, &want);
         let bc: Vec<_> = run.events.iter().filter(|e| matches!(e, Event::TurnEnd { backchannel: true, .. })).collect();
@@ -1375,9 +1412,9 @@ mod tests {
     }
 
     /// D4: an answer starting while an overlay plays (`bc-overlap`: q1 with
-    /// the head's line at 0, its gates off and the start bar at 0.02, which
-    /// puts a murmur at the first step and the answer at the third, inside
-    /// the six-frame clip).
+    /// audio top-k 1, the head's line at 0, its gates off and the start bar
+    /// at 0.02, which puts a murmur at the first step and the answer at the
+    /// third, inside the six-frame clip). The knobs are the golden JSON's.
     #[test]
     fn lfm3_duplex_overlap_start_matches_reference() {
         let (Some(lm), Some(mm), Some(side)) = (
@@ -1388,7 +1425,7 @@ mod tests {
             return;
         };
         let (opt, mut tables) = load_sidecar(&side).unwrap();
-        // The degenerate head the golden used, recorded in its JSON.
+        // The degenerate head the golden ran with, as its JSON records it.
         let mut hp = tables.head.take().expect("a head");
         hp.line = 0.0;
         hp.min_voiced_frames = 0;
@@ -1418,8 +1455,15 @@ mod tests {
         let l3 = run.steps.iter().find(|(k, _)| *k == 3).unwrap().1.listening.as_ref().unwrap();
         assert!(l3.started && !l3.backchannel, "the answer starts at the third: {l3:?}");
         let bc: Vec<_> = run.events.iter().filter(|e| matches!(e, Event::TurnEnd { backchannel: true, .. })).collect();
-        eprintln!("overlap: murmur at 1, answer at 3, {} played rows kept: {bc:?}", 2);
-        assert!(bc.iter().any(|e| matches!(e, Event::TurnEnd { start: 2, end: Some(3), .. })), "the cancelled overlay's turn");
+        assert_eq!(bc.len(), 1, "one murmur in the reference's log");
+        assert!(matches!(bc[0], Event::TurnEnd { start: 2, end: Some(3), .. }), "the cancelled overlay's turn 2..3");
+        // The two played rows' samples. The reference's replay closes the
+        // stream (480 samples); a live run never does, and neither do we.
+        let (ours, want) = overlay_audio(&run, &g, 0.5);
+        assert_eq!(ours.len() + 480, want.len(), "{} played samples, the reference's replay {}", ours.len(), want.len());
+        let rel = rel(&ours, &want[..ours.len()]);
+        eprintln!("overlap: murmur at 1, answer at 3, {} played samples ({} frames' worth) to {rel:.1e}, turn {bc:?}", ours.len(), (ours.len() + 480) / 1920);
+        assert!(rel < 1e-5, "the played rows are off by {rel:.2e}");
     }
 
     /// REVIEW B: the Q4_K_M LM's drift from the f32 run on the greedy clips
@@ -1463,8 +1507,33 @@ mod tests {
                 want_k.len(),
                 run.text.len(),
             );
-            assert!(!run.frames.is_empty(), "{clip}: the quantized run speaks");
+            // The table in the plan is this run: pin it so it cannot go stale.
+            let want = match clip {
+                "q1" => (61, Some(62), 3, 17, 17),
+                "long-pauses" => (112, Some(86), 0, 3, 66),
+                "barge-in" => (133, Some(48), 0, 8, 44),
+                _ => (2, Some(182), 2, 6, 6),
+            };
+            assert_eq!(
+                (run.frames.len(), first, common, text_common, run.text.len()),
+                want,
+                "{clip}: Q4_K_M's drift moved; the plan's table needs the new numbers"
+            );
         }
+    }
+
+    /// The sidecar refuses what the engine cannot run: a head without clips
+    /// (the reference raises too) and `isolate_kv = false` (not implemented).
+    #[test]
+    fn lfm3_duplex_sidecar_refuses_unsupported_heads() {
+        let silence = r#""silence": [[1, 2]]"#;
+        let clip = r#""clips": [{"id": "a", "codes": [[1, 2]]}]"#;
+        let head = |kv: bool| format!(r#""earhead": {{"line": 0.5, "isolate_kv": {kv}}}"#);
+        assert!(parse_sidecar(&format!("{{{silence}, {clip}, {}}}", head(true))).is_ok());
+        let e = parse_sidecar(&format!("{{{silence}, {}}}", head(true))).unwrap_err();
+        assert!(e.contains("clips"), "{e}");
+        let e = parse_sidecar(&format!("{{{silence}, {clip}, {}}}", head(false))).unwrap_err();
+        assert!(e.contains("isolate_kv"), "{e}");
     }
 
     /// D3: the greedy end to end. The reference's `greedy` dump set audio
@@ -1524,13 +1593,34 @@ mod tests {
             let stops = run.frames.iter().filter(|f| f.ended).count();
             assert_eq!(starts, ends.len(), "{clip}: {starts} starts and {} ends", ends.len());
             assert_eq!(stops, ends.iter().filter(|e| matches!(e, Event::TurnEnd { by_itself: true, .. })).count());
+            // The listening chain against the reference's own log, not only
+            // the head's raw readings: the gated p_bc (RMS gate and all), the
+            // start and murmur decisions, and the rows the head saw (so a
+            // wrong quiet reset or trim shows).
+            let Some(path) = golden(&format!("lfm3-duplex/greedy/{clip}.json")) else { return };
+            let Ok(text) = std::fs::read_to_string(&path) else { return };
+            let Ok(j) = Json::parse(&text) else { return };
+            let refs = j.get("listening").and_then(Json::as_array).unwrap_or(&[]);
+            let ours: Vec<&ListenOut> = run.steps.iter().filter_map(|(_, o)| o.listening.as_ref()).collect();
+            assert!(ours.len() == refs.len() || ours.len() == refs.len() + 1, "{clip}: {} listening steps, the reference {}", ours.len(), refs.len());
+            let want_rows = ints(&st, "listen.head_rows");
+            let mut worst_pbc = 0f32;
+            for (i, (o, r)) in ours.iter().zip(refs).enumerate() {
+                let p = r.get("p_bc").and_then(Json::as_f64).unwrap_or(f64::NAN) as f32;
+                worst_pbc = worst_pbc.max((o.p_bc - p).abs());
+                let flag = |key: &str| r.get(key).and_then(Json::as_bool).unwrap_or(false);
+                assert_eq!(o.started, flag("started"), "{clip}: step {i} start");
+                assert_eq!(o.backchannel, flag("backchannel"), "{clip}: step {i} murmur");
+                assert_eq!(o.head_rows, want_rows[i], "{clip}: step {i} rows");
+            }
+            assert!(worst_pbc < 1e-4, "{clip}: the gated p_bc off by {worst_pbc:.2e}");
             let near: Vec<_> = run.margins.iter().filter(|m| m.1 < 1e-3).collect();
             let ps = get(&st, "listen.p_start");
             let min_p = ps.iter().fold(f32::INFINITY, |m, &p| m.min((p - opt.start_over).abs()));
             let min_r = want_r.iter().fold(f32::INFINITY, |m, &r| m.min((r - opt.end_over).abs()));
             eprintln!(
                 "{clip}: {} frames, {} text, {:.2} s audio, codes identical, audio {audio_rel:.1e}, \
-                 0 decisions within 1e-3 (nearest p_start {min_p:.1e}, nearest r {min_r:.1e})",
+                 p_bc {worst_pbc:.1e}, 0 decisions within 1e-3 (nearest p_start {min_p:.1e}, nearest r {min_r:.1e})",
                 run.frames.len(),
                 run.text.len(),
                 run.audio.len() as f32 / 24000.0,

@@ -1,4 +1,5 @@
-"""The duplex sidecar: `duplex.json` for `model/lfm3_duplex.rs` (plans/lfm3-duplex.md, D3).
+"""The duplex sidecar: `duplex.json` and `earhead.safetensors` for
+`model/lfm3_duplex.rs` (plans/lfm3-duplex.md, D3 and D4).
 
     LFM3_WEIGHTS=hostdata/lfm3-audio/hf \
     tools/.venv/bin/python -I tools/make_lfm3_duplex_sidecar.py \
@@ -10,7 +11,12 @@ the speech settings from the base's `generation_config.json` (through
 `runtime.shipped_speech`), the quiet frames from `clips/silence-pool.json`,
 the approved clips from `clips/pool-tight.json` in the champion's order, and
 the ear head's line and gates from the `.pt` (read with `weights_only=True`).
-No weights and no audio; the sidecar is a few kilobytes of integers.
+
+`duplex.json` is a few kilobytes of integers; `earhead.safetensors` next to it
+is the head's weights (1.4 MB), the `.pt`'s state dict under the same names.
+Both go in `hostdata/`, which is gitignored: the weights and the clips they
+play are non-commercial, and must never reach the AAR, a release or a fetch
+default.
 
 The champion's clips are `voice_chat_mmhmm_22`, `voice_chat_mmhmm_07`,
 `voice_chat_yeah_00` (`eval/demo.py`'s `APPROVED_IDS`, played `played % 3`).

@@ -57,13 +57,14 @@ untouched base, D1's "loader unchanged" reference) and two test inputs:
 - `bc-lowline`: the champion with the ear head's line at 0.35, to reach the
   KV-isolated overlay (the checkpoint's 0.51 is never crossed on the clips).
 - `bc-overlap`: audio top-k 1, the line at 0.0 and the head's gates off, the
-  start bar at 0.02. q1's first three listening steps then read 0.0063,
-  0.0005 and 0.0486: a murmur at the first, the answer at the third, both
-  inside the six-frame clip. It is the only way found to reach "an answer
-  starts while an overlay plays" (no natural clip does).
+  start bar at 0.02. q1's first three listening steps then read `p_start`
+  0.0063, 0.0005, 0.0486 and `p_bc` 0.116, 0.090, 0.070: a murmur at the
+  first, the answer at the third, both inside the six-frame clip. It is the
+  only way found to reach "an answer starts while an overlay plays" (no
+  natural clip does).
 
-Both are test inputs, not settings we ship; their JSON records the line and
-gates used.
+Both are test inputs, not settings we ship: their JSON records the line (and
+`bc-overlap`'s gates and top-k) they ran with.
 """
 
 import argparse
@@ -436,7 +437,11 @@ def variant_setup(name, ref, demo):
                 head.pc0_speech_sign = 0.0
                 head.recent_rms_min = 0.0
                 head.quiet_reset_tokens = 0
-                log = dict(log, line=0.0, line_note="test-only; forces the overlay/start overlap on q1")
+                log = dict(
+                    log, line=0.0, min_voiced_frames=0, pc0_speech_sign=0.0,
+                    recent_rms_min=0.0, quiet_reset_tokens=0, speech_top_k=1,
+                    line_note="test-only; forces the overlay/start overlap on q1",
+                )
             return head, log
 
         demo.bc_head_of = bc_head_of

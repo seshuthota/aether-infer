@@ -78,8 +78,10 @@ rows. It is prefilled at the first read.
      (strict). An answer always wins.
    - Without a head: `bc = p_audio_start > 0.5`, and if both fire the larger
      wins.
-   - `resting` = a backchannel overlay is playing, or `k − last_own ≤ 31`
-     (2.48 s). `last_own` is updated on every own frame.
+   - `resting` = a backchannel overlay is playing, or `(k + 1) − last_own ≤ 31`
+     (2.48 s), where `k` is the listening row's step: the reference reads
+     `s.seq.k`, and its `put_silence` has already stepped past `k`.
+     `last_own` is updated on every own frame.
 5. If `started`: write `<|mixed_start|>` and enter interleaved mode. Nothing
    goes to the speaker on a listening step (the codec does not run).
 
@@ -222,10 +224,11 @@ blocks (`h + gelu_erf(Conv1d(64→64, k5, dil d))`, left pad `4d`, d = 1,2,4,8),
 Order at a listening step (all in `conversation.py`): the quiet counter and
 reset → `probability()` (net, then the voiced gate) → the RMS gate → `resting`
 → `bc = not started and not resting and p_bc > line`. An answer always wins.
-`resting` is the overlay playing, or `k − last_own ≤ 31` **inclusive**;
-`last_own` is set by every frame the model speaks or ends — replies and
-backchannels both — and **not** by a listening silence row (the plan's "every
-own frame" needs this correction).
+`resting` is the overlay playing, or `(k + 1) − last_own ≤ 31` **inclusive**
+(`k` is the listening row; the reference reads `s.seq.k` after `put_silence`
+stepped it); `last_own` is set by every frame the model speaks or ends —
+replies and backchannels both — and **not** by a listening silence row (the
+plan's "every own frame" needs this correction).
 
 ### The clock and the rows
 
@@ -569,7 +572,9 @@ merge is checked against `peft`'s `merge_and_unload` (D1).
 ### D4. The ear head
 
 - Convert the `.pt` to safetensors in D0's tool (`earhead.safetensors`
-  plus the `line` and gates in `duplex.json`). Rust: the PCA projection, 6
+  plus the `line` and gates in `duplex.json`; D4 took the weights over to
+  `tools/make_lfm3_duplex_sidecar.py`, which already reads the `.pt` for the
+  line). Rust: the PCA projection, 6
   small conv layers, and a running input of the last 61 rows. Its cost is
   tiny (about 61 × 90K MACs per step at most, less if made incremental).
 - The overlay: a second `CodecStream`, gain 0.5, mixed into the output; the
@@ -943,8 +948,9 @@ streams and closes every turn).
 ## 4d. D4 results (2026-11-30) — the ear head and the overlay
 
 `Head` in `model/lfm3_duplex.rs`: the 129-feature projection (standardise, 128
-PCA components, the L2 norm; cached once per ear row — the reference projects
-the same rows again at every step) and the causal Conv1D (1×1 129 → 64, four
+PCA components, the L2 norm; cached once per ear row — the reference
+re-projects the 96 rows of the gate's window and the 61 of the net's tail at
+every step) and the causal Conv1D (1×1 129 → 64, four
 residual kernel-5 blocks at dilations 1, 2, 4, 8, 64 → 1), read over the last
 61 rows, with the checkpoint's voiced gate (52 of the last 96 rows with
 −PC0 > 12.5). The weights are
@@ -956,7 +962,9 @@ where the `.pt` is read now.
 The conversation's gates are ported in order: the quiet-reset counter (19
 consecutive listening steps below 0.0025 chunk RMS clear the rows), the RMS
 gate (max of the last 2 chunk RMS), `resting` (an overlay, or
-`k − last_own ≤ 31`), then `bc = not started and not resting and p_bc > line`.
+`(k + 1) − last_own ≤ 31`, the reference reading `s.seq.k` after its
+`put_silence` stepped it), then `bc = not started and not resting and
+p_bc > line`.
 The overlay is a second `CodecStream` at `bc_gain` 0.5: one clip row per
 listening step (the LM keeps listening, the rows never enter the KV), the clip
 cycled `played % 3`, `last_own` on every row, the end row closing the stream
@@ -965,21 +973,34 @@ rows as a turn and drops the stream without a flush.
 
 ### Checks
 
-- **The head against the reference**, every listening step of the four
-  champion goldens, rebuilt from the golden's own ear rows and deque lengths:
-  max |p_bc − reference| **0.0 / 4.8e-7 / 4.6e-7 / 8.0e-7** (q1,
-  long-pauses, barge-in, monologue), every one of the 503 listening steps.
-- **The head's cost** (PC, informative; the budget is D6): **0.66–0.72 ms per
-  listening step** — a row's 129 features 0.11 ms, the net over the last 61
-  rows 0.55–0.60 ms. The plan's "61 × 90K MACs" is what the checkpoint asks
-  for: the four blocks are full `[64][64][5]` kernels, not depthwise
-  (4 · 64 · 64 · 5 + 64 · 129 = 90K per row, 5.5M per step). The layout is
-  what cost us: stored as loaded (`[out][in][kernel]`) the net took **3.0 ms**
-  because the inner loop strides 320 floats per multiply; transposing the six
-  kernels to `[kernel][in][out]` at load brings it to 0.6 ms, the reading
-  unchanged (≤ 8.0e-7 either way). Caching a row's features is worth about
-  **6.7 ms** per step: the reference re-projects all 61 deque rows at every
-  step.
+- **The head against the reference**, every reading the four champion
+  goldens recorded (`listen.head_p`, the head's value before the conversation's
+  RMS gate), rebuilt from the golden's own ear rows and deque lengths: max
+  off by **0.0 / 4.8e-7 / 4.6e-7 / 8.0e-7** over 66/176/79/181 readings —
+  **502 of the 503 listening steps** (q1's last listen is stepped but never
+  read). 235 of the 502 readings are nonzero and exercise the net; q1's 66
+  are all exactly 0.0 because its voiced gate never opens, which the test
+  proves from the rows rather than accepting.
+- **The head's cost** (PC, informative; the budget is D6): **0.71–0.75 ms per
+  reading** — a row's 129 features 0.11–0.12 ms, the net over the last 61 rows
+  0.60–0.63 ms; the gate's window, the deque push and the step's other work
+  are outside the timer. The plan's "61 × 90K MACs" is what the checkpoint
+  asks for: the four blocks are full `[64][64][5]` kernels, not depthwise
+  (4 · 64 · 64 · 5 + 64 · 129 = 90K per row, 5.5M per step). The layout
+  mattered: with the kernels stored as loaded (`[out][in][kernel]`) the net
+  measured **3.0 ms** during D4, because the inner loop strides 320 floats
+  per multiply; transposing the six kernels to `[kernel][in][out]` at load
+  brings it to 0.6 ms, the reading unchanged (≤ 8.0e-7). That 3.0 ms number
+  was taken before the transpose and no untransposed path is kept, so it is a
+  record, not a bench one can re-run. The head allocates its own scratch per
+  reading (seven small vectors, ~16 KB) and the step loop allocates too (D3);
+  D6 is where the step's allocations get measured and, if they show, a shared
+  scratch is passed in.
+- **The whole listening chain** (not just the head): the f32 greedy run also
+  compares every gated `p_bc`, every `started` and `backchannel` flag and the
+  rows the head saw against the reference's own greedy logs (q1, greedy
+  variant): **p_bc to 1.8e-6**, all flags and row counts equal. That covers
+  the RMS gate, the quiet reset and the refractory rule end to end.
 - **The overlay** (`monologue`, the head at line 0.35, a test input): the
   murmur fires at 5.52 s with `p_bc` 0.3846, plays `voice_chat_mmhmm_22` from
   5.60 to 6.08 s — 11,520 samples at gain 0.5 — and the backchannel turn is
@@ -989,11 +1010,14 @@ rows as a turn and drops the stream without a flush.
   during speech, and the start reading rises 0.2–1.2 s after the question's
   end while the overlay lasts 0.48–0.64 s; every start window found in the
   goldens either follows the murmur or sits in a refractory period. A
-  test-only reference variant, `bc-overlap` (q1, head line 0, its gates off,
-  start bar 0.02), puts a murmur at the first listening step (`p_bc` 0.116)
+  test-only reference variant, `bc-overlap` (q1, audio top-k 1, head line 0,
+  its gates off, start bar 0.02), puts a murmur at the first listening step
+  (`p_bc` 0.116)
   and the answer at the third (`p_start` 0.0486), inside the six-frame clip:
   our run reproduces every frame's `k`, codes and end flag and the text
-  tokens, and keeps the two played rows as a backchannel turn 2..3.
+  tokens, plays the two rows' 3,360 samples to **2.2e-6**, and keeps them as
+  a backchannel turn 2..3 (the reference's replay then closes the stream with
+  the 480 samples a live run never emits, and neither do we).
 - **Q4_K_M** (REVIEW B): `lfm3_duplex_greedy_q4_k_m` runs the four greedy
   clips with the LM on `LFM3-Duplex-2B-Q4_K_M.gguf` — the mmproj, the codec
   and the ear head stay f32 — and the reference's own MaskGIT orders, so the
@@ -1018,9 +1042,17 @@ rows as a turn and drops the stream without a flush.
 
 - The plan's `isolate_kv = false` path (a clip forced into the KV through
   `<|audio_start|>`) is not implemented: the shipped head has
-  `isolate_kv = true`, and the no-head goldens carry no clips.
+  `isolate_kv = true`, and the headless goldens carry no clips. A sidecar
+  that asks for it is now refused at load, as is a head with no clips (the
+  reference raises for that one).
 - A backchannel cancelled by a start keeps its played rows but, as the
-  reference does, never flushes them (the last 480 samples are dropped).
+  reference does, never flushes them (the last 480 samples are dropped). A
+  backchannel still playing when the audio runs out is flushed by `finish()`,
+  which is what the demo's own replay of its played rows does (its close).
+- `Event::TurnEnd.by_itself` keeps its meaning (the model's own stop) for the
+  overlay's turns, so it is `false` where demo.py's `ended_by_itself` is
+  `True`: the demo derives that flag from `end is not None`. D5's JSON writer
+  maps it the same way.
 
 ## 5. Things that must match exactly (from the reference)
 
@@ -1033,11 +1065,13 @@ rows as a turn and drops the stream without a flush.
    from the fully masked first pass.
 5. No random draws on a stop frame; 2016 suppressed in every pass otherwise.
 6. Silence index = the listening-step counter from 0 per conversation.
-7. Refractory 31 frames from the last own frame.
+7. Refractory 31 frames from the last own frame, compared as `s.seq.k −
+   last_own > 31`, where `s.seq.k` is one past the listening row's step.
 8. Repetition windows: speech 4096 (drawn frames only), text 32; never reset.
 9. Ear token j reads samples through `1280·j + 1519`; offset 1.
 10. The codec is streamed per frame and flushed on the stop frame. A stop
-    frame is never decoded. Listening steps never run the codec.
+    frame is never decoded. A listening step runs no codec of its own, but it
+    plays the next row of a KV-isolated overlay's second stream.
 
 ## 6. Open questions and risks
 
