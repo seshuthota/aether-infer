@@ -23,6 +23,7 @@ The champion's clips are `voice_chat_mmhmm_22`, `voice_chat_mmhmm_07`,
 """
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -32,11 +33,25 @@ from safetensors.numpy import save_file
 
 REPO = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path("hostdata/lfm3-duplex")
 OUT = Path(sys.argv[2]) if len(sys.argv) > 2 else REPO / "gguf" / "duplex.json"
+# The reference's modules read their weights directory (the chat template)
+# from this variable at import time.
+os.environ.setdefault("LFM3_WEIGHTS", "hostdata/lfm3-audio/hf")
 sys.path.insert(0, str(REPO))
 
 from duplex import conversation as CV  # noqa: E402
+from duplex import loader as LD  # noqa: E402
 from duplex import runtime as RT  # noqa: E402
 from eval import demo as DM  # noqa: E402
+
+# The prompt: the chat template's turn up to an open assistant turn in
+# listening mode, from the tokenizer the reference uses. The ids are dumped,
+# not rebuilt in Rust, so a tokenizer update shows up here and not silently
+# in the engine.
+from transformers import AutoTokenizer  # noqa: E402
+
+WEIGHTS = Path(os.environ.get("LFM3_WEIGHTS", "hostdata/lfm3-audio/hf"))
+tokenizer = AutoTokenizer.from_pretrained(WEIGHTS, trust_remote_code=True)
+prompt = LD.open_turn_ids(tokenizer)
 
 line = None
 head = {}
@@ -76,6 +91,7 @@ sidecar = {
         "penalty": speech.repetition_penalty,
         "window": speech.repetition_window,
     },
+    "prompt": prompt,
     "earhead": head,
     "silence": silence,
     "clips": [{"id": i, "codes": np.asarray(c, dtype=int).tolist()} for i, c in zip(ids, clips)],
@@ -89,5 +105,5 @@ OUT.write_text(json.dumps(sidecar, indent=1, ensure_ascii=False))
 weights = {k: v.detach().float().cpu().contiguous().numpy() for k, v in blob["state"].items()}
 save_file(weights, str(OUT.parent / "earhead.safetensors"))
 print(f"{OUT.parent / 'earhead.safetensors'}: {len(weights)} tensors, {sum(v.size for v in weights.values())} values")
-print(f"{OUT}: {len(silence)} quiet frames, {len(clips)} clips {ids}, line {head['line']}, "
-      f"start {CV.START_OVER} end {CV.END_OVER} bc {CV.BC_OVER}, speech {speech}")
+print(f"{OUT}: {len(silence)} quiet frames, {len(clips)} clips {ids}, {len(prompt)} prompt ids, "
+      f"line {head['line']}, start {CV.START_OVER} end {CV.END_OVER} bc {CV.BC_OVER}, speech {speech}")

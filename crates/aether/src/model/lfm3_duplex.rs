@@ -26,8 +26,9 @@
 
 use std::collections::VecDeque;
 use std::io;
+use std::sync::Arc;
 
-use super::lfm3_audio::{CodecDecoder, CodecStream, DepthDecoder, Input, SpeechIds, SpeechLm, random_order};
+use super::lfm3_audio::{CodecDecoder, CodecStream, DepthDecoder, Input, Lfm3Audio, SpeechIds, SpeechLm, random_order};
 use super::sampler::{Penalties, Sampler};
 use crate::format::json::Json;
 use crate::pool::ThreadPool;
@@ -75,6 +76,8 @@ pub(crate) struct FrameOut {
 /// A listening step's readings, the reference's `Listen` row and log.
 #[derive(Clone, Debug)]
 pub(crate) struct ListenOut {
+    /// The step's frame (`k`).
+    pub frame: usize,
     pub p_start: f32,
     pub p_audio_start: f32,
     /// The backchannel reading actually used (the head's after its gates, or
@@ -109,6 +112,9 @@ pub(crate) struct DuplexOptions {
     /// `Some` without an ear head: the model's own `<|audio_start|>` line.
     pub bc_over: Option<f32>,
     pub bc_gain: f32,
+    /// Backchannels at all (the API's `bc off`): the reading is still logged,
+    /// nothing opens.
+    pub backchannels: bool,
     pub bc_refractory: usize,
     pub text_penalty: f32,
     pub text_window: usize,
@@ -127,6 +133,7 @@ impl Default for DuplexOptions {
             end_over: 0.5,
             bc_over: Some(0.5),
             bc_gain: 0.5,
+            backchannels: true,
             bc_refractory: 31,
             text_penalty: 1.12,
             text_window: 32,
@@ -176,6 +183,10 @@ pub(crate) struct DuplexTables {
     pub silence: Vec<Vec<usize>>,
     pub clips: Vec<Vec<Vec<usize>>>,
     pub clip_ids: Vec<String>,
+    /// The prompt the conversation opens with (`LD.open_turn_ids`: the chat
+    /// template's turn, an open assistant turn in text mode), dumped by the
+    /// reference rather than rebuilt here.
+    pub prompt: Vec<usize>,
     pub head: Option<HeadParams>,
 }
 
@@ -224,6 +235,11 @@ pub(crate) fn parse_sidecar(text: &str) -> Result<(DuplexOptions, DuplexTables),
         o.speech_window = sp.get("window").and_then(Json::as_usize).unwrap_or(o.speech_window);
     }
     let mut t = DuplexTables { silence: frames_of(j.get("silence").ok_or("duplex.json: no silence")?)?, ..Default::default() };
+    if let Some(p) = j.get("prompt") {
+        for v in p.as_array().ok_or("duplex.json: prompt must be an array")? {
+            t.prompt.push(v.as_usize().ok_or("duplex.json: a prompt id must be an integer")?);
+        }
+    }
     if let Some(clips) = j.get("clips") {
         for c in clips.as_array().ok_or("duplex.json: clips must be an array")? {
             t.clip_ids.push(c.get("id").and_then(Json::as_str).unwrap_or("").to_string());
@@ -484,6 +500,11 @@ impl Head {
     }
 }
 
+/// The mmproj's speech generator (depth decoder and codec decoder).
+fn speech_of(audio: &Lfm3Audio) -> &(DepthDecoder, CodecDecoder) {
+    audio.speech.as_ref().expect("a duplex model has a speech generator")
+}
+
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
@@ -503,12 +524,12 @@ struct Overlay {
     stream: Option<CodecStream>,
 }
 
-/// A duplex conversation: the step machine bound to one LM, depth decoder
-/// and (optionally) codec and backchannel head.
-pub(crate) struct Duplex<'a> {
-    lm: &'a mut dyn SpeechLm,
-    depth: &'a DepthDecoder,
-    codec: Option<&'a CodecDecoder>,
+/// A duplex conversation: the step machine, the mmproj's speech parts
+/// (depth decoder and codec, which never change) and an optional backchannel
+/// head. The LM is handed to each step, so the owner can keep it in the same
+/// struct as this state.
+pub(crate) struct Duplex {
+    audio: Arc<Lfm3Audio>,
     ids: SpeechIds,
     opt: DuplexOptions,
     tables: DuplexTables,
@@ -527,7 +548,7 @@ pub(crate) struct Duplex<'a> {
     logits: Vec<f32>,
     // samplers and the MaskGIT order's random state
     text: Sampler,
-    audio: Vec<Sampler>,
+    samplers: Vec<Sampler>,
     rng: u64,
     // the conversation's counters
     quiet: usize,
@@ -549,23 +570,16 @@ pub(crate) struct Duplex<'a> {
     orders: VecDeque<Vec<usize>>,
 }
 
-impl<'a> Duplex<'a> {
+impl Duplex {
     /// A conversation at frame 1, after `prompt` (an open assistant turn in
-    /// text mode).
+    /// text mode). `audio` must carry the speech generator (`speech`).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        lm: &'a mut dyn SpeechLm,
-        depth: &'a DepthDecoder,
-        codec: Option<&'a CodecDecoder>,
-        ids: SpeechIds,
-        opt: DuplexOptions,
-        tables: DuplexTables,
-        head: Option<Head>,
-        prompt: &[usize],
-    ) -> Duplex<'a> {
+    pub(crate) fn new(audio: Arc<Lfm3Audio>, ids: SpeechIds, opt: DuplexOptions, tables: DuplexTables, head: Option<Head>, prompt: &[usize]) -> Duplex {
+        let codebooks = speech_of(&audio).0.codebooks;
+        let width = speech_of(&audio).0.width();
         let mut text = Sampler::unchecked(0.0, 1.0, 0, opt.seed ^ 0x9e37_79b9_7f4a_7c15);
         text.set_penalties(Penalties { last_n: opt.text_window, repeat: opt.text_penalty, ..Penalties::default() }).expect("the options");
-        let audio = (0..depth.codebooks)
+        let samplers = (0..codebooks)
             .map(|c| {
                 let mut s = Sampler::unchecked(opt.speech_temperature, 1.0, opt.speech_top_k, opt.seed.wrapping_add(c as u64 + 1));
                 s.set_penalties(Penalties { last_n: opt.speech_window, repeat: opt.speech_penalty, ..Penalties::default() }).expect("the options");
@@ -573,13 +587,11 @@ impl<'a> Duplex<'a> {
             })
             .collect();
         let mut d = Duplex {
-            lm,
-            depth,
-            codec,
+            audio,
             ids,
             opt,
             tables,
-            dim: depth.width(),
+            dim: width,
             mode: Mode::Text,
             slots: TEXT_SLOTS,
             speaking: false,
@@ -591,7 +603,7 @@ impl<'a> Duplex<'a> {
             pos: 0,
             logits: Vec::new(),
             text,
-            audio,
+            samplers,
             rng: 0,
             quiet: 0,
             last_own: None,
@@ -619,6 +631,16 @@ impl<'a> Duplex<'a> {
         self.orders.extend(orders);
     }
 
+    /// The mmproj's depth decoder (the speech generator's first half).
+    fn depth(&self) -> &DepthDecoder {
+        &speech_of(&self.audio).0
+    }
+
+    /// The mmproj's codec decoder.
+    fn codec(&self) -> &CodecDecoder {
+        &speech_of(&self.audio).1
+    }
+
     /// The frame index of the next step (the reference's `seq.k`).
     pub(crate) fn frame(&self) -> usize {
         self.k
@@ -634,7 +656,7 @@ impl<'a> Duplex<'a> {
     /// returns no audio unless a backchannel plays; a speaking step returns
     /// the block's text slots' tokens and the frame's 1920 samples (1440 on a
     /// turn's first frame, 480 when the stop frame flushes the codec).
-    pub(crate) fn step(&mut self, ear_row: &[f32], chunk_rms: f32, pool: Option<&ThreadPool>) -> Result<StepOut, String> {
+    pub(crate) fn step(&mut self, lm: &mut dyn SpeechLm, ear_row: &[f32], chunk_rms: f32, pool: Option<&ThreadPool>) -> Result<StepOut, String> {
         if self.rms.len() == 16 {
             self.rms.pop_front();
         }
@@ -644,15 +666,15 @@ impl<'a> Duplex<'a> {
             match self.next_slot() {
                 Slot::Closed => break,
                 Slot::Listen => {
-                    self.listen(ear_row, pool, &mut out)?;
+                    self.listen(lm, ear_row, pool, &mut out)?;
                     break;
                 }
-                Slot::Text => self.text_slot(&mut out)?,
+                Slot::Text => self.text_slot(lm, &mut out)?,
                 Slot::User => {
                     self.hear(ear_row)?;
                 }
                 Slot::Own => {
-                    self.own(pool, &mut out)?;
+                    self.own(lm, pool, &mut out)?;
                     break;
                 }
                 Slot::Silence => unreachable!("a listening step fills the silence slot"),
@@ -666,11 +688,15 @@ impl<'a> Duplex<'a> {
     /// does when the input runs out.
     pub(crate) fn finish(&mut self) -> StepOut {
         let mut out = StepOut::default();
-        if let (Some(codec), Some(mut stream)) = (self.codec, self.voice.take()) {
+        let voice = self.voice.take();
+        let overlay = self.overlay.take();
+        let media = Arc::clone(&self.audio);
+        let codec = &speech_of(&media).1;
+        if let Some(mut stream) = voice {
             out.audio.extend(codec.finish(&mut stream));
         }
-        if let Some(mut o) = self.overlay.take() {
-            if let (Some(codec), Some(s)) = (self.codec, o.stream.as_mut()) {
+        if let Some(mut o) = overlay {
+            if let Some(s) = o.stream.as_mut() {
                 out.audio.extend(codec.finish(s).iter().map(|v| v * self.opt.bc_gain));
             }
             if !o.codes.is_empty() {
@@ -724,7 +750,7 @@ impl<'a> Duplex<'a> {
     // ----------------------------------------------------------------- the LM
     /// One LM call over the pending rows, their hidden and logits at the last
     /// row (the reference's `Backbone.hidden`).
-    fn read(&mut self) -> Result<(), String> {
+    fn read(&mut self, lm: &mut dyn SpeechLm) -> Result<(), String> {
         if self.pending.is_empty() {
             return Err("duplex: a read with no pending rows".into());
         }
@@ -737,10 +763,7 @@ impl<'a> Duplex<'a> {
             })
             .collect();
         let (pos, n) = (self.pos, inputs.len());
-        let logits = {
-            let lm = &mut *self.lm;
-            lm.step_inputs(&inputs, pos)?.to_vec()
-        };
+        let logits = lm.step_inputs(&inputs, pos)?.to_vec();
         self.pos += n;
         self.pending.clear();
         self.logits.clear();
@@ -750,13 +773,13 @@ impl<'a> Duplex<'a> {
 
     fn enqueue_frame(&mut self, codes: &[usize]) {
         let mut row = vec![0f32; self.dim];
-        self.depth.frame_embedding(codes, &mut row);
+        self.depth().frame_embedding(codes, &mut row);
         self.pending.push(Row::Embed(row));
     }
 
     /// The listening step: `u(k − offset)`, the quiet frame, one LM call, the
     /// start readings and the decision.
-    fn listen(&mut self, ear_row: &[f32], pool: Option<&ThreadPool>, out: &mut StepOut) -> Result<(), String> {
+    fn listen(&mut self, lm: &mut dyn SpeechLm, ear_row: &[f32], pool: Option<&ThreadPool>, out: &mut StepOut) -> Result<(), String> {
         let k = self.k;
         self.hear(ear_row)?;
         let codes = self.tables.silence[self.quiet % self.tables.silence.len()].clone();
@@ -764,7 +787,7 @@ impl<'a> Duplex<'a> {
         self.quiet += 1;
         // The overlay's next row plays before this step's reading.
         self.play_overlay(k, pool, out)?;
-        self.read()?;
+        self.read(lm)?;
         let (p_start, p_audio) = self.start_readings();
         // `p > start_over`: the reference's `started = p > start_over` (the
         // model card's `>=` is wrong).
@@ -795,10 +818,10 @@ impl<'a> Duplex<'a> {
             let resting = self.overlay.is_some() || self.last_own.is_some_and(|l| (k + 1).saturating_sub(l) <= self.opt.bc_refractory);
             p_bc = p;
             // `p_bc > line` strict: `conversation.py`'s `p_bc > bc_head.line`.
-            bc = !started && !resting && p > head.line();
+            bc = self.opt.backchannels && !started && !resting && p > head.line();
         } else {
             // `p_bc > bc_over` strict, and when both fire the larger reading wins (`p >= p_bc`).
-            bc = self.opt.bc_over.is_some_and(|over| p_audio > over);
+            bc = self.opt.backchannels && self.opt.bc_over.is_some_and(|over| p_audio > over);
             if started && bc {
                 started = p_start >= p_audio;
                 bc = p_audio > p_start;
@@ -817,7 +840,7 @@ impl<'a> Duplex<'a> {
                 self.open_backchannel(out)?;
             }
         }
-        out.listening = Some(ListenOut { p_start, p_audio_start: p_audio, p_bc, head_p, head_rows, started, backchannel: bc });
+        out.listening = Some(ListenOut { frame: k, p_start, p_audio_start: p_audio, p_bc, head_p, head_rows, started, backchannel: bc });
         Ok(())
     }
 
@@ -830,9 +853,11 @@ impl<'a> Duplex<'a> {
             return Ok(());
         };
         self.last_own = Some(k);
-        let ended = row.contains(&self.depth.eos_code());
+        let ended = row.contains(&self.depth().eos_code());
         let mut audio = Vec::new();
-        if let (Some(codec), Some(stream)) = (self.codec, o.stream.as_mut()) {
+        if let Some(stream) = o.stream.as_mut() {
+            let media = Arc::clone(&self.audio);
+            let codec = &speech_of(&media).1;
             audio = if ended { codec.finish(stream) } else { codec.decode_next(stream, &row, pool) };
         }
         out.audio.extend(audio.iter().map(|v| v * self.opt.bc_gain));
@@ -863,8 +888,8 @@ impl<'a> Duplex<'a> {
         let clip = self.tables.clips[self.played % self.tables.clips.len()].clone();
         self.played += 1;
         let mut remaining: VecDeque<Vec<usize>> = clip.into_iter().collect();
-        remaining.push_back(vec![self.depth.eos_code(); self.depth.codebooks]);
-        let stream = self.codec.map(|c| c.stream());
+        remaining.push_back(vec![self.depth().eos_code(); self.depth().codebooks]);
+        let stream = Some(self.codec().stream());
         self.overlay = Some(Overlay { start: k, codes: Vec::new(), remaining, stream });
         out.events.push(Event::TurnStart { frame: k, backchannel: true });
     }
@@ -888,8 +913,8 @@ impl<'a> Duplex<'a> {
     /// One text slot: `lm_head` at the last row, greedy through the text
     /// repetition penalty with the placeholders suppressed, then the
     /// sequence's rules (`Session.text_slot`).
-    fn text_slot(&mut self, out: &mut StepOut) -> Result<(), String> {
-        self.read()?;
+    fn text_slot(&mut self, lm: &mut dyn SpeechLm, out: &mut StepOut) -> Result<(), String> {
+        self.read(lm)?;
         let (a, b) = (self.ids.audio, self.ids.audio_out);
         let token = self.text.pick_suppressed(&mut self.logits, &[a, b]);
         self.text.accept(token);
@@ -918,7 +943,7 @@ impl<'a> Duplex<'a> {
         if self.next_slot() != Slot::Silence {
             return Err(format!("duplex: a quiet frame where the layout has {:?}", self.next_slot()));
         }
-        if codes.contains(&self.depth.eos_code()) {
+        if codes.contains(&self.depth().eos_code()) {
             return Err("duplex: a quiet frame holds the end-of-audio code".into());
         }
         self.enqueue_frame(codes);
@@ -958,7 +983,10 @@ impl<'a> Duplex<'a> {
         if self.closed {
             // The reference closes the voice at a text slot (`Session._put_text`);
             // its live loop drops the flush, we hand it to this step.
-            if let (Some(codec), Some(mut stream)) = (self.codec, self.voice.take()) {
+            let voice = self.voice.take();
+            let media = Arc::clone(&self.audio);
+            let codec = &speech_of(&media).1;
+            if let Some(mut stream) = voice {
                 out.audio.extend(codec.finish(&mut stream));
             }
             self.close_turn(None, false, f32::NAN, out);
@@ -972,7 +1000,7 @@ impl<'a> Duplex<'a> {
         }
         let mixed = self.mode == Mode::Mixed;
         self.enqueue_frame(codes);
-        if codes.contains(&self.depth.eos_code()) {
+        if codes.contains(&self.depth().eos_code()) {
             // Any 2016 ends the speech (`Sequence.put_own`).
             self.mode = Mode::Text;
         }
@@ -1007,32 +1035,36 @@ impl<'a> Duplex<'a> {
     /// One own frame: the first pass gives `r`; at `r >= end_over` the frame
     /// is all 2016 (no draw, not decoded), otherwise MaskGIT with 2016
     /// suppressed and the codec streams it.
-    fn own(&mut self, pool: Option<&ThreadPool>, out: &mut StepOut) -> Result<(), String> {
+    fn own(&mut self, lm: &mut dyn SpeechLm, pool: Option<&ThreadPool>, out: &mut StepOut) -> Result<(), String> {
         let k = self.k;
-        self.read()?;
-        let h: Vec<f32> = self.lm.hidden().to_vec();
-        let first = self.depth.stop_logits(&h, pool);
-        let r = self.depth.stop_score(&first);
+        self.read(lm)?;
+        let h: Vec<f32> = lm.hidden().to_vec();
+        let first = self.depth().stop_logits(&h, pool);
+        let r = self.depth().stop_score(&first);
         // `r >= bar`: the reference's `decide.fires` (non-strict).
         let ended = r >= self.opt.end_over;
-        let mut codes = vec![self.depth.eos_code(); self.depth.codebooks];
+        let mut codes = vec![self.depth().eos_code(); self.depth().codebooks];
         if !ended {
             #[cfg(test)]
-            let order = self.orders.pop_front().unwrap_or_else(|| random_order(self.depth.codebooks, &mut self.rng));
+            let order = self.orders.pop_front().unwrap_or_else(|| random_order(self.depth().codebooks, &mut self.rng));
             #[cfg(not(test))]
-            let order = random_order(self.depth.codebooks, &mut self.rng);
-            let eos = self.depth.eos_code();
-            let audio = &mut self.audio;
-            let mut pick = |c: usize, l: &mut [f32]| audio[c].pick_suppressed(l, &[eos]);
+            let order = random_order(self.depth().codebooks, &mut self.rng);
+            let eos = self.depth().eos_code();
+            let media = Arc::clone(&self.audio);
+            let depth = &speech_of(&media).0;
+            let samplers = &mut self.samplers;
+            let mut pick = |c: usize, l: &mut [f32]| samplers[c].pick_suppressed(l, &[eos]);
             let mut first = first;
-            codes = self.depth.frame(&h, &order, Some(first.as_mut_slice()), &mut pick, pool);
-            for (s, &c) in self.audio.iter_mut().zip(&codes) {
+            codes = depth.frame(&h, &order, Some(first.as_mut_slice()), &mut pick, pool);
+            for (s, &c) in self.samplers.iter_mut().zip(&codes) {
                 s.accept(c);
             }
         }
         self.put_own(&codes, out)?;
         self.last_own = Some(k);
-        let samples = if let Some(codec) = self.codec {
+        let media = Arc::clone(&self.audio);
+        let codec = &speech_of(&media).1;
+        let samples = {
             let stream = match &mut self.voice {
                 Some(s) => s,
                 None => self.voice.insert(codec.stream()),
@@ -1044,8 +1076,6 @@ impl<'a> Duplex<'a> {
             } else {
                 codec.decode_next(stream, &codes, pool)
             }
-        } else {
-            Vec::new()
         };
         out.audio.extend_from_slice(&samples);
         out.frame = Some(FrameOut { k, codes, r, ended });
@@ -1065,10 +1095,8 @@ fn opt_seed(o: &DuplexOptions) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::LogMel;
     use crate::format::gguf::Gguf;
     use crate::format::safetensors::SafeTensors;
-    use crate::model::lfm3_audio::AudioEncoder;
     use crate::testutil::{golden, host_golden, wav16};
     use crate::weight::Format;
     use std::path::Path;
@@ -1222,19 +1250,16 @@ mod tests {
     fn run_clip(lm: &Path, mm: &Path, clip: &str, opt: DuplexOptions, tables: DuplexTables, head: Option<Head>, orders: Vec<Vec<usize>>) -> Option<Run> {
         let st = SafeTensors::open(golden(&format!("lfm3-duplex/champion/{clip}.safetensors"))?).unwrap();
         let prompt = ints(&st, "prompt");
+        assert_eq!(tables.prompt, prompt, "{clip}: the sidecar's prompt is the reference's");
         let cores: Vec<usize> = (0..std::thread::available_parallelism().map_or(4, |n| n.get()).min(8)).collect();
         let mut s = crate::session::Session::open(lm, None, 4096, Format::F32, Some(&cores)).unwrap();
-        let g = Gguf::open(mm).unwrap();
-        let depth = DepthDecoder::load(&g).unwrap();
-        let codec = CodecDecoder::load(&g, depth.codebooks).unwrap();
-        let enc = AudioEncoder::open(mm).unwrap();
+        let audio = Arc::new(Lfm3Audio::load(&Gguf::open(mm).unwrap()).unwrap());
         let ids = SpeechIds::find(&|t| s.text.token_id(t)).unwrap();
         let end_over = opt.end_over;
-        let mut d = Duplex::new(&mut s.model, &depth, Some(&codec), ids, opt, tables, head, &prompt);
+        let mut d = Duplex::new(Arc::clone(&audio), ids, opt, tables, head, &prompt);
         d.force_orders(orders);
         let x = wav16(&golden(&format!("lfm3-duplex/clips/{clip}.wav"))?);
-        let mel = LogMel::lfm3_audio();
-        let mut ear = enc.ear_stream();
+        let mut ear = audio.encoder.ear_stream();
         let steps = (x.len() - 1520) / 1280 + 1;
         let mut rows: Vec<Vec<f32>> = Vec::new();
         let mut rms: Vec<f32> = Vec::new();
@@ -1243,14 +1268,14 @@ mod tests {
         for k in 1..=steps {
             while rows.len() < k {
                 let end = (pushed + 1280).min(x.len());
-                ear.push(&mel, &enc, &x[pushed..end], None, &mut |j, row, r| {
+                ear.push(&audio.mel, &audio.encoder, &x[pushed..end], None, &mut |j, row, r| {
                     assert_eq!(j, rows.len(), "ear rows in order");
                     rows.push(row.to_vec());
                     rms.push(r);
                 });
                 pushed = end;
             }
-            let out = d.step(&rows[k - 1], rms[k - 1], None).unwrap();
+            let out = d.step(&mut s.model, &rows[k - 1], rms[k - 1], None).unwrap();
             if let Some(f) = &out.frame {
                 run.margins.push((f.k, (f.r - end_over).abs()));
                 run.frames.push(f.clone());

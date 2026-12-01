@@ -591,13 +591,16 @@ merge is checked against `peft`'s `merge_and_unload` (D1).
 
 ### D5. API, CLI, offline demo
 
-- Rust: `Model::duplex(&DuplexOptions) -> DuplexSession` (needs an LFM3-Audio
-  model with an mmproj, plus the sidecar). The session is
+- Rust: `DuplexSession::open(&Model, sidecar, &DuplexOptions)` (an
+  LFM3-Audio model with its audio mmproj, plus the sidecar). The session is
   `push(&[f32] 16 kHz) -> Vec<DuplexEvent>` (`Audio(Vec<f32>)` at 24 kHz,
-  `Text(String)`, `TurnStart`, `TurnEnd { by_itself, r }`, `Backchannel`), and
+  `Text(u32)` — a token, since byte-level BPE has no per-token string —,
+  `TurnStart { frame, backchannel }`, `TurnEnd { start, end, backchannel,
+  by_itself, r }`, and `Listening` for the reference's per-step log), and
   `finish()`. `DuplexOptions` holds seed, start/stop bars, bc on/off/gain,
-  text penalty and offset (fixed at 1 for now), each defaulting to the
-  champion's. Errors: `Unsupported` when the model lacks the parts.
+  text penalty, the speech samplers' top-k and offset (the reference's 1),
+  each defaulting to the sidecar's (the champion's); `settings()` reports
+  the values used. Errors: `Unsupported` when the model lacks the parts.
 - CLI: `aether duplex -m LM.gguf --mmproj MM.gguf --duplex duplex.json -f in.wav -o out.wav [--json out.json]`
   writes the same stereo WAV and JSON shape as `eval/demo.py`.
 - `docs/duplex.md`: what it is, the license warning, the commands, how it
@@ -1053,6 +1056,82 @@ rows as a turn and drops the stream without a flush.
   overlay's turns, so it is `false` where demo.py's `ended_by_itself` is
   `True`: the demo derives that flag from `end is not None`. D5's JSON writer
   maps it the same way.
+
+## 4e. D5 results (2026-11-30) — the API, the CLI, the docs
+
+The engine now owns the mmproj's speech parts (`Arc<Lfm3Audio>`) and takes the
+LM as an argument to `step`, so a session can hold both the conversation's
+state and its engine in one struct; the LM is the session's own
+`CpuSession`. The sidecar gained the reference's `prompt` (16 ids,
+`LD.open_turn_ids`, dumped by `make_lfm3_duplex_sidecar.py`, which now sets
+`LFM3_WEIGHTS` for the reference's chat template); the engine asserts it
+equals the goldens' own prompt on every D3/D4 run.
+
+``DuplexSession``: `open` (CPU, the model's audio mmproj and speech
+generator, the sidecar and `earhead.safetensors` beside it), `push`
+(any number of 16 kHz samples; the ear stream buffers its 80 ms), `finish`,
+`settings`, `is_closed`, `sample_rate` 24 kHz, `input_rate` 16 kHz,
+`detokenize` (the model's tokenizer, the speech markers dropped as
+`skip_special_tokens=True` does). Events in each step's order: the listening
+reading, the turns that open, the text, the audio, then the turns that close,
+so a turn's samples sit between its start and its end.
+
+``aether duplex``: `-m`, `--mmproj`, `--duplex`, `-f` (a 16 kHz WAV), `-o`
+(stereo 24 kHz: the input on the left, the model on the right, each turn at
+its start frame as `two_sided` mixes it), `--json` (the reference's rows),
+and the thresholds, gain, text penalty, speech top-k, seed, context and core
+flags. The input's left channel is resampled linearly (the reference's
+`resample_poly` is a polyphase sinc; the left side is for listening).
+
+### Checks
+
+- **The API end to end** (`duplex_session_matches_the_reference`): q1 on the
+  F32 model with the reference's own MaskGIT orders, through the public
+  surface: its turn opens on frame 62 and the audio closes it, its 17 text
+  tokens are the reference's, its 5.52 s of audio is the reference's
+  streamed audio to **2.0e-6**, and all 61 listening steps' `p_start`,
+  `p_bc`, `started` and `backchannel` are the reference's log's (to
+  **6.2e-6**). The reference's run ends with the audio, not with the turn,
+  and so does ours.
+- **The CLI's rows vs demo.py's** (`aether duplex` on the four clips, the
+  champion's settings, F32, 8 cores):
+
+  | clip | turns ours / ref | turn starts that agree | turn text |
+  | --- | --- | --- | --- |
+  | q1 | 1 / 1 | 4.96 s | identical |
+  | long-pauses | 4 / 4 | 6.96, 19.44 (2 of 4) | the first sentence, then differs |
+  | barge-in | 3 / 2 | 4.24 (the first) | differs |
+  | monologue | 1 / 1 | 14.56 s | identical |
+
+  The sampled speech is not the reference's: the CLI cannot be fed the
+  reference's MaskGIT orders (their pass partition is torch's RNG), so where
+  the sampled words differ the next turn starts elsewhere (long-pauses) or
+  splits (barge-in). The listening readings before the first answer are the
+  reference's to 1e-6 (checked at the API level).
+- **The greedy CLI run cannot be sample-identical**: with `--speech-top-k 1`
+  and the engine's own order, q1's reply stops earlier (40 frames) than the
+  reference's 69 — D3's divergence at the 63rd frame, now visible in a turn.
+  The exact comparison is the API's, with the orders fed in.
+- **The JSON shape** is demo.py's: `turns` and `backchannels` with
+  `start_s`, `end_s`, `speech_frames`, `ended_by_itself`, `r_end`, `text`;
+  `listening` with `t`, `p_start`, `started`, `p_bc`, `backchannel` and
+  `p_audio_start` with a head; the top-level settings. It drops the
+  Python-only fields (`torch`, `code_sha256`, `adapter`, `dtype`'s
+  provenance) and adds `engine`.
+- **Speed** (PC, 8 cores, informative; the budget is D6): the f32 model runs
+  about **0.25–0.35x real time** on the four clips (34–83 s for 10–22 s of
+  audio), the codec and the head included.
+
+### Notes
+
+- `Text(u32)`, not a string: the tokenizer is byte-level BPE, and a character
+  can span tokens, so a turn's text is decoded whole (`detokenize`), as the
+  reference does.
+- `--bc off` sets the engine's `backchannels` flag (the readings are still
+  logged); a sidecar with a head and no clips, or `isolate_kv = false`, is
+  refused at load (D4).
+- The CLI does not expose the reference's `bar`/`mode` or the text
+  temperature (greedy at 0) — the champion's values are all it runs.
 
 ## 5. Things that must match exactly (from the reference)
 
