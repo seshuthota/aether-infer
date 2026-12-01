@@ -1223,10 +1223,39 @@ only 10% smaller.
 **The budget**: with Q4_0 and everything on the CPU, listening fits 80 ms at
 all three depths and a speaking frame fits up to about 2000 positions; at
 6000 a speaking frame is 107 ms. Q4_K_M does not fit. Q4_0's audio is not
-the f32 model's (it drifts further than D4's Q4_K_M numbers). The ear
-(20–32 ms) is on the listening critical path: the unmeasured levers are the
-ear encoder on the GPU and overlapping step k+1's ear with step k's depth
-passes and codec.
+the f32 model's (it drifts further than D4's Q4_K_M numbers).
+
+### The optimized configuration
+
+The F32 mmproj was the other half of the cost: the ear, the depth decoder and
+the codec all read its weights every step. `aether quantize mmproj-LFM3-
+Duplex-F32.gguf mmproj-LFM3-Duplex-Q8_0.gguf Q8_0` (1.1 s, 638 → 304 MB)
+and the f16 KV cache (`-ctk f16 -ctv f16`; the model's own choice, C1–C2)
+give, on the same phone at 8 threads:
+
+| depth | ear | LM 2 rows + head | r + 2 passes | codec | listening | speaking frame |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | 11.4 | 22.1 | 9.7 | 2.2 | **33 ms** (2.4x) | **45 ms** (1.8x) |
+| 2000 | 11.4 | 26.2 | 9.5 | 2.1 | **38 ms** (2.1x) | **49 ms** (1.6x) |
+| 6000 (f16 KV) | 16.1 | 40.4 | 12.8 | 2.6 | **57 ms** (1.4x) | **72 ms** (1.1x) |
+
+Depth 0 and 2000 were measured with the f32 KV; at 6000 f16 saves 13 ms of
+the 70 (f32: 70/88). End to end on `q1.wav`: 1.2x on a hot phone (67 °C) to
+1.8x cool — the same run, 8.6 s against 5.7 s. Every depth now fits 80 ms,
+listening with margin and speaking at 6000 just under it.
+
+What it costs in fidelity: the Q8_0 mmproj changes the audio (the ear, the
+depth decoder and the codec are quantized); on `q1` the turn still starts at
+4.64 s and the text is identical, but 60 frames against 63. f16 KV changed
+nothing visible on the clip (same turn, 60 frames, same text). The F32
+mmproj and KV stay the reference-faithful configuration (`aether duplex`
+without `-ctk`); the Q8_0 mmproj is a deployment option with its drift
+measured, not an exact one.
+
+The ear (11–20 ms) is on the listening critical path: the unmeasured levers
+are the ear encoder on the GPU and overlapping step k+1's ear with step k's
+depth passes and codec (the latter would hide only 10–12 ms of speaking
+steps now).
 
 ## 5. Things that must match exactly (from the reference)
 

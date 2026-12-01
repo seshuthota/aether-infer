@@ -11,7 +11,7 @@
 //! mixes it. The engine hands backchannel samples over at `bc_gain` already
 //! (`on_step`'s contract), so the mix adds them as they are.
 
-use crate::args::{Args, Device, Kind};
+use crate::args::{Args, CacheType, Device, Kind};
 use crate::wav;
 use aether::{Backend, DuplexEvent, DuplexOptions, DuplexSession, LoadOptions, Model};
 use std::path::{Path, PathBuf};
@@ -46,6 +46,7 @@ duplex release: see docs/duplex.md and the model's license.
   --steps N               with --bench: timed runs per part (default 100)
   -s, --seed N            the sampler's seed (default: the sidecar's 0, a seed)
   -c, --ctx-size N        the conversation's context in tokens (default 4096)
+  -ctk, -ctv T            the KV cache's format: f32 (default) or f16
   -t, --threads N         the LM's CPU threads, one per core
   -C, --cpu-mask M        the cores, as a hex mask
   --cores LIST            the cores as a list (2-7)
@@ -71,9 +72,10 @@ pub fn main(items: Vec<String>) {
     let (mut out, mut json) = (PathBuf::from("out.wav"), None::<PathBuf>);
     let mut opts = DuplexOptions::default();
     let mut context = 4096usize;
+    let mut cache = CacheType::default();
     let (mut bench, mut depths, mut runs) = (false, vec![0usize, 2_000, 6_000], 100usize);
     while let Some(flag) = args.next() {
-        if dev.take(&flag, &mut args) {
+        if dev.take(&flag, &mut args) || cache.take(&flag, &mut args) {
             continue;
         }
         match flag.as_str() {
@@ -129,8 +131,9 @@ pub fn main(items: Vec<String>) {
     if audio.rate != 16_000 {
         args.fail(&format!("{}: {} Hz; the model takes 16 kHz (ffmpeg -i IN -ar 16000 -ac 1 OUT)", input.display(), audio.rate));
     }
-    let model =
-        Model::load(&model, &LoadOptions { backend: dev.backend(), context, mmproj: Some(mmproj), ..Default::default() }).unwrap_or_else(|e| crate::die(e));
+    let kv_cache = cache.get(&args, aether::KvCache::F32);
+    let model = Model::load(&model, &LoadOptions { backend: dev.backend(), context, mmproj: Some(mmproj), kv_cache, ..Default::default() })
+        .unwrap_or_else(|e| crate::die(e));
     let mut session = DuplexSession::open(&model, &sidecar, &opts).unwrap_or_else(|e| crate::die(e));
     let settings = session.settings();
     // The offline loop's `last`: the last listening row is heard, not read.

@@ -25,6 +25,15 @@ LFM3_WEIGHTS=hostdata/lfm3-audio/hf \
       hostdata/lfm3-duplex hostdata/lfm3-duplex/gguf/duplex.json
 ```
 
+For real time on the phone, quantize the LM and the mmproj (the ear, depth
+decoder and codec read the mmproj every step):
+
+```
+aether quantize LFM3-Duplex-2B-F32.gguf LFM3-Duplex-2B-Q4_0.gguf Q4_0
+aether quantize mmproj-LFM3-Duplex-F32.gguf mmproj-LFM3-Duplex-Q8_0.gguf Q8_0
+aether duplex ... -ctk f16 -ctv f16
+```
+
 `hostdata/lfm3-audio/hf` is the base checkpoint's Hugging Face directory (the
 tokenizer and the chat template the reference reads); the merge tool's
 arguments are the reference checkout and the directory to write into.
@@ -159,12 +168,15 @@ The reference is the only oracle: its Python (`duplex/conversation.py`,
   `VOICE_COMMUNICATION` source may be enough; it is not measured yet.
 - **English, research use.** The reference's prompt and clips are English;
   the license is non-commercial.
-- **CPU only for now.** On the phone (iQOO 13, 8 threads) **Q4_0** runs
-  the conversation at about 1.2x real time on a 10 s clip: a listening step
-  is 41-72 ms at 0-6000 positions, a speaking frame 68-107 ms. **Q4_K_M**
-  is about 0.5x (its k-quant blocks cost 3.6x more a step than Q4_0's on
-  this CPU); the f32 model is 0.3x on a PC. Q4_0 is not the f32 model's
-  audio. The details are in `plans/lfm3-duplex.md`, D6.
+- **CPU only for now.** On the phone (iQOO 13, 8 threads) the quantized
+  configuration (Q4_0 LM, Q8_0 mmproj, f16 KV) runs a listening step in
+  33-57 ms and a speaking frame in 45-72 ms at 0-6000 positions: 1.2-1.8x
+  real time end to end, depending on the phone's temperature. **Q4_K_M**
+  misses the budget (0.5x; its k-quant blocks cost 3.6x a step on this CPU),
+  and the f32 model is 0.3x on a PC. The quantized mmproj changes the audio
+  (on `q1` the text and turn start are the same, the frame count 60 against
+  63); the f32 mmproj and KV are the reference-faithful configuration. The
+  numbers are in `plans/lfm3-duplex.md`, D6.
 - **One conversation per session.** The KV cache only grows: `-c` 4096 is
   about 2.7 minutes of conversation (about 25 rows a second), and a longer
   one stops with `InvalidInput` rather than corrupting the run.
