@@ -1189,13 +1189,44 @@ effective ~45 GB/s. Threading does not change it (8 threads measured the
 same 200 ms). Q4_K_M on this x86 PC is *slower* (0.16x end to end): its
 kernels are written for NEON/smmla and the x86 path is scalar.
 
-### The phone
+### The phone (iQOO 13, 8 threads, screen on)
 
-Pending: no device was attached when D6 ran on the PC. The phone's Q4_K_M
-(~1.6 GB a pass, NEON/smmla) is where the 80 ms question is answered;
 `scripts/duplex-phone.sh` pushes the CLI, the model and the sidecar and runs
-the same table with the screen on and the temperatures recorded, into
-`../Aether/results/lfm3-duplex/`.
+the same table, with the temperatures and clock caps recorded
+(`../Aether/results/lfm3-duplex/phone-2026-12-01.md`).
+
+**Q4_K_M** (1.10 GB), caps 2.65–3.07 GHz:
+
+| depth | ear | LM 2 rows + head | r + 2 passes | codec | listening | speaking frame |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | 19.0 | 76.8 | 21.5 | 4.3 | **96 ms** (0.83x) | **122 ms** (0.66x) |
+| 2000 | 22.8 | 101.1 | 23.0 | 4.8 | **124 ms** (0.65x) | **152 ms** (0.53x) |
+| 6000 | 27.7 | 149.1 | 30.0 | 6.4 | **177 ms** (0.45x) | **213 ms** (0.38x) |
+
+End to end (`q1.wav`, 57 frames, 131 steps): 19.7 s for 10.48 s, **0.53x**.
+The budget is missed at every depth. The depth decoder and the codec are on
+the LM's pool now (64 → 21 ms, 19 → 4.3 ms); the prime cores alone are
+worse (LM 156 ms against 77 on eight).
+
+**Q4_0** (982 MB), caps 2.25/2.00 GHz:
+
+| depth | ear | LM 2 rows + head | r + 2 passes | codec | listening | speaking frame |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | 20.3 | 21.2 | 21.6 | 4.4 | **41 ms** (1.93x) | **68 ms** (1.19x) |
+| 2000 | 22.3 | 27.5 | 24.0 | 4.9 | **50 ms** (1.61x) | **79 ms** (1.02x) |
+| 6000 | 31.7 | 40.1 | 26.4 | 9.2 | **72 ms** (1.11x) | **107 ms** (0.74x) |
+
+End to end: 8.98 s for 10.48 s, **1.17x**. The k-quant blocks are the cost:
+Q4_0's two-row step is 21 ms against Q4_K_M's 77 (3.6x), though the file is
+only 10% smaller.
+
+**The budget**: with Q4_0 and everything on the CPU, listening fits 80 ms at
+all three depths and a speaking frame fits up to about 2000 positions; at
+6000 a speaking frame is 107 ms. Q4_K_M does not fit. Q4_0's audio is not
+the f32 model's (it drifts further than D4's Q4_K_M numbers). The ear
+(20–32 ms) is on the listening critical path: the unmeasured levers are the
+ear encoder on the GPU and overlapping step k+1's ear with step k's depth
+passes and codec.
 
 ## 5. Things that must match exactly (from the reference)
 

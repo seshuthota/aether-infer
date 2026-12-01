@@ -159,10 +159,12 @@ The reference is the only oracle: its Python (`duplex/conversation.py`,
   `VOICE_COMMUNICATION` source may be enough; it is not measured yet.
 - **English, research use.** The reference's prompt and clips are English;
   the license is non-commercial.
-- **CPU only for now**, and the real-time budget is the next plan phase
-  (D6): the PC runs the f32 model at about 0.25-0.35x real time with 8
-  cores. Q4_K_M is slower on an x86 PC (its quantized kernels are written
-  for NEON); the phone numbers are D6's measurements, not guesses.
+- **CPU only for now.** On the phone (iQOO 13, 8 threads) **Q4_0** runs
+  the conversation at about 1.2x real time on a 10 s clip: a listening step
+  is 41-72 ms at 0-6000 positions, a speaking frame 68-107 ms. **Q4_K_M**
+  is about 0.5x (its k-quant blocks cost 3.6x more a step than Q4_0's on
+  this CPU); the f32 model is 0.3x on a PC. Q4_0 is not the f32 model's
+  audio. The details are in `plans/lfm3-duplex.md`, D6.
 - **One conversation per session.** The KV cache only grows: `-c` 4096 is
   about 2.7 minutes of conversation (about 25 rows a second), and a longer
   one stops with `InvalidInput` rather than corrupting the run.
