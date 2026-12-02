@@ -678,7 +678,9 @@ Today's turn-based speech reply runs at 1.1–1.5× real time on the phone CPU
 
 - A "Talk" screen in `../aether-chat`, push to talk off and duplex on, with
   headphones required. This is the app's plan, not this one. Hand over the
-  `Duplex` API and stop here.
+  `Duplex` API and stop here. (§4i: the handover is
+  `docs/duplex-app.md`; no app code, the app's repo has its own plan in
+  flight.)
 - **→ REVIEW D**.
 
 ## 4a. D1 results (2026-11-30)
@@ -1459,6 +1461,22 @@ adb shell am instrument -w -e class dev.aether.DuplexTest dev.aether.test/androi
 ```
 
 **→ REVIEW D** after the phone's turn list matches.
+
+## 4i. D9 results (2026-12-02) — the handover
+
+D9 is the app's plan; the engine's part is the handover,
+`docs/duplex-app.md`: what the Talk screen is (no push-to-talk, headphones
+required), the four files and their non-commercial license (side-loaded,
+never a fetch default or in the APK), the Kotlin `Duplex.open/listener/
+start/stop/close` sketch with the event-to-UI mapping, the threading and
+service shape (the app's `ReplyService` pattern for surviving the vendor
+freezer), and the open decisions (the sidecar's bars, no barge-in, a
+4096-token conversation ~2.7 minutes, thermals, no engine-side history).
+
+No app code was added: `../aether-chat` has a large feature change in
+flight (web search, an agent sandbox, math text) and its own plan; a Talk
+screen there belongs to it, with the D8 AAR pinned. The app's `PLAN.md`
+still lists audio as out, which is the app's call to revisit.
 
 ## 5. Things that must match exactly (from the reference)
 

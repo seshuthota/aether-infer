@@ -237,7 +237,8 @@ only, as there is no echo cancellation.
 The AAR bundles nothing of the model: 1.7 MB, the classes, the manifest and
 the two `.so` files (`libaether.so`, the C ABI, and `libaether_jni.so`).
 The weights, the clips and the ear head are the user's own files, and the
-release's license is non-commercial.
+release's license is non-commercial. `docs/duplex-app.md` is the handover
+to the Aether Chat app (the Talk screen: the API, the files, the states).
 
 ## How it is checked
 
