@@ -1472,6 +1472,14 @@ Two things the run needed, both a property of this phone, not of the AAR:
 The host's C check (above) and the phone's Kotlin check now agree with the
 CLI, so the AAR's `Duplex` is the engine's turn list on both surfaces.
 
+`DuplexLiveTest` checks the other half of the Kotlin class: `start()`
+opens `AudioRecord` (16 kHz, `VOICE_COMMUNICATION`) and `AudioTrack`
+(24 kHz), the engine steps on the microphone's rows for 8 s, and `stop()`
+closes both without a failed thread — `OK (1 test)` in 10.4 s
+(`RECORD_AUDIO` granted with `pm grant dev.aether.test`, since the test
+APK's manifest carries the library's permission but nothing grants it).
+The turn-taking conversation itself is the app's screen (D9's handover).
+
 **→ REVIEW D** after the phone's turn list matches.
 
 ## 4i. D9 results (2026-12-02) — the handover
