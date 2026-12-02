@@ -1460,6 +1460,15 @@ adb install -r /data/local/tmp/aether-debug-androidTest.apk
 adb shell am instrument -w -e class dev.aether.DuplexTest dev.aether.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
+`scripts/duplex-android-test.sh` does the same in one step: it reconnects
+through mDNS, turns the phone's cached-app freezer off (the vendor freezer
+pauses a backgrounded instrumentation process), keeps the screen on, runs
+the CLI's oracle if `q1-cli.json` is absent, and launches the test detached
+with its result in `/data/local/tmp/duplex-result.txt`, so a dropped adb
+link cannot lose it. The wireless link on 2026-12-02 dropped within seconds
+(one run started, loaded the model and was cut off); with USB it is one
+command.
+
 **→ REVIEW D** after the phone's turn list matches.
 
 ## 4i. D9 results (2026-12-02) — the handover
