@@ -1330,31 +1330,32 @@ i7-13620H, 8 threads, Q4_0 + Q8_0 mmproj + f16 KV (D6's configuration):
 
 | | p50 ms | p95 ms | slowest ms | over 80 ms |
 | --- | --- | --- | --- | --- |
-| listening step | 293.2 | 309.0 | 413.2 | 65 of 65 |
-| speaking step | 401.6 | 443.2 | 1262.8 | 64 of 64 |
-| behind the microphone | 17,099.7 | 37,336.0 | (at the end) | |
+| listening step | 233.9 | 257.5 | 326.9 | 65 of 65 |
+| speaking step | 322.7 | 386.1 | 1010.2 | 64 of 64 |
+| behind the microphone | 13,556.6 | 28,949.1 | (at the end) | |
 
 The step's own time is a D7 `--bench` on the deployment files (depth 0,
-30 runs): ear 36.2 + LM two rows 261.3 = 297.5 ms against the live 293.2
-listening (+4.3), and + the depth passes 91.8 + codec 19.8 = 409.1 against
-401.6 speaking (+7.5). So the loop adds no measurable time of its own; the
-machine is the limit. The microphone is fed in real time while the engine
-needs 3.7× listening and 5× speaking, so the delay behind the microphone
-grows to ~38 s by the end (the queued audio peaked at ~8 s, under the 30 s
-ring bound, so nothing was dropped) — the JSON says so in `behind_ms` and
-`late_steps`, and with a speaker the callback counted 596 underruns (23.2 s
-of silence while a turn was open, 220 ms high water): the PC cannot
-converse in real time, as D6's 0.16–0.28× and this replay's 0.21× already
-said.
+30 runs): ear 30.7 + LM two rows 206.9 = 237.6 ms against the live 233.9
+listening, and + the depth passes 73.3 + codec 13.4 = 324.3 against 322.7
+speaking — within 4 ms either way. So the loop adds no measurable time of
+its own; the machine is the limit. The microphone is fed in real time
+while the engine needs 2.9× listening and 4× speaking, so the delay behind
+the microphone grows to ~29 s by the end (the queued audio peaked at ~7 s,
+under the 30 s ring bound, so nothing was dropped) — the JSON says so in
+`behind_ms` and `late_steps`, and with a speaker the callback counted 432
+underruns (16.2 s of silence while a turn was open, 220 ms high water):
+the PC cannot converse in real time, as D6's 0.16–0.28× and this replay's
+0.26× already said.
 
-These timings are the quiet-machine run of 2026-12-02. The review round
-below moved `behind_ms`'s sampling point to the end of the step (as
-`live.py` does) and made the speaker count underruns only after its
-prefill; the refreshed numbers are in the results file with the run.
+These timings are the quiet-machine run of 2026-12-02, after the review
+round below (which moved `behind_ms`'s sampling point to the end of the
+step, as `live.py` does, and made the speaker count underruns only after
+its prefill; the raw files are in `../Aether/results/lfm3-duplex/`).
 
 A real-device run (the laptop's PipeWire default, `--seconds 12`) opens
-both streams at 16 kHz mono and 24 kHz mono, records 12 s of room noise and
-39 steps at 261 ms median; no turn opened, as expected without speech.
+both streams at 16 kHz mono and 24 kHz mono, records 12.10 s of room noise
+(the WAV keeps everything heard past the 3.6 s it stepped through) and 44
+steps at 233 ms median; no turn opened, as expected without speech.
 
 ### The check, restated
 

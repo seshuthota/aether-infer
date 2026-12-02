@@ -100,8 +100,8 @@ $ aether duplex -m LFM3-Duplex-2B-Q4_0.gguf \
 duplex: live on Default Audio Device -> Default Audio Device (16000 Hz in, 24000 Hz out); headphones only, there is no echo cancellation
 duplex: press Enter to stop
 duplex: answer at 4.64 s (63 frames): The capital of Australia is Canberra. Anything else you'd like to know?
-duplex: 10.48 s, 130 steps, AUDIO_ENDED: listening median 293.2 ms, p95 309.0 ms, slowest 413.2 ms (65 steps), speaking median 401.6 ms, p95 443.2 ms, slowest 1262.8 ms (64 steps); 129 steps over 80 ms; behind the microphone: median 17,376.3 ms, 95th 38,229.4 ms
-duplex: speaker: 596 underruns (23,183 ms of silence while a turn was open), 220 ms high water, 0 ms dropped; microphone dropped 0 ms; wrote talk.wav and talk.json
+duplex: 10.48 s, 130 steps, AUDIO_ENDED: listening median 242.4 ms, p95 265.4 ms, slowest 334.2 ms (65 steps), speaking median 322.5 ms, p95 372.0 ms, slowest 1003.3 ms (64 steps); 129 steps over 80 ms; behind the microphone: median 13,552.1 ms, 95th 28,974.0 ms
+duplex: speaker: 432 underruns (16,185 ms of silence while a turn was open), 220 ms high water, 0 ms dropped; microphone dropped 0 ms; wrote talk.wav and talk.json
 ```
 
 `--live` runs the same conversation from the microphone and the speaker
@@ -148,10 +148,10 @@ step that takes longer than 80 ms pushes the next one back.
 The caveat is the one the budget table has: the loop is exact and adds no
 time of its own (on the PC a replay of a clip gives the offline run's turns,
 readings and a byte-identical WAV, and the step's `ms` matches the
-`--bench` parts to 4 ms listening and 8 ms speaking), but
+`--bench` parts within 4 ms either way), but
 a machine that cannot run a step in 80 ms cannot talk in real time. This
-PC's i7 takes 260–400 ms a step with the quantized files (the LM's two rows
-are 261 ms), so its speech lags and its speaker starves; the phone (D6:
+PC's i7 takes 230–320 ms a step with the quantized files (the LM's two rows
+are 207 ms), so its speech lags and its speaker starves; the phone (D6:
 33–57 ms listening, 45–72 ms speaking) is where `--live`'s timing is meant
 to close. Headphones only: there is no echo cancellation.
 
