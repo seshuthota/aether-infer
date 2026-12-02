@@ -34,18 +34,24 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-# A weak adb link must not hang the script: every call has its own timeout.
-adbq() { timeout 20 adb "$@"; }
-
 # The mDNS port changes when wireless debugging is toggled; connect through it.
 port=$(adb mdns services 2>/dev/null | awk '/_adb-tls-connect/{print $3; exit}')
-[ -n "$port" ] && adbq connect "$port" >/dev/null 2>&1 || true
-if ! adbq shell true >/dev/null 2>&1; then
+[ -n "$port" ] && timeout 20 adb connect "$port" >/dev/null 2>&1 || true
+
+# Wireless debugging lists the phone twice (its mDNS name and its IP): pick
+# one serial. A weak link must not hang the script: every call is timed.
+serial=$(adb devices | awk '$2 == "device" { print $1; exit }')
+if [ -z "$serial" ]; then
     echo "the phone is not on adb; connect it (USB, or wireless debugging) first" >&2
     exit 2
 fi
+adbq() { timeout 20 adb -s "$serial" "$@"; }
+if ! adbq shell true >/dev/null 2>&1; then
+    echo "$serial is listed but not answering; reconnect it" >&2
+    exit 2
+fi
 [ -f "$apk" ] || { echo "$apk is missing: (cd android && ./gradlew :aether:assembleDebugAndroidTest)" >&2; exit 2; }
-adb shell "[ -f $dir/duplex.json ] && [ -f $dir/q1.wav ]" || {
+adbq shell "[ -f $dir/duplex.json ] && [ -f $dir/q1.wav ]" || {
     echo "$dir needs the deployment files and q1.wav (scripts/duplex-phone.sh)" >&2
     exit 2
 }
@@ -74,7 +80,7 @@ while [ "$waited" -lt "$timeout" ]; do
     sleep 5
     waited=$((waited + 5))
     port=$(adb mdns services 2>/dev/null | awk '/_adb-tls-connect/{print $3; exit}')
-    [ -n "$port" ] && adbq connect "$port" >/dev/null 2>&1 || true
+    [ -n "$port" ] && timeout 20 adb connect "$port" >/dev/null 2>&1 || true
     text=$(adbq shell "cat $out 2>/dev/null" 2>/dev/null || true)
     case "$text" in
         *"OK ("* | *"FAILURES"* | *"INSTRUMENTATION_CODE"*) break ;;

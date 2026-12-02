@@ -672,7 +672,7 @@ Today's turn-based speech reply runs at 1.1–1.5× real time on the phone CPU
 - **Check:** an instrumented test on the phone pushing a WAV through
   `Duplex`, giving the same turn list as the CLI on the phone.
   (§4h: the options became a size-prefixed struct, not `opts_json`; the
-  host's C check passed, the phone's test is written and its APK builds.)
+  host's C check and the phone's instrumented test both passed.)
 
 ### D9. Aether Chat app (separate repo, optional)
 
@@ -1444,30 +1444,33 @@ its callback. `assembleRelease` gives a 1.75 MB AAR with the classes, the
 manifest, the keep rules and the two `.so` files and **no duplex file**
 (checked with `unzip -l`).
 
-**The phone check is pending**: the device left adb at 00:5x on
-2026-12-02 (no USB, no mDNS), so the instrumented test could not run. It
-is written and its APK builds (`DuplexTest`: pushes `q1.wav` through the
-Kotlin `Duplex`, asserts the CLI's turn list, `frame()` and the listening
-count). To run it when the phone is back:
+**The phone check passed.** `DuplexTest` pushes `q1.wav` through the
+Kotlin `Duplex` and asserts the CLI's own turn list, the frame count and
+the listening count: `OK (1 test)` in 8.8 s on 2026-12-02. The CLI's
+oracle for the same files and options
+(`phone-2026-12-02-q1-cli.json`): frames 131, one turn 4.64-9.44 s, 60
+frames, "The capital of Australia is Canberra. Anything else you'd like to
+know?", 68 listening readings; the live path reads one more (69) and
+agrees on every turn field and on `frame()`.
 
-```
-adb push <the deployment files, duplex.json, earhead, q1.wav> /data/local/tmp/aether/duplex/
-adb shell "cd /data/local/tmp/aether/duplex && ./aether duplex -m LFM3-Duplex-2B-Q4_0.gguf \
-    --mmproj mmproj-LFM3-Duplex-Q8_0.gguf --duplex duplex.json -f q1.wav \
-    -o /dev/null --json q1-cli.json -c 8192 -t 8 -ctk f16 -ctv f16"
-adb push android/aether/build/outputs/apk/androidTest/debug/aether-debug-androidTest.apk /data/local/tmp/
-adb install -r /data/local/tmp/aether-debug-androidTest.apk
-adb shell am instrument -w -e class dev.aether.DuplexTest dev.aether.test/androidx.test.runner.AndroidJUnitRunner
-```
+Two things the run needed, both a property of this phone, not of the AAR:
 
-`scripts/duplex-android-test.sh` does the same in one step: it reconnects
-through mDNS, turns the phone's cached-app freezer off (the vendor freezer
-pauses a backgrounded instrumentation process), keeps the screen on, runs
-the CLI's oracle if `q1-cli.json` is absent, and launches the test detached
-with its result in `/data/local/tmp/duplex-result.txt`, so a dropped adb
-link cannot lose it. The wireless link on 2026-12-02 dropped within seconds
-(one run started, loaded the model and was cut off); with USB it is one
-command.
+- **The vendor freezer.** iQOO's `persist.vivo.support.freeze_fgapp=true`
+  freezes even a foreground process: the instrumentation's cgroup had
+  `cgroup.freeze=1` about 10 s after it started and its CPU time stopped
+  (`cmd activity unfreeze` does not stick; `cached_apps_freezer=disabled`
+  is ignored by the vendor's own freezer). A **visible activity** exempts
+  the process (the chat app stays at 0), so the test APK declares
+  `DuplexTestActivity` and the test starts it for the run: the same test
+  then finished in 8.8 s instead of freezing mid-clip.
+- **The wireless adb link** dropped within seconds at times; the test is
+  launched detached with its result in `/data/local/tmp/duplex-result.txt`
+  and read later. `scripts/duplex-android-test.sh` does the whole thing
+  (reconnect through mDNS, the CLI's oracle if `q1-cli.json` is absent, the
+  test APK when it is not registered, the detached launch, the result).
+
+The host's C check (above) and the phone's Kotlin check now agree with the
+CLI, so the AAR's `Duplex` is the engine's turn list on both surfaces.
 
 **→ REVIEW D** after the phone's turn list matches.
 

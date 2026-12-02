@@ -1,6 +1,8 @@
 package dev.aether
 
+import android.content.Intent
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -64,6 +66,12 @@ class DuplexTest {
         assumeTrue("${files.joinToString()} missing; adb push them first", files.all { it.isFile })
         val want = JSONObject(cli.readText())
         val samples = wav(clip)
+        // A resumed activity keeps the vendor freezer off this process (see
+        // DuplexTestActivity).
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val intent = Intent(instrumentation.targetContext, DuplexTestActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val visible = instrumentation.startActivitySync(intent)
+        Thread.sleep(500)
         val turns = ArrayList<Turn>()
         var answer: Turn? = null
         var listening = 0
@@ -123,6 +131,7 @@ class DuplexTest {
             assertTrue("a turn is missing", answers.isNotEmpty())
         } finally {
             duplex.close()
+            visible.finish()
         }
     }
 }
