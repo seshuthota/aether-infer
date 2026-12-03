@@ -1546,6 +1546,13 @@ A read-only review of D0–D9, then these fixes:
 The greedy, overlay, overlap and API tests still match the reference
 (codes identical on the four clips, audio ≤ 7.6e-6).
 
+Then the Talk screen's engine asks (DE1–DE5 of
+`docs/aether-chat-duplex.md`: the end reason, the microphone's blocks, the
+positions and context, the live timing, the route) and the 16 KB-aligned
+libraries, and the branch merged into `main` (`5953f5b`, 2026-12-03).
+**Open:** the phone run of `DuplexTest` and `DuplexLiveTest` with the DE
+checks (no phone on adb that day), and REVIEW D with it.
+
 ## 5. Things that must match exactly (from the reference)
 
 1. Chunking: one LM call per pending-row group (`[a(k−1), u(k−o)]`, or

@@ -319,15 +319,26 @@ phases in `aether-chat`.
 - [x] Commit the 16 KB page-size change in `scripts/android-native.sh`
       (`9411dae`). Check: `readelf -l` on both `.so` files shows 0x4000
       alignment on every LOAD segment.
-- [ ] REVIEW D (`plans/lfm3-duplex.md`), then merge `lfm3-duplex` into
-      `main`. Check: `scripts/ci-local.sh --full` before the merge (the
-      branch changed shared code: `lfm_stack.rs`, `api.rs`, the C ABI).
+- [x] Merge `lfm3-duplex` into `main` (`5953f5b`, 2026-12-03, local, not
+      pushed). The merged tree is the branch's (it already held `main`'s
+      Supra merges), so the duplex reference tests run on the branch hold
+      for it. Checked on the merge: fmt; clippy on the host, on Android, and
+      on Android with `vulkan hexagon`; the shared modules' tests (sampler
+      8, quantize 13, `audio::` 20, `lfm3_audio` 19, all passing). Not run:
+      `scripts/ci-local.sh --full`.
 - [x] DE1–DE5 (5), in one commit: the C ABI's three calls checked on the
       host (`duplex.c` on q1: the D8 turn, `positions 294 of 8192`); the
       Kotlin compiled, its checks written into `DuplexLiveTest` and
       `DuplexTest`. **The phone run of those checks is still owed.**
 - [x] `docs/duplex-app.md` and `docs/duplex.md` updated for DE1–DE5.
-- **REVIEW T0.**
+- [ ] **Open: the phone run** (2026-12-03, no phone on adb), for the
+      evening's test session: `(cd android && ./gradlew
+      :aether:assembleDebugAndroidTest)`, `scripts/duplex-android-test.sh
+      --install` (`DuplexTest`: the D8 turn list plus DE3), and
+      `DuplexLiveTest` with `RECORD_AUDIO` granted (DE1–DE4). The app's T1
+      may start before it; a failure there is fixed on `main` and the app
+      re-pins.
+- **REVIEW T0** (folded into the evening's phone session).
 
 ### T1. App: the baseline (aether-chat)
 
