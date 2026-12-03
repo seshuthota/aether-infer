@@ -9,6 +9,7 @@
 - [Speech to text](speech.md): Whisper (tiny, base, small): `aether transcribe`, `Transcriber`, long audio with timestamps.
 - [Text to speech](text-to-speech.md): Qwen3-TTS (nine voices, ten languages, streamed audio): `aether speak`, `Synthesizer`, `POST /v1/audio/speech`.
 - [Full-duplex voice chat](duplex.md): LFM3-Audio-2B-Full-Duplex (listens, answers in speech, murmurs): `aether duplex`, `DuplexSession`, and the non-commercial license that keeps its weights out of releases.
+  - [The Talk screen's handover](duplex-app.md) and [the plan to integrate it into Aether Chat](aether-chat-duplex.md).
 - [Backends](backends.md): CPU, Adreno GPU (Vulkan), Hexagon DSP; what each needs and which phones they run on.
 - [Architecture](architecture.md): how a request goes from `Model::load` to a kernel, and where each part lives.
 - [C API](c-api.md): `libaether.so` and `aether.h`, for apps and bindings.

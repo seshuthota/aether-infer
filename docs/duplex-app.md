@@ -1,7 +1,9 @@
 # Handover: the Talk screen for Aether Chat
 
 D9 of `plans/lfm3-duplex.md` is the app's work, not the engine's: this page
-hands the `Duplex` API over with what a "Talk" screen needs. The app lives
+hands the `Duplex` API over with what a "Talk" screen needs. The plan for
+building that screen, and the engine asks it needs first, is
+[aether-chat-duplex.md](aether-chat-duplex.md). The app lives
 in `../aether-chat`; it is text chat today, and its own plan decides when a
 voice screen lands there. The engine side (D5-D8) is done and in the AAR of
 the engine commit D8 landed on (`370c0bd` or later).
