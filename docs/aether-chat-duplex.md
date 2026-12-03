@@ -2,8 +2,8 @@
 
 Written 2026-12-03 against `aether-infer` `b1e56f2` (branch `lfm3-duplex`:
 D0–D9 of `plans/lfm3-duplex.md` plus the review fixes) and `aether-chat`
-`fe8d240` (plus about 40 uncommitted files of work in flight: web search, the
-script sandbox, math text).
+`d0db9bb` (agent tools, web search and math in replies; engine pinned at
+`f8ec824`).
 
 This page plans how the duplex conversation the engine runs becomes a
 **Talk** screen in `../aether-chat`. It takes over from the handover
@@ -56,7 +56,9 @@ AAR the app pins today (`f8ec824`) has no `Duplex` class.
 a reply alive past the vendor freezer, Room at version 3, the GGUF header
 reader, `ModelScanner` (`.gguf` files in `filesDir/models`, `filesDir` and
 the external files directory, not recursive). `PLAN.md` lists audio as out
-of scope. About 40 files of unrelated work are uncommitted.
+of scope. The agent tools, web search and math text landed at `d0db9bb`, so
+the tree is clean apart from an unreferenced older pin
+(`engine/maven/dev/aether/aether/0.1.0-accd54d/`, untracked).
 
 ## 3. Ground rules (carried over, and the new ones)
 
@@ -295,9 +297,9 @@ Talk(id, startedAt, endedAt, endReason, frames, contextLength, filesVerified, au
 TalkTurn(id, talkId, index, startFrame, endFrame?, backchannel, byItself, text)
 ```
 
-- Migration 3 → 4 adds the two tables; the app's migration tests cover it
-  (`MigrationTestHelper`). The in-flight app work may add its own version:
-  take the next free number when T6 lands.
+- Migration 3 → 4 adds the two tables (`d0db9bb` is still at version 3);
+  the app's migration tests cover it (`MigrationTestHelper`). If another
+  change bumps the version first, take the next free number when T6 lands.
 - **Recording is off by default.** When on, the talk is written as the CLI
   writes it (`docs/duplex.md`): a 24 kHz stereo WAV, the microphone on the
   left (DE2, resampled 16 → 24 kHz) and the model on the right, each turn's
@@ -326,8 +328,9 @@ phases in `aether-chat`.
 
 ### T1. App: the baseline (aether-chat)
 
-- [ ] Land or shelve the in-flight work (web search, sandbox, math text) so
-      the Talk work starts from a clean tree; branch `talk`.
+- [x] The in-flight work (agent tools, web search, math text) landed at
+      `d0db9bb`. Branch `talk` from it; delete the untracked
+      `0.1.0-accd54d` pin folder (or commit it, if it is meant to stay).
 - [ ] Pin the T0 engine (`scripts/pin-engine.sh <commit> "vulkan hexagon"`).
       Check: the text chat's instrumented tests pass on the new AAR
       (`scripts/phone-test.sh`); `ENGINE.md` names the commit.
