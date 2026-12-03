@@ -1068,6 +1068,27 @@ Java_dev_aether_Duplex_nativeDone(JNIEnv *env, jclass cls, jlong handle) {
     return aether_duplex_done(((DuplexHandle *)(intptr_t)handle)->d) ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT jint JNICALL
+Java_dev_aether_Duplex_nativeEnded(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    return (jint)aether_duplex_ended(((DuplexHandle *)(intptr_t)handle)->d);
+}
+
+JNIEXPORT jint JNICALL
+Java_dev_aether_Duplex_nativePositions(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    return (jint)aether_duplex_positions(((DuplexHandle *)(intptr_t)handle)->d);
+}
+
+JNIEXPORT jint JNICALL
+Java_dev_aether_Duplex_nativeContext(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    return (jint)aether_duplex_context(((DuplexHandle *)(intptr_t)handle)->d);
+}
+
 /* The turn's text as UTF-8 bytes (Kotlin decodes them; real UTF-8, unlike
  * JNI's modified UTF-8). */
 JNIEXPORT jbyteArray JNICALL

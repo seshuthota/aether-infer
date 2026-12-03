@@ -129,6 +129,11 @@ class DuplexTest {
             // The live C ABI reads every row; the offline CLI hears its last one but does not read it.
             assertEquals("listening readings", want.getJSONArray("listening").length() + 1, listening)
             assertTrue("a turn is missing", answers.isNotEmpty())
+            // DE3: the room left. Every step feeds at least two rows (the user's and a
+            // frame), so the positions pass twice the steps and stay inside the context.
+            assertEquals("contextLength", 8192, duplex.contextLength)
+            assertTrue("positions ${duplex.positions} for ${duplex.frame()} frames", duplex.positions > 2 * (duplex.frame() - 1))
+            assertTrue("positions ${duplex.positions} inside the context", duplex.positions < duplex.contextLength - 256)
         } finally {
             duplex.close()
             visible.finish()

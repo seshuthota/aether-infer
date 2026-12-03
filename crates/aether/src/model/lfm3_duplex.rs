@@ -685,10 +685,14 @@ impl Duplex {
         self.k
     }
 
-    /// The LM positions the conversation has used.
-    #[cfg(test)]
+    /// The LM positions the conversation has used (every row fed so far).
     pub(crate) fn positions(&self) -> usize {
         self.pos
+    }
+
+    /// The LM positions the conversation may use.
+    pub(crate) fn context(&self) -> usize {
+        self.context
     }
 
     /// Whether the conversation has used its context but [`CONTEXT_ROOM`]

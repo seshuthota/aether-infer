@@ -145,7 +145,10 @@ int main(int argc, char **argv) {
     if (aether_duplex_finish(d, on_event, d) != AETHER_OK) {
         fprintf(stderr, "finish: %s\n", aether_last_error());
     }
-    printf("frames %u, %s\n", aether_duplex_frame(d), aether_duplex_done(d) ? "closed" : "audio ended");
+    static const char *ended[] = {"audio ended", "closed by the model", "context full", "stopped"};
+    int why = aether_duplex_ended(d);
+    printf("frames %u, positions %u of %u, %s\n", aether_duplex_frame(d), aether_duplex_positions(d), aether_duplex_context(d),
+           why >= 0 && why <= 3 ? ended[why] : "?");
     aether_duplex_close(d);
     free(samples);
     return 0;

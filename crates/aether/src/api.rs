@@ -939,6 +939,19 @@ impl DuplexSession {
         self.engine.is_full()
     }
 
+    /// The LM positions the conversation has used so far: about 25 a second
+    /// (two rows a step, a text slot one more). The conversation ends at
+    /// [`DuplexSession::context`] less 256 ([`DuplexSession::is_full`]), so
+    /// the two give the time left.
+    pub fn positions(&self) -> usize {
+        self.engine.positions()
+    }
+
+    /// The LM positions the conversation may use ([`LoadOptions::context`]).
+    pub fn context(&self) -> usize {
+        self.engine.context()
+    }
+
     /// The settings this session runs with.
     pub fn settings(&self) -> DuplexSettings {
         self.settings
@@ -5707,8 +5720,9 @@ mod tests {
         assert!(starts > 0, "q1's answer opened before the end");
         assert_eq!(starts, ends, "every turn closed");
         // The room left: no step ran past `context - CONTEXT_ROOM` by more than one step's rows.
-        assert!(s.engine.positions() <= context - lfm3_duplex::CONTEXT_ROOM + 16, "{} positions", s.engine.positions());
-        eprintln!("duplex at its context: {frame} frames, {} positions of {context}, {starts} turn(s)", s.engine.positions());
+        assert_eq!(s.context(), context);
+        assert!(s.positions() <= context - lfm3_duplex::CONTEXT_ROOM + 16, "{} positions", s.positions());
+        eprintln!("duplex at its context: {frame} frames, {} positions of {context}, {starts} turn(s)", s.positions());
     }
 
     /// The API's duplex conversation against the reference's greedy run, with

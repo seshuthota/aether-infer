@@ -60,8 +60,13 @@ duplex.listener = object : Duplex.Listener {
         /* the turn's text: duplex.detokenize(tokens) */
     }
     override fun onAudio(samples: FloatArray) { /* levels only; start() already plays it */ }
+    override fun onInput(samples: FloatArray) { /* the microphone's 80 ms block: a level, a recording */ }
+    override fun onEnded(reason: Duplex.EndReason, error: Throwable?) {
+        /* CLOSED, CONTEXT, STOPPED, MIC_LOST or FAILED: the end card; stop the service */
+    }
 }
-duplex.start()   // AudioRecord 16 kHz VOICE_COMMUNICATION + AudioTrack 24 kHz, three threads
+duplex.start(input = headsetMic, output = headset)   // both optional: setPreferredDevice
+/* duplex.positions / duplex.contextLength: the time left; duplex.liveStats: late steps, drops */
 /* ... */
 duplex.stop()
 duplex.close()
@@ -77,8 +82,11 @@ duplex.close()
 - Events arrive on the engine thread; keep the listener non-blocking,
   detokenize at `onTurnEnd` (not per token), and drive Compose state by
   posting to the main thread.
-- `stop()` rethrows a failure from one of its threads. The model closes a
-  conversation (`done()`); the screen should then show it ended and stop.
+- `stop()` rethrows a failure from one of its threads. `onEnded` says once
+  why a started conversation ended (the model closed it, the context
+  filled, `stop()`, the microphone failed, or a failure); the screen shows
+  it, and calls `stop()`/`close()` from its own thread, not from the
+  listener.
 - `push`/`finish` are the file path (an instrumented test, a "read a clip"
   demo); `start`/`stop` are the microphone. Do not mix them on one handle.
 

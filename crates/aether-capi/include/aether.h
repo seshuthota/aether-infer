@@ -593,6 +593,21 @@ uint32_t aether_duplex_frame(const AetherDuplex *d);
  * turns; a longer conversation needs a larger context. */
 int aether_duplex_done(const AetherDuplex *d);
 
+/* Why the conversation is over (aether_duplex_done): RUNNING (it is not),
+ * CLOSED (the model closed the turn), FULL (the context, but its last 256
+ * positions) or STOPPED (the callback returned 0). RUNNING for NULL. */
+#define AETHER_DUPLEX_RUNNING 0
+#define AETHER_DUPLEX_CLOSED 1
+#define AETHER_DUPLEX_FULL 2
+#define AETHER_DUPLEX_STOPPED 3
+int aether_duplex_ended(const AetherDuplex *d);
+
+/* The LM positions used so far (about 25 a second) and the positions the
+ * conversation may use; it ends at the second less 256, so together they
+ * give the time left. 0 for NULL. Not during another call on d. */
+uint32_t aether_duplex_positions(const AetherDuplex *d);
+uint32_t aether_duplex_context(const AetherDuplex *d);
+
 /* A turn's tokens as text (the speech markers and the turn's end tokens
  * dropped, UTF-8 bytes), as the CLI's --json writes it. *n_bytes is the
  * length; buf of cap bytes receives it (cap smaller is AETHER_ERR_ARGUMENT). */

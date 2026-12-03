@@ -1,6 +1,7 @@
 package dev.aether
 
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
@@ -53,7 +54,59 @@ class Duplex private constructor(@Volatile private var handle: Long) : AutoClose
 
         /** 24 kHz mono speech: a frame of a turn or a murmur's row, already at its gain. */
         fun onAudio(samples: FloatArray) {}
+
+        /**
+         * Under [start]: a block of the microphone's 16 kHz samples, as the engine takes it
+         * (before the steps it completes). For a level meter or a recording; it is a copy
+         * the listener may keep.
+         */
+        fun onInput(samples: FloatArray) {}
+
+        /**
+         * Under [start]: the conversation is over, once, after its tail and its open turns
+         * were delivered. [error] is the failure for [EndReason.MIC_LOST] and
+         * [EndReason.FAILED] (also thrown by [stop]). The speaker may still be playing the
+         * tail. Do not call [stop] or [close] from here (this is the engine thread).
+         */
+        fun onEnded(reason: EndReason, error: Throwable?) {}
     }
+
+    /** Why a [start]ed conversation ended ([Listener.onEnded]). */
+    enum class EndReason {
+        /** The model closed the turn. */
+        CLOSED,
+
+        /** The context is full but its last 256 positions; a longer talk needs a larger `context`. */
+        CONTEXT,
+
+        /** [stop] was called. */
+        STOPPED,
+
+        /** The microphone failed (`AudioRecord.read` returned an error: the input went away). */
+        MIC_LOST,
+
+        /** The engine or a listener threw. */
+        FAILED,
+    }
+
+    /**
+     * [start]'s loop so far: the engine's own time per 80 ms step (microphone waits
+     * excluded), and what the queues and the speaker lost.
+     */
+    data class LiveStats(
+        /** Steps the engine ran. */
+        val steps: Long,
+        /** Steps whose engine time passed 80 ms: the speech falls behind when they pile up. */
+        val lateSteps: Long,
+        /** The longest step's engine time. */
+        val maxStepMs: Double,
+        /** Microphone blocks (80 ms each) dropped because the engine fell 5 s behind. */
+        val micDropped: Long,
+        /** Speech blocks dropped because the speaker stalled. */
+        val audioDropped: Long,
+        /** The speaker's underruns ([AudioTrack.getUnderrunCount]). */
+        val underruns: Int,
+    )
 
     /** The KV cache's element format (the C ABI's `AETHER_KV_*`). */
     enum class KvCache { F32, F16 }
@@ -69,10 +122,35 @@ class Duplex private constructor(@Volatile private var handle: Long) : AutoClose
     var speakerUnderruns: Int = 0
         private set
 
+    /**
+     * The LM positions the conversation has used, as of the last [push]: about 25 a second.
+     * It ends at [contextLength] less 256, so the two give the time left. Safe from any
+     * thread (a cached value, not a call into the engine).
+     */
+    val positions: Int get() = cachedPositions
+
+    /** The LM positions the conversation may use (`context` at [open]). */
+    var contextLength: Int = 0
+        private set
+
+    /** [start]'s loop so far; safe from any thread. */
+    val liveStats: LiveStats
+        get() = LiveStats(
+            steps = steps.get(),
+            lateSteps = lateSteps.get(),
+            maxStepMs = maxStepNs.get() / 1e6,
+            micDropped = micDropped.get(),
+            audioDropped = audioDropped.get(),
+            underruns = track?.let { runCatching { it.underrunCount }.getOrNull() } ?: speakerUnderruns,
+        )
+
+    @Volatile private var cachedPositions = 0
+
     /** Feeds 16 kHz mono samples in [-1, 1] (any number) and delivers the steps they complete. */
     fun push(samples: FloatArray) {
         check(handle != 0L) { "the conversation is closed" }
         nativePush(handle, samples)
+        cachedPositions = nativePositions(handle)
     }
 
     /** The end of the audio: the held-back tail and the open turns. Idempotent. */
@@ -107,8 +185,14 @@ class Duplex private constructor(@Volatile private var handle: Long) : AutoClose
     private val micDropped = AtomicLong()
     private val audioDropped = AtomicLong()
     private val failure = AtomicReference<Throwable?>(null)
-    private var mic: AudioRecord? = null
-    private var track: AudioTrack? = null
+    private val micFailed = AtomicBoolean(false)
+    private val stopRequested = AtomicBoolean(false)
+    private val steps = AtomicLong()
+    private val lateSteps = AtomicLong()
+    private val maxStepNs = AtomicLong()
+    @Volatile private var mic: AudioRecord? = null
+
+    @Volatile private var track: AudioTrack? = null
     private var threads: List<Thread> = emptyList()
     private var engineThread: Thread? = null
 
@@ -119,8 +203,12 @@ class Duplex private constructor(@Volatile private var handle: Long) : AutoClose
      * Starts the microphone, the engine and the speaker. Needs the `RECORD_AUDIO`
      * permission (granted); throws [IllegalStateException] if the phone has no 16 kHz
      * input or 24 kHz output. Headphones only.
+     *
+     * [input] and [output] pin the route ([AudioRecord.setPreferredDevice],
+     * [AudioTrack.setPreferredDevice]; `null` leaves it to the system, which may move it
+     * when a device comes or goes). [usage] is the speaker's [AudioAttributes] usage.
      */
-    fun start() {
+    fun start(input: AudioDeviceInfo? = null, output: AudioDeviceInfo? = null, usage: Int = AudioAttributes.USAGE_MEDIA) {
         check(handle != 0L) { "the conversation is closed" }
         check(!started) { "a conversation starts once: open a new one" }
         check(running.compareAndSet(false, true)) { "already running" }
@@ -141,7 +229,7 @@ class Duplex private constructor(@Volatile private var handle: Long) : AutoClose
         val speaker = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setUsage(usage)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build(),
             )
@@ -161,6 +249,8 @@ class Duplex private constructor(@Volatile private var handle: Long) : AutoClose
             running.set(false)
             throw IllegalStateException("AudioTrack: no 24 kHz output")
         }
+        input?.let { record.setPreferredDevice(it) }
+        output?.let { speaker.setPreferredDevice(it) }
         mic = record
         track = speaker
         started = true
@@ -183,6 +273,7 @@ class Duplex private constructor(@Volatile private var handle: Long) : AutoClose
      */
     fun stop() {
         check(Thread.currentThread() !== engineThread) { "stop() from the listener would wait for itself" }
+        if (running.get()) stopRequested.set(true)
         running.set(false)
         if (mic == null && track == null && threads.isEmpty()) return
         try {
@@ -239,6 +330,7 @@ class Duplex private constructor(@Volatile private var handle: Long) : AutoClose
                 // ERROR_DEAD_OBJECT (the input went away), ERROR_INVALID_OPERATION, ...:
                 // retrying spins a core. End the conversation and report it at stop().
                 failure.compareAndSet(null, IllegalStateException("AudioRecord.read failed: $n"))
+                micFailed.set(true)
                 running.set(false)
                 offerLast(micQueue, END)
                 break
@@ -250,10 +342,24 @@ class Duplex private constructor(@Volatile private var handle: Long) : AutoClose
 
     private fun engineLoop() {
         try {
+            var frame = nativeFrame(handle)
             while (running.get()) {
                 val chunk = micQueue.poll(100, TimeUnit.MILLISECONDS) ?: continue
                 if (chunk.isEmpty()) break
+                listener?.onInput(chunk)
+                val t0 = System.nanoTime()
                 push(chunk)
+                val ns = System.nanoTime() - t0
+                // A block completes at most one step here (the first completes none).
+                val next = nativeFrame(handle)
+                val ran = (next - frame).toLong()
+                frame = next
+                if (ran > 0) {
+                    steps.addAndGet(ran)
+                    val per = ns / ran
+                    if (per > STEP_NS) lateSteps.addAndGet(ran)
+                    maxStepNs.accumulateAndGet(per) { a, b -> maxOf(a, b) }
+                }
                 if (done()) break
             }
         } catch (t: Throwable) {
@@ -267,9 +373,28 @@ class Duplex private constructor(@Volatile private var handle: Long) : AutoClose
             } catch (t: Throwable) {
                 failure.compareAndSet(null, t)
             }
+            val reason = endReason()
             running.set(false)
             // The speaker must see the end even when its queue is full.
             offerLast(audioQueue, END)
+            try {
+                listener?.onEnded(reason, failure.get())
+            } catch (t: Throwable) {
+                failure.compareAndSet(null, t)
+            }
+        }
+    }
+
+    /** Why the loop ended: the microphone, a failure, the model or the context, then stop(). */
+    private fun endReason(): EndReason = when {
+        micFailed.get() -> EndReason.MIC_LOST
+        failure.get() != null -> EndReason.FAILED
+        else -> when (nativeEnded(handle)) {
+            ENDED_CLOSED -> EndReason.CLOSED
+            ENDED_FULL -> EndReason.CONTEXT
+            // The callback returns 0 only after a listener threw, which is a failure above.
+            ENDED_STOPPED -> EndReason.FAILED
+            else -> EndReason.STOPPED
         }
     }
 
@@ -339,6 +464,14 @@ class Duplex private constructor(@Volatile private var handle: Long) : AutoClose
 
         /** 80 ms at 24 kHz. */
         private const val FRAME = 1_920
+
+        /** One step's budget. */
+        private const val STEP_NS = 80_000_000L
+
+        /** `aether_duplex_ended`'s values. */
+        private const val ENDED_CLOSED = 1
+        private const val ENDED_FULL = 2
+        private const val ENDED_STOPPED = 3
         private val END = FloatArray(0)
 
         /**
@@ -366,7 +499,7 @@ class Duplex private constructor(@Volatile private var handle: Long) : AutoClose
             // The shim keeps the object for its callback, so it needs it before
             // the handle exists.
             val duplex = Duplex(0)
-            duplex.handle = nativeOpen(
+            val handle = nativeOpen(
                 model.toByteArray(),
                 mmproj.toByteArray(),
                 sidecar.toByteArray(),
@@ -382,6 +515,9 @@ class Duplex private constructor(@Volatile private var handle: Long) : AutoClose
                 if (backchannels) 1 else 0,
                 duplex,
             )
+            duplex.handle = handle
+            duplex.contextLength = nativeContext(handle)
+            duplex.cachedPositions = nativePositions(handle)
             return duplex
         }
 
@@ -411,6 +547,12 @@ class Duplex private constructor(@Volatile private var handle: Long) : AutoClose
         private external fun nativeFrame(handle: Long): Int
         @JvmStatic
         private external fun nativeDone(handle: Long): Boolean
+        @JvmStatic
+        private external fun nativeEnded(handle: Long): Int
+        @JvmStatic
+        private external fun nativePositions(handle: Long): Int
+        @JvmStatic
+        private external fun nativeContext(handle: Long): Int
         @JvmStatic
         private external fun nativeDetokenize(handle: Long, tokens: IntArray, n: Int): ByteArray
         @JvmStatic

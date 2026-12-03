@@ -3,6 +3,8 @@ package dev.aether
 import android.content.Intent
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -34,16 +36,46 @@ class DuplexLiveTest {
         val visible = instrumentation.startActivitySync(intent)
         val duplex = Duplex.open(model.path, mmproj.path, sidecar.path, cores = "0-7", context = 8192, kvCache = Duplex.KvCache.F16)
         var listening = 0
+        var inputBlocks = 0
+        var inputSamples = 0L
+        val ended = java.util.concurrent.CopyOnWriteArrayList<Pair<Duplex.EndReason, Throwable?>>()
         duplex.listener = object : Duplex.Listener {
             override fun onListening(frame: Int, pStart: Float, pAudioStart: Float, pBc: Float, started: Boolean, backchannel: Boolean) {
                 listening++
             }
+
+            override fun onInput(samples: FloatArray) {
+                inputBlocks++
+                inputSamples += samples.size
+            }
+
+            override fun onEnded(reason: Duplex.EndReason, error: Throwable?) {
+                ended.add(reason to error)
+            }
         }
         try {
+            assertEquals("contextLength", 8192, duplex.contextLength)
+            val before = duplex.positions
             duplex.start()
             Thread.sleep(8_000)
+            val during = duplex.liveStats
             duplex.stop()
-            assertTrue("the engine stepped: ${duplex.frame()} frames, $listening listening steps", duplex.frame() > 20 && listening > 20)
+            val stats = duplex.liveStats
+            val frames = duplex.frame()
+            assertTrue("the engine stepped: $frames frames, $listening listening steps", frames > 20 && listening > 20)
+            // DE1: one end, after stop(), with no error.
+            assertEquals("one onEnded", 1, ended.size)
+            assertEquals("the reason", Duplex.EndReason.STOPPED, ended[0].first)
+            assertNull("no error", ended[0].second)
+            // DE2: the microphone's 80 ms blocks reached the listener, about 8 s of them.
+            assertTrue("$inputBlocks input blocks", inputBlocks > 20 && inputSamples == inputBlocks * 1_280L)
+            // DE3: two rows or more a step.
+            assertTrue("positions ${duplex.positions} from $before over $frames frames", duplex.positions - before >= 2 * (frames - 2))
+            // DE4: the steps counted are the frames stepped (the first push completes none).
+            assertEquals("steps", (frames - 1).toLong(), stats.steps)
+            assertTrue("late ${stats.lateSteps} of ${stats.steps}", stats.lateSteps <= stats.steps && stats.maxStepMs > 0.0)
+            assertTrue("live stats grow: $during then $stats", during.steps in 1..stats.steps)
+            android.util.Log.i("DuplexLiveTest", "frames $frames, positions ${duplex.positions}/${duplex.contextLength}, $stats")
         } finally {
             duplex.close()
             visible.finish()

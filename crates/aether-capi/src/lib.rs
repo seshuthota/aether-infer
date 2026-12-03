@@ -2787,6 +2787,72 @@ pub unsafe extern "C" fn aether_duplex_done(d: *const AetherDuplex) -> c_int {
     c_int::from(d.stopped || d.session.is_closed() || d.session.is_full())
 }
 
+/// [`aether_duplex_ended`]: the conversation still runs.
+pub const AETHER_DUPLEX_RUNNING: c_int = 0;
+/// [`aether_duplex_ended`]: the model closed the turn (`<|im_end|>`).
+pub const AETHER_DUPLEX_CLOSED: c_int = 1;
+/// [`aether_duplex_ended`]: the context is full but its last 256 positions.
+pub const AETHER_DUPLEX_FULL: c_int = 2;
+/// [`aether_duplex_ended`]: the callback returned 0.
+pub const AETHER_DUPLEX_STOPPED: c_int = 3;
+
+/// Why the conversation is over: `AETHER_DUPLEX_RUNNING` (it is not),
+/// `AETHER_DUPLEX_CLOSED`, `AETHER_DUPLEX_FULL` or `AETHER_DUPLEX_STOPPED`
+/// (the first that happened wins: a conversation that the callback stopped
+/// and that is also full says `STOPPED` only if the callback came first).
+/// `AETHER_DUPLEX_RUNNING` for null.
+///
+/// # Safety
+/// `d` null or as [`aether_duplex_open`]; not during another call on `d`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_duplex_ended(d: *const AetherDuplex) -> c_int {
+    if d.is_null() {
+        return AETHER_DUPLEX_RUNNING;
+    }
+    // SAFETY: caller's contract.
+    let d = unsafe { &*d };
+    if d.stopped {
+        AETHER_DUPLEX_STOPPED
+    } else if d.session.is_closed() {
+        AETHER_DUPLEX_CLOSED
+    } else if d.session.is_full() {
+        AETHER_DUPLEX_FULL
+    } else {
+        AETHER_DUPLEX_RUNNING
+    }
+}
+
+/// The LM positions the conversation has used: about 25 a second. It ends at
+/// [`aether_duplex_context`] less 256, so the two give the time left. 0 for
+/// null.
+///
+/// # Safety
+/// `d` null or as [`aether_duplex_open`]; not during another call on `d`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_duplex_positions(d: *const AetherDuplex) -> u32 {
+    if d.is_null() {
+        return 0;
+    }
+    // SAFETY: caller's contract.
+    let d = unsafe { &*d };
+    d.session.positions().min(u32::MAX as usize) as u32
+}
+
+/// The LM positions the conversation may use (the options' `context`). 0
+/// for null.
+///
+/// # Safety
+/// `d` null or as [`aether_duplex_open`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_duplex_context(d: *const AetherDuplex) -> u32 {
+    if d.is_null() {
+        return 0;
+    }
+    // SAFETY: caller's contract.
+    let d = unsafe { &*d };
+    d.session.context().min(u32::MAX as usize) as u32
+}
+
 /// A turn's tokens as text, as the CLI's `--json` writes it: the speech
 /// markers and the turn's end tokens dropped, the bytes UTF-8. `*n_bytes`
 /// is the length needed; `buf` of `cap` bytes receives them (`cap` smaller

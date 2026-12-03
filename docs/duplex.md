@@ -217,22 +217,34 @@ The C ABI (`crates/aether-capi/include/aether.h`) mirrors the Rust API:
   returns 0 to stop the conversation. `aether_duplex_finish` flushes the
   codec's tail and the open turns; `aether_duplex_frame` is the
   conversation's length in frames (the reference's `seq.k`);
-  `aether_duplex_done` says whether the model closed the turn or the
-  callback stopped it; `aether_duplex_detokenize` turns a turn's tokens
-  into text; `aether_duplex_close` frees the handle.
+  `aether_duplex_done` says whether the conversation is over (the model
+  closed the turn, the context is full but its last 256 positions, or the
+  callback stopped it) and `aether_duplex_ended` which of the three
+  (`AETHER_DUPLEX_CLOSED`, `_FULL`, `_STOPPED`; `_RUNNING` while it runs);
+  `aether_duplex_positions` and `aether_duplex_context` give the positions
+  used (about 25 a second) and allowed, so the time left;
+  `aether_duplex_detokenize` turns a turn's tokens into text;
+  `aether_duplex_close` frees the handle.
 - `crates/aether-capi/examples/c/duplex.c` is the smoke test:
   `cc -O2 -Iinclude examples/c/duplex.c -Ltarget/release -laether`; on
   `q1.wav` it prints the CLI's turn (4.64-9.68 s, 63 frames, the same text)
-  and `frames 131, audio ended`.
+  and `frames 131, positions 294 of 8192, audio ended`.
 
 Kotlin `dev.aether.Duplex` in the AAR wraps it: `Duplex.open(model, mmproj,
 sidecar, cores, context, kvCache, ...)` and a `Listener` with the same
 events (`onListening`, `onText`, `onTurnStart`, `onTurnEnd`, `onAudio`).
-`push`/`finish` drive it from a file; `start()`/`stop()` run the
-microphone (`AudioRecord`, `VOICE_COMMUNICATION`, 16 kHz mono float) and
-the speaker (`AudioTrack`, 24 kHz mono float) on their own threads with the
-engine on a third, a bounded ring between each (the drops are counted), and
-`speakerUnderruns` from the track at `stop`. `RECORD_AUDIO` is in the
+`push`/`finish` drive it from a file; `start(input, output, usage)`/`stop()`
+run the microphone (`AudioRecord`, `VOICE_COMMUNICATION`, 16 kHz mono
+float) and the speaker (`AudioTrack`, 24 kHz mono float, `USAGE_MEDIA`
+unless told otherwise; `input`/`output` pin the route with
+`setPreferredDevice`) on their own threads with the engine on a third, a
+bounded ring between each. Under `start` the listener also gets
+`onInput` (each 80 ms microphone block, as the engine takes it) and, once,
+`onEnded(reason, error)`: `CLOSED`, `CONTEXT`, `STOPPED`, `MIC_LOST` or
+`FAILED`. `positions` and `contextLength` give the room left (cached after
+each push, safe from any thread), and `liveStats` the loop's steps, the
+late ones (engine time over 80 ms), the longest, the drops and the
+speaker's underruns. `RECORD_AUDIO` is in the
 library's manifest but must be granted by the app at run time; headphones
 only, as there is no echo cancellation.
 
