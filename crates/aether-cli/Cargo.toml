@@ -30,10 +30,15 @@ serde_json = { version = "1", features = ["preserve_order"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 base64 = "0.22"
 tiny_http = "0.12"
+# `aether duplex --live` only: the microphone and the speaker. Not the
+# library's dependency, and not a default one (ALSA's headers are needed at
+# build time on Linux, CoreAudio is not, WASAPI is not).
+cpal = { version = "0.18", optional = true }
 
 [features]
 vulkan = ["aether/vulkan"]
 hexagon = ["aether/hexagon"]
+live = ["dep:cpal"]
 
 [lints]
 workspace = true

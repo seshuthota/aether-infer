@@ -88,6 +88,31 @@ pub fn write(rate: u32, samples: &[f32]) -> Vec<u8> {
     b
 }
 
+/// A stereo 16-bit PCM WAV of `left` and `right` (clamped to [-1, 1]),
+/// `left`'s length (a WAV needs both channels the same length).
+pub fn write_stereo(rate: u32, left: &[f32], right: &[f32]) -> Vec<u8> {
+    let n = left.len().min(right.len());
+    let data = (n * 4) as u32;
+    let mut b = Vec::with_capacity(44 + data as usize);
+    b.extend(b"RIFF");
+    b.extend((36 + data).to_le_bytes());
+    b.extend(b"WAVEfmt ");
+    b.extend(16u32.to_le_bytes());
+    b.extend(1u16.to_le_bytes()); // PCM
+    b.extend(2u16.to_le_bytes()); // stereo
+    b.extend(rate.to_le_bytes());
+    b.extend((rate * 4).to_le_bytes()); // bytes per second
+    b.extend(4u16.to_le_bytes()); // bytes per frame
+    b.extend(16u16.to_le_bytes());
+    b.extend(b"data");
+    b.extend(data.to_le_bytes());
+    for i in 0..n {
+        b.extend(((left[i].clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes());
+        b.extend(((right[i].clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes());
+    }
+    b
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

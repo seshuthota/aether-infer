@@ -518,6 +518,105 @@ int aether_chat_speech(AetherSession *session, const AetherAudioMessage *msgs, s
 /* Frees a synthesizer (NULL allowed). */
 void aether_synthesizer_close(AetherSynthesizer *s);
 
+
+/* ---- Full-duplex voice (LFM3-Audio; plans/lfm3-duplex.md) ----
+ *
+ * 16 kHz mono in, 24 kHz out, one 80 ms step at a time, on the CPU. The
+ * model is MAdel121/LFM3-Audio-2B-Full-Duplex with its LoRA merged and the
+ * reference's sidecar (duplex.json, next to earhead.safetensors): the
+ * weights, the clips and the ear head are that release's, which is
+ * non-commercial. An app loads the user's own files; nothing here is
+ * bundled. */
+
+typedef struct AetherDuplex AetherDuplex;
+
+/* What aether_duplex_open runs with. Fill it with
+ * aether_duplex_options_default, then change fields; size says how many
+ * bytes the caller has (fields are only added at the end). */
+typedef struct {
+    size_t size;
+    uint32_t context;       /* conversation tokens; 0: 4096 (about 2.7 min) */
+    int kv_cache;           /* AETHER_KV_F32 (0) or AETHER_KV_F16 (1) */
+    const char *cores;      /* as aether_open's; NULL / "" one unpinned thread */
+    int64_t seed;           /* -1 (default): the sidecar's (the reference's 0, a seed) */
+    float start_over;       /* an answer opens above this p_start; < 0: the sidecar's */
+    float end_over;         /* a frame ends the speech at this r; < 0: the sidecar's */
+    float bc_gain;          /* a murmur's gain; < 0: the sidecar's */
+    float text_penalty;     /* the text sampler's repetition penalty; < 0: the sidecar's */
+    int speech_top_k;       /* -1: the sidecar's; 0 the argmax (the reference's test input) */
+    int backchannels;       /* -1 (default) the sidecar's (on), 0 off, 1 on */
+} AetherDuplexOptions;
+
+/* Fills out with the defaults. */
+void aether_duplex_options_default(AetherDuplexOptions *out);
+
+/* One event of a step, as a JSON object, with the audio's samples when there
+ * are any (pcm at 24 kHz mono, n_pcm of them; NULL and 0 otherwise):
+ *
+ *   {"type":"listening","frame":F,"p_start":P,"p_audio_start":A,"p_bc":B,
+ *    "started":x,"backchannel":x}
+ *   {"type":"audio","samples":N}          the step's speech or murmur frame
+ *   {"type":"text","token":T}             a reply token
+ *   {"type":"turn_start","frame":F,"backchannel":x}
+ *   {"type":"turn_end","start":S,"end":E|null,"backchannel":x,
+ *    "by_itself":x,"r":R}                 r and end null when there is none
+ *
+ * event is only valid during the call. Return non-zero to continue, 0 to
+ * stop the conversation (later pushes do nothing). */
+typedef int (*AetherDuplexCallback)(const char *event, const float *pcm, size_t n_pcm, void *user);
+
+/* Opens a conversation on an LFM3-Audio GGUF (with its audio mmproj and the
+ * sidecar). opts NULL: the defaults. On the CPU; one conversation per
+ * handle, one call at a time. A model without the speech generator or a
+ * sidecar without a prompt is AETHER_ERR_UNSUPPORTED / AETHER_ERR_LOAD. */
+int aether_duplex_open(const char *model, const char *mmproj, const char *sidecar,
+                       const AetherDuplexOptions *opts, AetherDuplex **out);
+
+/* Feeds n samples of 16 kHz mono PCM in [-1, 1] and hands every event of the
+ * 80 ms steps they complete to cb, in order. Any number of samples a push;
+ * the session buffers its rows. Once the conversation is over
+ * (aether_duplex_done) a push does nothing. */
+int aether_duplex_push(AetherDuplex *d, const float *samples, size_t n,
+                       AetherDuplexCallback cb, void *user);
+
+/* The end of the audio: the codec's held-back tail, the turns still open,
+ * and nothing after. Idempotent; the events go to cb. */
+int aether_duplex_finish(AetherDuplex *d, AetherDuplexCallback cb, void *user);
+
+/* The frame index of the next step (the reference's seq.k): after a run,
+ * the conversation's length in 80 ms frames. 0 for NULL. */
+uint32_t aether_duplex_frame(const AetherDuplex *d);
+
+/* 1 when the conversation is over (the model closed the turn, the context
+ * is full but its last 256 positions, or the callback returned 0), else 0
+ * (also for NULL). Call aether_duplex_finish then for the tail and the open
+ * turns; a longer conversation needs a larger context. */
+int aether_duplex_done(const AetherDuplex *d);
+
+/* Why the conversation is over (aether_duplex_done): RUNNING (it is not),
+ * CLOSED (the model closed the turn), FULL (the context, but its last 256
+ * positions) or STOPPED (the callback returned 0). RUNNING for NULL. */
+#define AETHER_DUPLEX_RUNNING 0
+#define AETHER_DUPLEX_CLOSED 1
+#define AETHER_DUPLEX_FULL 2
+#define AETHER_DUPLEX_STOPPED 3
+int aether_duplex_ended(const AetherDuplex *d);
+
+/* The LM positions used so far (about 25 a second) and the positions the
+ * conversation may use; it ends at the second less 256, so together they
+ * give the time left. 0 for NULL. Not during another call on d. */
+uint32_t aether_duplex_positions(const AetherDuplex *d);
+uint32_t aether_duplex_context(const AetherDuplex *d);
+
+/* A turn's tokens as text (the speech markers and the turn's end tokens
+ * dropped, UTF-8 bytes), as the CLI's --json writes it. *n_bytes is the
+ * length; buf of cap bytes receives it (cap smaller is AETHER_ERR_ARGUMENT). */
+int aether_duplex_detokenize(AetherDuplex *d, const uint32_t *tokens, size_t n,
+                             char *buf, size_t cap, size_t *n_bytes);
+
+/* Frees a conversation (NULL allowed). */
+void aether_duplex_close(AetherDuplex *d);
+
 /* Message for the last error on this thread; valid until the next call. */
 const char *aether_last_error(void);
 

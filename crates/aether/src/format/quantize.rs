@@ -122,9 +122,21 @@ fn rows_into<B: Copy>(x: &[f32], cols: usize, per_row: usize, qw: Option<&[f32]>
 }
 
 /// Whether `llama-quantize` converts this tensor (`tensor_allows_quantization`
-/// for the dense models read here).
+/// for the dense models read here). LFM2's `shortconv.conv.weight` is a
+/// depthwise kernel of 7 taps, LFM3-VL's `conv2d_spatial.weight` is a
+/// depthwise Conv2d kernel (`CONV_2D_DW` takes F32 kernels), and an audio
+/// mmproj's `a.conv1d.*`, `conv_dw` and `a.gen.wav.quant.*` are small or feed
+/// f32 kernels: llama-quantize leaves them in their stored type, and so do we.
 fn is_matrix(name: &str, dims: &[usize]) -> bool {
-    dims.len() >= 2 && name.ends_with("weight") && !name.contains("_norm.weight")
+    dims.len() >= 2
+        && name.ends_with("weight")
+        && !name.contains("_norm.weight")
+        && !name.contains("ssm_conv1d")
+        && !name.contains("shortconv.conv.weight")
+        && !name.contains("conv2d_spatial.weight")
+        && !name.contains("conv_dw")
+        && !name.starts_with("a.conv1d.")
+        && !name.starts_with("a.gen.wav.quant.")
 }
 
 /// llama.cpp's tensor order (`weight_name_comparer`): tensors outside the
@@ -134,7 +146,7 @@ fn order_key(name: &str) -> (i64, &str) {
     (layer, name)
 }
 
-/// One tensor's values as f32 (from f32 or f16 data).
+/// One tensor's values as f32 (from f32, f16 or bf16 data; llama-quantize reads all three).
 fn floats(g: &Gguf, i: usize) -> io::Result<AlignedBuf> {
     let t = &g.tensors[i];
     let data = g.data(t)?;
@@ -143,7 +155,8 @@ fn floats(g: &Gguf, i: usize) -> io::Result<AlignedBuf> {
     match t.ty {
         GgmlType::F32 => out.iter_mut().zip(data.as_chunks::<4>().0).for_each(|(o, b)| *o = f32::from_le_bytes(*b)),
         GgmlType::F16 => out.iter_mut().zip(data.as_chunks::<2>().0).for_each(|(o, b)| *o = quant::f16_to_f32(u16::from_le_bytes(*b))),
-        ty => return Err(bad(format!("{}: {ty:?} input (only F32 and F16 are quantized)", t.name))),
+        GgmlType::BF16 => out.iter_mut().zip(data.as_chunks::<2>().0).for_each(|(o, b)| *o = f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16)),
+        ty => return Err(bad(format!("{}: {ty:?} input (only F32, F16 and BF16 are quantized)", t.name))),
     }
     Ok(buf)
 }

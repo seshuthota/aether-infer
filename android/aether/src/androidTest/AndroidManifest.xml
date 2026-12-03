@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- DuplexTest starts this so the process is visible: the phone's vendor
+             freezer pauses a backgrounded instrumentation process (plans/lfm3-duplex.md,
+             D8), and a resumed activity's process is exempt. -->
+        <activity
+            android:name="dev.aether.DuplexTestActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar" />
+    </application>
+</manifest>

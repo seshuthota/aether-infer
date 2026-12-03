@@ -200,9 +200,28 @@ impl AudioEncoder {
     /// last), then (if `point`) a 1 × 1 one, then SiLU: `[h'][w'][256]`.
     fn stage(&self, pool: Option<&ThreadPool>, x: &[f32], h: usize, w: usize, conv: &Conv3, point: Option<&Linear>) -> (Vec<f32>, usize, usize) {
         let (ho, wo) = (h.div_ceil(2), w.div_ceil(2));
-        let cin = if conv.depthwise { CONV } else { 1 };
         let mut y = vec![0f32; ho * wo * CONV];
-        par_chunks_mut(pool, &mut y, wo * CONV, &|r, row| {
+        let mut tmp = vec![0f32; ho * wo * CONV];
+        self.stage_into(pool, x, h, w, conv, point, &mut y, &mut tmp);
+        (y, ho, wo)
+    }
+
+    /// [`AudioEncoder::stage`] into caller buffers: `y` holds the output
+    /// (`h.div_ceil(2) · w.div_ceil(2) · 256`), `tmp` the same size.
+    fn stage_into(
+        &self,
+        pool: Option<&ThreadPool>,
+        x: &[f32],
+        h: usize,
+        w: usize,
+        conv: &Conv3,
+        point: Option<&Linear>,
+        y: &mut [f32],
+        tmp: &mut [f32],
+    ) -> (usize, usize) {
+        let (ho, wo) = (h.div_ceil(2), w.div_ceil(2));
+        let cin = if conv.depthwise { CONV } else { 1 };
+        par_chunks_mut(pool, &mut y[..ho * wo * CONV], wo * CONV, &|r, row| {
             for (c0, out) in row.chunks_exact_mut(CONV).enumerate() {
                 out.copy_from_slice(&conv.b);
                 for ky in 0..3 {
@@ -224,16 +243,15 @@ impl AudioEncoder {
                 }
             }
         });
-        let mut y = match point {
+        match point {
             Some(p) => {
-                let mut z = vec![0f32; y.len()];
-                p.run(pool, &mut z, &y, ho * wo);
-                z
+                p.run(pool, &mut tmp[..ho * wo * CONV], &y[..ho * wo * CONV], ho * wo);
+                par_chunks_mut(pool, &mut tmp[..ho * wo * CONV], CONV, &|_, row| silu(row));
+                y[..ho * wo * CONV].copy_from_slice(&tmp[..ho * wo * CONV]);
             }
-            None => y,
-        };
-        par_chunks_mut(pool, &mut y, CONV, &|_, row| silu(row));
-        (y, ho, wo)
+            None => par_chunks_mut(pool, &mut y[..ho * wo * CONV], CONV, &|_, row| silu(row)),
+        }
+        (ho, wo)
     }
 
     /// The encoder over one clip's features (`[frames][mels]`, from
@@ -290,6 +308,182 @@ impl AudioEncoder {
         self.proj2.run(pool, &mut out, &mid, n);
         tap("proj", &out);
         out
+    }
+}
+
+/// A running ear over 16 kHz samples (`plans/lfm3-duplex.md` D2): one
+/// projected row per 80 ms, emitted as soon as the samples the reference's
+/// `EarStream` reads for it have arrived (through `1280·j + 1519`), with the
+/// reference's per-token chunk RMS.
+///
+/// Bounded and allocation-free once warm: the mel tail (under `n_fft + hop`
+/// samples), the downsampler's last 16 mel frames (`8j − 8 .. 8j + 7`; zeros
+/// before the stream's first sample), the stack's `window − 1` keys and
+/// values per attention layer (the state trims itself), and fixed scratch.
+#[allow(dead_code)] // the duplex loop (D3) is the first caller outside the tests
+pub(crate) struct EarStream {
+    /// 16 kHz samples from `start`.
+    buf: Vec<f32>,
+    start: usize,
+    /// The next mel frame.
+    frame: usize,
+    /// The last 16 mel frames: frame `f` at `f % 16`.
+    ring: Vec<f32>,
+    /// The next ear token.
+    next: usize,
+    state: super::lfm_stack::StackState,
+    feats: Vec<f32>,
+    plane: Vec<f32>,
+    y1: Vec<f32>,
+    y2: Vec<f32>,
+    y3: Vec<f32>,
+    tmp: Vec<f32>,
+    flat: Vec<f32>,
+    row: Vec<f32>,
+    normed: Vec<f32>,
+    mid: Vec<f32>,
+    out: Vec<f32>,
+}
+
+impl AudioEncoder {
+    /// A fresh ear at sample 0 (the front end itself is [`crate::audio::LogMel::lfm3_audio`]).
+    #[allow(dead_code)] // the duplex loop (D3) is the first caller outside the tests
+    pub(crate) fn ear_stream(&self) -> EarStream {
+        let (mels, dim, lm) = (self.mels, self.stack.shape.dim, self.lm_dim);
+        let (h1, h2, h3) = (mels / 2, mels / 4, mels / 8);
+        EarStream {
+            buf: Vec::with_capacity(4096),
+            start: 0,
+            frame: 0,
+            ring: vec![0f32; 16 * mels],
+            next: 0,
+            state: self.stack.state(),
+            feats: Vec::with_capacity(32 * mels),
+            plane: vec![0f32; mels * 16],
+            y1: vec![0f32; h1 * 8 * CONV],
+            y2: vec![0f32; h2 * 4 * CONV],
+            y3: vec![0f32; h3 * 2 * CONV],
+            tmp: vec![0f32; h1 * 8 * CONV],
+            flat: vec![0f32; h3 * CONV],
+            row: vec![0f32; dim],
+            normed: vec![0f32; dim],
+            mid: vec![0f32; lm],
+            out: vec![0f32; lm],
+        }
+    }
+}
+
+#[allow(dead_code)] // the duplex loop (D3) is the first caller outside the tests
+impl EarStream {
+    /// The samples the stream has read through (the reference's
+    /// `EarStream.samples`), and the token count emitted.
+    pub(crate) fn position(&self) -> (usize, usize) {
+        let read = if self.next == 0 { 0 } else { 1280 * (self.next - 1) + 1520 };
+        (self.next, read)
+    }
+
+    /// The stream's own allocated bytes (buffers and carried state): flat in
+    /// steady state, the D2 memory check.
+    pub(crate) fn state_bytes(&self) -> usize {
+        let cap = |v: &Vec<f32>| v.capacity() * 4;
+        cap(&self.buf)
+            + cap(&self.ring)
+            + cap(&self.feats)
+            + cap(&self.plane)
+            + cap(&self.y1)
+            + cap(&self.y2)
+            + cap(&self.y3)
+            + cap(&self.tmp)
+            + cap(&self.flat)
+            + cap(&self.row)
+            + cap(&self.normed)
+            + cap(&self.mid)
+            + cap(&self.out)
+            + self.state.bytes()
+    }
+
+    /// Push arbitrary 16 kHz samples; each ear token that becomes complete
+    /// goes to `on_row(token, row, chunk_rms)` in order. Token `j` is
+    /// emitted by the push that brings sample `1280·j + 1519`, never before.
+    pub(crate) fn push(
+        &mut self,
+        mel: &crate::audio::LogMel,
+        enc: &AudioEncoder,
+        samples: &[f32],
+        pool: Option<&ThreadPool>,
+        on_row: &mut dyn FnMut(usize, &[f32], f32),
+    ) {
+        let (mels, hop, n_fft) = (enc.mels, mel.hop, mel.n_fft);
+        self.buf.extend_from_slice(samples);
+        loop {
+            let first = self.frame * hop;
+            if self.buf.len() + self.start < first + n_fft {
+                break;
+            }
+            let count = mel.stream_frames(self.buf.len() + self.start - first);
+            if count == 0 {
+                break;
+            }
+            self.feats.resize(count * mels, 0.0);
+            mel.frames_into(&self.buf[first - self.start..], count, &mut self.feats, pool);
+            for i in 0..count {
+                let f = self.frame + i;
+                let slot = (f % 16) * mels;
+                self.ring[slot..slot + mels].copy_from_slice(&self.feats[i * mels..(i + 1) * mels]);
+                // Token j's last mel frame is 8j + 7: the ring then holds 8j-8 .. 8j+7.
+                if self.next * 8 + 7 == f {
+                    self.token(enc, pool, on_row);
+                }
+            }
+            self.frame += count;
+        }
+        // Keep the next token's RMS history or the next frame's window, whichever is older.
+        let next_rms = if self.next == 0 { 0 } else { 1280 * self.next + 240 };
+        let keep = next_rms.min(self.frame * hop);
+        if keep > self.start {
+            self.buf.drain(..keep - self.start);
+            self.start = keep;
+        }
+    }
+
+    /// One ear token from the ring's 16 frames and the buffer's RMS window.
+    fn token(&mut self, enc: &AudioEncoder, pool: Option<&ThreadPool>, on_row: &mut dyn FnMut(usize, &[f32], f32)) {
+        let j = self.next;
+        let mels = enc.mels;
+        // The reference's buffer: from frame 0 for token 0 (the padded 8-frame
+        // plane), then the 16 frames 8j − 8 .. 8j + 7; the token is the last
+        // column, so the conv's edge padding is the buffer's, not the clip's.
+        let first = if j == 0 { 0 } else { 8 * j - 8 };
+        let width = 8 * j + 8 - first;
+        for t in 0..width {
+            let slot = ((first + t) % 16) * mels;
+            for m in 0..mels {
+                self.plane[m * width + t] = self.ring[slot + m];
+            }
+        }
+        let (h1, w1) = enc.stage_into(pool, &self.plane, mels, width, &enc.conv_in, None, &mut self.y1, &mut self.tmp);
+        let (h2, w2) = enc.stage_into(pool, &self.y1, h1, w1, &enc.conv_mid, Some(&enc.lin_mid), &mut self.y2, &mut self.tmp);
+        let (h3, w3) = enc.stage_into(pool, &self.y2, h2, w2, &enc.conv_end, Some(&enc.lin_end), &mut self.y3, &mut self.tmp);
+        debug_assert_eq!(h3, mels / 8);
+        // The last output column: the batch's flat layout is c · h + m per token.
+        for c in 0..CONV {
+            for m in 0..h3 {
+                self.flat[c * h3 + m] = self.y3[(m * w3 + w3 - 1) * CONV + c];
+            }
+        }
+        enc.lin_out.run(pool, &mut self.row, &self.flat, 1);
+        enc.stack.run_quiet(&mut self.row, &mut self.state, pool);
+        layer_norm(&mut self.normed, &self.row, &enc.proj_norm, PROJ_EPS);
+        enc.proj1.run(pool, &mut self.mid, &self.normed, 1);
+        self.mid.iter_mut().for_each(|v| *v = gelu_erf(*v));
+        enc.proj2.run(pool, &mut self.out, &self.mid, 1);
+        // The reference's chunk RMS: `[0, 1520)` for token 0, then `[1280j + 240, 1280j + 1520)`.
+        let (a, b) = if j == 0 { (0, 1520) } else { (1280 * j + 240, 1280 * j + 1520) };
+        let from = a - self.start;
+        let window = &self.buf[from..b - self.start];
+        let rms = (window.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / window.len() as f64).sqrt() as f32;
+        on_row(j, &self.out, rms);
+        self.next += 1;
     }
 }
 
@@ -423,6 +617,12 @@ impl DepthDecoder {
         self.codebook_size - 1
     }
 
+    /// The LM's hidden width (the frame embeddings' width).
+    #[allow(dead_code)] // D5's API is the first caller outside the tests
+    pub(crate) fn width(&self) -> usize {
+        self.lm_dim
+    }
+
     /// The logits of every codebook (`[codebooks][codebook_size]`) for the
     /// hidden state `h`, with `codes[c]` known where `!masked[c]`.
     pub(crate) fn logits(&self, h: &[f32], codes: &[usize], masked: &[bool], pool: Option<&ThreadPool>) -> Vec<f32> {
@@ -449,19 +649,60 @@ impl DepthDecoder {
         logits
     }
 
+    /// The first decoding pass's raw logits (`[12][2017]`) for `h`: every
+    /// codebook masked, the state the stop score `r` is read from
+    /// (`decide.first_pass`). MaskGIT's first pass is this same computation,
+    /// so [`DepthDecoder::frame_with`] takes them back instead of repeating it.
+    #[allow(dead_code)] // D5's API is the first caller outside the tests
+    pub(crate) fn stop_logits(&self, h: &[f32], pool: Option<&ThreadPool>) -> Vec<f32> {
+        let codes = vec![0usize; self.codebooks];
+        let masked = vec![true; self.codebooks];
+        self.logits(h, &codes, &masked, pool)
+    }
+
+    /// The stop score: the mean over the codebooks of `softmax(logits)[2016]`
+    /// in f32, from [`DepthDecoder::stop_logits`] (`decide.read`).
+    #[allow(dead_code)] // D5's API is the first caller outside the tests
+    pub(crate) fn stop_score(&self, logits: &[f32]) -> f32 {
+        let cs = self.codebook_size;
+        let mut r = 0f32;
+        for c in 0..self.codebooks {
+            let row = &logits[c * cs..(c + 1) * cs];
+            let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sum: f32 = row.iter().map(|&l| (l - mx).exp()).sum();
+            r += (row[self.eos_code()] - mx).exp() / sum;
+        }
+        r / self.codebooks as f32
+    }
+
     /// MaskGIT over one frame: the codebooks revealed in `order` over
     /// `MASKGIT_STEPS` passes (4, 4, 4 for 12), each pass running the
     /// decoder with the codebooks not yet revealed masked. `pick` chooses a
     /// codebook's code from its logits (it may change them: penalties,
-    /// temperature).
-    pub(crate) fn frame(&self, h: &[f32], order: &[usize], pick: &mut dyn FnMut(usize, &mut [f32]) -> usize, pool: Option<&ThreadPool>) -> Vec<usize> {
+    /// temperature). `first`, when given, is the already-computed first
+    /// pass ([`DepthDecoder::stop_logits`]) and saves that pass.
+    pub(crate) fn frame(
+        &self,
+        h: &[f32],
+        order: &[usize],
+        mut first: Option<&mut [f32]>,
+        pick: &mut dyn FnMut(usize, &mut [f32]) -> usize,
+        pool: Option<&ThreadPool>,
+    ) -> Vec<usize> {
         let (nc, cs) = (self.codebooks, self.codebook_size);
         assert_eq!(order.len(), nc);
         let mut codes = vec![0usize; nc];
         let mut masked = vec![true; nc];
         let mut start = 0;
-        for size in schedule(nc, MASKGIT_STEPS) {
-            let mut logits = self.logits(h, &codes, &masked, pool);
+        for (pass, size) in schedule(nc, MASKGIT_STEPS).into_iter().enumerate() {
+            let mut computed;
+            let logits: &mut [f32] = match pass {
+                0 if first.is_some() => first.take().expect("the first pass"),
+                _ => {
+                    computed = self.logits(h, &codes, &masked, pool);
+                    &mut computed
+                }
+            };
             for &c in &order[start..start + size] {
                 codes[c] = pick(c, &mut logits[c * cs..(c + 1) * cs]);
             }
@@ -803,6 +1044,14 @@ pub(crate) enum Slot<'a> {
 pub(crate) const INTERLEAVED_TEXT: usize = 6;
 pub(crate) const INTERLEAVED_AUDIO: usize = 12;
 
+/// One row of a duplex step: a text token, an ear row, a frame's embedding.
+#[allow(dead_code)] // D5's API is the first caller outside the tests
+#[derive(Clone, Copy)]
+pub(crate) enum Input<'a> {
+    Token(usize),
+    Embed(&'a [f32]),
+}
+
 /// The LM a speech reply runs on: the CPU's [`super::Transformer`], or a
 /// device's (`api.rs`). Each step leaves the hidden state after the final
 /// norm in [`SpeechLm::hidden`], for the depth decoder.
@@ -814,6 +1063,30 @@ pub(crate) trait SpeechLm {
     fn hidden(&self) -> &[f32];
     /// Threads for the depth decoder and the codec.
     fn pool(&self) -> Option<&ThreadPool>;
+
+    /// One pass over `inputs` at positions `pos ..` (the duplex step's
+    /// chunking: one call per pending group); the logits after the last row,
+    /// whose hidden [`SpeechLm::hidden`] returns. The CPU runs them as one
+    /// batched pass; a device backend may step them one by one, which is the
+    /// same arithmetic for a causal model.
+    #[allow(dead_code)] // D5's API is the first caller outside the tests
+    fn step_inputs(&mut self, inputs: &[Input<'_>], pos: usize) -> Result<&[f32], String> {
+        let last = inputs.len() - 1;
+        for (i, input) in inputs.iter().enumerate().take(last) {
+            match input {
+                Input::Token(t) => {
+                    self.step(*t, pos + i)?;
+                }
+                Input::Embed(row) => {
+                    self.step_embed(row, pos + i)?;
+                }
+            }
+        }
+        match inputs[last] {
+            Input::Token(t) => self.step(t, pos + last),
+            Input::Embed(row) => self.step_embed(row, pos + last),
+        }
+    }
 }
 
 impl SpeechLm for super::Transformer {
@@ -831,6 +1104,21 @@ impl SpeechLm for super::Transformer {
 
     fn pool(&self) -> Option<&ThreadPool> {
         super::Transformer::pool(self)
+    }
+
+    /// The duplex step's chunks as one batched embed pass
+    /// ([`Transformer::forward_batch_with`]).
+    #[allow(dead_code)] // D5's API is the first caller outside the tests
+    fn step_inputs(&mut self, inputs: &[Input<'_>], pos: usize) -> Result<&[f32], String> {
+        let mut tokens = vec![0usize; inputs.len()];
+        let mut embeds: Vec<(usize, &[f32])> = Vec::new();
+        for (i, input) in inputs.iter().enumerate() {
+            match input {
+                Input::Token(t) => tokens[i] = *t,
+                Input::Embed(row) => embeds.push((pos + i, row)),
+            }
+        }
+        Ok(self.forward_batch_with(&tokens, pos, &embeds))
     }
 }
 
@@ -884,7 +1172,7 @@ pub(crate) fn generate(
             let pool = lm.pool();
             // `pick` applies the codebook's penalties itself.
             let mut pick = |c: usize, l: &mut [f32]| audio[c].pick(l);
-            let mut codes = depth.frame(&hidden, &order(), &mut pick, pool);
+            let mut codes = depth.frame(&hidden, &order(), None, &mut pick, pool);
             if codes.contains(&eos_code) {
                 codes.fill(eos_code);
                 mode = Mode::Text;
@@ -1065,7 +1353,7 @@ mod tests {
                     k::argmax(l)
                 };
                 // Teacher forced: the reference's frames are the history.
-                let got = dd.frame(&hidden[f * 2048..(f + 1) * 2048], &order[f * nc..(f + 1) * nc], &mut pick, Some(&pool));
+                let got = dd.frame(&hidden[f * 2048..(f + 1) * 2048], &order[f * nc..(f + 1) * nc], None, &mut pick, Some(&pool));
                 let want = &codes[f * nc..(f + 1) * nc];
                 // The reference stores an end-of-audio frame as all 2016.
                 equal += usize::from(if want.contains(&2016) { got.contains(&2016) } else { got == want });
@@ -1337,5 +1625,359 @@ mod tests {
     #[test]
     fn lfm3_audio_codec_matches_transformers() {
         check_codec(F16, 1e-4, 100.0);
+    }
+
+    /// The D1 teacher-forced errors: the worst hidden over the replayed calls,
+    /// the first start reading, and the first speaking frame's `(r, pass logits)`.
+    struct Forced {
+        hidden: f32,
+        p_start: f32,
+        frame: Option<(f32, f32)>,
+    }
+
+    /// plans/lfm3-duplex.md D1: the reference's first duplex step, teacher-forced
+    /// into the LM. The golden's own rows (the 16 prefix ids, the ear rows, the
+    /// silence and text rows, the frame embeddings) are fed call by call with the
+    /// existing batched embed forward; every read's hidden is compared, then the
+    /// first start reading (`p_start`) and the first speaking frame's `r` and
+    /// first-pass logits. Returns the four errors: hidden (relative), p_start
+    /// (absolute), r (absolute) and pass-0 logits (relative).
+    fn check_duplex_forced(lm: &str, mmproj: &str, gold: &str) -> Option<Forced> {
+        use crate::weight::Format;
+        let (Some(lm), Some(mm), Some(gold)) = (host_golden(lm), host_golden(mmproj), golden(gold)) else { return None };
+        let st = SafeTensors::open(&gold).unwrap();
+        let cores: Vec<usize> = (0..std::thread::available_parallelism().map_or(4, |n| n.get()).min(8)).collect();
+        let mut s = crate::session::Session::open(&lm, None, 4096, Format::F32, Some(&cores)).unwrap();
+        let depth = DepthDecoder::load(&Gguf::open(&mm).unwrap()).unwrap();
+        let dim = depth.lm_dim;
+        let ints_of = |name: &str| ints(&st, name);
+        let (prompt, ear) = (ints_of("prompt"), get(&st, "ear.rows"));
+        let (row_off, row_kind, row_val, row_codes) = (ints_of("row.offset"), ints_of("row.kind"), ints_of("row.value"), ints_of("row.codes"));
+        let (call_kind, call_hidden) = (ints_of("call.kind"), get(&st, "call.hidden"));
+        let (frame_k, frame_r, frame_hidden) = (ints_of("frame.k"), get(&st, "frame.r"), get(&st, "frame.hidden"));
+        let (pass0_frame, pass0) = (ints_of("pass0.frame"), get(&st, "pass0.logits"));
+        let p_start_ref = get(&st, "listen.p_start");
+        let audio = s.text.token_id("<|audio|>").unwrap();
+        let audio_out = s.text.token_id("<|audio_out|>").unwrap();
+        let mixed_start = s.text.token_id("<|mixed_start|>").unwrap();
+        let vocab = s.model.config.vocab_size;
+        let mut pos = 0;
+        let mut worst_hidden = 0f32;
+        let mut first_logits = Vec::new();
+        let mut first_frame = None;
+        for i in 0..call_kind.len() {
+            let (a, b) = (row_off[i], row_off[i + 1]);
+            let mut tokens = vec![0usize; b - a];
+            let mut embeds: Vec<(usize, Vec<f32>)> = Vec::new();
+            let mut run: Option<(usize, Vec<f32>)> = None;
+            for r in a..b {
+                let at = pos + r - a;
+                if row_kind[r] == 1 || row_kind[r] == 2 {
+                    let row = if row_kind[r] == 1 {
+                        let j = row_val[r];
+                        ear[j * dim..(j + 1) * dim].to_vec()
+                    } else {
+                        let mut v = vec![0f32; dim];
+                        depth.frame_embedding(&row_codes[r * 12..(r + 1) * 12], &mut v);
+                        v
+                    };
+                    match &mut run {
+                        Some((_, v)) => v.extend_from_slice(&row),
+                        None => run = Some((at, row)),
+                    }
+                } else {
+                    if let Some((first, v)) = run.take() {
+                        embeds.push((first, v));
+                    }
+                    tokens[r - a] = if row_kind[r] == 0 { prompt[at] } else { row_val[r] };
+                }
+            }
+            if let Some((first, v)) = run.take() {
+                embeds.push((first, v));
+            }
+            let refs: Vec<(usize, &[f32])> = embeds.iter().map(|(f, v)| (*f, v.as_slice())).collect();
+            let logits = s.model.forward_batch_with(&tokens, pos, &refs).to_vec();
+            if i == 0 {
+                first_logits = logits.clone();
+                assert_eq!(first_logits.len(), vocab);
+            }
+            let hidden = s.model.hidden().to_vec();
+            worst_hidden = worst_hidden.max(rel(&hidden, &call_hidden[i * dim..(i + 1) * dim]));
+            pos += b - a;
+            if call_kind[i] == 2 {
+                first_frame = Some(i);
+                break;
+            }
+        }
+        let mut probs = first_logits;
+        probs[audio] = f32::NEG_INFINITY;
+        probs[audio_out] = f32::NEG_INFINITY;
+        let max = probs.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let sum: f64 = probs.iter().map(|&l| ((l - max) as f64).exp()).sum();
+        let p_start = (((probs[mixed_start] - max) as f64).exp() / sum) as f32;
+        let start = first_frame;
+        let mut frame = None;
+        if let Some(call) = start {
+            let h = s.model.hidden().to_vec();
+            let masked = vec![true; depth.codebooks];
+            let codes = vec![0usize; depth.codebooks];
+            let pass = depth.logits(&h, &codes, &masked, Some(&pool()));
+            let mut r = 0f64;
+            for c in 0..depth.codebooks {
+                let row = &pass[c * depth.codebook_size..(c + 1) * depth.codebook_size];
+                let mx = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let den: f64 = row.iter().map(|&l| ((l - mx) as f64).exp()).sum();
+                r += ((row[2016] - mx) as f64).exp() / den;
+            }
+            let r = (r / depth.codebooks as f64) as f32;
+            let hrel = rel(&h, &frame_hidden[0..dim]);
+            assert_eq!(frame_k[0], pass0_frame[0]);
+            let lrel = rel(&pass[..12 * depth.codebook_size], &pass0[..12 * depth.codebook_size]);
+            eprintln!(
+                "{gold:?} call {call}: frame hidden {hrel:.1e}, r {:.1e} (ours {r:.3e}, ref {:.3e}), pass0 {lrel:.1e}",
+                (r - frame_r[0]).abs(),
+                frame_r[0]
+            );
+            frame = Some(((r - frame_r[0]).abs(), lrel));
+        }
+        eprintln!(
+            "{gold:?}: {pos} rows, hidden {worst_hidden:.1e}, p_start {:.1e} (ours {p_start:.6}, ref {:.6}), frame {start:?}",
+            (p_start - p_start_ref[0]).abs(),
+            p_start_ref[0]
+        );
+        Some(Forced { hidden: worst_hidden, p_start: (p_start - p_start_ref[0]).abs(), frame })
+    }
+
+    /// D1: the merged GGUFs against the champion's first duplex step.
+    #[test]
+    fn lfm3_duplex_merged_first_step_matches_reference() {
+        let Some(f) = check_duplex_forced(
+            "lfm3-duplex/gguf/LFM3-Duplex-2B-F32.gguf",
+            "lfm3-duplex/gguf/mmproj-LFM3-Duplex-F32.gguf",
+            "lfm3-duplex/champion/q1.safetensors",
+        ) else {
+            return;
+        };
+        let (r, l) = f.frame.expect("the champion answers the clip, so it has a speaking frame");
+        assert!(f.hidden < 1e-3 && f.p_start < 1e-3 && r < 1e-4 && l < 1e-3, "hidden {:.2e}, p_start {:.2e}, r {r:.2e}, logits {l:.2e}", f.hidden, f.p_start);
+    }
+
+    // ---------------------------------------------------------------- D2
+
+    /// A 16 kHz mono 16-bit PCM WAV (the duplex clips' format).
+    fn wav(path: &std::path::Path) -> Vec<f32> {
+        crate::testutil::wav16(path)
+    }
+
+    /// Stream `x` in `chunks` (cycled) through a fresh ear; returns the rows
+    /// (token-major), each token's chunk RMS, the pushed sample count at which
+    /// each row appeared, and the cumulative push counts.
+    fn stream_ear(enc: &AudioEncoder, x: &[f32], chunks: &[usize], pool: Option<&ThreadPool>) -> (Vec<f32>, Vec<f32>, Vec<usize>, Vec<usize>) {
+        let mel = LogMel::lfm3_audio();
+        let mut ear = enc.ear_stream();
+        let (mut rows, mut rms, mut at, mut cums) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut pushed = 0usize;
+        let mut c = 0usize;
+        while pushed < x.len() {
+            let n = chunks[c % chunks.len()].min(x.len() - pushed);
+            c += 1;
+            ear.push(&mel, enc, &x[pushed..pushed + n], pool, &mut |j, row, r| {
+                assert_eq!(j, rms.len(), "tokens in order");
+                rows.extend_from_slice(row);
+                rms.push(r);
+                at.push(pushed + n);
+            });
+            pushed += n;
+            cums.push(pushed);
+        }
+        (rows, rms, at, cums)
+    }
+
+    /// D2: the streaming ear against the reference's `EarStream` rows and chunk
+    /// RMS on all four clips, in both the champion and the bc-lowline goldens:
+    /// arbitrary chunk sizes (1, 10 ms, 20 ms, 80 ms, a mixed one, random
+    /// 1–4000) give identical rows, and token `j` appears exactly in the push
+    /// that brings sample `1280·j + 1519`.
+    #[test]
+    fn lfm3_duplex_ear_stream_matches_reference() {
+        let Some(mm) = host_golden("lfm3-audio/gguf/mmproj-LFM3-Audio-2B-F16.gguf") else { return };
+        let enc = AudioEncoder::open(&mm).unwrap();
+        let pool = pool();
+        let mut rnd = vec![0usize; 97];
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        for r in &mut rnd {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            *r = 1 + (seed >> 33) as usize % 4000;
+        }
+        let patterns: Vec<&[usize]> = vec![&[1], &[160], &[320], &[1280], &[160, 320], &rnd];
+        for clip in ["q1", "long-pauses", "barge-in", "monologue"] {
+            let Some(p) = golden(&format!("lfm3-duplex/clips/{clip}.wav")) else { return };
+            let x = wav(&p);
+            let mut gold = Vec::new();
+            for v in ["champion", "bc-lowline"] {
+                let Some(g) = golden(&format!("lfm3-duplex/{v}/{clip}.safetensors")) else { return };
+                let st = SafeTensors::open(&g).unwrap();
+                gold.push((v, get(&st, "ear.rows"), get(&st, "ear.rms")));
+            }
+            assert_eq!(gold[0].1, gold[1].1, "{clip}: champion and bc-lowline ear rows differ");
+            assert_eq!(gold[0].2, gold[1].2, "{clip}: champion and bc-lowline chunk RMS differ");
+            let n = gold[0].1.len() / 2048;
+            assert_eq!(gold[0].2.len(), n);
+            let (mut worst, mut wr) = (0f32, 0f32);
+            for chunks in &patterns {
+                let (rows, rms, at, cums) = stream_ear(&enc, &x, chunks, Some(&pool));
+                assert_eq!(rows.len(), n * 2048, "{clip} {chunks:?}: {} tokens, the reference has {n}", rows.len() / 2048);
+                worst = worst.max(rel(&rows, &gold[0].1));
+                wr = wr.max(rms.iter().zip(&gold[0].2).fold(0f32, |m, (a, b)| m.max((a - b).abs() / b.abs().max(1e-6))));
+                for j in 0..n {
+                    let ready = 1280 * j + 1520;
+                    let exact = *cums.iter().find(|&&c| c >= ready).unwrap();
+                    assert_eq!(at[j], exact, "{clip} {chunks:?}: token {j} appeared at {} samples, not {exact}", at[j]);
+                }
+            }
+            eprintln!("{clip}: {n} tokens, rows {worst:.1e}, rms {wr:.1e}");
+            assert!(worst < 1e-5, "{clip}: streamed rows off by {worst:.2e}");
+            assert!(wr < 1e-5, "{clip}: chunk RMS off by {wr:.2e}");
+        }
+    }
+
+    /// D2: the streamed rows equal the whole-clip encode on every complete
+    /// token (the whole clip pads its last, partial window; the stream waits
+    /// for the samples).
+    #[test]
+    fn lfm3_duplex_ear_stream_equals_whole_clip() {
+        let Some(mm) = host_golden("lfm3-audio/gguf/mmproj-LFM3-Audio-2B-F16.gguf") else { return };
+        let enc = AudioEncoder::open(&mm).unwrap();
+        let pool = pool();
+        let mel = LogMel::lfm3_audio();
+        for clip in ["q1", "long-pauses", "barge-in", "monologue"] {
+            let Some(p) = golden(&format!("lfm3-duplex/clips/{clip}.wav")) else { return };
+            let x = wav(&p);
+            let (rows, ..) = stream_ear(&enc, &x, &[1280], Some(&pool));
+            let whole = enc.encode(&mel.features_clip(&x, Some(&pool)), Some(&pool), &mut |_, _| {});
+            let n = rows.len() / 2048;
+            assert!(whole.len() > n * 2048, "{clip}: the whole clip emits its tail token");
+            let worst = rel(&rows, &whole[..n * 2048]);
+            eprintln!("{clip}: {n} streamed tokens == whole clip, {worst:.1e}");
+            assert!(worst < 1e-6, "{clip}: streamed rows off the whole clip by {worst:.2e}");
+        }
+    }
+
+    /// D2: ten minutes of a looped clip. The stream's state stays the same
+    /// size, every repetition after the first repeats its rows, and a fresh
+    /// stream fed the last 6 s reproduces the tail once its own 32-token
+    /// window is full.
+    #[test]
+    fn lfm3_duplex_ear_stream_state_is_bounded() {
+        let Some(mm) = host_golden("lfm3-audio/gguf/mmproj-LFM3-Audio-2B-F16.gguf") else { return };
+        let enc = AudioEncoder::open(&mm).unwrap();
+        let pool = pool();
+        let mel = LogMel::lfm3_audio();
+        let Some(p) = golden("lfm3-duplex/clips/monologue.wav") else { return };
+        let x = wav(&p);
+        // a whole number of tokens, so every repetition starts on the token grid
+        let x = &x[..x.len() / 1280 * 1280];
+        let reps = (600 * 16000) / x.len() + 1;
+        let mut ear = enc.ear_stream();
+        let (mut second, mut last) = (Vec::new(), Vec::new());
+        let mut bytes = Vec::new();
+        for r in 0..reps {
+            let mut rows = Vec::new();
+            ear.push(&mel, &enc, x, Some(&pool), &mut |_, row, _| rows.extend_from_slice(row));
+            bytes.push(ear.state_bytes());
+            if r == 1 {
+                second = rows.clone();
+            }
+            if r + 1 == reps {
+                last = rows;
+            }
+        }
+        let at_end = *bytes.last().unwrap();
+        assert_eq!(bytes[2], at_end, "state {} bytes at 20 s, {} at 10 min", bytes[2], at_end);
+        let loop_rel = rel(&second, &last);
+        let window = 192000.min(x.len());
+        let (fresh, ..) = stream_ear(&enc, &x[x.len() - window..], &[160], Some(&pool));
+        let (n, m) = (last.len() / 2048, fresh.len() / 2048);
+        let k = 30.min(m);
+        let tail = rel(&last[(n - k) * 2048..], &fresh[(m - k) * 2048..]);
+        for skip in [32usize, 64] {
+            let j = m - k - skip;
+            eprintln!("  fresh from token {j}: {:.1e}", rel(&last[(n - k - skip) * 2048..(n - skip) * 2048], &fresh[(m - k - skip) * 2048..(m - skip) * 2048]));
+        }
+        eprintln!("10 min: state {at_end} bytes flat; loop rows {loop_rel:.1e}; fresh-window tail {tail:.1e}");
+        assert!(loop_rel < 1e-4, "a looped repetition differs: {loop_rel:.2e}");
+        assert!(tail < 1e-3, "a fresh window's tail differs: {tail:.2e}");
+    }
+
+    /// D2: no allocation per pushed chunk once the buffers are warm. Run with
+    /// one test thread: the counter is global.
+    #[test]
+    fn lfm3_duplex_ear_stream_does_not_allocate() {
+        use crate::test_alloc::{COUNT, ON};
+        use std::sync::atomic::Ordering;
+        let Some(mm) = host_golden("lfm3-audio/gguf/mmproj-LFM3-Audio-2B-F16.gguf") else { return };
+        let enc = AudioEncoder::open(&mm).unwrap();
+        let mel = LogMel::lfm3_audio();
+        let Some(p) = golden("lfm3-duplex/clips/q1.wav") else { return };
+        let x = wav(&p);
+        let mut ear = enc.ear_stream();
+        // two passes warm the buffers (the second grows the sample buffer by the
+        // tail the first leaves, which the trim keeps)
+        for _ in 0..2 {
+            ear.push(&mel, &enc, &x, None, &mut |_, _, _| {});
+        }
+        let mut rows = vec![0f32; 2048 * 256];
+        let mut n = 0usize;
+        COUNT.store(0, Ordering::SeqCst);
+        ON.store(true, Ordering::SeqCst);
+        ear.push(&mel, &enc, &x, None, &mut |_, row, _| {
+            rows[n * 2048..(n + 1) * 2048].copy_from_slice(row);
+            n += 1;
+        });
+        ON.store(false, Ordering::SeqCst);
+        let count = COUNT.load(Ordering::SeqCst);
+        eprintln!("{count} allocations for {n} tokens");
+        assert_eq!(count, 0, "{count} allocations for {n} tokens");
+    }
+
+    /// D2, informative: per-token time on the PC, for the f32 maths on the
+    /// F16 mmproj and with the mmproj's stored types (Q8_0). The budget is D6.
+    #[test]
+    fn lfm3_duplex_ear_stream_time() {
+        let Some(p) = golden("lfm3-duplex/clips/long-pauses.wav") else { return };
+        let x = wav(&p);
+        let mel = LogMel::lfm3_audio();
+        let pool = pool();
+        for (name, path) in
+            [("F16 mmproj (f32)", "lfm3-audio/gguf/mmproj-LFM3-Audio-2B-F16.gguf"), ("Q8_0 mmproj (stored)", "lfm3-audio/gguf/mmproj-LFM3-Audio-2B-Q8_0.gguf")]
+        {
+            let Some(mm) = host_golden(path) else { return };
+            let enc = AudioEncoder::open(&mm).unwrap();
+            let mut ear = enc.ear_stream();
+            ear.push(&mel, &enc, &x, Some(&pool), &mut |_, _, _| {});
+            let t = std::time::Instant::now();
+            let mut tokens = 0usize;
+            for _ in 0..3 {
+                ear.push(&mel, &enc, &x, Some(&pool), &mut |_, _, _| tokens += 1);
+            }
+            let per = t.elapsed().as_secs_f64() / tokens as f64;
+            eprintln!("{name}: {:.2} ms per token ({:.1}x real time)", per * 1e3, per / 0.08);
+        }
+    }
+
+    /// D1: the untouched GGUFs against the reference with no adapter — the loader
+    /// changed no number.
+    #[test]
+    fn lfm3_duplex_base_first_step_matches_reference() {
+        let Some(f) = check_duplex_forced(
+            "lfm3-audio/gguf/LFM3-Audio-2B-BF16.gguf",
+            "lfm3-audio/gguf/mmproj-LFM3-Audio-2B-F16.gguf",
+            "lfm3-duplex/no-adapter/q1.safetensors",
+        ) else {
+            return;
+        };
+        // the base never starts speaking on a continuous stream (the README)
+        assert!(f.frame.is_none(), "the untouched model answered the clip");
+        assert!(f.hidden < 1e-3 && f.p_start < 1e-3, "hidden {:.2e}, p_start {:.2e}", f.hidden, f.p_start);
     }
 }

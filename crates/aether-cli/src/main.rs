@@ -12,6 +12,8 @@
 //!   aether imatrix -m MODEL -f TEXT -o OUT   as llama-imatrix
 //!   aether transcribe -m DIR -f AUDIO.wav    as whisper.cpp's whisper-cli
 //!   aether speak -m DIR -p TEXT -o OUT.wav   text to speech (Qwen3-TTS; llama-tts's -p / -o)
+//!   aether duplex -m MODEL --mmproj MM --duplex duplex.json -f IN.wav
+//!                                             a full-duplex voice conversation (LFM3-Audio)
 //!
 //! The bare form below keeps llama2.c's `run` flags (the learning track's
 //! comparisons with llama2.c use it); `-t`, `-p`, `-c`, `-i` and `-n` mean
@@ -99,6 +101,7 @@
 mod args;
 mod bench;
 mod decide;
+mod duplex;
 mod images;
 mod multipart;
 mod perplexity;
@@ -129,6 +132,7 @@ fn main() {
         Some("decide") => decide::main(rest(all)),
         Some("transcribe") => transcribe::main(rest(all)),
         Some("speak") => speak::main(rest(all)),
+        Some("duplex") => duplex::main(rest(all)),
         Some("quantize") => quantize::main(rest(all)),
         Some("imatrix") => quantize::imatrix(rest(all)),
         Some("-h" | "--help") => help(),
@@ -151,6 +155,7 @@ fn help() {
   aether decide -m MODEL -f REQUEST.json        typed answers from a decision model (JSON)
   aether transcribe -m MODEL -f AUDIO.wav       speech to text (whisper.cpp's flags; Whisper, Moonshine, LFM3-Audio)
   aether speak -m TTS -p TEXT -o OUT.wav        text to speech (Qwen3-TTS, LFM3-Audio)
+  aether duplex -m MODEL --mmproj MM --duplex SIDECAR -f IN.wav   full-duplex voice chat (LFM3-Audio; docs/duplex.md)
   aether imatrix -m MODEL -f TEXT -o OUT        importance matrix (llama-imatrix's)
   aether MODEL [-i PROMPT] [-t temp] ...        the llama2.c-style form (its flags: see main.rs)
 

@@ -27,7 +27,9 @@
 //! Deliberate shapes: a [`Model`] is a shared handle and
 //! [`Model::session`] borrows it, so sessions on the CPU share one copy of
 //! the weights (the GPU and the DSP make one session at a time); the
-//! sampling fields are `Option`, where `None` is the family's default;
+//! sampling fields are `Option`, where `None` is the family's default (a
+//! duplex conversation's own options follow the same rule, except the two
+//! that are not a model default: its murmurs and its offset);
 //! `emit` takes bytes, not `&str`, because a character can span tokens;
 //! `seed` 0 means "from the clock"; [`Backend::Dsp`] carries its load
 //! directory and thread count.
@@ -50,7 +52,8 @@ use crate::model::Transformer;
 use crate::model::codec12hz::Codec;
 use crate::model::config::Config;
 pub use crate::model::kvcache::KvCache;
-use crate::model::lfm3_audio::{Lfm3Audio, SpeechIds};
+use crate::model::lfm3_audio::{EarStream, Lfm3Audio, SpeechIds};
+use crate::model::lfm3_duplex::{self, Duplex as DuplexEngine, Event as DuplexStepEvent, Head, StepOut};
 use crate::model::moonshine::Moonshine;
 use crate::model::qwen3tts::{self, Qwen3Tts};
 pub use crate::model::sampler::{Penalties, Sampler};
@@ -599,6 +602,15 @@ impl Model {
     }
 
     fn open(&self, cores: Option<&[usize]>) -> Result<Session, Error> {
+        let (engine, draft) = self.engine(cores)?;
+        Ok(Session { shared: Arc::clone(&self.shared), engine: ManuallyDrop::new(engine), draft, history: Vec::new(), images: Vec::new() })
+    }
+
+    /// The engine a new session runs: the idle one when there is one, else a
+    /// fresh model state on the CPU (or the GPU / the DSP, when loaded
+    /// there). Taken out of the model's idle slot here; the session puts it
+    /// back when it drops.
+    fn engine(&self, cores: Option<&[usize]>) -> Result<(Engine, Option<Drafter>), Error> {
         let pool = |c: &[usize]| ThreadPool::new(c).map_err(|e| Error::new(ErrorKind::Backend, format!("the session's threads: {e}")));
         // Made before the idle engine is taken, so a failure loses nothing.
         let mut own = cores.map(pool).transpose()?;
@@ -624,7 +636,402 @@ impl Model {
         if let (Some(p), Engine::Cpu(s)) = (own, &mut engine) {
             s.model.set_pool(p);
         }
-        Ok(Session { shared: Arc::clone(&self.shared), engine: ManuallyDrop::new(engine), draft, history: Vec::new(), images: Vec::new() })
+        Ok((engine, draft))
+    }
+}
+
+/// What a [`DuplexSession`] hands back for one step or for the end of the
+/// audio: the model's reply and murmurs, and the conversation's turns.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DuplexEvent {
+    /// 24 kHz mono samples from the model: a reply's frame, a backchannel
+    /// clip's row, or a tail the codec was holding back. A backchannel's
+    /// samples are already scaled by [`DuplexOptions::bc_gain`], as the
+    /// reference's `on_step` hands them over.
+    Audio(Vec<f32>),
+    /// One text token of a reply, in order. Decode a turn's with
+    /// [`DuplexSession::detokenize`].
+    Text(u32),
+    /// A turn opened at this frame (80 ms each); `backchannel` marks a
+    /// murmur.
+    TurnStart { frame: usize, backchannel: bool },
+    /// A turn closed: where it started, where it ended (`None`: the audio
+    /// ran out or a text token closed the turn; [`DuplexSession::is_closed`]
+    /// tells them apart), whether the model ended it itself, and its stop
+    /// reading `r` (NaN unless a stop frame ended it).
+    TurnEnd { start: usize, end: Option<usize>, backchannel: bool, by_itself: bool, r: f32 },
+    /// A listening step's readings, as the reference's own log records them.
+    Listening(Listening),
+}
+
+/// A listening step's readings ([`DuplexEvent::Listening`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Listening {
+    pub frame: usize,
+    /// `p(<|mixed_start|>)`: an answer above [`DuplexOptions::start_over`].
+    pub p_start: f32,
+    /// The model's `p(<|audio_start|>)` (the reference logs it beside
+    /// `p_start`).
+    pub p_audio_start: f32,
+    /// The backchannel reading after its gates (the ear head's) or the
+    /// model's own.
+    pub p_bc: f32,
+    pub started: bool,
+    pub backchannel: bool,
+}
+
+/// What a [`DuplexSession`] is run with; `None` takes the sidecar's value,
+/// which is the reference's champion.
+#[derive(Debug, Clone)]
+pub struct DuplexOptions {
+    /// The sampler's seed (`0` is a seed too here: the reference's default).
+    pub seed: Option<u64>,
+    /// An answer opens above this `p_start`.
+    pub start_over: Option<f32>,
+    /// A frame ends the speech at this `r` or above.
+    pub end_over: Option<f32>,
+    /// Murmurs at all; off, the model still logs its readings. Not a
+    /// sidecar setting: the reference's champion murmurs.
+    pub backchannels: bool,
+    /// A murmur's clip plays at this gain.
+    pub bc_gain: Option<f32>,
+    /// The text sampler's repetition penalty.
+    pub text_penalty: Option<f32>,
+    /// The speech samplers' top-k; 1 is the argmax, the reference's `greedy`
+    /// test input, which is how the engine's output is compared with it.
+    pub speech_top_k: Option<usize>,
+    /// The listening offset (`u(k − offset)`); the reference's 1, and the
+    /// only value the engine runs so far ([`ErrorKind::Unsupported`]
+    /// otherwise).
+    pub offset: usize,
+}
+
+impl Default for DuplexOptions {
+    fn default() -> DuplexOptions {
+        DuplexOptions { seed: None, start_over: None, end_over: None, backchannels: true, bc_gain: None, text_penalty: None, speech_top_k: None, offset: 1 }
+    }
+}
+
+/// The settings a [`DuplexSession`] runs with: the sidecar's (the
+/// reference's champion) with the caller's overrides applied, for logging
+/// beside the turns.
+#[derive(Debug, Clone, Copy)]
+pub struct DuplexSettings {
+    pub start_over: f32,
+    pub end_over: f32,
+    pub bc_over: Option<f32>,
+    pub bc_gain: f32,
+    pub bc_refractory: usize,
+    pub text_penalty: f32,
+    pub speech_top_k: usize,
+    pub seed: u64,
+    pub offset: usize,
+    pub backchannels: bool,
+    /// Whether the sidecar carries an ear head (the reference's murmurs).
+    pub has_head: bool,
+}
+
+impl Drop for DuplexSession {
+    fn drop(&mut self) {
+        // SAFETY: the engine is not used after this, and drop runs once.
+        let engine = unsafe { ManuallyDrop::take(&mut self.lm) };
+        let mut idle = self.model.shared.idle.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.is_none() {
+            *idle = Some(Idle { engine, draft: self.draft.take() });
+        }
+    }
+}
+
+/// A full-duplex conversation: 16 kHz audio in, text tokens and 24 kHz audio
+/// out, one 80 ms step at a time, on LFM3-Audio with its audio mmproj and
+/// the reference's sidecar (`duplex.json`, next to `earhead.safetensors`).
+///
+/// The reference is `duplex/conversation.py`'s `converse`; the engine is
+/// `model/lfm3_duplex.rs`. The audio in is the user's microphone or a file
+/// at 16 kHz; pushes may be any length (the front end buffers its 80 ms).
+/// The conversation listens, answers when the start reading passes its bar,
+/// speaks, and murmurs when the ear head hears a short acknowledgement
+/// (`backchannels`).
+pub struct DuplexSession {
+    model: Model,
+    /// The LM's own state, taken from the model's idle slot and returned to
+    /// it when the session drops.
+    lm: ManuallyDrop<Engine>,
+    /// A draft model the loaded model carried; unused by a conversation,
+    /// kept to go back with the engine.
+    draft: Option<Drafter>,
+    engine: DuplexEngine,
+    /// The ids a turn's text never shows (the speech markers, the turn's
+    /// ends): `eval/demo.py`'s `skip_special_tokens=True`.
+    special: Vec<u32>,
+    ear: EarStream,
+    media: Arc<Lfm3Audio>,
+    settings: DuplexSettings,
+    /// The model closed the turn: the reference's `TURN_CLOSED`.
+    closed: bool,
+    /// The audio ran out: the session takes nothing more.
+    finished: bool,
+}
+
+impl DuplexSession {
+    /// Opens a conversation on `model` (an LFM3-Audio model with its audio
+    /// mmproj, loaded as [`Model`]) from the sidecar `sidecar`
+    /// (`duplex.json`; the ear head's weights are `earhead.safetensors` in
+    /// the same directory). The CPU runs it for now. A model without a
+    /// speech generator, or a sidecar without a prompt, is
+    /// [`ErrorKind::Unsupported`] or [`ErrorKind::Load`].
+    pub fn open(model: &Model, sidecar: impl AsRef<Path>, opts: &DuplexOptions) -> Result<DuplexSession, Error> {
+        let sidecar = sidecar.as_ref();
+        let Some(media) = &model.shared.audio else {
+            return Err(Error::unsupported("a duplex session needs an LFM3-Audio model with its audio mmproj (LoadOptions::mmproj)"));
+        };
+        if media.speech.is_none() {
+            return Err(Error::unsupported("this mmproj has no speech generator (clip.has_gen_audio_encoder)"));
+        }
+        if model.shared.cpu.is_none() {
+            return Err(Error::unsupported("a duplex session runs on the cpu backend for now"));
+        }
+        let (mut o, mut tables) = lfm3_duplex::load_sidecar(sidecar).map_err(|e| Error::load(sidecar, e))?;
+        if let Some(v) = opts.seed {
+            o.seed = v;
+        }
+        if let Some(v) = opts.start_over {
+            o.start_over = v;
+        }
+        if let Some(v) = opts.end_over {
+            o.end_over = v;
+        }
+        if let Some(v) = opts.bc_gain {
+            o.bc_gain = v;
+        }
+        if let Some(v) = opts.text_penalty {
+            o.text_penalty = v;
+        }
+        if let Some(v) = opts.speech_top_k {
+            o.speech_top_k = v;
+        }
+        o.backchannels = opts.backchannels;
+        o.offset = opts.offset;
+        if tables.prompt.is_empty() {
+            return Err(Error::load(sidecar, io::Error::new(io::ErrorKind::InvalidData, "no prompt: remake it with tools/make_lfm3_duplex_sidecar.py")));
+        }
+        let has_head = tables.head.is_some();
+        let head = match tables.head.take() {
+            Some(params) => {
+                let path = sidecar.parent().unwrap_or_else(|| Path::new(".")).join("earhead.safetensors");
+                Some(Head::load(&path, params).map_err(|e| Error::load(&path, e))?)
+            }
+            None => None,
+        };
+        if o.offset != 1 {
+            return Err(Error::unsupported("the duplex session's offset is 1 for now"));
+        }
+        let context = model.context();
+        if context <= lfm3_duplex::CONTEXT_ROOM + tables.prompt.len() {
+            return Err(Error::invalid(format!(
+                "a context of {context} leaves no room for a conversation: it needs more than {} positions",
+                lfm3_duplex::CONTEXT_ROOM + tables.prompt.len()
+            )));
+        }
+        if !(o.text_penalty.is_finite() && o.text_penalty > 0.0) {
+            return Err(Error::invalid(format!("the text repetition penalty must be finite and > 0, not {}", o.text_penalty)));
+        }
+        if !(o.speech_penalty.is_finite() && o.speech_penalty > 0.0) {
+            return Err(Error::load(sidecar, io::Error::new(io::ErrorKind::InvalidData, "the sidecar's speech penalty must be > 0")));
+        }
+        if !(o.speech_temperature.is_finite() && o.speech_temperature >= 0.0) || o.speech_top_k == 0 {
+            return Err(Error::load(sidecar, io::Error::new(io::ErrorKind::InvalidData, "the sidecar's speech sampling is not usable")));
+        }
+        for (name, v) in [("start_over", o.start_over), ("end_over", o.end_over), ("bc_gain", o.bc_gain)] {
+            if !v.is_finite() {
+                return Err(Error::invalid(format!("{name} must be finite, not {v}")));
+            }
+        }
+        let ids = SpeechIds::find(&|t| model.shared.text.token_id(t)).map_err(Error::unsupported)?;
+        let (lm, draft) = model.engine(None)?;
+        let lm = ManuallyDrop::new(lm);
+        if !matches!(&*lm, Engine::Cpu(_)) {
+            return Err(Error::unsupported("a duplex session runs on the cpu backend for now"));
+        }
+        let settings = DuplexSettings {
+            start_over: o.start_over,
+            end_over: o.end_over,
+            bc_over: o.bc_over,
+            bc_gain: o.bc_gain,
+            bc_refractory: o.bc_refractory,
+            text_penalty: o.text_penalty,
+            speech_top_k: o.speech_top_k,
+            seed: o.seed,
+            offset: o.offset,
+            backchannels: o.backchannels,
+            has_head,
+        };
+        let mut special: Vec<u32> = [ids.audio, ids.audio_out, ids.audio_start, ids.mixed_start, ids.text_end, ids.eos].map(|i| i as u32).to_vec();
+        special.extend(model.eog_tokens());
+        special.sort_unstable();
+        special.dedup();
+        let prompt = std::mem::take(&mut tables.prompt);
+        let ear = media.encoder.ear_stream();
+        let engine = DuplexEngine::new(Arc::clone(media), ids, o, tables, head, &prompt, context);
+        Ok(DuplexSession { model: model.clone(), lm, draft, engine, ear, media: Arc::clone(media), special, settings, closed: false, finished: false })
+    }
+
+    /// Feeds 16 kHz mono samples (any number of them) and returns everything
+    /// the steps they complete produced, in order. After the model closes
+    /// the conversation ([`DuplexSession::is_closed`]) later pushes do
+    /// nothing.
+    pub fn push(&mut self, samples: &[f32]) -> Result<Vec<DuplexEvent>, Error> {
+        if self.closed || self.finished || self.engine.is_full() {
+            return Ok(Vec::new());
+        }
+        // The front end calls back once per 80 ms row it completes; the rows
+        // are stepped after, so the session's own fields are not borrowed
+        // twice.
+        let mut rows: Vec<(Vec<f32>, f32)> = Vec::new();
+        self.ear.push(&self.media.mel, &self.media.encoder, samples, None, &mut |_, row, rms| rows.push((row.to_vec(), rms)));
+        let mut out = Vec::new();
+        for (row, rms) in rows {
+            if self.engine.is_full() {
+                // The context's last positions stay free: the conversation
+                // ends here, cleanly (`eval/live.py`'s `CONTEXT_ROOM`); call
+                // `finish` for the tail and the open turns.
+                break;
+            }
+            let DuplexSession { lm, engine: flow, .. } = self;
+            let step = {
+                let cpu = cpu_mut(lm);
+                flow.step(&mut cpu.model, &row, rms, None).map_err(Error::invalid)?
+            };
+            events(&mut out, step);
+            if flow.is_closed() {
+                self.closed = true;
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The frame the audio ends at, when the caller knows it (an offline
+    /// file): the reference's offline loop hears its last listening row but
+    /// does not read it, so its log has one reading fewer than its steps. A
+    /// live stream leaves this unset and reads every row.
+    pub fn set_audio_end(&mut self, frame: usize) {
+        self.engine.set_last(frame);
+    }
+
+    /// The end of the audio: the codec's held-back tail, the turns that were
+    /// still open, and nothing after. Idempotent.
+    pub fn finish(&mut self) -> Result<Vec<DuplexEvent>, Error> {
+        if self.finished {
+            return Ok(Vec::new());
+        }
+        self.finished = true;
+        let mut out = Vec::new();
+        events(&mut out, self.engine.finish());
+        Ok(out)
+    }
+
+    /// Whether the conversation has filled its context, all but the last
+    /// 256 positions (`eval/live.py`'s stop rule): later pushes do nothing,
+    /// and [`DuplexSession::finish`] gives the tail and closes the open
+    /// turns. A longer conversation needs a larger [`LoadOptions::context`].
+    pub fn is_full(&self) -> bool {
+        self.engine.is_full()
+    }
+
+    /// The LM positions the conversation has used so far: about 25 a second
+    /// (two rows a step, a text slot one more). The conversation ends at
+    /// [`DuplexSession::context`] less 256 ([`DuplexSession::is_full`]), so
+    /// the two give the time left.
+    pub fn positions(&self) -> usize {
+        self.engine.positions()
+    }
+
+    /// The LM positions the conversation may use ([`LoadOptions::context`]).
+    pub fn context(&self) -> usize {
+        self.engine.context()
+    }
+
+    /// The settings this session runs with.
+    pub fn settings(&self) -> DuplexSettings {
+        self.settings
+    }
+
+    /// Whether the model ended the conversation (a text slot closed the
+    /// turn): the reference's `TURN_CLOSED`.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// The frame index of the next step (the reference's `seq.k`): after a
+    /// run it is the conversation's length in 80 ms frames, which the
+    /// reference's live log writes as `frames` (and `two_sided` as the
+    /// stereo WAV's length).
+    pub fn frame(&self) -> usize {
+        self.engine.frame()
+    }
+
+    /// The step's length: 80 ms.
+    pub fn step_seconds(&self) -> f32 {
+        0.08
+    }
+
+    /// 24 kHz, the codec's rate for [`DuplexEvent::Audio`].
+    pub fn sample_rate(&self) -> u32 {
+        24_000
+    }
+
+    /// 16 kHz, what [`DuplexSession::push`] takes.
+    pub fn input_rate(&self) -> u32 {
+        16_000
+    }
+
+    /// A turn's text tokens as text, as `eval/demo.py` writes it
+    /// (`tokenizer.decode(tokens, skip_special_tokens=True).strip()`).
+    pub fn detokenize(&self, tokens: &[u32]) -> Result<String, Error> {
+        let text: Vec<u32> = tokens.iter().copied().filter(|t| self.special.binary_search(t).is_err()).collect();
+        let bytes = self.model.detokenize(&text)?;
+        Ok(String::from_utf8_lossy(&bytes).trim().to_string())
+    }
+}
+
+/// The CPU session inside an engine (a duplex session opens only on the
+/// CPU; with the GPU or DSP features built, the variants exist anyway).
+#[allow(unreachable_patterns)]
+fn cpu_mut(engine: &mut ManuallyDrop<Engine>) -> &mut CpuSession {
+    match &mut **engine {
+        Engine::Cpu(s) => s,
+        _ => unreachable!("a duplex session opens on the cpu engine"),
+    }
+}
+
+/// A step's output as events: the listening reading, then the audio, the
+/// text and the turn events in the engine's own order. Audio comes before
+/// the step's turns because it is made before they are decided (an
+/// overlay's last row plays while its murmur is still open, and a stop
+/// frame's flush belongs to the turn it closes).
+fn events(out: &mut Vec<DuplexEvent>, step: StepOut) {
+    if let Some(l) = step.listening {
+        out.push(DuplexEvent::Listening(Listening {
+            frame: l.frame,
+            p_start: l.p_start,
+            p_audio_start: l.p_audio_start,
+            p_bc: l.p_bc,
+            started: l.started,
+            backchannel: l.backchannel,
+        }));
+    }
+    if !step.audio.is_empty() {
+        out.push(DuplexEvent::Audio(step.audio));
+    }
+    for t in step.text {
+        out.push(DuplexEvent::Text(t));
+    }
+    for e in step.events {
+        out.push(match e {
+            DuplexStepEvent::TurnStart { frame, backchannel } => DuplexEvent::TurnStart { frame, backchannel },
+            DuplexStepEvent::TurnEnd { start, end, backchannel, by_itself, r } => DuplexEvent::TurnEnd { start, end, backchannel, by_itself, r },
+        });
     }
 }
 
@@ -5277,5 +5684,133 @@ mod tests {
     #[test]
     fn gemma4_tool_calls_match_llama_server() {
         tool_replies_match_llama_server("gguf/gemma-4-E2B-it-Q4_K_M.gguf", "gemma4/tool_replies.json");
+    }
+
+    /// A conversation that fills its context ends cleanly (`eval/live.py`'s
+    /// CONTEXT_ROOM): no error, later pushes do nothing, and `finish` closes
+    /// every turn that opened. A small context reaches it on q1.
+    #[test]
+    fn duplex_session_ends_at_its_context() {
+        let (Some(lm), Some(mm), Some(side)) = (
+            host_golden("lfm3-duplex/gguf/LFM3-Duplex-2B-F32.gguf"),
+            host_golden("lfm3-duplex/gguf/mmproj-LFM3-Duplex-F32.gguf"),
+            host_golden("lfm3-duplex/gguf/duplex.json"),
+        ) else {
+            return;
+        };
+        let Some(wav) = golden("lfm3-duplex/clips/q1.wav") else { return };
+        let context = 400;
+        let model = Model::load(&lm, &LoadOptions { mmproj: Some(mm), context, ..Default::default() }).unwrap();
+        let mut s = DuplexSession::open(&model, &side, &DuplexOptions { speech_top_k: Some(1), ..Default::default() }).unwrap();
+        let x = crate::testutil::wav16(&wav);
+        let mut events = Vec::new();
+        for chunk in x.chunks(1_280) {
+            events.extend(s.push(chunk).expect("the context's end is not an error"));
+            if s.is_full() {
+                break;
+            }
+        }
+        assert!(s.is_full(), "q1 fills a {context}-position context");
+        let frame = s.frame();
+        assert!(s.push(&x[..1_280]).unwrap().is_empty(), "a full session takes nothing more");
+        assert_eq!(s.frame(), frame);
+        events.extend(s.finish().unwrap());
+        let starts = events.iter().filter(|e| matches!(e, DuplexEvent::TurnStart { .. })).count();
+        let ends = events.iter().filter(|e| matches!(e, DuplexEvent::TurnEnd { .. })).count();
+        assert!(starts > 0, "q1's answer opened before the end");
+        assert_eq!(starts, ends, "every turn closed");
+        // The room left: no step ran past `context - CONTEXT_ROOM` by more than one step's rows.
+        assert_eq!(s.context(), context);
+        assert!(s.positions() <= context - lfm3_duplex::CONTEXT_ROOM + 16, "{} positions", s.positions());
+        eprintln!("duplex at its context: {frame} frames, {} positions of {context}, {starts} turn(s)", s.positions());
+    }
+
+    /// The API's duplex conversation against the reference's greedy run, with
+    /// the reference's own MaskGIT orders fed in (their pass partition is the
+    /// RNG's only reach): the sidecar's prompt, the streaming ear, the head
+    /// and the engine through the public surface, then every turn's frames,
+    /// its text and its audio.
+    #[test]
+    fn duplex_session_matches_the_reference() {
+        let (Some(lm), Some(mm), Some(side)) = (
+            host_golden("lfm3-duplex/gguf/LFM3-Duplex-2B-F32.gguf"),
+            host_golden("lfm3-duplex/gguf/mmproj-LFM3-Duplex-F32.gguf"),
+            host_golden("lfm3-duplex/gguf/duplex.json"),
+        ) else {
+            return;
+        };
+        let clip = "q1";
+        let (Some(gold), Some(wav)) = (golden(&format!("lfm3-duplex/greedy/{clip}.safetensors")), golden(&format!("lfm3-duplex/clips/{clip}.wav"))) else {
+            return;
+        };
+        let st = crate::format::safetensors::SafeTensors::open(&gold).unwrap();
+        let get = |name: &str| {
+            let v = st.get(name).unwrap_or_else(|| panic!("the golden has no {name}"));
+            let mut out = vec![0f32; v.numel()];
+            v.to_f32(&mut out);
+            out
+        };
+        let model = Model::load(&lm, &LoadOptions { mmproj: Some(mm), context: 4096, ..Default::default() }).unwrap();
+        let mut s = DuplexSession::open(&model, &side, &DuplexOptions { seed: Some(0), speech_top_k: Some(1), ..Default::default() }).unwrap();
+        // The reference's orders, one per drawn frame.
+        let flat = get("frame.order");
+        let orders: Vec<Vec<usize>> = flat.chunks_exact(12).filter(|o| o[0] >= 0.0).map(|o| o.iter().map(|&v| v as usize).collect()).collect();
+        s.engine.force_orders(orders);
+
+        let x = crate::testutil::wav16(&wav);
+        let mut events = Vec::new();
+        for chunk in x.chunks(1_280 * 10) {
+            events.extend(s.push(chunk).unwrap());
+        }
+        events.extend(s.finish().unwrap());
+
+        let (mut starts, mut ends, mut text, mut audio) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for e in &events {
+            match e {
+                DuplexEvent::TurnStart { frame, backchannel } => {
+                    assert!(!backchannel, "the champion head fires no murmur on this clip");
+                    starts.push(*frame);
+                }
+                DuplexEvent::TurnEnd { end, backchannel, .. } => {
+                    assert!(!backchannel);
+                    ends.push(*end);
+                }
+                DuplexEvent::Text(t) => text.push(*t),
+                DuplexEvent::Audio(a) => audio.extend_from_slice(a),
+                DuplexEvent::Listening(_) => {}
+            }
+        }
+        let (want_k, want_ended, want_text, want_audio) = (get("frame.k"), get("frame.ended"), get("text.token"), get("codec.audio"));
+        let want_text: Vec<u32> = want_text.iter().map(|&v| v as u32).collect();
+        assert_eq!(text, want_text, "the reply's tokens");
+        let stop = want_k.iter().zip(&want_ended).find(|(_, e)| **e != 0.0).map(|(k, _)| *k as usize);
+        assert_eq!(starts, vec![want_k[0] as usize], "the turn opens on the first frame");
+        assert_eq!(ends, vec![stop], "no stop frame: the audio closes the turn, as the reference's log has it");
+        assert_eq!(audio.len(), want_audio.len(), "{} samples, the reference's {}", audio.len(), want_audio.len());
+        let (_, rel) = max_errors(&audio, &want_audio);
+        assert!(rel < 1e-5, "the audio is off by {rel:.2e}");
+        // The listening chain through the API, against the reference's own
+        // log: every p_start and p_bc, every start and murmur.
+        let Some(json) = golden(&format!("lfm3-duplex/greedy/{clip}.json")) else { return };
+        let j = crate::format::json::Json::parse(&std::fs::read_to_string(json).unwrap()).unwrap();
+        let refs = j.get("listening").and_then(crate::format::json::Json::as_array).unwrap();
+        let listens: Vec<&Listening> = events.iter().filter_map(|e| if let DuplexEvent::Listening(l) = e { Some(l) } else { None }).collect();
+        assert_eq!(listens.len(), refs.len(), "listening steps");
+        let mut worst = 0f32;
+        for (l, r) in listens.iter().zip(refs) {
+            let p = |key: &str| r.get(key).and_then(crate::format::json::Json::as_f64).unwrap_or(f64::NAN) as f32;
+            worst = worst.max((l.p_start - p("p_start")).abs()).max((l.p_bc - p("p_bc")).abs());
+            assert_eq!(l.started, r.get("started").and_then(crate::format::json::Json::as_bool).unwrap_or(false), "a start");
+            assert_eq!(l.backchannel, r.get("backchannel").and_then(crate::format::json::Json::as_bool).unwrap_or(false), "a murmur");
+        }
+        assert!(worst < 1e-4, "the readings are off by {worst:.2e}");
+        assert!(!s.is_closed(), "the reference's run ends with the audio, not with the turn");
+        eprintln!(
+            "api duplex {clip}: {} turns, {} text tokens, {:.2} s of audio to {rel:.1e}, {} listening steps to {worst:.1e}",
+            starts.len(),
+            text.len(),
+            audio.len() as f32 / 24_000.0,
+            listens.len()
+        );
     }
 }
