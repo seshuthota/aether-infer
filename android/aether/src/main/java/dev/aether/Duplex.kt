@@ -31,7 +31,7 @@ import java.util.concurrent.atomic.AtomicReference
  * under [start]). Headphones only: there is no echo cancellation, so a speaker feeds the
  * model its own voice.
  */
-class Duplex private constructor(private var handle: Long) : AutoCloseable {
+class Duplex private constructor(@Volatile private var handle: Long) : AutoCloseable {
     /** What a step produced; one per event, in order (see [aether.h](crates/aether-capi/include/aether.h)). */
     interface Listener {
         /** A listening step's readings: `p_start` (an answer opens above the bar), the model's own `p_audio_start`, and the murmur reading after its gates. */
@@ -87,7 +87,10 @@ class Duplex private constructor(private var handle: Long) : AutoCloseable {
         return nativeFrame(handle)
     }
 
-    /** Whether the conversation is over (the model closed the turn, or the listener stopped it). */
+    /**
+     * Whether the conversation is over: the model closed the turn, the context is full but its
+     * last 256 positions (a longer talk needs a larger `context`), or the listener stopped it.
+     */
     fun done(): Boolean = handle == 0L || nativeDone(handle)
 
     /** A turn's tokens as text, the speech markers dropped (the CLI's `--json`). */
@@ -107,6 +110,10 @@ class Duplex private constructor(private var handle: Long) : AutoCloseable {
     private var mic: AudioRecord? = null
     private var track: AudioTrack? = null
     private var threads: List<Thread> = emptyList()
+    private var engineThread: Thread? = null
+
+    /** [start] ran: the conversation is finished when its loop ends, so it cannot start again. */
+    private var started = false
 
     /**
      * Starts the microphone, the engine and the speaker. Needs the `RECORD_AUDIO`
@@ -115,6 +122,7 @@ class Duplex private constructor(private var handle: Long) : AutoCloseable {
      */
     fun start() {
         check(handle != 0L) { "the conversation is closed" }
+        check(!started) { "a conversation starts once: open a new one" }
         check(running.compareAndSet(false, true)) { "already running" }
         val inMin = AudioRecord.getMinBufferSize(IN_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_FLOAT)
         val record = AudioRecord(
@@ -155,30 +163,41 @@ class Duplex private constructor(private var handle: Long) : AutoCloseable {
         }
         mic = record
         track = speaker
+        started = true
         record.startRecording()
         speaker.play()
+        val engine = Thread({ engineLoop() }, "aether-duplex-engine")
+        engineThread = engine
         threads = listOf(
             Thread({ micLoop(record) }, "aether-duplex-mic").apply { start() },
-            Thread({ engineLoop() }, "aether-duplex-engine").apply { start() },
+            engine.apply { start() },
             Thread({ speakerLoop(speaker) }, "aether-duplex-speaker").apply { start() },
         )
     }
 
     /**
-     * Stops [start]'s threads and releases the devices; the conversation can be [finish]ed
-     * and read afterwards. A failure in a thread is thrown here.
+     * Stops [start]'s threads and releases the devices; the conversation is [finish]ed
+     * (its tail and open turns delivered) and can be read afterwards. A failure in a
+     * thread is thrown here. Not from the [listener] (the engine thread): it waits for
+     * that thread.
      */
     fun stop() {
+        check(Thread.currentThread() !== engineThread) { "stop() from the listener would wait for itself" }
         running.set(false)
         if (mic == null && track == null && threads.isEmpty()) return
         try {
             mic?.stop()
         } catch (_: IllegalStateException) {
         }
-        micQueue.offer(END)
-        threads.forEach { if (it !== Thread.currentThread()) runCatching { it.join(2_000) } }
+        offerLast(micQueue, END)
+        // The engine thread is inside the native handle until it returns: wait for it
+        // however long a step takes, so close() never frees the handle under it.
+        engineThread?.let { joinFully(it) }
+        engineThread = null
+        // The other two touch only the devices; a stalled speaker must not hang stop().
         runCatching { track?.pause() }
         runCatching { track?.flush() }
+        threads.forEach { runCatching { it.join(2_000) } }
         mic?.release()
         track?.release()
         mic = null
@@ -198,20 +217,34 @@ class Duplex private constructor(private var handle: Long) : AutoCloseable {
         }
     }
 
+    private fun joinFully(t: Thread) {
+        var interrupted = false
+        while (t.isAlive) {
+            try {
+                t.join()
+            } catch (_: InterruptedException) {
+                interrupted = true
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt()
+    }
+
     private fun micLoop(record: AudioRecord) {
         val block = FloatArray(BLOCK)
         while (running.get()) {
             val n = record.read(block, 0, block.size, AudioRecord.READ_BLOCKING)
-            if (n <= 0) {
-                if (!running.get()) break
-                continue
+            if (!running.get()) break
+            if (n == 0) continue
+            if (n < 0) {
+                // ERROR_DEAD_OBJECT (the input went away), ERROR_INVALID_OPERATION, ...:
+                // retrying spins a core. End the conversation and report it at stop().
+                failure.compareAndSet(null, IllegalStateException("AudioRecord.read failed: $n"))
+                running.set(false)
+                offerLast(micQueue, END)
+                break
             }
             val chunk = if (n == block.size) block.copyOf() else block.copyOf(n)
-            if (!micQueue.offer(chunk)) {
-                micQueue.poll()
-                micDropped.incrementAndGet()
-                micQueue.offer(chunk)
-            }
+            micDropped.addAndGet(offerLast(micQueue, chunk))
         }
     }
 
@@ -223,12 +256,20 @@ class Duplex private constructor(private var handle: Long) : AutoCloseable {
                 push(chunk)
                 if (done()) break
             }
-            finish()
         } catch (t: Throwable) {
             failure.compareAndSet(null, t)
         } finally {
-            audioQueue.offer(END)
+            // The tail and the open turns, after a failure too, so the listener sees every
+            // turn closed (after the listener's own exception the conversation is stopped
+            // and this delivers nothing).
+            try {
+                finish()
+            } catch (t: Throwable) {
+                failure.compareAndSet(null, t)
+            }
             running.set(false)
+            // The speaker must see the end even when its queue is full.
+            offerLast(audioQueue, END)
         }
     }
 
@@ -251,13 +292,7 @@ class Duplex private constructor(private var handle: Long) : AutoCloseable {
         val o = JSONObject(event)
         when (o.getString("type")) {
             "audio" -> pcm?.let {
-                if (running.get()) {
-                    if (!audioQueue.offer(it)) {
-                        audioQueue.poll()
-                        audioDropped.incrementAndGet()
-                        audioQueue.offer(it)
-                    }
-                }
+                if (running.get()) audioDropped.addAndGet(offerLast(audioQueue, it))
                 listener?.onAudio(it)
             }
             "text" -> listener?.onText(o.getInt("token"))
@@ -278,6 +313,15 @@ class Duplex private constructor(private var handle: Long) : AutoCloseable {
                 o.getBoolean("backchannel"),
             )
         }
+    }
+
+    /** Queues [item], dropping the oldest entries until it fits; returns how many were dropped. */
+    private fun offerLast(queue: ArrayBlockingQueue<FloatArray>, item: FloatArray): Long {
+        var dropped = 0L
+        while (!queue.offer(item)) {
+            if (queue.poll() != null) dropped++
+        }
+        return dropped
     }
 
     private fun number(o: JSONObject, key: String): Float = if (o.isNull(key)) Float.NaN else o.getDouble(key).toFloat()

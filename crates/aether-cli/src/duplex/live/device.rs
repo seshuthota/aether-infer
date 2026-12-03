@@ -3,7 +3,7 @@
 //! microphone for a 16 kHz WAV played at real time).
 
 use super::{FIRST, FRAME, IN_RATE, Linear, Mic, OUT_RATE, Options, STEP, STEP_MS, Speaker, Step, median_of};
-use crate::duplex::{absorb_one, listening_rows, num, quote, turn_rows, upsample};
+use crate::duplex::{absorb_one, drop_unplayed_murmurs, listening_rows, num, quote, turn_rows, upsample};
 use crate::wav;
 use aether::{DuplexEvent, DuplexOptions, DuplexSession, Model};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -87,7 +87,7 @@ pub(crate) fn run(model: &Model, sidecar: &Path, dup: &DuplexOptions, cfg: &Opti
     let mut ended = "AUDIO_ENDED";
     let mut failure = None;
     let sound = !cfg.silent;
-    while !stop.load(Ordering::Relaxed) && !session.is_closed() {
+    while !stop.load(Ordering::Relaxed) && !session.is_closed() && !session.is_full() {
         if until.is_some_and(|u| Instant::now() >= u) {
             ended = "SECONDS";
             break;
@@ -108,7 +108,7 @@ pub(crate) fn run(model: &Model, sidecar: &Path, dup: &DuplexOptions, cfg: &Opti
             Ok(events) => events,
             Err(e) => {
                 failure = Some(e.message().to_string());
-                ended = "CONTEXT";
+                ended = "ERROR";
                 break;
             }
         };
@@ -157,6 +157,10 @@ pub(crate) fn run(model: &Model, sidecar: &Path, dup: &DuplexOptions, cfg: &Opti
     }
     if session.is_closed() {
         ended = "TURN_CLOSED";
+    } else if session.is_full() {
+        // The context's last positions are kept free (`eval/live.py`'s
+        // CONTEXT_ROOM): a clean end, as the reference's.
+        ended = "CONTEXT";
     } else if let Some(e) = mic.device_error() {
         ended = "MIC_ERROR";
         if failure.is_none() {
@@ -188,6 +192,7 @@ pub(crate) fn run(model: &Model, sidecar: &Path, dup: &DuplexOptions, cfg: &Opti
             }
         }
     }
+    drop_unplayed_murmurs(&mut murmurs, session.settings().has_head);
     speaker.owed(false);
     let drain = Duration::from_millis(speaker.queued_ms().ceil() as u64 + 200).min(Duration::from_secs(5));
     let drain = Instant::now() + drain;

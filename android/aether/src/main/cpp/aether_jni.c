@@ -943,26 +943,36 @@ typedef struct {
 
 /* aether_duplex_push's callback: the Java listener gets the event's JSON and,
  * for audio, the samples. The Kotlin engine thread is a Java thread, so the
- * attach path is only a safety net. */
+ * attach path is only a safety net. A Java exception (the listener threw, or
+ * an allocation failed) stops the conversation: no JNI call is legal with
+ * one pending, so the callback returns 0 and the exception reaches the
+ * caller of nativePush / nativeFinish. */
 static int duplex_event(const char *json, const float *pcm, size_t n, void *user) {
     DuplexHandle *h = (DuplexHandle *)user;
     JNIEnv *env = NULL;
     int attached = 0;
     if ((*h->vm)->GetEnv(h->vm, (void **)&env, JNI_VERSION_1_6) == JNI_EDETACHED) {
-        if ((*h->vm)->AttachCurrentThread(h->vm, &env, NULL) != JNI_OK) return 1;
+        if ((*h->vm)->AttachCurrentThread(h->vm, &env, NULL) != JNI_OK) return 0;
         attached = 1;
     }
+    if ((*env)->ExceptionCheck(env)) return 0;
+    int go = 1;
     jstring e = (*env)->NewStringUTF(env, json);
     jfloatArray a = NULL;
-    if (pcm && n > 0) {
+    if (e && pcm && n > 0) {
         a = (*env)->NewFloatArray(env, (jsize)n);
         if (a) (*env)->SetFloatArrayRegion(env, a, 0, (jsize)n, pcm);
     }
-    if (e) (*env)->CallVoidMethod(env, h->listener, h->on_event, e, a);
+    if (e && !(*env)->ExceptionCheck(env)) (*env)->CallVoidMethod(env, h->listener, h->on_event, e, a);
+    if ((*env)->ExceptionCheck(env)) {
+        go = 0;
+        /* A thread attached here has no Java caller to receive it. */
+        if (attached) (*env)->ExceptionClear(env);
+    }
     if (e) (*env)->DeleteLocalRef(env, e);
     if (a) (*env)->DeleteLocalRef(env, a);
     if (attached) (*h->vm)->DetachCurrentThread(h->vm);
-    return 1;
+    return go;
 }
 
 JNIEXPORT jlong JNICALL
@@ -1014,6 +1024,8 @@ Java_dev_aether_Duplex_nativeOpen(JNIEnv *env, jclass cls, jbyteArray model, jby
     h->on_event = (*env)->GetMethodID(env, lc, "onDuplexEvent", "(Ljava/lang/String;[F)V");
     (*env)->DeleteLocalRef(env, lc);
     if (!h->on_event) {
+        /* GetMethodID left a NoSuchMethodError pending: Kotlin sees it
+         * rather than a zero handle. */
         aether_duplex_close(d);
         (*env)->DeleteGlobalRef(env, h->listener);
         free(h);
@@ -1028,16 +1040,18 @@ Java_dev_aether_Duplex_nativePush(JNIEnv *env, jclass cls, jlong handle, jfloatA
     DuplexHandle *h = (DuplexHandle *)(intptr_t)handle;
     jsize n = (*env)->GetArrayLength(env, samples);
     jfloat *s = (*env)->GetFloatArrayElements(env, samples, NULL);
+    if (!s) return; /* OutOfMemoryError pending */
     int code = aether_duplex_push(h->d, (const float *)s, (size_t)n, duplex_event, h);
     (*env)->ReleaseFloatArrayElements(env, samples, s, JNI_ABORT);
-    if (code != AETHER_OK) throw_error(env);
+    /* The listener's own exception, if it threw, is already pending. */
+    if (code != AETHER_OK && !(*env)->ExceptionCheck(env)) throw_error(env);
 }
 
 JNIEXPORT void JNICALL
 Java_dev_aether_Duplex_nativeFinish(JNIEnv *env, jclass cls, jlong handle) {
     (void)cls;
     DuplexHandle *h = (DuplexHandle *)(intptr_t)handle;
-    if (aether_duplex_finish(h->d, duplex_event, h) != AETHER_OK) throw_error(env);
+    if (aether_duplex_finish(h->d, duplex_event, h) != AETHER_OK && !(*env)->ExceptionCheck(env)) throw_error(env);
 }
 
 JNIEXPORT jint JNICALL

@@ -136,8 +136,10 @@ step that takes longer than 80 ms pushes the next one back.
   `underrun_ms` (frames played as silence while a turn was open), its
   `high_water_ms`, its `dropped_ms` (an output stream that stalls must not
   grow memory), and the microphone's `dropped_ms`. `ended` is
-  `AUDIO_ENDED`, `TURN_CLOSED`, `SECONDS`, `STOPPED` (Enter), `CONTEXT` or
-  `MIC_ERROR` (the device was lost; the run then exits non-zero).
+  `AUDIO_ENDED`, `TURN_CLOSED`, `SECONDS`, `STOPPED` (Enter), `CONTEXT`
+  (the context is full but its last 256 positions, `live.py`'s rule; a
+  clean end), `MIC_ERROR` (the device was lost) or `ERROR` (the engine
+  failed); the last two exit non-zero.
 - The WAV is the offline two-sided mix: the microphone on the left (what
   was heard, including what a stopped run never stepped through) and each
   turn at its start frame on the right; `frames` in the JSON is the
@@ -287,5 +289,8 @@ The reference is the only oracle: its Python (`duplex/conversation.py`,
   a fixed count). The f32 mmproj and KV are the reference-faithful
   configuration. The numbers are in `plans/lfm3-duplex.md`, D6.
 - **One conversation per session.** The KV cache only grows: `-c` 4096 is
-  about 2.7 minutes of conversation (about 25 rows a second), and a longer
-  one stops with `InvalidInput` rather than corrupting the run.
+  about 2.7 minutes of conversation (about 25 rows a second). The session
+  ends cleanly when all but the last 256 positions are used (`eval/live.py`'s
+  `CONTEXT_ROOM`): `DuplexSession::is_full` (`aether_duplex_done` in C,
+  `done()` in Kotlin) turns true, later pushes do nothing, and `finish`
+  delivers the tail and closes the open turns.

@@ -232,6 +232,7 @@ pub fn main(items: Vec<String>) {
     }
     let events = session.finish().unwrap_or_else(|e| crate::die(e));
     absorb(events, &mut turns, &mut murmurs, &mut listening, &mut open);
+    drop_unplayed_murmurs(&mut murmurs, settings.has_head);
     let took = t0.elapsed().as_secs_f64();
 
     // The two sides: the input at 24 kHz, and every turn at its start frame
@@ -256,7 +257,13 @@ pub fn main(items: Vec<String>) {
 
     let (rows, bc_rows) = (turn_rows(&turns, &session), turn_rows(&murmurs, &session));
     let listening_rows = listening_rows(&listening, settings.has_head);
-    let ended = if session.is_closed() { "TURN_CLOSED" } else { "AUDIO_ENDED" };
+    let ended = if session.is_closed() {
+        "TURN_CLOSED"
+    } else if session.is_full() {
+        "CONTEXT"
+    } else {
+        "AUDIO_ENDED"
+    };
     if let Some(path) = &json {
         let doc = format!(
             "{{\n \"name\": {},\n \"input\": {},\n \"seconds\": {:.2},\n \"frames\": {},\n \"start_over\": {},\n \"end_over\": {},\n \
@@ -297,6 +304,16 @@ pub fn main(items: Vec<String>) {
         took,
         (last as f64 * 0.08) / took.max(1e-9),
     );
+}
+
+/// With an ear head every murmur is a KV-isolated overlay, and the
+/// reference's log keeps one only once a row of it has played: the engine
+/// still closes an overlay that opened as the audio ended (every start gets
+/// its end), so the log drops those with no audio here.
+fn drop_unplayed_murmurs(murmurs: &mut Vec<Turn>, has_head: bool) {
+    if has_head {
+        murmurs.retain(|t| !t.audio.is_empty());
+    }
 }
 
 /// Folds one batch of events into the log. The event order within a step is

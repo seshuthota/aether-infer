@@ -415,6 +415,11 @@ listening step and 3 after a stop, 1 per text slot).
 5. `positions > 32000 − 256` is `live.py`'s stop rule; the offline demo has
    no context check, and the runtime raises above 32000.
 6. The overlay's `bc_gain` 0.5 also scales the close flush.
+7. A backchannel the model samples itself (no head, no clips) reaches
+   `on_step` at gain 1 in `converse`, but `eval/demo.py`'s `two_sided` mix
+   scales every backchannel by `bc_gain`. The engine streams, so it follows
+   `on_step`: only clip audio (forced or overlay) is at `bc_gain`
+   (2026-12-03).
 
 ## 2. What the engine has and what is new
 
@@ -1497,6 +1502,49 @@ No app code was added: `../aether-chat` has a large feature change in
 flight (web search, an agent sandbox, math text) and its own plan; a Talk
 screen there belongs to it, with the D8 AAR pinned. The app's `PLAN.md`
 still lists audio as out, which is the app's call to revisit.
+
+## 4j. Review fixes (2026-12-03)
+
+A read-only review of D0–D9, then these fixes:
+
+- **The AAR's live loop.** The JNI callback checks for a pending Java
+  exception (a listener that threw) and returns 0, which stops the
+  conversation, instead of making JNI calls with one pending. `stop()` waits
+  for the engine thread without a timeout, so `close()` can no longer free
+  the handle under it (`handle` is volatile; `stop()` from the listener is
+  refused). The end markers drop the oldest block when a queue is full, so
+  the speaker thread always ends. A failed `AudioRecord.read`
+  (`ERROR_DEAD_OBJECT`, ...) ends the conversation and is thrown at `stop()`
+  instead of spinning a core. `finish()` runs after a failure too, and a
+  `Duplex` starts once.
+- **The context.** The session ends cleanly once all but the last 256
+  positions are used (`live.py`'s `CONTEXT_ROOM`): `is_full()`,
+  `aether_duplex_done`, Kotlin's `done()`; `finish` then closes the turns.
+  The CLI's live `ended` is `CONTEXT` for that, and `ERROR` for an engine
+  failure. Test: `duplex_session_ends_at_its_context` (146 of 400 positions
+  on q1).
+- **C ABI.** `speech_top_k = 0` is the argmax, as the header says (it was
+  refused).
+- **The head-less clip path** (a sidecar with clips and no `earhead`) now
+  forces the clip's rows and an end frame at the next own frames, as
+  `Session.forced_frame` does: no LM read, no draw, no speech history, at
+  `bc_gain`. It used to let the model sample and scaled the stop flush by
+  `bc_gain` twice. Golden: the dump's new `bc-forced` variant (no head, the
+  champion's clips, `bc_over` 0, audio top-k 1); its test is
+  `lfm3_duplex_forced_clips_match_reference`. Dumped 2026-12-03 (the
+  reference's own checks to 3.0e-7). With the line at 0 the model never
+  answers: every listening step opens a clip, 15 / 32 / 26 / 21
+  backchannels on q1 / long-pauses / barge-in / monologue (115 / 245 / 197 /
+  161 forced frames). The engine matches every forced frame, every turn's
+  start and end, and every turn's audio to 2.6e-6. The test sets the
+  offline end (`set_last`), as the CLI does: monologue's last step is a
+  listening step the reference hears and does not read.
+- **Events.** Every `TurnStart` gets a `TurnEnd`: an overlay that opened as
+  the audio ended is closed by `finish` (the CLI's log drops it, as the
+  reference's does). An empty clip in the sidecar is refused.
+
+The greedy, overlay, overlap and API tests still match the reference
+(codes identical on the four clips, audio ≤ 7.6e-6).
 
 ## 5. Things that must match exactly (from the reference)
 

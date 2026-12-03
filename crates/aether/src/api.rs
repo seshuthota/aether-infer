@@ -826,6 +826,13 @@ impl DuplexSession {
         if o.offset != 1 {
             return Err(Error::unsupported("the duplex session's offset is 1 for now"));
         }
+        let context = model.context();
+        if context <= lfm3_duplex::CONTEXT_ROOM + tables.prompt.len() {
+            return Err(Error::invalid(format!(
+                "a context of {context} leaves no room for a conversation: it needs more than {} positions",
+                lfm3_duplex::CONTEXT_ROOM + tables.prompt.len()
+            )));
+        }
         if !(o.text_penalty.is_finite() && o.text_penalty > 0.0) {
             return Err(Error::invalid(format!("the text repetition penalty must be finite and > 0, not {}", o.text_penalty)));
         }
@@ -841,7 +848,6 @@ impl DuplexSession {
             }
         }
         let ids = SpeechIds::find(&|t| model.shared.text.token_id(t)).map_err(Error::unsupported)?;
-        let context = model.context();
         let (lm, draft) = model.engine(None)?;
         let lm = ManuallyDrop::new(lm);
         if !matches!(&*lm, Engine::Cpu(_)) {
@@ -875,7 +881,7 @@ impl DuplexSession {
     /// the conversation ([`DuplexSession::is_closed`]) later pushes do
     /// nothing.
     pub fn push(&mut self, samples: &[f32]) -> Result<Vec<DuplexEvent>, Error> {
-        if self.closed || self.finished {
+        if self.closed || self.finished || self.engine.is_full() {
             return Ok(Vec::new());
         }
         // The front end calls back once per 80 ms row it completes; the rows
@@ -885,6 +891,12 @@ impl DuplexSession {
         self.ear.push(&self.media.mel, &self.media.encoder, samples, None, &mut |_, row, rms| rows.push((row.to_vec(), rms)));
         let mut out = Vec::new();
         for (row, rms) in rows {
+            if self.engine.is_full() {
+                // The context's last positions stay free: the conversation
+                // ends here, cleanly (`eval/live.py`'s `CONTEXT_ROOM`); call
+                // `finish` for the tail and the open turns.
+                break;
+            }
             let DuplexSession { lm, engine: flow, .. } = self;
             let step = {
                 let cpu = cpu_mut(lm);
@@ -917,6 +929,14 @@ impl DuplexSession {
         let mut out = Vec::new();
         events(&mut out, self.engine.finish());
         Ok(out)
+    }
+
+    /// Whether the conversation has filled its context, all but the last
+    /// 256 positions (`eval/live.py`'s stop rule): later pushes do nothing,
+    /// and [`DuplexSession::finish`] gives the tail and closes the open
+    /// turns. A longer conversation needs a larger [`LoadOptions::context`].
+    pub fn is_full(&self) -> bool {
+        self.engine.is_full()
     }
 
     /// The settings this session runs with.
@@ -5651,6 +5671,44 @@ mod tests {
     #[test]
     fn gemma4_tool_calls_match_llama_server() {
         tool_replies_match_llama_server("gguf/gemma-4-E2B-it-Q4_K_M.gguf", "gemma4/tool_replies.json");
+    }
+
+    /// A conversation that fills its context ends cleanly (`eval/live.py`'s
+    /// CONTEXT_ROOM): no error, later pushes do nothing, and `finish` closes
+    /// every turn that opened. A small context reaches it on q1.
+    #[test]
+    fn duplex_session_ends_at_its_context() {
+        let (Some(lm), Some(mm), Some(side)) = (
+            host_golden("lfm3-duplex/gguf/LFM3-Duplex-2B-F32.gguf"),
+            host_golden("lfm3-duplex/gguf/mmproj-LFM3-Duplex-F32.gguf"),
+            host_golden("lfm3-duplex/gguf/duplex.json"),
+        ) else {
+            return;
+        };
+        let Some(wav) = golden("lfm3-duplex/clips/q1.wav") else { return };
+        let context = 400;
+        let model = Model::load(&lm, &LoadOptions { mmproj: Some(mm), context, ..Default::default() }).unwrap();
+        let mut s = DuplexSession::open(&model, &side, &DuplexOptions { speech_top_k: Some(1), ..Default::default() }).unwrap();
+        let x = crate::testutil::wav16(&wav);
+        let mut events = Vec::new();
+        for chunk in x.chunks(1_280) {
+            events.extend(s.push(chunk).expect("the context's end is not an error"));
+            if s.is_full() {
+                break;
+            }
+        }
+        assert!(s.is_full(), "q1 fills a {context}-position context");
+        let frame = s.frame();
+        assert!(s.push(&x[..1_280]).unwrap().is_empty(), "a full session takes nothing more");
+        assert_eq!(s.frame(), frame);
+        events.extend(s.finish().unwrap());
+        let starts = events.iter().filter(|e| matches!(e, DuplexEvent::TurnStart { .. })).count();
+        let ends = events.iter().filter(|e| matches!(e, DuplexEvent::TurnEnd { .. })).count();
+        assert!(starts > 0, "q1's answer opened before the end");
+        assert_eq!(starts, ends, "every turn closed");
+        // The room left: no step ran past `context - CONTEXT_ROOM` by more than one step's rows.
+        assert!(s.engine.positions() <= context - lfm3_duplex::CONTEXT_ROOM + 16, "{} positions", s.engine.positions());
+        eprintln!("duplex at its context: {frame} frames, {} positions of {context}, {starts} turn(s)", s.engine.positions());
     }
 
     /// The API's duplex conversation against the reference's greedy run, with

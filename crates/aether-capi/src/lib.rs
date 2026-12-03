@@ -2668,7 +2668,8 @@ pub unsafe extern "C" fn aether_duplex_open(
             backchannels: o.backchannels != 0,
             bc_gain: (o.bc_gain >= 0.0).then_some(o.bc_gain),
             text_penalty: (o.text_penalty >= 0.0).then_some(o.text_penalty),
-            speech_top_k: (o.speech_top_k >= 0).then_some(o.speech_top_k as usize),
+            // 0 is the argmax, as the header says: the engine's top-k of 1.
+            speech_top_k: (o.speech_top_k >= 0).then_some((o.speech_top_k as usize).max(1)),
             offset: 1,
         };
         let session = match DuplexSession::open(&model, sidecar, &dup) {
@@ -2685,8 +2686,7 @@ pub unsafe extern "C" fn aether_duplex_open(
 /// the 80 ms steps they complete to `cb`, in order (the contract is
 /// [`AetherDuplexCallback`]). A push may carry any number of samples; the
 /// session buffers its 80 ms rows. After the model closes the conversation
-/// ([`aether_duplex_done`]) later pushes do nothing. A failure past the
-/// context is `AETHER_ERR_ARGUMENT`, as the CLI's.
+/// or fills its context ([`aether_duplex_done`]) later pushes do nothing.
 ///
 /// # Safety
 /// `d` as [`aether_duplex_open`]; `samples` `n` readable floats (null only
@@ -2770,8 +2770,10 @@ pub unsafe extern "C" fn aether_duplex_frame(d: *const AetherDuplex) -> u32 {
     d.session.frame().min(u32::MAX as usize) as u32
 }
 
-/// Whether the conversation is over (the model closed the turn, or the
-/// callback returned 0). 1 when it is, 0 otherwise or for null.
+/// Whether the conversation is over (the model closed the turn, the
+/// context is full but its last 256 positions, or the callback returned 0).
+/// 1 when it is, 0 otherwise or for null. Call [`aether_duplex_finish`] then
+/// for the tail and the open turns.
 ///
 /// # Safety
 /// `d` null or as [`aether_duplex_open`].
@@ -2782,7 +2784,7 @@ pub unsafe extern "C" fn aether_duplex_done(d: *const AetherDuplex) -> c_int {
     }
     // SAFETY: caller's contract.
     let d = unsafe { &*d };
-    c_int::from(d.stopped || d.session.is_closed())
+    c_int::from(d.stopped || d.session.is_closed() || d.session.is_full())
 }
 
 /// A turn's tokens as text, as the CLI's `--json` writes it: the speech

@@ -2,7 +2,7 @@
 
     tools/.venv/bin/python -I tools/hf_dump_lfm3_duplex.py \
         hostdata/lfm3-audio/hf hostdata/lfm3-duplex testdata/lfm3-duplex/clips testdata/lfm3-duplex \
-        [champion|greedy|no-head|bc-lowline ...]
+        [champion|greedy|no-head|bc-lowline|bc-overlap|no-adapter|bc-forced ...]
 
 The reference is `MAdel121/LFM3-Audio-2B-Full-Duplex`'s own Python (duplex/*.py,
 eval/demo.py) at 6e1cdbcc1bc68c8173c5d90be188c267320197b8, run unmodified: each
@@ -63,8 +63,14 @@ untouched base, D1's "loader unchanged" reference) and two test inputs:
   only way found to reach "an answer starts while an overlay plays" (no
   natural clip does).
 
-Both are test inputs, not settings we ship: their JSON records the line (and
-`bc-overlap`'s gates and top-k) they ran with.
+- `bc-forced`: no ear head, the champion's clips, the model's own
+  `<|audio_start|>` reading against a line of 0.0 and audio top-k 1. Every
+  listening step that does not answer opens a backchannel whose clip rows and
+  end frame are forced into the KV: the head-less clip path, which no natural
+  setting reaches (the model's reading never passes 0.5 on the clips).
+
+All three are test inputs, not settings we ship: their JSON records the line
+(and `bc-overlap`'s gates and top-k) they ran with.
 """
 
 import argparse
@@ -78,7 +84,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-VARIANTS = ("champion", "greedy", "no-head", "bc-lowline", "bc-overlap", "no-adapter")
+VARIANTS = ("champion", "greedy", "no-head", "bc-lowline", "bc-overlap", "no-adapter", "bc-forced")
 DEPTH_FRAMES = 6          # drawn frames whose three MaskGIT passes are kept
 FRAME_SAMPLES = 1920
 LOWLINE = 0.35
@@ -395,6 +401,9 @@ def snapshot_merged(model):
     return out
 
 
+BC_FORCED_OVER = 0.0
+
+
 def variant_setup(name, ref, demo):
     """Per-variant switches, all through the reference's own entry points."""
     CV, RT, DE, Q, BH, LD = ref
@@ -403,7 +412,12 @@ def variant_setup(name, ref, demo):
     if name == "no-adapter":
         ns["adapter"] = "none"
     undo = []
-    if name in ("greedy", "bc-overlap"):
+    if name == "bc-forced":
+        # No ear head but the champion's clips: a backchannel's frames are
+        # the clip's, forced into the KV (`Session.forced_frame`), at bc_gain.
+        ns["bc_head"] = "none"
+        ns["bc_over"] = BC_FORCED_OVER
+    if name in ("greedy", "bc-overlap", "bc-forced"):
         orig = RT.shipped_speech
 
         def speech():

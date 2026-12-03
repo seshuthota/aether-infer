@@ -88,8 +88,10 @@ duplex.close()
 - Barge-in: none. The model keeps speaking until its stop reading; the
   screen shouldn't add its own.
 - The conversation's length: one session, `-c` 4096 by default; at about
-  25 rows a second that is ~2.7 minutes. A longer one ends with an engine
-  error, so the screen needs a "start a new conversation" path.
+  25 rows a second that is ~2.7 minutes. Then `done()` turns true and the
+  live loop finishes the conversation cleanly (the tail plays, the open
+  turn closes), so the screen needs a "start a new conversation" path: a
+  `Duplex` starts once.
 - Thermals and battery: a long talk throttles; D6 measured 33-57 ms
   listening and 45-72 ms speaking with the real-time configuration on a
   cool iQOO 13, and 1.2-1.8x end to end depending on temperature.

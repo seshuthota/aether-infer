@@ -574,7 +574,8 @@ int aether_duplex_open(const char *model, const char *mmproj, const char *sideca
 
 /* Feeds n samples of 16 kHz mono PCM in [-1, 1] and hands every event of the
  * 80 ms steps they complete to cb, in order. Any number of samples a push;
- * the session buffers its rows. Past the context is AETHER_ERR_ARGUMENT. */
+ * the session buffers its rows. Once the conversation is over
+ * (aether_duplex_done) a push does nothing. */
 int aether_duplex_push(AetherDuplex *d, const float *samples, size_t n,
                        AetherDuplexCallback cb, void *user);
 
@@ -586,8 +587,10 @@ int aether_duplex_finish(AetherDuplex *d, AetherDuplexCallback cb, void *user);
  * the conversation's length in 80 ms frames. 0 for NULL. */
 uint32_t aether_duplex_frame(const AetherDuplex *d);
 
-/* 1 when the conversation is over (the model closed the turn, or the
- * callback returned 0), else 0 (also for NULL). */
+/* 1 when the conversation is over (the model closed the turn, the context
+ * is full but its last 256 positions, or the callback returned 0), else 0
+ * (also for NULL). Call aether_duplex_finish then for the tail and the open
+ * turns; a longer conversation needs a larger context. */
 int aether_duplex_done(const AetherDuplex *d);
 
 /* A turn's tokens as text (the speech markers and the turn's end tokens
