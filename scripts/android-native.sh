@@ -15,6 +15,10 @@ mkdir -p "$out"
 # With the GPU path (Vulkan; `aether_open_gpu`) and the DSP's (Hexagon;
 # `aether_open_dsp`, needs the Hexagon SDK, see build.rs). FEATURES=vulkan
 # builds without the DSP.
+# Android 15+ devices may use 16 KB pages. NDK 27 still links 4 KB by
+# default, so ask lld for 16 KB-aligned LOAD segments here as well as for
+# the JNI shim below.
+export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
 cargo build --release --target aarch64-linux-android -p aether-capi --features "${FEATURES:-vulkan hexagon}"
 lib=target/aarch64-linux-android/release
 # The release profile keeps debug symbols for simpleperf; the APK doesn't need them.
