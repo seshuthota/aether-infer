@@ -427,13 +427,15 @@ fn run_bench(args: &Args, lm: &Path, mm: &Path, sidecar: &Path, setup: &aether::
         }
     }
     // Per depth: the battery's mean draw idle (the rest), in the timed
-    // listening steps and in the paced run; a step's and a frame's energy
-    // above idle (what the work adds), and the frame's in all.
+    // listening steps and in the paced run, from the samples and (the long
+    // windows) from the charge counter; a step's and a frame's energy above
+    // idle (what the work adds), and the frame's in all. `n/d`: samples and
+    // distinct currents among them (a coarse source refreshes rarely).
     let mut power_rows = Vec::new();
     if let Some(m) = &meter {
         println!(
-            "\n{:>6}  {:>7} {:>9} {:>8} {:>14} {:>15} {:>13}",
-            "depth", "idle W", "listen W", "paced W", "step mJ > idle", "frame mJ > idle", "frame mJ all"
+            "\n{:>6}  {:>7} {:>9} {:>8} {:>9} {:>9} {:>14} {:>15} {:>13} {:>9} {:>9}",
+            "depth", "idle W", "listen W", "paced W", "idle W c", "paced W c", "step mJ > idle", "frame mJ > idle", "frame mJ all", "idle n/d", "paced n/d"
         );
         let mut seen = Vec::new();
         for p in &parts {
@@ -441,29 +443,46 @@ fn run_bench(args: &Args, lm: &Path, mm: &Path, sidecar: &Path, setup: &aether::
                 continue;
             }
             seen.push(p.depth);
-            let w = |name: &str| m.window(&format!("{name} {}", p.depth)).mean();
-            let (idle, listen, paced) = (w("idle"), w("listen"), w("paced"));
+            let win = |name: &str| m.window(&format!("{name} {}", p.depth));
+            let (wi, wl, wp) = (win("idle"), win("listen"), win("paced"));
+            let (idle, listen, paced) = (wi.mean(), wl.mean(), wp.mean());
+            let (idle_c, paced_c) = (wi.counter_watts(), wp.counter_watts());
             let step_ms = parts.iter().find(|q| q.depth == p.depth && q.part.starts_with("listen step")).map(|q| q.p50_ms);
             let above = |a: Option<f64>, ms: Option<f64>| Some((a? - idle?) * ms?);
             let (step_mj, frame_mj, frame_all) = (above(listen, step_ms), above(paced, Some(80.0)), paced.map(|w| w * 80.0));
             let f = |v: Option<f64>, d: usize| v.map_or("-".to_string(), |v| format!("{v:.d$}"));
+            let nd = |w: power::Window| format!("{}/{}", w.samples, w.distinct);
             println!(
-                "{:>6}  {:>7} {:>9} {:>8} {:>14} {:>15} {:>13}",
+                "{:>6}  {:>7} {:>9} {:>8} {:>9} {:>9} {:>14} {:>15} {:>13} {:>9} {:>9}",
                 p.depth,
                 f(idle, 2),
                 f(listen, 2),
                 f(paced, 2),
+                f(idle_c, 2),
+                f(paced_c, 2),
                 f(step_mj, 0),
                 f(frame_mj, 0),
-                f(frame_all, 0)
+                f(frame_all, 0),
+                nd(wi),
+                nd(wp)
             );
             let j = |v: Option<f64>| v.map_or("null".to_string(), |v| format!("{v:.4}"));
+            let wj = |w: power::Window| {
+                format!(
+                    "{{\"samples\": {}, \"distinct\": {}, \"mean_w\": {}, \"counter_w\": {}, \"counter_drop_uah\": {}}}",
+                    w.samples,
+                    w.distinct,
+                    j(w.mean()),
+                    j(w.counter_watts()),
+                    w.counter_drop()
+                )
+            };
             power_rows.push(format!(
-                "{{\"depth\": {}, \"idle_w\": {}, \"listen_w\": {}, \"paced_w\": {}, \"step_mj_above_idle\": {}, \"frame_mj_above_idle\": {}, \"frame_mj\": {}}}",
+                "{{\"depth\": {}, \"idle\": {}, \"listen\": {}, \"paced\": {}, \"step_mj_above_idle\": {}, \"frame_mj_above_idle\": {}, \"frame_mj\": {}}}",
                 p.depth,
-                j(idle),
-                j(listen),
-                j(paced),
+                wj(wi),
+                wj(wl),
+                wj(wp),
                 j(step_mj),
                 j(frame_mj),
                 j(frame_all)
