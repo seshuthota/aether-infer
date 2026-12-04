@@ -1578,7 +1578,7 @@ reported as mJ per frame above idle, beside its times.
 | L1 | where the time goes against depth | done: attention 2% of the step at 0, 57% at 12000 (`../Aether/results/lfm3-duplex/phone-2026-12-04-attn.md`) |
 | L2 | few-row chunked attention; head-size-128 inner loop | done (`duplex-attn`, f66df5b): listening step at 12000 72.9 → 43.2 ms |
 | L3 | power in the bench: the paced run and the battery meter | written (`duplex-q8kv`); needs the phone on battery (adb over Wi-Fi) |
-| L4 | Q8_0 KV cache (`plans/kv-cache.md` C5): 34 bytes per 32 elements against f16's 64 | written: store, loads, every kernel and the API; checked on the host; the phone's kernels, its speed and PPL/KL against llama.cpp's `-ctk q8_0` owed |
+| L4 | Q8_0 KV cache (`plans/kv-cache.md` C5): 34 bytes per 32 elements against f16's 64 | written: store, loads, every kernel and the API; checked on the host. PPL/KL on the PC equal llama.cpp's unrotated q8_0; LFM3 1.7B +0.04 PPL against f32 (`plans/kv-cache.md` C5). The phone's kernels and speed owed |
 | L5 | Q8_0 scores with integer dot products (`sdot`), q rounded to Q8_0 as llama.cpp does | after L4's phone numbers |
 | L6 | the pool's waiting (22% of the step's cycles at 12000), fewer threads at equal deadline | not started |
 | L7 | the audio encoder on the GPU / DSP, overlapped with the CPU's step | not started |

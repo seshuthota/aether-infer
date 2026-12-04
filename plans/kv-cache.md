@@ -14,7 +14,7 @@ is merged.
 | C2 | done | `LoadOptions::kv_cache`, `SynthesizerOptions::kv_cache`, `-ctk`/`-ctv`, `aether_open_kv`, the AAR's `KvCache`; batch = decode bit for bit on the host (Gemma 3, LFM3, Qwen2.5), f32 unchanged |
 | C3 | done on the PC | PPL f16 − f32: Qwen Q4_0 +0.011, Q4_K_M +0.002, LFM3 −0.023; within 0.016 of llama.cpp's f16 (below). Qwen3-TTS: Q4_K_M codes agree with the reference as often as with f32 (148 vs 147 of 173); the shipped GGUF as intelligible (Whisper, 24 clips) |
 | C4 | done | f16 is slower on the phone (prompt at depth up to 20%, decode up to 7%) for 32–70 MB less memory: **the default stays f32**, f16 is an opt-in for memory. The likely cause, and a follow-up, below |
-| C5 | not started | measurement-gated; llama.cpp's q8_0 cache costs Qwen +0.23 to +0.29 PPL |
+| C5 | written; PC done, phone owed | branch `duplex-q8kv` (for LFM3-Duplex at depth). Store = llama.cpp's quantizer byte for byte; kernels = f32 kernels on the dequantized rows. PPL/KL equal llama.cpp's q8_0 **without its Hadamard rotation** (within 0.09 PPL, 0.0024 KLD); against f32: Qwen +0.75 / +0.55, LFM3 +0.04. llama.cpp's default rotates Q/K/V and halves Qwen's cost: a follow-up (C5b). Phone speed and the NEON load owed |
 
 C3, 20 × 512 wikitext-2, KL against the f32 / bf16 bases (raw output:
 `../Aether/results/next-six/t3-kv-f16/`):
@@ -154,6 +154,23 @@ can then use the integer dot products (`sdot`, as the matmuls do) with q
 rounded to Q8_0 per head. Check: llama.cpp's quantizer bytes for the store
 (`tools/gen_quant.py`), PPL and KL against llama.cpp's `-ctk q8_0 -ctv q8_0`
 run from C0. Kept only if C4's method shows a gain over f16.
+
+Result (2026-12-04, PC; raw `../Aether/results/next-six/t3-kv-f16/c5/`):
+llama.cpp (since PR 21038) rotates Q, K and V with a Walsh–Hadamard matrix
+when the cache is quantized, and C0/C3's q8_0 row was taken that way. With
+`LLAMA_ATTN_ROT_DISABLE=1` it gives what Aether gives:
+
+| model | llama.cpp rotated | llama.cpp unrotated | Aether |
+| --- | --- | --- | --- |
+| Qwen2.5 0.5B Q4_0 | 20.0143 / 0.1970 | 20.5623 / 0.2216 | 20.4749 / 0.2192 |
+| Qwen2.5 0.5B Q4_K_M | 16.9846 / 0.0454 | 17.3561 / 0.0563 | 17.2941 / 0.0545 |
+| LFM3 1.7B Q4_K_M | 24.9045 / 0.1169 | 24.9681 / 0.1180 | 24.9106 / 0.1201 |
+
+C5b, later: the rotation. Rotate each head's q and k by the same
+orthonormal Hadamard matrix (scores unchanged in exact arithmetic) before
+k is quantized, and v before it is stored, with the inverse applied to the
+attention output. It is worth doing for models with outlier key channels
+(Qwen); LFM3 gains 0.06 PPL from it.
 
 ## 4. What the review will check
 
