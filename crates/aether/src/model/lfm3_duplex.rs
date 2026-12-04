@@ -1198,6 +1198,22 @@ pub struct BenchPart {
     pub max_ms: f64,
 }
 
+/// What [`bench`] measures and how.
+#[cfg(feature = "internals")]
+pub struct BenchSetup {
+    /// The KV depths, each in a fresh session.
+    pub depths: Vec<usize>,
+    /// Timed runs per part.
+    pub runs: usize,
+    /// The LM's cores.
+    pub cores: Option<Vec<usize>>,
+    /// The KV cache's element format.
+    pub kv: crate::model::kvcache::KvCache,
+    /// A pause after each depth's fill, before its timed parts (the fill
+    /// heats the phone).
+    pub rest: std::time::Duration,
+}
+
 /// Times the parts of a duplex step at several KV depths, for
 /// `aether duplex --bench` (`plans/lfm3-duplex.md`, D6): the front end, a
 /// listening step (the LM over its two rows and the ear head), the depth
@@ -1206,17 +1222,19 @@ pub struct BenchPart {
 /// Each depth gets a fresh engine at that depth (silence steps to fill the
 /// KV, untimed), then `runs` samples of each part. The engine's
 /// `start_over` is put out of reach so every step is a listening step and
-/// every frame of the sample is comparable.
+/// every frame of the sample is comparable. `on_phase(depth, phase)` is
+/// called at "filled" (before the rest), "listen" and "listened" (around
+/// the timed listening steps), so a profiler can be pointed at them.
 #[cfg(feature = "internals")]
 pub fn bench(
     lm: &std::path::Path,
     mm: &std::path::Path,
     sidecar: &std::path::Path,
-    depths: &[usize],
-    runs: usize,
-    cores: Option<&[usize]>,
+    setup: &BenchSetup,
+    on_phase: &mut dyn FnMut(usize, &str),
 ) -> io::Result<Vec<BenchPart>> {
     use std::time::Instant;
+    let (depths, runs, cores) = (setup.depths.as_slice(), setup.runs, setup.cores.as_deref());
 
     let g = crate::format::gguf::Gguf::open(mm)?;
     let audio = Arc::new(Lfm3Audio::load(&g)?);
@@ -1245,6 +1263,7 @@ pub fn bench(
     for &depth in depths {
         let context = depth + 3 * runs + 4096;
         let mut s = crate::session::Session::open(lm, None, context, crate::weight::Format::F32, cores)?;
+        s.model.set_kv_type(setup.kv);
         let ids = SpeechIds::find(&|t| s.text.token_id(t)).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let mut engine = Duplex::new(Arc::clone(&audio), ids, opt.clone(), tables.clone(), head.clone(), &prompt, context);
         let mut ear = audio.encoder.ear_stream();
@@ -1269,6 +1288,9 @@ pub fn bench(
             feed(&mut ear, &mut rows, &mut rms);
         }
         let row = rows.remove(0);
+        // The fill heats the phone: let it cool before anything is timed.
+        on_phase(depth, "filled");
+        std::thread::sleep(setup.rest);
 
         let mut d = Vec::with_capacity(runs);
         for _ in 0..runs {
@@ -1280,6 +1302,7 @@ pub fn bench(
         // is separate and only timed.
         summarize(depth, "ear (mel + encode)", d, &mut parts);
 
+        on_phase(depth, "listen");
         let mut d = Vec::with_capacity(runs);
         for _ in 0..runs {
             let t0 = Instant::now();
@@ -1288,6 +1311,7 @@ pub fn bench(
             d.push(t0.elapsed());
         }
         summarize(depth, "listen step (LM 2 rows + head)", d, &mut parts);
+        on_phase(depth, "listened");
 
         let mut d = Vec::with_capacity(runs);
         if let Some(head) = &head {

@@ -62,6 +62,8 @@ duplex release: see docs/duplex.md and the model's license.
                           (D6's 80 ms budget) instead of running a conversation
   --depths LIST           with --bench: the KV depths (default 0,2000,6000)
   --steps N               with --bench: timed runs per part (default 100)
+  --rest S                with --bench: seconds to rest after each depth's fill, before
+                          timing (default 0; the fill heats a phone)
   -s, --seed N            the sampler's seed (default: the sidecar's 0, a seed)
   -c, --ctx-size N        the conversation's context in tokens (default 4096)
   -ctk, -ctv T            the KV cache's format: f32 (default) or f16
@@ -91,7 +93,7 @@ pub fn main(items: Vec<String>) {
     let mut opts = DuplexOptions::default();
     let mut context = 4096usize;
     let mut cache = CacheType::default();
-    let (mut bench, mut depths, mut runs) = (false, vec![0usize, 2_000, 6_000], 100usize);
+    let (mut bench, mut depths, mut runs, mut rest) = (false, vec![0usize, 2_000, 6_000], 100usize, 0f64);
     let (mut live, mut list_devices, mut silent) = (false, false, false);
     let (mut replay, mut mic, mut speaker) = (None::<PathBuf>, None::<String>, None::<String>);
     let (mut seconds, mut buffer, mut max_late) = (None::<f64>, 160u32, 30_000u32);
@@ -158,6 +160,7 @@ pub fn main(items: Vec<String>) {
             "--bench" => bench = true,
             "--depths" => depths = args.list(&flag),
             "--steps" => runs = args.parse(&flag),
+            "--rest" => rest = args.parse(&flag),
             _ => args.unknown(&flag),
         }
     }
@@ -196,7 +199,10 @@ pub fn main(items: Vec<String>) {
     let sidecar = sidecar.unwrap_or_else(|| args.fail("--duplex is required (duplex.json)"));
     if bench {
         let Backend::Cpu { cores } = dev.backend() else { args.fail("the duplex bench runs on the CPU") };
-        return run_bench(&args, &model, &mmproj, &sidecar, &depths, runs, cores.as_deref(), json.as_deref());
+        let kv = cache.get(&args, aether::KvCache::F32);
+        let setup =
+            aether::model::lfm3_duplex::BenchSetup { depths, runs, cores: cores.map(|c| c.to_vec()), kv, rest: std::time::Duration::from_secs_f64(rest) };
+        return run_bench(&args, &model, &mmproj, &sidecar, &setup, json.as_deref());
     }
     #[cfg(feature = "live")]
     if live {
@@ -367,11 +373,14 @@ fn absorb_one(e: DuplexEvent, turns: &mut Vec<Turn>, murmurs: &mut Vec<Turn>, li
 }
 
 /// `--bench`: the per-part numbers, printed as a table.
-fn run_bench(args: &Args, lm: &Path, mm: &Path, sidecar: &Path, depths: &[usize], runs: usize, cores: Option<&[usize]>, json: Option<&Path>) {
+fn run_bench(args: &Args, lm: &Path, mm: &Path, sidecar: &Path, setup: &aether::model::lfm3_duplex::BenchSetup, json: Option<&Path>) {
+    let runs = setup.runs;
     if runs == 0 {
         args.fail("--steps 0: no timed runs");
     }
-    let parts = aether::model::lfm3_duplex::bench(lm, mm, sidecar, depths, runs, cores)
+    // The phases on stderr, so a profiler can be started on "listen".
+    let mut on_phase = |depth: usize, phase: &str| eprintln!("bench: depth {depth} {phase}");
+    let parts = aether::model::lfm3_duplex::bench(lm, mm, sidecar, setup, &mut on_phase)
         .unwrap_or_else(|e| args.fail(&format!("{} / {} / {}: {e}", lm.display(), mm.display(), sidecar.display())));
     println!("{:>6}  {:<34} {:>7} {:>7} {:>7}", "depth", "part", "p50 ms", "p95 ms", "max ms");
     let mut depth = usize::MAX;

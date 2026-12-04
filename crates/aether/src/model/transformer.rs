@@ -496,6 +496,111 @@ fn attention_chunked<S: KvRows>(pool: Option<&ThreadPool>, c: &Config, layer: us
     });
 }
 
+/// Rows up to which [`attention_batch`] takes [`attention_rows_chunked`]
+/// (a duplex step is 2 or 3; a speculative check up to `MAX_DRAFT + 1`).
+#[cfg(target_arch = "aarch64")]
+const ATTN_FEW_ROWS: usize = 8;
+
+/// [`attention_chunked`] for a few rows at positions `start..start + t` (a
+/// duplex step, a speculative check). [`attention_batch`] hands each
+/// (row, K/V head) to one thread over the whole context: at two rows and
+/// four K/V heads that is 8 long items, and both rows read every key and
+/// value. Here the items are (K/V head, chunk of [`ATTN_CHUNK`]) over the
+/// chunks every row sees whole, each computing all `t · g` query heads of
+/// its K/V head ([`k::neon::attention_group_part`] loads each key and value
+/// row once for all of them); each row's last, partial chunks are items of
+/// their own. Every row is then merged in context order exactly as
+/// [`attention_chunked`] merges its one row, from the same chunks, and a
+/// head's part does not depend on the others in its item: each row equals
+/// the decode step at its position, bit for bit.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+fn attention_rows_chunked<S: KvRows>(pool: Option<&ThreadPool>, c: &Config, layer: usize, out: &mut [f32], q: &[f32], kc: S, vc: S, start: usize, t: usize) {
+    let (hs, kv_dim, g, nh, nkv) = (c.head_dim_of(layer), c.kv_dim_of(layer), c.kv_group(), c.n_heads, c.n_kv_heads);
+    let qd = nh * hs;
+    assert!(t >= 1 && q.len() >= t * qd && out.len() >= t * qd);
+    // Chunks every row sees whole: the first row sees start + 1 positions.
+    let full = (start + 1) / ATTN_CHUNK;
+    // Row i sees n_i = start + i + 1 positions in chunks 0..ceil(n_i / 64);
+    // its chunks from `full` on are its own (tail) items.
+    let n_of = |i: usize| start + i + 1;
+    let tails = |i: usize| n_of(i).div_ceil(ATTN_CHUNK) - full;
+    let tail_base: Vec<usize> = (0..t).scan(0, |acc, i| Some(std::mem::replace(acc, *acc + tails(i)))).collect();
+    let n_tail: usize = (0..t).map(tails).sum();
+    let (shared_items, items) = (nkv * full, nkv * (full + n_tail));
+    // A slot holds the widest item: t·g heads of hs, then 2 floats a head.
+    let tg = t * g;
+    let per = tg * hs + 2 * tg;
+    thread_local!(static BUFS: std::cell::RefCell<(Vec<f32>, Vec<f32>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) });
+    BUFS.with_borrow_mut(|(parts, qs)| {
+        // Each K/V head's queries for all rows, one after another (row-major
+        // over (row, head in group)), as the shared items read them.
+        qs.clear();
+        qs.resize(nkv * tg * hs, 0.0);
+        for kvh in 0..nkv {
+            for i in 0..t {
+                let src = &q[i * qd + kvh * g * hs..i * qd + (kvh + 1) * g * hs];
+                qs[(kvh * tg + i * g) * hs..(kvh * tg + (i + 1) * g) * hs].copy_from_slice(src);
+            }
+        }
+        parts.clear();
+        parts.resize(items * per, 0.0);
+        let qs = &qs[..];
+        let item = |j: usize, slot: &mut [f32]| {
+            // Shared items first: (kvh, chunk) for chunk < full, all t·g heads.
+            // Then tail items: (row, kvh, k-th tail chunk), the row's g heads.
+            let (kvh, t0, len, qh) = if j < shared_items {
+                let (kvh, ch) = (j / full, j % full);
+                (kvh, ch * ATTN_CHUNK, ATTN_CHUNK, &qs[kvh * tg * hs..(kvh + 1) * tg * hs])
+            } else {
+                let r = j - shared_items;
+                let (kvh, r) = (r / n_tail, r % n_tail);
+                let i = tail_base.iter().rposition(|&b| b <= r).expect("a tail item belongs to a row");
+                let ch = full + (r - tail_base[i]);
+                let t0 = ch * ATTN_CHUNK;
+                let len = ATTN_CHUNK.min(n_of(i) - t0);
+                (kvh, t0, len, &q[i * qd + kvh * g * hs..i * qd + (kvh + 1) * g * hs])
+            };
+            let heads = qh.len() / hs;
+            let off = kvh * hs;
+            let keys = |p: usize| kc.row((t0 + p) * kv_dim + off, hs);
+            let values = |p: usize| vc.row((t0 + p) * kv_dim + off, hs);
+            let mut scores = [0.0f32; 16 * ATTN_CHUNK];
+            let mut big;
+            let scores: &mut [f32] = if heads * ATTN_CHUNK <= scores.len() {
+                &mut scores[..]
+            } else {
+                big = vec![0.0f32; heads * ATTN_CHUNK];
+                &mut big[..]
+            };
+            k::neon::attention_group_part(&mut slot[..heads * hs + 2 * heads], qh, hs, keys, values, len, scores);
+        };
+        par_chunks_mut(pool, parts, per, &item);
+        let parts = &parts[..];
+        for i in 0..t {
+            let nc = full + tails(i);
+            for kvh in 0..nkv {
+                for h in 0..g {
+                    let o = i * qd + (kvh * g + h) * hs;
+                    k::neon::merge_parts_with(&mut out[o..o + hs], nc, |ch| {
+                        if ch < full {
+                            // Shared item (kvh, ch): this row's head is i·g + h of t·g.
+                            let p = &parts[(kvh * full + ch) * per..(kvh * full + ch + 1) * per];
+                            let x = i * g + h;
+                            (&p[x * hs..(x + 1) * hs], p[tg * hs + 2 * x], p[tg * hs + 2 * x + 1])
+                        } else {
+                            // Tail item (i, kvh, ch - full): head h of g.
+                            let j = shared_items + kvh * n_tail + tail_base[i] + (ch - full);
+                            let p = &parts[j * per..(j + 1) * per];
+                            (&p[h * hs..(h + 1) * hs], p[g * hs + 2 * h], p[g * hs + 2 * h + 1])
+                        }
+                    });
+                }
+            }
+        }
+    });
+}
+
 /// [`attention`] for `t` tokens at positions `start..start + t` (prefill):
 /// every (token, K/V head) pair is independent, so with a pool all `t ·
 /// n_kv_heads` of them are handed out in one call, rather than one call
@@ -519,6 +624,14 @@ fn attention_batch<S: KvRows>(
     start: usize,
     t: usize,
 ) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // A few rows deep in a full layer: chunked, as decode is there.
+        let hs = c.head_dim_of(layer);
+        if c.window(layer).is_none() && (hs == 64 || hs == 48 || hs == 128) && t <= ATTN_FEW_ROWS && start + 1 > ATTN_CHUNK {
+            return attention_rows_chunked(pool, c, layer, out, q, kc, vc, start, t);
+        }
+    }
     let window = c.window(layer).unwrap_or(usize::MAX);
     let Some(p) = pool.filter(|p| p.threads() > 1 && t > 1) else {
         for i in 0..t {
@@ -2087,5 +2200,110 @@ mod tests {
             put_ring(&mut dst, 2, 4, 1, 2, &[7.0, 8.0]);
             assert_eq!(floats(&dst), vec![-1.0, -1.0, 7.0, 8.0, -1.0, -1.0], "{}", kind.name());
         }
+    }
+
+    /// The few-row path ([`super::attention_rows_chunked`], a duplex step's
+    /// two rows) against decode's chunked attention ([`super::attention_chunked`],
+    /// itself checked against numpy through its parts): every row, every
+    /// head, bit for bit. Starts on and around chunk edges (64: the first row
+    /// has one whole chunk; 127: its last chunk is whole, so it has no tail),
+    /// 1 to 4 rows, both cache formats, head sizes 128 (LFM3) and 64, with
+    /// and without a pool.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn few_rows_equal_decode_bit_for_bit() {
+        use super::super::config::{Activation, Config, RopeLayout};
+        use super::{attention_chunked, attention_rows_chunked};
+        use crate::model::kvcache::KvView;
+        use crate::pool::ThreadPool;
+        let pool = ThreadPool::new(&[0, 1, 2, 3]).unwrap();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+        };
+        let mut cases = 0;
+        for hs in [128usize, 64] {
+            let (nh, nkv) = (16usize, 4usize);
+            let mut c = Config {
+                dim: nh * hs,
+                hidden_dim: 4 * nh * hs,
+                n_layers: 1,
+                n_heads: nh,
+                n_kv_heads: nkv,
+                head_dim: hs,
+                vocab_size: 1,
+                seq_len: 1024,
+                rope_theta: 10000.0,
+                rope_layout: RopeLayout::AdjacentPairs,
+                norm_eps: 1e-5,
+                layers: Vec::new(),
+                qk_norm: false,
+                output_gate: false,
+                q_gate: false,
+                mrope: [0; 3],
+                delta: Default::default(),
+                sandwich_norm: false,
+                head_dims: Vec::new(),
+                hidden_dims: Vec::new(),
+                kv_source: Vec::new(),
+                attn_scale: None,
+                embed_scale: 1.0,
+                logit_softcap: None,
+                hadamard: None,
+                v_norm: false,
+                activation: Activation::SwiGlu,
+                ple_dim: 0,
+            };
+            c.all_attention(10000.0, RopeLayout::AdjacentPairs, Vec::new());
+            let (kv_dim, qd, n) = (nkv * hs, nh * hs, 700usize);
+            // Keys scaled up so the softmax is peaked and the chunk maxima differ.
+            let keys: Vec<f32> = (0..n * kv_dim).map(|_| 4.0 * rnd()).collect();
+            let values: Vec<f32> = (0..n * kv_dim).map(|_| rnd()).collect();
+            for kv in [KvCache::F32, KvCache::F16] {
+                let (mut kb, mut vb) = (KvBuf::zeros(kv, n * kv_dim), KvBuf::zeros(kv, n * kv_dim));
+                kb.store(0, &keys);
+                vb.store(0, &values);
+                for start in [64usize, 65, 126, 127, 128, 191, 255, 256, 640] {
+                    for t in 1..=4 {
+                        let q: Vec<f32> = (0..t * qd).map(|_| rnd()).collect();
+                        for pool in [None, Some(&pool)] {
+                            let mut got = vec![f32::NAN; t * qd];
+                            let mut want = vec![f32::NAN; t * qd];
+                            match (kb.view(0), vb.view(0)) {
+                                (KvView::F32(kc), KvView::F32(vc)) => {
+                                    attention_rows_chunked(pool, &c, 0, &mut got, &q, kc, vc, start, t);
+                                    for i in 0..t {
+                                        let r = i * qd..(i + 1) * qd;
+                                        attention_chunked(pool, &c, 0, &mut want[r.clone()], &q[r], kc, vc, start + i);
+                                    }
+                                }
+                                (KvView::F16(kc), KvView::F16(vc)) => {
+                                    attention_rows_chunked(pool, &c, 0, &mut got, &q, kc, vc, start, t);
+                                    for i in 0..t {
+                                        let r = i * qd..(i + 1) * qd;
+                                        attention_chunked(pool, &c, 0, &mut want[r.clone()], &q[r], kc, vc, start + i);
+                                    }
+                                }
+                                _ => unreachable!(),
+                            }
+                            for (j, (g, w)) in got.iter().zip(&want).enumerate() {
+                                assert!(
+                                    g.to_bits() == w.to_bits(),
+                                    "hs {hs} {kv:?} start {start} t {t} pool {}: row {} element {}: {g} against decode's {w}",
+                                    pool.is_some(),
+                                    j / qd,
+                                    j % qd
+                                );
+                            }
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        println!("few rows: {cases} cases equal decode bit for bit");
     }
 }
