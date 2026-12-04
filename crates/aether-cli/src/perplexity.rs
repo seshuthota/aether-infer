@@ -19,7 +19,7 @@ llama.cpp's flags (llama-perplexity):
   -m, --model PATH              GGUF file, Hugging Face directory or llama2.c .bin
   -f, --file FILE               the text (wikitext-2's wiki.test.raw for published numbers)
   -c, --ctx-size N              chunk length (default 512)
-  -ctk, -ctv T                  KV cache format: f32 (default) or f16 (one for both)
+  -ctk, -ctv T                  KV cache format: f32 (default), f16 or q8_0 (one for both)
   --chunks N                    score only the first N chunks (default: all)
   -t, --threads N               CPU threads, one per core (default: one per physical core)
   -C, --cpu-mask M              the cores, as a hex mask

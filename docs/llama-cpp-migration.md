@@ -60,9 +60,10 @@ the GPU, which is the fastest mix on the Adreno (`docs/backends.md`).
 
 ### The KV cache's format
 
-`-ctk` / `-ctv` (`--cache-type-k` / `--cache-type-v`) take `f32` or `f16`,
-one format for both, on `run`, `serve`, `perplexity`, `bench` (a list
-sweeps) and `speak`; `q8_0` is not supported yet. llama.cpp's default is
+`-ctk` / `-ctv` (`--cache-type-k` / `--cache-type-v`) take `f32`, `f16` or
+`q8_0`, one format for both, on `run`, `serve`, `perplexity`, `bench` (a list
+sweeps), `speak` and `duplex`; `q8_0` needs head sizes that are multiples of
+32 (not stories15M's 48). llama.cpp's default is
 f16; Aether's is f32: on the phone the f16 cache saves 32–70 MB at 4096
 positions on Qwen2.5 0.5B and LFM3-1.7B but runs up to 20% slower in the
 prompt at depth (`plans/kv-cache.md`, C4), so it is an opt-in for memory. The format applies to the CPU; the GPU keeps its

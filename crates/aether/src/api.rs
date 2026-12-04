@@ -196,7 +196,7 @@ impl Error {
         Error::new(ErrorKind::InvalidInput, message)
     }
 
-    fn unsupported(message: impl Into<String>) -> Error {
+    pub(crate) fn unsupported(message: impl Into<String>) -> Error {
         Error::new(ErrorKind::Unsupported, message)
     }
 
@@ -449,6 +449,7 @@ impl Model {
             None => None,
             Some(p) => {
                 let mut d = CpuSession::open(p, None, opts.context, opts.format, None).map_err(|e| Error::load(p, e))?;
+                kv_fits(&d.model.config, opts.kv_cache)?;
                 d.model.set_kv_type(opts.kv_cache);
                 let (target, draft) = (engine.vocab_size(), d.model.config.vocab_size);
                 if draft != target {
@@ -1306,6 +1307,9 @@ impl Synthesizer {
             model.set_pool(ThreadPool::new(&cores).map_err(|e| Error::load(path, e))?);
         }
         let (voices, languages) = (model.voices(), model.languages());
+        if let Some(why) = model.kv_refuses(opts.kv_cache) {
+            return Err(Error::unsupported(why));
+        }
         model.set_kv_type(opts.kv_cache);
         let full_precision = !path.is_file() && format == Format::F32 && opts.kv_cache == KvCache::F32;
         let inner = SynthesizerInner { model: Mutex::new(model), codec, tokenizer, voices, languages, full_precision };
@@ -3635,6 +3639,7 @@ fn load_engine(path: &Path, opts: &LoadOptions) -> Result<Engine, Error> {
             };
             let mut s = CpuSession::open_imatrix(path, opts.l2c_tokenizer.as_deref(), opts.context, opts.format, imatrix.as_ref(), cores.as_deref())
                 .map_err(|e| Error::load(path, e))?;
+            kv_fits(&s.model.config, opts.kv_cache)?;
             s.model.set_kv_type(opts.kv_cache);
             Ok(Engine::Cpu(s))
         }
@@ -3861,6 +3866,12 @@ fn detokenize(text: &Text, tokens: &[u32]) -> Result<Vec<u8>, Error> {
         }
     }
     Ok(out)
+}
+
+/// [`Error::unsupported`] if a model of config `c` cannot keep its CPU
+/// cache as `kv` ([`KvCache::refuses`]).
+fn kv_fits(c: &crate::model::config::Config, kv: KvCache) -> Result<(), Error> {
+    kv.refuses(c).map_or(Ok(()), |why| Err(Error::unsupported(why)))
 }
 
 #[cfg(test)]

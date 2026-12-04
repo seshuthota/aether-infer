@@ -6,13 +6,19 @@
 //!
 //! The store is [`f32_to_f16`]: round to nearest, ties to even, as numpy's
 //! `astype(float16)` and llama.cpp's f16 cache.
+//!
+//! A Q8_0 row ([`Q8Row`]) is llama.cpp's `-ctk q8_0` / `-ctv q8_0` cache:
+//! blocks of 32 int8 with one f16 scale, stored by
+//! [`crate::quant::quantize_q8_0`]. It loads as `q · d` in f32, which is
+//! exact (8 bits times 11), so a Q8_0 row reads as the f32 row
+//! [`crate::quant::dequantize_q8_0`] gives, bit for bit.
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-use crate::quant::f16_to_f32;
+use crate::quant::{BlockQ8_0, QK, f16_to_f32};
 
 /// One key or value row of one K/V head, as the attention kernels read it.
 pub trait KvRow: Copy {
@@ -121,6 +127,60 @@ impl KvRow for F16Row<'_> {
     unsafe fn load8(self, i: usize) -> __m256 {
         // SAFETY: i + 8 <= len and F16C is present (the caller's contract).
         unsafe { cvt8(self.0.as_ptr().add(i)) }
+    }
+}
+
+/// A row of Q8_0 blocks (32 elements each).
+#[derive(Clone, Copy)]
+pub struct Q8Row<'a>(pub &'a [BlockQ8_0]);
+
+impl KvRow for Q8Row<'_> {
+    #[inline(always)]
+    fn len(self) -> usize {
+        self.0.len() * QK
+    }
+    #[inline(always)]
+    fn at(self, i: usize) -> f32 {
+        let b = &self.0[i / QK];
+        b.qs[i % QK] as f32 * f16_to_f32(b.d)
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn load4(self, i: usize) -> float32x4_t {
+        // SAFETY: i + 4 <= len (the caller's contract), and the kernels
+        // load at multiples of 4, so the 4 bytes lie in one block; the
+        // scale's `fcvtl` is base ARMv8 NEON and touches no memory.
+        unsafe {
+            let b = self.0.get_unchecked(i / QK);
+            let w = std::ptr::read_unaligned(b.qs.as_ptr().add(i % QK).cast::<u32>());
+            let q = vmovl_s16(vget_low_s16(vmovl_s8(vreinterpret_s8_u32(vdup_n_u32(w)))));
+            let d: float32x4_t;
+            std::arch::asm!("fcvtl {0:v}.4s, {1:v}.4h", out(vreg) d, in(vreg) vdup_n_u16(b.d), options(pure, nomem, nostack));
+            vmulq_f32(vcvtq_f32_s32(q), d)
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn prefetch(self) {
+        prefetch_bytes(self.0.as_ptr().cast(), std::mem::size_of_val(self.0));
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn load8(self, i: usize) -> __m256 {
+        // SAFETY: i + 8 <= len and AVX2 is present (the caller's contract);
+        // the kernels load at multiples of 8, so the 8 bytes lie in one block.
+        unsafe { q8_load8(self.0.get_unchecked(i / QK), i % QK) }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn q8_load8(b: &BlockQ8_0, o: usize) -> __m256 {
+    // SAFETY: o + 8 <= 32 (the caller's contract).
+    unsafe {
+        let q = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(b.qs.as_ptr().add(o).cast())));
+        let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(b.d as i32)));
+        _mm256_mul_ps(q, _mm256_set1_ps(d))
     }
 }
 

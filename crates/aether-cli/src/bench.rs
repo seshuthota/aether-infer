@@ -30,7 +30,7 @@ llama.cpp's flags (llama-bench; lists are comma-separated, flags may repeat):
   -t, --threads LIST        CPU threads, one per core (default: one per physical core)
   -C, --cpu-mask M          the cores, as a hex mask (threads take the first ones)
   -ngl, --n-gpu-layers LIST 0 = CPU, more = the whole model on the GPU
-  -ctk, --cache-type-k LIST KV cache formats on the CPU: f32 (default), f16
+  -ctk, --cache-type-k LIST KV cache formats on the CPU: f32 (default), f16, q8_0
   -ctv, --cache-type-v LIST the same as -ctk (keys and values share one format)
   -dev, --device D          cpu | gpu | dsp
   -o, --output FMT          md (default), csv, json or jsonl, on stdout

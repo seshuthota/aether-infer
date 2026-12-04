@@ -1260,6 +1260,9 @@ impl Transformer {
 
     /// [`Transformer::on`] with a KV cache of `kv` elements.
     pub fn on_kv(config: Config, weights: Arc<Weights>, kv: KvCache) -> Transformer {
+        if let Some(why) = kv.refuses(&config) {
+            panic!("{why}");
+        }
         let c = &config;
         let mut cache_off = Vec::with_capacity(c.n_layers);
         let mut cache_rows = Vec::with_capacity(c.n_layers);
@@ -1337,7 +1340,11 @@ impl Transformer {
 
     /// Makes the KV cache's elements `kv`, emptying it: call it before the
     /// first pass (a model from [`Transformer::new`] starts with f32).
+    /// Panics if [`KvCache::refuses`] it.
     pub fn set_kv_type(&mut self, kv: KvCache) {
+        if let Some(why) = kv.refuses(&self.config) {
+            panic!("{why}");
+        }
         if kv == self.kv_type() {
             return;
         }
@@ -1413,7 +1420,7 @@ impl Transformer {
     /// The KV cache's size in bytes (keys and values, sliding rings
     /// included; not the staging copies).
     pub fn kv_bytes(&self) -> usize {
-        2 * self.state.key_cache.len() * self.kv_type().bytes()
+        2 * self.kv_type().bytes(self.state.key_cache.len())
     }
 
     /// Where `layer`'s rows live in the KV cache: `(first float, rows,
@@ -2214,7 +2221,7 @@ mod tests {
     fn few_rows_equal_decode_bit_for_bit() {
         use super::super::config::{Activation, Config, RopeLayout};
         use super::{attention_chunked, attention_rows_chunked};
-        use crate::model::kvcache::KvView;
+        use crate::model::kvcache::with_kv;
         use crate::pool::ThreadPool;
         let pool = ThreadPool::new(&[0, 1, 2, 3]).unwrap();
         let mut seed = 0x2545_f491_4f6c_dd1du64;
@@ -2262,7 +2269,7 @@ mod tests {
             // Keys scaled up so the softmax is peaked and the chunk maxima differ.
             let keys: Vec<f32> = (0..n * kv_dim).map(|_| 4.0 * rnd()).collect();
             let values: Vec<f32> = (0..n * kv_dim).map(|_| rnd()).collect();
-            for kv in [KvCache::F32, KvCache::F16] {
+            for kv in [KvCache::F32, KvCache::F16, KvCache::Q8_0] {
                 let (mut kb, mut vb) = (KvBuf::zeros(kv, n * kv_dim), KvBuf::zeros(kv, n * kv_dim));
                 kb.store(0, &keys);
                 vb.store(0, &values);
@@ -2272,23 +2279,13 @@ mod tests {
                         for pool in [None, Some(&pool)] {
                             let mut got = vec![f32::NAN; t * qd];
                             let mut want = vec![f32::NAN; t * qd];
-                            match (kb.view(0), vb.view(0)) {
-                                (KvView::F32(kc), KvView::F32(vc)) => {
-                                    attention_rows_chunked(pool, &c, 0, &mut got, &q, kc, vc, start, t);
-                                    for i in 0..t {
-                                        let r = i * qd..(i + 1) * qd;
-                                        attention_chunked(pool, &c, 0, &mut want[r.clone()], &q[r], kc, vc, start + i);
-                                    }
+                            with_kv!(kb.view(0), vb.view(0), |kc, vc| {
+                                attention_rows_chunked(pool, &c, 0, &mut got, &q, kc, vc, start, t);
+                                for i in 0..t {
+                                    let r = i * qd..(i + 1) * qd;
+                                    attention_chunked(pool, &c, 0, &mut want[r.clone()], &q[r], kc, vc, start + i);
                                 }
-                                (KvView::F16(kc), KvView::F16(vc)) => {
-                                    attention_rows_chunked(pool, &c, 0, &mut got, &q, kc, vc, start, t);
-                                    for i in 0..t {
-                                        let r = i * qd..(i + 1) * qd;
-                                        attention_chunked(pool, &c, 0, &mut want[r.clone()], &q[r], kc, vc, start + i);
-                                    }
-                                }
-                                _ => unreachable!(),
-                            }
+                            });
                             for (j, (g, w)) in got.iter().zip(&want).enumerate() {
                                 assert!(
                                     g.to_bits() == w.to_bits(),

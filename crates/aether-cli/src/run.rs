@@ -20,7 +20,7 @@ llama.cpp's flags (llama-completion / llama-cli -no-cnv):
   -f, --file FILE           read the prompt from FILE
   -n, --n-predict N         tokens to generate (default -1: until the context is full)
   -c, --ctx-size N          context positions (default 4096; 0 = the model's own)
-  -ctk, --cache-type-k T    KV cache format on the CPU: f32 (default) or f16
+  -ctk, --cache-type-k T    KV cache format on the CPU: f32 (default), f16 or q8_0
   -ctv, --cache-type-v T    the same as -ctk (keys and values share one format)
   -t, --threads N           CPU threads, pinned one per core (default: one per physical core)
   -C, --cpu-mask M          the cores, as a hex mask (0xfc = cores 2-7)

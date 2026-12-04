@@ -109,7 +109,7 @@ class Duplex private constructor(@Volatile private var handle: Long) : AutoClose
     )
 
     /** The KV cache's element format (the C ABI's `AETHER_KV_*`). */
-    enum class KvCache { F32, F16 }
+    enum class KvCache { F32, F16, Q8_0 }
 
     /** Receives the steps' events; set it before [push] or [start]. */
     var listener: Listener? = null

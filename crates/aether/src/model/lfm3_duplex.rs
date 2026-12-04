@@ -1196,6 +1196,8 @@ pub struct BenchPart {
     pub p50_ms: f64,
     pub p95_ms: f64,
     pub max_ms: f64,
+    /// Paced ticks only: those whose work took longer than 80 ms.
+    pub late: usize,
 }
 
 /// What [`bench`] measures and how.
@@ -1212,6 +1214,14 @@ pub struct BenchSetup {
     /// A pause after each depth's fill, before its timed parts (the fill
     /// heats the phone).
     pub rest: std::time::Duration,
+    /// After the timed parts, this long on the real clock: one tick every
+    /// 80 ms, each the audio encoder and a listening step (and with
+    /// `paced_speaking` a speaking frame's depth decoder and codec too),
+    /// then idle until the next tick, as a conversation runs. Zero: none.
+    /// Its average power, not the parts' times, is what heats the phone.
+    pub paced: std::time::Duration,
+    /// Each paced tick also speaks (the worst case: an answer that never ends).
+    pub paced_speaking: bool,
 }
 
 /// Times the parts of a duplex step at several KV depths, for
@@ -1223,8 +1233,11 @@ pub struct BenchSetup {
 /// KV, untimed), then `runs` samples of each part. The engine's
 /// `start_over` is put out of reach so every step is a listening step and
 /// every frame of the sample is comparable. `on_phase(depth, phase)` is
-/// called at "filled" (before the rest), "listen" and "listened" (around
-/// the timed listening steps), so a profiler can be pointed at them.
+/// called at "filled" and "rested" (around the rest), "listen" and
+/// "listened" (around the timed listening steps), and "paced" and
+/// "paced-done" (around the paced run), so a profiler or a power meter can
+/// be pointed at them. The paced run's ticks are a part of their own (its
+/// `late`: ticks whose work took longer than 80 ms).
 #[cfg(feature = "internals")]
 pub fn bench(
     lm: &std::path::Path,
@@ -1258,10 +1271,11 @@ pub fn bench(
     let summarize = |depth: usize, part: &'static str, mut d: Vec<std::time::Duration>, parts: &mut Vec<BenchPart>| {
         d.sort_unstable();
         let at = |q: f64| d[((d.len() - 1) as f64 * q).round() as usize].as_secs_f64() * 1e3;
-        parts.push(BenchPart { depth, part, runs: d.len(), p50_ms: at(0.5), p95_ms: at(0.95), max_ms: d[d.len() - 1].as_secs_f64() * 1e3 });
+        parts.push(BenchPart { depth, part, runs: d.len(), p50_ms: at(0.5), p95_ms: at(0.95), max_ms: d[d.len() - 1].as_secs_f64() * 1e3, late: 0 });
     };
     for &depth in depths {
-        let context = depth + 3 * runs + 4096;
+        let ticks = (setup.paced.as_secs_f64() / 0.08).ceil() as usize;
+        let context = depth + 3 * runs + 2 * ticks + 4096;
         let mut s = crate::session::Session::open(lm, None, context, crate::weight::Format::F32, cores)?;
         s.model.set_kv_type(setup.kv);
         let ids = SpeechIds::find(&|t| s.text.token_id(t)).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -1291,6 +1305,7 @@ pub fn bench(
         // The fill heats the phone: let it cool before anything is timed.
         on_phase(depth, "filled");
         std::thread::sleep(setup.rest);
+        on_phase(depth, "rested");
 
         let mut d = Vec::with_capacity(runs);
         for _ in 0..runs {
@@ -1359,6 +1374,38 @@ pub fn bench(
             d.push(t0.elapsed());
         }
         summarize(depth, "codec (1 frame)", d, &mut parts);
+
+        if ticks > 0 {
+            on_phase(depth, "paced");
+            let tick = std::time::Duration::from_millis(80);
+            let (start, mut d) = (Instant::now(), Vec::with_capacity(ticks));
+            for i in 0..ticks {
+                let t0 = Instant::now();
+                ear.push(&audio.mel, &audio.encoder, &chunk, None, &mut |_, _, _| {});
+                let out = engine.step(&mut s.model, &row, 0.02, None).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                std::hint::black_box(&out);
+                if setup.paced_speaking {
+                    let pool = s.model.pool();
+                    let h: Vec<f32> = s.model.hidden().to_vec();
+                    let first = depth_dec.stop_logits(&h, pool);
+                    let order = random_order(codebooks, &mut rng);
+                    let mut pick = |c: usize, l: &mut [f32]| samplers[c].pick_suppressed(l, &[eos]);
+                    let mut logits = first;
+                    std::hint::black_box(depth_dec.frame(&h, &order, Some(logits.as_mut_slice()), &mut pick, pool));
+                    std::hint::black_box(codec.decode_next(&mut stream, &codes, pool));
+                }
+                d.push(t0.elapsed());
+                // The next tick is on the clock, not after this one's work: a
+                // late tick leaves less idle time, as the live loop does.
+                if let Some(wait) = (start + tick * (i as u32 + 1)).checked_duration_since(Instant::now()) {
+                    std::thread::sleep(wait);
+                }
+            }
+            on_phase(depth, "paced-done");
+            let late = d.iter().filter(|&&t| t > tick).count();
+            summarize(depth, if setup.paced_speaking { "paced tick (ear + listen + speak)" } else { "paced tick (ear + listen)" }, d, &mut parts);
+            parts.last_mut().expect("just pushed").late = late;
+        }
     }
     Ok(parts)
 }

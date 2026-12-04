@@ -42,6 +42,7 @@ pub const AETHER_FINISH_TOOL_CALLS: c_int = 4;
 
 pub const AETHER_KV_F32: c_int = 0;
 pub const AETHER_KV_F16: c_int = 1;
+pub const AETHER_KV_Q8_0: c_int = 2;
 
 /// What C holds: a session of the Rust API ([`aether::Session`]) and the
 /// prompt lookup settings (`aether_set_lookup`; draft length 0 = off).
@@ -742,8 +743,9 @@ pub unsafe extern "C" fn aether_open_media_encoders_gpu(
     })
 }
 
-/// [`aether_open`] with the KV cache's element format: `AETHER_KV_F32` or
-/// `AETHER_KV_F16` (half the cache's memory; `LoadOptions::kv_cache`).
+/// [`aether_open`] with the KV cache's element format: `AETHER_KV_F32`,
+/// `AETHER_KV_F16` (half the cache's memory) or `AETHER_KV_Q8_0` (about a
+/// quarter; `LoadOptions::kv_cache`).
 ///
 /// # Safety
 /// As [`aether_open`].
@@ -753,8 +755,9 @@ pub unsafe extern "C" fn aether_open_kv(path: *const c_char, cores: *const c_cha
         let kv = match kv_cache {
             AETHER_KV_F32 => KvCache::F32,
             AETHER_KV_F16 => KvCache::F16,
+            AETHER_KV_Q8_0 => KvCache::Q8_0,
             _ => {
-                set_error(format!("kv_cache {kv_cache}: expected AETHER_KV_F32 or AETHER_KV_F16"));
+                set_error(format!("kv_cache {kv_cache}: expected AETHER_KV_F32, AETHER_KV_F16 or AETHER_KV_Q8_0"));
                 return AETHER_ERR_ARGUMENT;
             }
         };
@@ -2455,7 +2458,7 @@ pub struct AetherDuplexOptions {
     /// The conversation's context in tokens; 0: 4096 (about 2.7 minutes at
     /// 25 rows a second; `-c`/`--ctx-size` in the CLI).
     pub context: u32,
-    /// `AETHER_KV_F32` or `AETHER_KV_F16`.
+    /// `AETHER_KV_F32`, `AETHER_KV_F16` or `AETHER_KV_Q8_0`.
     pub kv_cache: c_int,
     /// The cores, as [`aether_open`]'s `cores`; null or "" leaves it to the
     /// model (one unpinned thread).
@@ -2644,8 +2647,9 @@ pub unsafe extern "C" fn aether_duplex_open(
         let kv_cache = match o.kv_cache {
             AETHER_KV_F32 => KvCache::F32,
             AETHER_KV_F16 => KvCache::F16,
+            AETHER_KV_Q8_0 => KvCache::Q8_0,
             v => {
-                set_error(format!("kv_cache {v}: AETHER_KV_F32 or AETHER_KV_F16"));
+                set_error(format!("kv_cache {v}: AETHER_KV_F32, AETHER_KV_F16 or AETHER_KV_Q8_0"));
                 return AETHER_ERR_ARGUMENT;
             }
         };
@@ -3093,6 +3097,9 @@ mod tests {
         unsafe {
             assert_eq!(aether_open_kv(path.as_ptr(), std::ptr::null(), 256, 7, &mut s), AETHER_ERR_ARGUMENT);
             assert!(CStr::from_ptr(aether_last_error()).to_str().unwrap().contains("AETHER_KV_F16"));
+            // Head size 48: Q8_0 blocks of 32 would straddle heads.
+            assert_eq!(aether_open_kv(path.as_ptr(), std::ptr::null(), 256, AETHER_KV_Q8_0, &mut s), AETHER_ERR_UNSUPPORTED);
+            assert!(CStr::from_ptr(aether_last_error()).to_str().unwrap().contains("multiples of 32"));
             assert_eq!(aether_open_kv(path.as_ptr(), std::ptr::null(), 256, AETHER_KV_F16, &mut s), AETHER_OK);
             let mut out = Vec::<u8>::new();
             let prompt = CString::new("Once upon a time").unwrap();

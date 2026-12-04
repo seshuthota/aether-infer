@@ -11,6 +11,9 @@ enum class KvCache {
 
     /** 2 bytes an element: half the cache's memory and the bytes attention reads per token. */
     F16,
+
+    /** 34 bytes per 32 elements (int8 and a scale), about a quarter of [F32]'s; head sizes multiples of 32. */
+    Q8_0,
 }
 
 /**

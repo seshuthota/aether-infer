@@ -1553,6 +1553,37 @@ libraries, and the branch merged into `main` (`5953f5b`, 2026-12-03).
 **Open:** the phone run of `DuplexTest` and `DuplexLiveTest` with the DE
 checks (no phone on adb that day), and REVIEW D with it.
 
+## 4k. Long talks: speed at depth, then energy (2026-12-04, open)
+
+Goal (seshu, 2026-12-04): Talk comfortable for long conversations on the
+phone. Each step fast at any depth, then the least energy per 80 ms frame,
+so the phone heats less and holds its clocks. After the CPU, the GPU, then
+the DSP, judged on energy as much as on time.
+
+**The floor.** A listening step reads all of the LM's weights: 826 MB of
+blocks plus the 147 MB tied output head (`p_start` normalises over the
+whole vocabulary). At the CPU's 60–70 GB/s that is 14–16 ms whatever the
+kernels do, plus the audio encoder (about 10 ms; its weights are separate).
+A 15 ms total step is not reachable at 4-bit weights on any unit; the
+targets are a listening step close to 15 ms at every depth, and the encoder
+off the CPU's critical path.
+
+**Energy is the measure.** The step only has to finish inside 80 ms; heat
+is average power. Every candidate is run paced (a tick every 80 ms, as a
+conversation runs: `aether duplex --bench --paced S`, on battery) and
+reported as mJ per frame above idle, beside its times.
+
+| step | what | status |
+|---|---|---|
+| L1 | where the time goes against depth | done: attention 2% of the step at 0, 57% at 12000 (`../Aether/results/lfm3-duplex/phone-2026-12-04-attn.md`) |
+| L2 | few-row chunked attention; head-size-128 inner loop | done (`duplex-attn`, f66df5b): listening step at 12000 72.9 → 43.2 ms |
+| L3 | power in the bench: the paced run and the battery meter | written (`duplex-q8kv`); needs the phone on battery (adb over Wi-Fi) |
+| L4 | Q8_0 KV cache (`plans/kv-cache.md` C5): 34 bytes per 32 elements against f16's 64 | written: store, loads, every kernel and the API; checked on the host; the phone's kernels, its speed and PPL/KL against llama.cpp's `-ctk q8_0` owed |
+| L5 | Q8_0 scores with integer dot products (`sdot`), q rounded to Q8_0 as llama.cpp does | after L4's phone numbers |
+| L6 | the pool's waiting (22% of the step's cycles at 12000), fewer threads at equal deadline | not started |
+| L7 | the audio encoder on the GPU / DSP, overlapped with the CPU's step | not started |
+| L8 | the LM step on the GPU, then the DSP, on energy per frame | not started |
+
 ## 5. Things that must match exactly (from the reference)
 
 1. Chunking: one LM call per pending-row group (`[a(k−1), u(k−o)]`, or

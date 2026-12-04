@@ -556,6 +556,11 @@ impl Qwen3Tts {
         self.talker.set_pool(pool);
     }
 
+    /// Why the talker or the code predictor cannot keep its cache as `kv`.
+    pub fn kv_refuses(&self, kv: crate::model::kvcache::KvCache) -> Option<String> {
+        kv.refuses(&self.talker.config).or_else(|| kv.refuses(&self.cp.config))
+    }
+
     /// The talker's and the code predictor's KV cache format.
     pub fn set_kv_type(&mut self, kv: crate::model::kvcache::KvCache) {
         self.talker.set_kv_type(kv);

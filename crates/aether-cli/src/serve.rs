@@ -59,7 +59,7 @@ llama-server's flags:
   -np, --parallel N         slots: conversations served at once (default 1). On the CPU
                             the cores are dealt out among the slots, each its own
   -c, --ctx-size N          context positions of each slot (default 4096; 0 = the model's own)
-  -ctk, --cache-type-k T    KV cache format on the CPU: f32 (default) or f16
+  -ctk, --cache-type-k T    KV cache format on the CPU: f32 (default), f16 or q8_0
   -ctv, --cache-type-v T    the same as -ctk (keys and values share one format)
   --mmproj FILE             a vision encoder: /v1/chat/completions (LFM3-VL) or /v1/decide
                             (Intern-Decision) then takes images, as data URLs; or

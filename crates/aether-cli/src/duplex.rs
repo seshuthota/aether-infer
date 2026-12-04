@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 mod live;
+mod power;
 
 const HELP: &str = "usage: aether duplex -m MODEL --mmproj MMPROJ --duplex SIDECAR -f IN.wav [-o OUT.wav] [flags]
                         aether duplex ... --live [--replay IN.wav] [--seconds N] [flags]
@@ -64,9 +65,15 @@ duplex release: see docs/duplex.md and the model's license.
   --steps N               with --bench: timed runs per part (default 100)
   --rest S                with --bench: seconds to rest after each depth's fill, before
                           timing (default 0; the fill heats a phone)
+  --paced S               with --bench: then S seconds on the real clock, a tick every
+                          80 ms (the encoder and a listening step, then idle), as a
+                          conversation runs; on a phone on battery, the battery's
+                          power in the rest, the timed listening steps and the paced
+                          run, and the energy of a step and of an 80 ms frame
+  --paced-speaking        with --paced: every tick also speaks (depth decoder + codec)
   -s, --seed N            the sampler's seed (default: the sidecar's 0, a seed)
   -c, --ctx-size N        the conversation's context in tokens (default 4096)
-  -ctk, -ctv T            the KV cache's format: f32 (default) or f16
+  -ctk, -ctv T            the KV cache's format: f32 (default), f16 or q8_0
   -t, --threads N         the LM's CPU threads, one per core
   -C, --cpu-mask M        the cores, as a hex mask
   --cores LIST            the cores as a list (2-7)
@@ -94,6 +101,7 @@ pub fn main(items: Vec<String>) {
     let mut context = 4096usize;
     let mut cache = CacheType::default();
     let (mut bench, mut depths, mut runs, mut rest) = (false, vec![0usize, 2_000, 6_000], 100usize, 0f64);
+    let (mut paced, mut paced_speaking) = (0f64, false);
     let (mut live, mut list_devices, mut silent) = (false, false, false);
     let (mut replay, mut mic, mut speaker) = (None::<PathBuf>, None::<String>, None::<String>);
     let (mut seconds, mut buffer, mut max_late) = (None::<f64>, 160u32, 30_000u32);
@@ -161,6 +169,8 @@ pub fn main(items: Vec<String>) {
             "--depths" => depths = args.list(&flag),
             "--steps" => runs = args.parse(&flag),
             "--rest" => rest = args.parse(&flag),
+            "--paced" => paced = args.parse(&flag),
+            "--paced-speaking" => paced_speaking = true,
             _ => args.unknown(&flag),
         }
     }
@@ -200,8 +210,18 @@ pub fn main(items: Vec<String>) {
     if bench {
         let Backend::Cpu { cores } = dev.backend() else { args.fail("the duplex bench runs on the CPU") };
         let kv = cache.get(&args, aether::KvCache::F32);
-        let setup =
-            aether::model::lfm3_duplex::BenchSetup { depths, runs, cores: cores.map(|c| c.to_vec()), kv, rest: std::time::Duration::from_secs_f64(rest) };
+        if !(rest.is_finite() && rest >= 0.0 && paced.is_finite() && paced >= 0.0) {
+            args.fail("--rest and --paced take seconds (0 or more)");
+        }
+        let setup = aether::model::lfm3_duplex::BenchSetup {
+            depths,
+            runs,
+            cores: cores.map(|c| c.to_vec()),
+            kv,
+            rest: std::time::Duration::from_secs_f64(rest),
+            paced: std::time::Duration::from_secs_f64(paced),
+            paced_speaking,
+        };
         return run_bench(&args, &model, &mmproj, &sidecar, &setup, json.as_deref());
     }
     #[cfg(feature = "live")]
@@ -378,8 +398,21 @@ fn run_bench(args: &Args, lm: &Path, mm: &Path, sidecar: &Path, setup: &aether::
     if runs == 0 {
         args.fail("--steps 0: no timed runs");
     }
-    // The phases on stderr, so a profiler can be started on "listen".
-    let mut on_phase = |depth: usize, phase: &str| eprintln!("bench: depth {depth} {phase}");
+    // Power only for a paced run, which is what it is for.
+    let meter = (!setup.paced.is_zero()).then(|| power::Meter::start().map_err(|why| eprintln!("bench: {why}")).ok()).flatten();
+    // The phases on stderr, so a profiler can be started on "listen"; each
+    // opens or closes a power window.
+    let mut on_phase = |depth: usize, phase: &str| {
+        eprintln!("bench: depth {depth} {phase}");
+        if let Some(m) = &meter {
+            m.open(match phase {
+                "filled" => Some(format!("idle {depth}")),
+                "listen" => Some(format!("listen {depth}")),
+                "paced" => Some(format!("paced {depth}")),
+                _ => None,
+            });
+        }
+    };
     let parts = aether::model::lfm3_duplex::bench(lm, mm, sidecar, setup, &mut on_phase)
         .unwrap_or_else(|e| args.fail(&format!("{} / {} / {}: {e}", lm.display(), mm.display(), sidecar.display())));
     println!("{:>6}  {:<34} {:>7} {:>7} {:>7}", "depth", "part", "p50 ms", "p95 ms", "max ms");
@@ -389,23 +422,78 @@ fn run_bench(args: &Args, lm: &Path, mm: &Path, sidecar: &Path, setup: &aether::
             depth = p.depth;
         }
         println!("{:>6}  {:<34} {:>7.2} {:>7.2} {:>7.2}", p.depth, p.part, p.p50_ms, p.p95_ms, p.max_ms);
+        if p.part.starts_with("paced") {
+            println!("{:>6}  {:<34} {} of {} ticks over 80 ms", "", "", p.late, p.runs);
+        }
+    }
+    // Per depth: the battery's mean draw idle (the rest), in the timed
+    // listening steps and in the paced run; a step's and a frame's energy
+    // above idle (what the work adds), and the frame's in all.
+    let mut power_rows = Vec::new();
+    if let Some(m) = &meter {
+        println!(
+            "\n{:>6}  {:>7} {:>9} {:>8} {:>14} {:>15} {:>13}",
+            "depth", "idle W", "listen W", "paced W", "step mJ > idle", "frame mJ > idle", "frame mJ all"
+        );
+        let mut seen = Vec::new();
+        for p in &parts {
+            if seen.contains(&p.depth) {
+                continue;
+            }
+            seen.push(p.depth);
+            let w = |name: &str| m.window(&format!("{name} {}", p.depth)).mean();
+            let (idle, listen, paced) = (w("idle"), w("listen"), w("paced"));
+            let step_ms = parts.iter().find(|q| q.depth == p.depth && q.part.starts_with("listen step")).map(|q| q.p50_ms);
+            let above = |a: Option<f64>, ms: Option<f64>| Some((a? - idle?) * ms?);
+            let (step_mj, frame_mj, frame_all) = (above(listen, step_ms), above(paced, Some(80.0)), paced.map(|w| w * 80.0));
+            let f = |v: Option<f64>, d: usize| v.map_or("-".to_string(), |v| format!("{v:.d$}"));
+            println!(
+                "{:>6}  {:>7} {:>9} {:>8} {:>14} {:>15} {:>13}",
+                p.depth,
+                f(idle, 2),
+                f(listen, 2),
+                f(paced, 2),
+                f(step_mj, 0),
+                f(frame_mj, 0),
+                f(frame_all, 0)
+            );
+            let j = |v: Option<f64>| v.map_or("null".to_string(), |v| format!("{v:.4}"));
+            power_rows.push(format!(
+                "{{\"depth\": {}, \"idle_w\": {}, \"listen_w\": {}, \"paced_w\": {}, \"step_mj_above_idle\": {}, \"frame_mj_above_idle\": {}, \"frame_mj\": {}}}",
+                p.depth,
+                j(idle),
+                j(listen),
+                j(paced),
+                j(step_mj),
+                j(frame_mj),
+                j(frame_all)
+            ));
+        }
     }
     if let Some(path) = json {
         let rows: Vec<String> = parts
             .iter()
             .map(|p| {
                 format!(
-                    "{{\"depth\": {}, \"part\": {}, \"runs\": {}, \"p50_ms\": {:.3}, \"p95_ms\": {:.3}, \"max_ms\": {:.3}}}",
+                    "{{\"depth\": {}, \"part\": {}, \"runs\": {}, \"p50_ms\": {:.3}, \"p95_ms\": {:.3}, \"max_ms\": {:.3}, \"late\": {}}}",
                     p.depth,
                     quote(p.part),
                     p.runs,
                     p.p50_ms,
                     p.p95_ms,
-                    p.max_ms
+                    p.max_ms,
+                    p.late
                 )
             })
             .collect();
-        let doc = format!("{{\n \"runs\": {runs},\n \"parts\": [\n  {}\n ]\n}}", rows.join(",\n  "));
+        let doc = format!(
+            "{{\n \"runs\": {runs},\n \"kv\": {},\n \"paced_s\": {},\n \"paced_speaking\": {},\n \"parts\": [\n  {}\n ],\n \"power\": [\n  {}\n ]\n}}",
+            quote(setup.kv.name()),
+            setup.paced.as_secs_f64(),
+            setup.paced_speaking,
+            rows.join(",\n  "),
+            power_rows.join(",\n  ")
+        );
         std::fs::write(path, doc).unwrap_or_else(|e| args.fail(&format!("{}: {e}", path.display())));
     }
 }

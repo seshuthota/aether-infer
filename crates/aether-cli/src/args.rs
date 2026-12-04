@@ -109,8 +109,8 @@ impl CacheType {
             to.push(match name.to_ascii_lowercase().as_str() {
                 "f32" => KvCache::F32,
                 "f16" => KvCache::F16,
-                "q8_0" => args.fail(&format!("{flag} q8_0: a Q8_0 cache is not supported yet (f32, f16)")),
-                _ => args.fail(&format!("{flag} {name}: expected f32 or f16")),
+                "q8_0" => KvCache::Q8_0,
+                _ => args.fail(&format!("{flag} {name}: expected f32, f16 or q8_0")),
             });
         }
         true

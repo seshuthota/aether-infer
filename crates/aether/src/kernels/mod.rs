@@ -18,7 +18,7 @@ pub mod vulkan;
 #[cfg(target_arch = "x86_64")]
 pub mod x86;
 
-pub use kv::{F16Row, KvRow};
+pub use kv::{F16Row, KvRow, Q8Row};
 
 use crate::pool::{SharedOut, ThreadPool};
 use crate::quant::{BlockQ8_0, BlockQ8_K, QK, QK_K};
@@ -1879,6 +1879,72 @@ mod tests {
             let bound = 2e-6 + 2.0 * pos as f32 * f32::EPSILON;
             assert!(rel < bound, "{name}: rel {rel:.2e}");
         }
+    }
+
+    /// The Q8_0 cache's rows (llama.cpp's `-ctk q8_0`, stored by
+    /// [`crate::quant::quantize_q8_0`], itself byte-identical to llama.cpp)
+    /// through every attention kernel: each result equals, bit for bit, the
+    /// f32 kernel (checked against numpy above) run on the rows dequantized,
+    /// since a Q8_0 load is exactly `q · d`. One head (dispatched and
+    /// scalar), three grouped heads, and on aarch64 the flash-decoding
+    /// parts. The distance from numpy's f32 answer is printed: that is the
+    /// cache's rounding, not the kernels'.
+    #[test]
+    fn attention_q8_kv_equals_dequantized_rows() {
+        use crate::quant::{BlockQ8_0, QK, dequantize_q8_0, quantize_q8_0};
+        let q8 = |x: &[f32]| {
+            let mut b = vec![BlockQ8_0 { d: 0, qs: [0; QK] }; x.len() / QK];
+            quantize_q8_0(x, &mut b);
+            let mut w = vec![0.0f32; x.len()];
+            dequantize_q8_0(&b, &mut w);
+            (b, w)
+        };
+        let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+        let (mut checked, mut worst) = (0, 0f32);
+        for dir in &attention_cases() {
+            let (q, k, v, want) = (arr(dir, "q"), arr(dir, "k"), arr(dir, "v"), arr(dir, "out"));
+            let hs = q.len();
+            if !hs.is_multiple_of(QK) {
+                continue;
+            }
+            let n = k.len() / hs;
+            let ((kb, kw), (vb, vw)) = (q8(&k), q8(&v));
+            let nb = hs / QK;
+            let (keys, values) = (|t: usize| Q8Row(&kb[t * nb..(t + 1) * nb]), |t: usize| Q8Row(&vb[t * nb..(t + 1) * nb]));
+            let (wkeys, wvalues) = (|t: usize| &kw[t * hs..(t + 1) * hs], |t: usize| &vw[t * hs..(t + 1) * hs]);
+            for scalar in [false, true] {
+                let (mut out, mut wide, mut scores) = (vec![f32::NAN; hs], vec![f32::NAN; hs], vec![f32::NAN; n + 3]);
+                if scalar {
+                    scalar::attention_head(&mut out, &q, keys, values, n - 1, &mut scores);
+                    scalar::attention_head(&mut wide, &q, wkeys, wvalues, n - 1, &mut scores);
+                } else {
+                    attention_head(&mut out, &q, keys, values, n - 1, &mut scores);
+                    attention_head(&mut wide, &q, wkeys, wvalues, n - 1, &mut scores);
+                }
+                assert!(same(&out, &wide), "scalar {scalar} {}: q8_0 rows differ from the dequantized rows", dir.display());
+                worst = worst.max(max_errors(&out, &want).1);
+            }
+            let qg: Vec<f32> = [1.0f32, -0.5, 2.0].iter().flat_map(|&a| q.iter().map(move |x| x * a)).collect();
+            let (mut out, mut wide, mut scores) = (vec![f32::NAN; 3 * hs], vec![f32::NAN; 3 * hs], vec![f32::NAN; 3 * n + 5]);
+            attention_group(&mut out, &qg, hs, keys, values, n - 1, &mut scores);
+            attention_group(&mut wide, &qg, hs, wkeys, wvalues, n - 1, &mut scores);
+            assert!(same(&out, &wide), "group {}: q8_0 rows differ from the dequantized rows", dir.display());
+            #[cfg(target_arch = "aarch64")]
+            if hs == 64 || hs == 128 {
+                for chunk in [7, 64] {
+                    for t0 in (0..n).step_by(chunk) {
+                        let len = chunk.min(n - t0);
+                        let (mut part, mut wpart, mut scores) = (vec![f32::NAN; 3 * hs + 6], vec![f32::NAN; 3 * hs + 6], vec![f32::NAN; 3 * len]);
+                        neon::attention_group_part(&mut part, &qg, hs, |t| keys(t0 + t), |t| values(t0 + t), len, &mut scores);
+                        neon::attention_group_part(&mut wpart, &qg, hs, |t| wkeys(t0 + t), |t| wvalues(t0 + t), len, &mut scores);
+                        assert!(same(&part, &wpart), "parts {} chunk {chunk} at {t0}: q8_0 rows differ", dir.display());
+                    }
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked >= 4, "only {checked} attention cases with head sizes that are multiples of 32");
+        println!("q8_0 KV: {checked} attention cases equal the dequantized rows bit for bit; worst relative distance from numpy's f32 answer {worst:.2e}");
     }
 
     #[test]

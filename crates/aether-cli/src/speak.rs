@@ -40,7 +40,7 @@ top-k 128, repetition penalty 1.1).
   -q FORMAT               a directory's talker and code predictor quantized at load time:
                           f32 (default), q8_0, q5_0, q4_0 or q4_k_m (a GGUF is already quantized)
   --imatrix FILE          quantize -q with this importance matrix (aether imatrix -m DIR)
-  -ctk, -ctv T            KV cache format: f32 (default) or f16 (one for both)
+  -ctk, -ctv T            KV cache format: f32 (default), f16 or q8_0 (one for both)
   --list-voices           print the voices and languages, then exit
   --chat                  LFM3-Audio: answer the text (or --audio) as a voice chat, text and
                           speech interleaved; the text on stdout, the speech in -o
