@@ -1,0 +1,76 @@
+#version 450
+#extension GL_EXT_spirv_intrinsics : require
+// q4_0_gemv_t_q8.comp (read that first) with a thread taking 4 rows: the
+// four rows' words of a piece are one uvec4 in `MatQ4_0T`'s layout and their
+// scales one uvec2, so each load is 16 (or 8) bytes instead of 4, as the
+// prompt's q4_0_gemm_q8.comp reads them. Workgroup 64 × KS threads: 256
+// rows, each thread's blocks split KS ways. Same bindings and push (rows,
+// nb, ostride, unused). Dispatch ceil(rows / 256).
+layout(constant_id = 0) const uint KS = 1;
+layout(constant_id = 1) const uint NT = 1;
+layout(local_size_x = 64, local_size_y_id = 0) in;
+layout(std430, binding = 0) readonly buffer Q { uvec4 q[]; };
+layout(std430, binding = 1) readonly buffer D { uvec2 d[]; };
+layout(std430, binding = 2) readonly buffer X { uvec4 xq[]; };
+layout(std430, binding = 3) buffer O { float o[]; };
+layout(push_constant) uniform P { uint rows; uint nb; uint ostride; uint unused; };
+
+spirv_instruction(extensions = ["SPV_KHR_integer_dot_product"], capabilities = [6019, 6018], id = 4450)
+int sdot(uint a, uint b, spirv_literal int fmt);
+int dot4(uint a, uint b) { return sdot(a, b, 0); }
+
+const uint M = 0x0f0f0f0fu;
+const uint BC = 32;
+shared uvec4 sx[NT * BC * 3];
+shared vec4 part[64 * KS * NT];
+
+void main() {
+    uint quad = gl_GlobalInvocationID.x, rq = (rows + 3) / 4;
+    uint split = gl_LocalInvocationID.y, tid = split * 64 + gl_LocalInvocationID.x;
+    bool live = quad < rq;
+    vec4 acc[NT];
+    for (uint t = 0; t < NT; t++) acc[t] = vec4(0.0);
+    for (uint b0 = 0; b0 < nb; b0 += BC) {
+        uint nc = min(BC, nb - b0);
+        barrier();
+        for (uint t = 0; t < NT; t++)
+            for (uint i = tid; i < nc * 3; i += 64 * KS) sx[t * BC * 3 + i] = xq[3 * (t * nb + b0) + i];
+        barrier();
+        if (!live) continue;
+        for (uint bb = split; bb < nc; bb += KS) {
+            uint b = b0 + bb;
+            uvec4 lo[4], hi[4];
+            for (uint h = 0; h < 4; h++) {
+                uvec4 w = q[(4 * b + h) * rq + quad];
+                lo[h] = w & M;
+                hi[h] = (w >> 4) & M;
+            }
+            uvec2 sd = d[b * rq + quad];
+            vec4 sw = vec4(unpackHalf2x16(sd.x), unpackHalf2x16(sd.y));
+            for (uint t = 0; t < NT; t++) {
+                uint at = (t * BC + bb) * 3;
+                uvec4 xa = sx[at], xb = sx[at + 1], xm = sx[at + 2];
+                int off = 8 * (int(xm.y) + int(xm.z));
+                float dx = uintBitsToFloat(xm.x);
+                for (uint c = 0; c < 4; c++) {
+                    int sum = dot4(lo[0][c], xa.x) + dot4(hi[0][c], xa.y) + dot4(lo[1][c], xa.z) + dot4(hi[1][c], xa.w)
+                            + dot4(lo[2][c], xb.x) + dot4(hi[2][c], xb.y) + dot4(lo[3][c], xb.z) + dot4(hi[3][c], xb.w);
+                    acc[t][c] += dx * sw[c] * float(sum - off);
+                }
+            }
+        }
+    }
+    if (KS > 1) {
+        for (uint t = 0; t < NT; t++) part[t * 64 * KS + tid] = acc[t];
+        barrier();
+        if (split > 0) return;
+        for (uint t = 0; t < NT; t++)
+            for (uint k = 1; k < KS; k++) acc[t] += part[t * 64 * KS + k * 64 + gl_LocalInvocationID.x];
+    }
+    if (!live) return;
+    for (uint t = 0; t < NT; t++)
+        for (uint c = 0; c < 4; c++) {
+            uint row = 4 * quad + c;
+            if (row < rows) o[t * ostride + row] = acc[t][c];
+        }
+}

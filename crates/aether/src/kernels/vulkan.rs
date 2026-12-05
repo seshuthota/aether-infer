@@ -1056,7 +1056,9 @@ impl Gpu {
     pub fn attention_gqa_n_kernel(&self, g: u32, hs: u32, nt: u32, kv16: bool) -> Result<Kernel> {
         assert!(nt * g * hs <= 4096 && nt * g <= 64);
         let spv: &[u8] = if kv16 { crate::spirv!("attention_gqa_kv16") } else { crate::spirv!("attention_gqa") };
-        Kernel::with_spec(self, spv, 5, 28, &[g, nt * g * hs / 4, nt])
+        // AETHER_ATTN_TILED: the first version's shared-memory slices.
+        let direct = u32::from(std::env::var("AETHER_ATTN_TILED").is_err());
+        Kernel::with_spec(self, spv, 5, 28, &[g, nt * g * hs / 4, nt, direct])
     }
 
     /// Whether `attention_gqa.comp` takes this shape: head size a multiple
@@ -1480,6 +1482,19 @@ impl Gpu {
             return Err("q4_0_gemv_t_q8 needs int8 dot products (VK_KHR_shader_integer_dot_product)".into());
         }
         Kernel::with_spec(self, crate::spirv!("q4_0_gemv_t_q8"), 4, 16, &[ks, nt])
+    }
+
+    /// [`Gpu::q4_0_gemv_t_q8_kernel`] with a thread taking 4 rows
+    /// (`shaders/q4_0_gemv_t4_q8.comp`: 16-byte weight loads, 256 rows a
+    /// workgroup; dispatch ceil(rows / 256)): faster for tall matrices,
+    /// slower where 256-row workgroups leave the GPU too few (Adreno 830,
+    /// LFM3-Duplex: gate/up 8.9 → 7.8 ms, down 4.8 → 8.4). Same bindings
+    /// and push.
+    pub fn q4_0_gemv_t4_q8_kernel(&self, ks: u32, nt: u32) -> Result<Kernel> {
+        if !self.info.int_dot {
+            return Err("q4_0_gemv_t4_q8 needs int8 dot products (VK_KHR_shader_integer_dot_product)".into());
+        }
+        Kernel::with_spec(self, crate::spirv!("q4_0_gemv_t4_q8"), 4, 16, &[ks, nt])
     }
 
     /// Records the quantization of `tokens` rows of `cols` activations

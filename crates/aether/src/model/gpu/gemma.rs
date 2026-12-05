@@ -193,6 +193,12 @@ enum PleProj {
 /// The most rows [`GemmaGpu::forward_few_with`] takes in one pass.
 pub const FEW_ROWS: usize = 4;
 
+/// The few-row int8 product takes a thread 4 rows from this many rows up
+/// (LFM3-Duplex on the Adreno 830, two rows, three alternating runs: in_proj's
+/// 6144 2.3–2.7 → 1.9–2.0 ms, gate/up's 15360 8.9–10.7 → 8.0–8.7; the
+/// 2048-row matrices slower, down 4.8 → 8.4).
+const GEMV4_ROWS: usize = 4096;
+
 pub struct GemmaGpu {
     pub config: Config,
     /// Tokens per [`GemmaGpu::forward_batch`].
@@ -256,6 +262,9 @@ pub struct GemmaGpu {
     /// The few-row products in int8, `q4_0_gemv_t_q8` for (split, rows),
     /// where the GPU has int8 dot products (else `few_ks`, in f32).
     few_ks8: Vec<((u32, u32), Kernel)>,
+    /// The same with a thread 4 rows (`q4_0_gemv_t4_q8`), for matrices of
+    /// at least [`GEMV4_ROWS`] rows.
+    few_ks8_4: Vec<((u32, u32), Kernel)>,
     stages: Vec<&'static str>,
     profile: bool,
     pub batch_profile: Vec<(&'static str, f64)>,
@@ -797,6 +806,7 @@ impl GemmaGpu {
             });
         let mut few_ks = Vec::new();
         let mut few_ks8 = Vec::new();
+        let mut few_ks8_4 = Vec::new();
         let mut few_attn = Vec::new();
         if let (true, Some(hs)) = (few_ok, gqa_hs) {
             let g = (c.n_heads / c.n_kv_heads) as u32;
@@ -812,6 +822,7 @@ impl GemmaGpu {
                     few_ks.push(((ks, nt), gpu.q4_0_gemv_t_n_kernel(ks, nt)?));
                     if i8 && !opt.few_f32 {
                         few_ks8.push(((ks, nt), gpu.q4_0_gemv_t_q8_kernel(ks, nt)?));
+                        few_ks8_4.push(((ks, nt), gpu.q4_0_gemv_t4_q8_kernel(ks, nt)?));
                     }
                 }
             }
@@ -847,6 +858,7 @@ impl GemmaGpu {
             few_attn,
             few_ok,
             few_ks8,
+            few_ks8_4,
             stages: Vec::new(),
             profile: opt.profile,
             batch_profile: Vec::new(),
@@ -908,16 +920,25 @@ impl GemmaGpu {
         // rest keep the f32 GEMM.
         let product = |r: &mut Recorder, qi: &QIn, v: &[Bound], g: &[Bound], i8: &[Option<Bound>], ms: &[&Mat], stride: usize| {
             let q = &qi.pairs;
-            if few && !self.few_ks8.is_empty() && i8.iter().all(Option::is_some) {
+            // Every matrix Q4_0 on the transposed layout with its int8 set,
+            // and q4_0_gemv_t_q8 made for `nt` rows.
+            let q4_i8 =
+                |nt: u32| ms.iter().all(|m| matches!(m, Mat::Q4_0T(_))) && i8.iter().all(Option::is_some) && self.few_ks8.iter().any(|(k, _)| k.1 == nt);
+            if few && q4_i8(nt) {
                 // In int8: x quantized once for the products that read it,
                 // then each Q4_0 matrix read once for the n rows, on the int8
                 // GEMM's bound sets.
                 Gpu::record_quant_x(r, q, 32 * ms[0].nb(), n);
                 r.barrier();
                 for (k, m) in i8.iter().flatten().zip(ms) {
-                    let key = (Gpu::q4_0_gemv_t_split(m.rows()), nt);
-                    let fk = &self.few_ks8.iter().find(|(k, _)| *k == key).expect("made for every split and row count").1;
-                    r.dispatch_as(k, fk, &push(&[m.rows() as u32, m.nb() as u32, stride as u32, 0]), [m.rows().div_ceil(64) as u32, 1, 1]);
+                    // Tall matrices a thread 4 rows (16-byte loads), the rest
+                    // a thread a row (enough workgroups).
+                    let g4 = m.rows() >= GEMV4_ROWS;
+                    let key = (Gpu::q4_0_gemv_t_split(if g4 { m.rows() / 4 } else { m.rows() }), nt);
+                    let ks = if g4 { &self.few_ks8_4 } else { &self.few_ks8 };
+                    let fk = &ks.iter().find(|(k, _)| *k == key).expect("made for every split and row count").1;
+                    let groups = m.rows().div_ceil(if g4 { 256 } else { 64 }) as u32;
+                    r.dispatch_as(k, fk, &push(&[m.rows() as u32, m.nb() as u32, stride as u32, 0]), [groups, 1, 1]);
                 }
                 return;
             }

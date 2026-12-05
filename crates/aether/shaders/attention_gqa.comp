@@ -52,6 +52,10 @@ layout(constant_id = 0) const uint G = 1;
 // workgroups fit on a core at once.
 layout(constant_id = 1) const uint SQ = 1024;
 layout(constant_id = 2) const uint NT = 1;
+// The scores from each thread's own key row and the values a column a
+// thread, straight from the cache (the default; false: both through shared
+// memory in slices, the first version, kept to compare).
+layout(constant_id = 3) const bool DIRECT = true;
 // Query rows a workgroup scores: G heads for each of NT tokens.
 const uint GQ = G * NT;
 
@@ -83,7 +87,19 @@ void main() {
 
     float s[GQ];
     for (uint g = 0; g < GQ; g++) s[g] = 0.0;
-    for (uint d4 = 0; d4 < hs4; d4 += 8) {
+    if (DIRECT) {
+        // Each thread reads its own key row straight from the cache, 16 vec4s
+        // in flight at a time, no staging or barrier per slice.
+        barrier();
+        bool live_row = id < n;
+        uint kr = kvo4 + (t0 + id) * kv4;
+        for (uint d4 = 0; d4 < hs4; d4 += 16) {
+            vec4 k[16];
+            for (uint col = 0; col < 16; col++) k[col] = live_row && d4 + col < hs4 ? vec4(kc[kr + d4 + col]) : vec4(0.0);
+            for (uint col = 0; col < 16 && d4 + col < hs4; col++)
+                for (uint g = 0; g < GQ; g++) s[g] += dot(k[col], sq[g * hs4 + d4 + col]);
+        }
+    } else for (uint d4 = 0; d4 < hs4; d4 += 8) {
         barrier();
         for (uint i = id; i < 512; i += 64) {
             uint r = i / 8, col = i % 8;
@@ -133,6 +149,34 @@ void main() {
         uint b = (((tok0 + g / G) * n_heads + j * G + g % G) * chunks + c) * stride;
         parts[b] = mx[g];
         parts[b + 1] = red[g * 64];
+    }
+    if (DIRECT) {
+        // Thread (c4, part): column c4 of the head (a vec4) for the query rows
+        // g ≡ part (mod 64 / hs4), over the chunk's positions straight from
+        // the cache: neighbouring threads read neighbouring vec4s of a row.
+        // sp was written before the last reduction's barriers.
+        // hs4 ≥ 64 (Gemma 4's 256 and 512): every thread all the rows, the
+        // columns 64 apart; else 64 / hs4 parts of the rows, threads past
+        // the last whole part idle.
+        uint parts_n = hs4 >= 64 ? 1 : 64 / hs4;
+        uint part = hs4 >= 64 ? 0 : id / hs4;
+        if (part >= parts_n) return;
+        for (uint c4 = hs4 >= 64 ? id : id % hs4; c4 < hs4; c4 += 64) {
+            vec4 acc[GQ];
+            for (uint g = 0; g < GQ; g++) acc[g] = vec4(0.0);
+            for (uint t = 0; t < n; t++) {
+                vec4 v = vec4(vc[kvo4 + (t0 + t) * kv4 + c4]);
+                for (uint g = part; g < GQ; g += parts_n) acc[g] += sp[g * 64 + t] * v;
+            }
+            for (uint g = part; g < GQ; g += parts_n) {
+                uint o = (((tok0 + g / G) * n_heads + j * G + g % G) * chunks + c) * stride + 2 + 4 * c4;
+                parts[o] = acc[g].x;
+                parts[o + 1] = acc[g].y;
+                parts[o + 2] = acc[g].z;
+                parts[o + 3] = acc[g].w;
+            }
+        }
+        return;
     }
     uint col = id % 8;
     for (uint d4 = 0; d4 < hs4; d4 += 8) {
