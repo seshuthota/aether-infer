@@ -190,6 +190,9 @@ enum PleProj {
     Q8(MatQT),
 }
 
+/// The most rows [`GemmaGpu::forward_few_with`] takes in one pass.
+pub const FEW_ROWS: usize = 4;
+
 pub struct GemmaGpu {
     pub config: Config,
     /// Tokens per [`GemmaGpu::forward_batch`].
@@ -237,6 +240,14 @@ pub struct GemmaGpu {
     params: Buffer,
     best: Buffer,
     step: Commands,
+    /// [`GemmaGpu::forward_few_with`]'s passes, recorded at first use, by
+    /// the number of rows (index n − 2).
+    few_steps: Vec<Option<Commands>>,
+    /// The few-row products, `q4_0_gemv_t` for (split, rows).
+    few_ks: Vec<((u32, u32), Kernel)>,
+    /// Whether the few-row pass runs this model: every layer's matrix in
+    /// [`Mat::Q4_0T`]'s layout, no per-layer embeddings.
+    pub few_ok: bool,
     stages: Vec<&'static str>,
     profile: bool,
     pub batch_profile: Vec<(&'static str, f64)>,
@@ -424,7 +435,7 @@ impl GemmaGpu {
             }
         }
         let conv_state = zeros(conv_total)?;
-        let parts_buf = zeros(parts_per_token)?;
+        let parts_buf = zeros(FEW_ROWS * parts_per_token)?;
 
         // RoPE tables per token: one per distinct (head size, θ, scaling).
         let mut rot_kinds: Vec<(usize, f32, usize, Vec<f32>)> = Vec::new();
@@ -759,6 +770,25 @@ impl GemmaGpu {
         kernels.extend(attn_gqa);
         kernels.extend(quant_d);
         kernels.extend(gemv8_ks.into_iter().map(|(_, k)| k));
+        // The few-row pass: every layer's matrix on the transposed Q4_0
+        // layout, so one shader reads each once for all rows.
+        let t = |m: &Mat| matches!(m, Mat::Q4_0T(_));
+        let few_ok = !has_ple
+            && layers.iter().all(|ly: &Layer| {
+                let mixer = match &ly.mixer {
+                    Mixer::Attn(a) => a.qkv.iter().all(|(m, _)| t(m)) && t(&a.wo),
+                    Mixer::Conv(cv) => t(&cv.inp) && t(&cv.out),
+                };
+                mixer && ly.gate_up.iter().all(|(m, _)| t(m)) && t(&ly.down)
+            });
+        let mut few_ks = Vec::new();
+        if few_ok {
+            for ks in [1, 2, 4, 8] {
+                for nt in 2..=FEW_ROWS as u32 {
+                    few_ks.push(((ks, nt), gpu.q4_0_gemv_t_n_kernel(ks, nt)?));
+                }
+            }
+        }
         let mut m = GemmaGpu {
             config,
             batch,
@@ -784,6 +814,9 @@ impl GemmaGpu {
             params,
             best,
             step: gpu.record(|_| {})?,
+            few_steps: (2..=FEW_ROWS).map(|_| None).collect(),
+            few_ks,
+            few_ok,
             stages: Vec::new(),
             profile: opt.profile,
             batch_profile: Vec::new(),
@@ -803,9 +836,9 @@ impl GemmaGpu {
         };
         let mut stages = Vec::new();
         let step = if opt.profile {
-            gpu.record_timed(|r| m.record_pass(r, 1, 0, false, 0..nl, true, &mut stages))?
+            gpu.record_timed(|r| m.record_pass(r, 1, 0, false, 0..nl, true, false, &mut stages))?
         } else {
-            gpu.record(|r| m.record_pass(r, 1, 0, false, 0..nl, true, &mut stages))?
+            gpu.record(|r| m.record_pass(r, 1, 0, false, 0..nl, true, false, &mut stages))?
         };
         if !opt.profile {
             stages.clear();
@@ -821,13 +854,18 @@ impl GemmaGpu {
     /// token's logits into `logits_all`, else the last token's into
     /// `logits` and their argmax. Only the layers in `layers`; the final
     /// norm and the classifier when `head`.
-    fn record_pass(&self, r: &mut Recorder, n: usize, pos0: usize, all: bool, layers: Range<usize>, head: bool, stages: &mut Vec<&'static str>) {
+    ///
+    /// `few`: `n` (2 to [`FEW_ROWS`]) rows as a decode step does them, the
+    /// pass recorded once for every position: each matrix read once for all
+    /// rows (`q4_0_gemv_t` with NT = n), the decode attention per row.
+    #[allow(clippy::too_many_arguments)]
+    fn record_pass(&self, r: &mut Recorder, n: usize, pos0: usize, all: bool, layers: Range<usize>, head: bool, few: bool, stages: &mut Vec<&'static str>) {
         let c = &self.config;
         let (dim, pd) = (c.dim, c.ple_dim);
         let max_q = c.max_q_dim();
         let eps = c.norm_eps;
         let nt = n as u32;
-        let chunks = if n == 1 { c.seq_len.div_ceil(64) } else { (pos0 + n).div_ceil(64) } as u32;
+        let chunks = if n == 1 || few { c.seq_len.div_ceil(64) } else { (pos0 + n).div_ceil(64) } as u32;
         let mut end = |r: &mut Recorder, name: &'static str| {
             r.barrier();
             r.stamp();
@@ -840,6 +878,17 @@ impl GemmaGpu {
         // rest keep the f32 GEMM.
         let product = |r: &mut Recorder, qi: &QIn, v: &[Bound], g: &[Bound], i8: &[Option<Bound>], ms: &[&Mat], stride: usize| {
             let q = &qi.pairs;
+            if few {
+                // Each Q4_0 matrix read once for the n rows, on the decode
+                // product's bound buffers (row t's output at t · stride).
+                for (k, m) in v.iter().zip(ms) {
+                    debug_assert!(matches!(m, Mat::Q4_0T(_)), "few_ok admits Q4_0 matrices only");
+                    let key = (Gpu::q4_0_gemv_t_split(m.rows()), nt);
+                    let fk = &self.few_ks.iter().find(|(k, _)| *k == key).expect("made for every split and row count").1;
+                    r.dispatch_as(k, fk, &push(&[m.rows() as u32, m.nb() as u32, stride as u32]), [m.rows().div_ceil(64) as u32, 1, 1]);
+                }
+                return;
+            }
             if n == 1 {
                 // Int8 decode: x into 8 bits once for the matrices on
                 // qx_gemv's layout.
@@ -918,7 +967,7 @@ impl GemmaGpu {
                         [nt, heads as u32, 1],
                     );
                     end(r, "q/k/v norm + RoPE + cache");
-                    if n == 1 {
+                    if n == 1 || few {
                         r.dispatch(
                             &a.attn,
                             &push(&[c.n_heads as u32, c.n_kv_heads as u32, a.hs as u32, chunks, a.cache_off as u32, a.qkv_dim as u32, a.window as u32]),
@@ -1132,6 +1181,37 @@ impl GemmaGpu {
         Ok(&self.logits.as_slice::<f32>()[..self.config.vocab_size])
     }
 
+    /// Runs 2 to [`FEW_ROWS`] rows at positions `pos ..` as one decode-like
+    /// pass ([`GemmaGpu::record_pass`]'s `few`): each matrix read once for
+    /// all of them. `tokens` give the rows' embeddings except where `embeds`
+    /// (`(position, row)`) give a row as it is. Returns the last row's
+    /// logits; [`GemmaGpu::hidden`] is the last row's. Needs
+    /// [`GemmaGpu::few_ok`].
+    pub fn forward_few_with(&mut self, gpu: &Gpu, tokens: &[usize], pos: usize, embeds: &[(usize, &[f32])]) -> Result<&[f32]> {
+        let n = tokens.len();
+        if !self.few_ok {
+            return Err("the few-row pass needs every matrix in Q4_0 (and no per-layer embeddings)".into());
+        }
+        assert!((2..=FEW_ROWS).contains(&n) && pos + n <= self.config.seq_len, "{n} rows at {pos}");
+        for (i, &t) in tokens.iter().enumerate() {
+            self.set_token(i, t, pos + i, false);
+        }
+        let dim = self.config.dim;
+        for &(at, e) in embeds {
+            assert!(e.len() == dim && at >= pos && at < pos + n, "a row outside the pass");
+            self.x.as_mut_slice::<f32>()[(at - pos) * dim..(at - pos + 1) * dim].copy_from_slice(e);
+        }
+        self.params.as_mut_slice::<u32>()[0] = pos as u32;
+        if self.few_steps[n - 2].is_none() {
+            let nl = self.layers.len();
+            let mut stages = Vec::new();
+            let cmds = gpu.record(|r| self.record_pass(r, n, 0, false, 0..nl, true, true, &mut stages))?;
+            self.few_steps[n - 2] = Some(cmds);
+        }
+        gpu.submit(self.few_steps[n - 2].as_ref().unwrap(), self.spin)?;
+        Ok(&self.logits.as_slice::<f32>()[..self.config.vocab_size])
+    }
+
     /// The last decode step's hidden state after the final norm (what the
     /// classifier read), as [`crate::model::Transformer::hidden`].
     pub fn hidden(&self) -> &[f32] {
@@ -1150,7 +1230,7 @@ impl GemmaGpu {
     #[doc(hidden)]
     pub fn debug_layer(&mut self, gpu: &Gpu, l: usize, pos: usize) -> Result<&[f32]> {
         let mut stages = Vec::new();
-        let cmds = gpu.record(|r| self.record_pass(r, 1, pos, false, l..l + 1, false, &mut stages))?;
+        let cmds = gpu.record(|r| self.record_pass(r, 1, pos, false, l..l + 1, false, false, &mut stages))?;
         gpu.submit(&cmds, false)?;
         Ok(&self.x.as_slice::<f32>()[..self.config.dim])
     }
@@ -1270,7 +1350,7 @@ impl GemmaGpu {
         // values).
         for l in 0..=nl {
             let mut stages = Vec::new();
-            let rec = |r: &mut Recorder| self.record_pass(r, n, pos, all, l.min(nl)..(l + 1).min(nl), l == nl, &mut stages);
+            let rec = |r: &mut Recorder| self.record_pass(r, n, pos, all, l.min(nl)..(l + 1).min(nl), l == nl, false, &mut stages);
             let cmds = if self.profile { gpu.record_timed(rec)? } else { gpu.record(rec)? };
             push(cmds, stages)?;
         }
@@ -1487,6 +1567,49 @@ mod tests {
             let (_, rel) = crate::testutil::max_errors(&one, &batch[p * v..(p + 1) * v]);
             assert!(rel < 2e-3, "pos {p}: rel {rel:.2e}");
         }
+    }
+
+    /// LFM3's few-row pass (each Q4_0 matrix read once for 2 to 4 rows,
+    /// the duplex step's) against the same rows one decode step at a time:
+    /// the last row's logits and hidden state per group, then a decode step
+    /// after them (the conv states and the cache the pass left). The
+    /// products are the decode step's in the same order per row, so the
+    /// bound is f32 rounding.
+    #[test]
+    fn lfm3_few_rows_match_decode() {
+        let Ok(gpu) = Gpu::new() else { return };
+        let Some(path) = crate::testutil::golden("gguf/LFM3-1.7B-QAD-Q4_0.gguf") else { return };
+        let open = || {
+            let (c, w, _) = crate::model::gguf::load(&path, 256).unwrap();
+            GemmaGpu::with(&gpu, c, w, crate::model::gpu::Options::default()).unwrap()
+        };
+        let (mut one, mut few) = (open(), open());
+        if !few.few_ok {
+            println!("this file's matrices are not all Q4_0: no few-row pass");
+            return;
+        }
+        let dim = one.config.dim;
+        let row: Vec<f32> = (0..dim).map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5).collect();
+        // (tokens, the index of a given row among them or none)
+        let groups: [(&[usize], Option<usize>); 4] = [(&[100, 2000, 37], None), (&[5, 900], Some(0)), (&[4000, 12, 77, 300], Some(3)), (&[64, 65], None)];
+        let mut pos = 0;
+        for (g, &(ids, embed)) in groups.iter().enumerate() {
+            let mut want = Vec::new();
+            for (i, &t) in ids.iter().enumerate() {
+                want = if embed == Some(i) { one.forward_embed(&gpu, &row, pos + i) } else { one.forward(&gpu, t, pos + i) }.unwrap().to_vec();
+            }
+            let embeds: Vec<(usize, &[f32])> = embed.map(|i| (pos + i, row.as_slice())).into_iter().collect();
+            let got = few.forward_few_with(&gpu, ids, pos, &embeds).unwrap().to_vec();
+            let (_, rel) = crate::testutil::max_errors(&got, &want);
+            assert!(rel < 1e-4, "group {g}: logits rel {rel:.2e}");
+            let (_, rel) = crate::testutil::max_errors(few.hidden(), one.hidden());
+            assert!(rel < 1e-4, "group {g}: hidden rel {rel:.2e}");
+            pos += ids.len();
+        }
+        let want = one.forward(&gpu, 1234, pos).unwrap().to_vec();
+        let got = few.forward(&gpu, 1234, pos).unwrap().to_vec();
+        let (_, rel) = crate::testutil::max_errors(&got, &want);
+        assert!(rel < 1e-4, "the decode step after: rel {rel:.2e}");
     }
 
     /// LFM3's decode step with x in 8 bits and int8 dot products (the

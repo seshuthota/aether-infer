@@ -26,18 +26,23 @@
 // split multiplies the threads without changing which bytes a thread
 // reads next to its neighbours. Dispatch ceil(rows / 64). Push: rows, nb,
 // and an unused word (the same push as qx_gemv.comp).
+//
+// NT > 1: NT tokens at once (a duplex step's few rows), each weight word
+// read once for all of them: x holds NT rows of nb · 32 values, and token t's
+// output goes to o[t · ostride + row], ostride the third push word.
 layout(constant_id = 0) const uint KS = 1;
+layout(constant_id = 1) const uint NT = 1;
 layout(local_size_x = 64, local_size_y_id = 0) in;
 layout(std430, binding = 0) readonly buffer Q { uint q[]; };
 layout(std430, binding = 1) readonly buffer D { uint d[]; };
 layout(std430, binding = 2) readonly buffer X { vec4 x[]; };
 layout(std430, binding = 3) buffer O { float o[]; };
-layout(push_constant) uniform P { uint rows; uint nb; uint unused; };
+layout(push_constant) uniform P { uint rows; uint nb; uint ostride; };
 
-// Pieces of x staged together (32 × 128 bytes = 4 KB).
+// Pieces of x staged together (32 × 128 bytes = 4 KB a token).
 const uint BC = 32;
-shared vec4 sx[BC * 8];
-shared float part[64 * KS];
+shared vec4 sx[NT * BC * 8];
+shared float part[64 * KS * NT];
 
 // The nibbles of one word as values 8h+0, +2, +4, +6 and 8h+1, +3, +5, +7,
 // with Q4_0's −8.
@@ -48,48 +53,50 @@ void main() {
     uint row = gl_GlobalInvocationID.x, rows4 = ((rows + 3) / 4) * 4;
     uint split = gl_LocalInvocationID.y, tid = split * 64 + gl_LocalInvocationID.x;
     bool live = row < rows;
-    float acc = 0.0;
+    float acc[NT];
+    for (uint t = 0; t < NT; t++) acc[t] = 0.0;
     for (uint b0 = 0; b0 < nb; b0 += BC) {
         uint nc = min(BC, nb - b0);
         barrier();
-        for (uint i = tid; i < nc * 8; i += 64 * KS) {
-            uint bb = i / 8, v = i % 8;
-            sx[bb * 8 + v] = x[8 * (b0 + bb) + v];
-        }
+        for (uint t = 0; t < NT; t++)
+            for (uint i = tid; i < nc * 8; i += 64 * KS) {
+                uint bb = i / 8, v = i % 8;
+                sx[(t * BC + bb) * 8 + v] = x[t * nb * 8 + 8 * (b0 + bb) + v];
+            }
         barrier();
         if (!live) continue;
         for (uint bb = split; bb < nc; bb += KS) {
             uint b = b0 + bb;
-            // The block's 32 x values as 8 vec4s, then each group of 8
-            // split into its even and odd values (the nibble halves).
-            vec4 x0 = sx[bb * 8], x1 = sx[bb * 8 + 1], x2 = sx[bb * 8 + 2], x3 = sx[bb * 8 + 3];
-            vec4 x4 = sx[bb * 8 + 4], x5 = sx[bb * 8 + 5], x6 = sx[bb * 8 + 6], x7 = sx[bb * 8 + 7];
-            vec4 e[4], o[4];
-            e[0] = vec4(x0.x, x0.z, x1.x, x1.z);
-            o[0] = vec4(x0.y, x0.w, x1.y, x1.w);
-            e[1] = vec4(x2.x, x2.z, x3.x, x3.z);
-            o[1] = vec4(x2.y, x2.w, x3.y, x3.w);
-            e[2] = vec4(x4.x, x4.z, x5.x, x5.z);
-            o[2] = vec4(x4.y, x4.w, x5.y, x5.w);
-            e[3] = vec4(x6.x, x6.z, x7.x, x7.z);
-            o[3] = vec4(x6.y, x6.w, x7.y, x7.w);
-            float sum = 0.0;
+            // The block's four words, unpacked once for every token.
+            vec4 lw[4], hw[4];
             for (uint h = 0; h < 4; h++) {
                 uint w = q[(4 * b + h) * rows4 + row];
-                vec4 eh = e[h], oh = o[h];
-                sum += dot(lv(w), eh) + dot(hv(w), oh);
+                lw[h] = lv(w);
+                hw[h] = hv(w);
             }
             // Row r's f16 scale: u16 b·rows4 + r, one half of a u32.
             uint sd = d[(b * rows4 + row) >> 1];
             float sw = (row & 1u) == 0 ? unpackHalf2x16(sd).x : unpackHalf2x16(sd).y;
-            acc += sw * sum;
+            for (uint t = 0; t < NT; t++) {
+                // The block's 32 x values as 8 vec4s; each group of 8 split
+                // into its even and odd values (the nibble halves).
+                uint xb = (t * BC + bb) * 8;
+                float sum = 0.0;
+                for (uint h = 0; h < 4; h++) {
+                    vec4 xa = sx[xb + 2 * h], xc = sx[xb + 2 * h + 1];
+                    sum += dot(lw[h], vec4(xa.x, xa.z, xc.x, xc.z)) + dot(hw[h], vec4(xa.y, xa.w, xc.y, xc.w));
+                }
+                acc[t] += sw * sum;
+            }
         }
     }
     if (KS > 1) {
-        part[tid] = acc;
+        for (uint t = 0; t < NT; t++) part[t * 64 * KS + tid] = acc[t];
         barrier();
         if (split > 0) return;
-        for (uint k = 1; k < KS; k++) acc += part[k * 64 + gl_LocalInvocationID.x];
+        for (uint t = 0; t < NT; t++)
+            for (uint k = 1; k < KS; k++) acc[t] += part[t * 64 * KS + k * 64 + gl_LocalInvocationID.x];
     }
-    if (live) o[row] = acc;
+    if (live)
+        for (uint t = 0; t < NT; t++) o[t * ostride + row] = acc[t];
 }

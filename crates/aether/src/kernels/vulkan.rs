@@ -601,6 +601,22 @@ impl Recorder<'_> {
         }
     }
 
+    /// [`Recorder::dispatch`] of `with`'s pipeline on `k`'s buffers: `k`
+    /// must be bound for a kernel with the same bindings and push range
+    /// (compatible pipeline layouts, so `k`'s set binds under `with`'s).
+    pub fn dispatch_as(&mut self, k: &Bound, with: &Kernel, push: &[u8], groups: [u32; 3]) {
+        // SAFETY: as `dispatch`; the layouts are identically defined.
+        unsafe {
+            let d = self.device;
+            d.cmd_bind_pipeline(self.cb, vk::PipelineBindPoint::COMPUTE, with.pipeline);
+            d.cmd_bind_descriptor_sets(self.cb, vk::PipelineBindPoint::COMPUTE, with.layout, 0, &[k.set], &[]);
+            if !push.is_empty() {
+                d.cmd_push_constants(self.cb, with.layout, vk::ShaderStageFlags::COMPUTE, 0, push);
+            }
+            d.cmd_dispatch(self.cb, groups[0], groups[1], groups[2]);
+        }
+    }
+
     /// A GPU timestamp once everything before it has finished (only in
     /// [`Gpu::record_timed`] commands; otherwise nothing). Returns its index.
     pub fn stamp(&mut self) -> usize {
@@ -1185,6 +1201,15 @@ impl Gpu {
     /// rows, nb and an unused word pushed.
     pub fn q4_0_gemv_t_kernel(&self, ks: u32) -> Result<Kernel> {
         Kernel::with_spec(self, crate::spirv!("q4_0_gemv_t"), 4, 12, &[ks])
+    }
+
+    /// [`Gpu::q4_0_gemv_t_kernel`] for `nt` tokens at once (each weight word
+    /// read once): x holds `nt` rows of nb · 32 values, and the third push
+    /// word is the output's row stride. Its bindings and push range are the
+    /// one-token kernel's, so it runs on that kernel's bound sets
+    /// ([`Recorder::dispatch_as`]).
+    pub fn q4_0_gemv_t_n_kernel(&self, ks: u32, nt: u32) -> Result<Kernel> {
+        Kernel::with_spec(self, crate::spirv!("q4_0_gemv_t"), 4, 12, &[ks, nt])
     }
 
     /// The split [`Gpu::q4_0_gemv_t_kernel`] takes for a matrix of `rows`:

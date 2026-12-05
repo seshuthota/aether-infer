@@ -1274,15 +1274,25 @@ impl SpeechLm for DspDuplexLm {
 }
 
 /// The duplex LM on the GPU (LFM3 on the per-layer path): a step's few rows
-/// as one decode step each (the pass recorded once, one submission), or with
-/// `AETHER_GPU_ROWS=batch` as one prompt pass (recorded per call, one
-/// submission per layer); a prompt's rows as prompt passes. The depth
-/// decoder and the codec on `pool`.
+/// in one few-row pass (each matrix read once, recorded once, one
+/// submission); with `AETHER_GPU_ROWS=steps` as one decode step each, with
+/// `batch` as one prompt pass (recorded per call, one submission per layer);
+/// a prompt's rows as prompt passes. The depth decoder and the codec on
+/// `pool`.
 #[cfg(all(feature = "internals", feature = "vulkan"))]
 pub(crate) struct GpuDuplexLm {
     pub(crate) s: crate::session::GpuSession,
     pub(crate) pool: Option<ThreadPool>,
-    pub(crate) batch_rows: bool,
+    /// `AETHER_GPU_ROWS`: "few" (the default), "steps" or "batch".
+    pub(crate) rows: GpuRows,
+}
+
+#[cfg(all(feature = "internals", feature = "vulkan"))]
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum GpuRows {
+    Few,
+    Steps,
+    Batch,
 }
 
 #[cfg(all(feature = "internals", feature = "vulkan"))]
@@ -1306,7 +1316,20 @@ impl SpeechLm for GpuDuplexLm {
     }
 
     fn step_inputs(&mut self, inputs: &[Input<'_>], pos: usize) -> Result<&[f32], String> {
-        if inputs.len() <= 8 && !self.batch_rows {
+        let n = inputs.len();
+        if n > 1 && n <= self.s.model.few_rows() && self.rows == GpuRows::Few {
+            let mut tokens = vec![0usize; n];
+            let mut embeds: Vec<(usize, &[f32])> = Vec::new();
+            for (i, input) in inputs.iter().enumerate() {
+                match input {
+                    Input::Token(t) => tokens[i] = *t,
+                    Input::Embed(row) => embeds.push((pos + i, *row)),
+                }
+            }
+            let s = &mut self.s;
+            return s.model.forward_few_with(&s.gpu, &tokens, pos, &embeds);
+        }
+        if n <= 8 && self.rows != GpuRows::Batch {
             // Row by row (the trait's default), each a recorded decode step.
             let last = inputs.len() - 1;
             for (i, input) in inputs.iter().enumerate().take(last) {
@@ -1440,8 +1463,12 @@ pub fn bench(
                     }
                 };
                 let text = Arc::clone(&s.text);
-                let batch_rows = std::env::var("AETHER_GPU_ROWS").is_ok_and(|v| v == "batch");
-                gpu_s = GpuDuplexLm { s, pool: Some(ThreadPool::new(cores)?), batch_rows };
+                let rows = match std::env::var("AETHER_GPU_ROWS").as_deref() {
+                    Ok("steps") => GpuRows::Steps,
+                    Ok("batch") => GpuRows::Batch,
+                    _ => GpuRows::Few,
+                };
+                gpu_s = GpuDuplexLm { s, pool: Some(ThreadPool::new(cores)?), rows };
                 (&mut gpu_s, text)
             }
             #[cfg(not(feature = "vulkan"))]

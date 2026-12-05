@@ -1327,6 +1327,24 @@ impl GpuNet {
         }
     }
 
+    /// [`GemmaGpu::forward_few_with`] (2 to `gemma::FEW_ROWS` rows, each
+    /// matrix read once), on the per-layer path with Q4_0 matrices only.
+    pub fn forward_few_with(&mut self, gpu: &Gpu, tokens: &[usize], pos: usize, embeds: &[(usize, &[f32])]) -> Result<&[f32]> {
+        match self {
+            GpuNet::Uniform(_) => Err("the few-row pass with given rows is the per-layer path's (LFM3)".into()),
+            GpuNet::Gemma(m) => m.forward_few_with(gpu, tokens, pos, embeds),
+        }
+    }
+
+    /// The most rows [`GpuNet::forward_few_with`] takes for this model (1:
+    /// none).
+    pub fn few_rows(&self) -> usize {
+        match self {
+            GpuNet::Gemma(m) if m.few_ok => gemma::FEW_ROWS,
+            _ => 1,
+        }
+    }
+
     pub fn forward_few(&mut self, gpu: &Gpu, tokens: &[usize], pos: usize) -> Result<&[f32]> {
         match self {
             GpuNet::Uniform(m) => m.forward_few(gpu, tokens, pos),
