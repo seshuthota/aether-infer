@@ -454,9 +454,10 @@ impl GemmaGpu {
         // The grouped-query decode attention, for the layers whose head
         // size it takes (Gemma 4: 256 and 512; LFM3: 64).
         let gqa_fits = |hs: usize| !opt.attn_per_head && Gpu::attention_gqa_fits(c.n_heads, c.n_kv_heads, hs);
-        let attn_gqa = match (0..c.n_layers).any(|l| c.is_attention(l) && gqa_fits(c.head_dim_of(l))) {
-            true => Some(gpu.attention_gqa_kernel((c.n_heads / c.n_kv_heads) as u32)?),
-            false => None,
+        let gqa_hs = (0..c.n_layers).filter(|&l| c.is_attention(l) && gqa_fits(c.head_dim_of(l))).map(|l| c.head_dim_of(l)).max();
+        let attn_gqa = match gqa_hs {
+            Some(hs) => Some(gpu.attention_gqa_kernel((c.n_heads / c.n_kv_heads) as u32, hs as u32)?),
+            None => None,
         };
         let merge = Kernel::new(gpu, crate::spirv!("attention_merge"), 3, 12)?;
         let flash = gpu.attention_flash_gemma_kernel(opt.flash_sub)?;

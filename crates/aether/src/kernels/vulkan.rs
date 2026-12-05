@@ -1021,8 +1021,10 @@ impl Gpu {
 
     /// `attention_gqa.comp` (decode attention, one workgroup per K/V head
     /// and chunk for the whole query group) for groups of `g` query heads.
-    pub fn attention_gqa_kernel(&self, g: u32) -> Result<Kernel> {
-        Kernel::with_spec(self, crate::spirv!("attention_gqa"), 5, 28, &[g])
+    /// `hs`: the largest head size it runs (the shared query buffer's size).
+    pub fn attention_gqa_kernel(&self, g: u32, hs: u32) -> Result<Kernel> {
+        assert!(g * hs <= 4096);
+        Kernel::with_spec(self, crate::spirv!("attention_gqa"), 5, 28, &[g, g * hs / 4])
     }
 
     /// Whether `attention_gqa.comp` takes this shape: head size a multiple
@@ -2553,7 +2555,7 @@ mod tests {
             // The grouped-query shader, where its shape limits allow.
             let g = nh / nkv;
             if Gpu::attention_gqa_fits(nh, nkv, hs) {
-                let gk = gpu.attention_gqa_kernel(g as u32).unwrap();
+                let gk = gpu.attention_gqa_kernel(g as u32, hs as u32).unwrap();
                 let parts = buf(&vec![f32::NAN; nt * nh * chunks * (hs + 2)]);
                 let out = buf(&vec![f32::NAN; nt * nh * hs]);
                 let ab = gk.bind(&gpu, &[&qb, &kb, &vb, &parts, &params]).unwrap();
