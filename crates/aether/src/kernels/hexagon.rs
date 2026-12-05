@@ -68,6 +68,7 @@ const MODEL_FEW: u32 = 14;
 const GEMMA_LOAD: u32 = 15;
 const GEMMA_PASS: u32 = 16;
 const HMX_PRODUCT: u32 = 17;
+const POWER: u32 = 18;
 
 /// Held by the tests that load a model on the DSP: the DSP keeps one model
 /// (dsp/model.c's static), which tests running at once would overwrite.
@@ -162,7 +163,11 @@ impl Dsp {
         if err != 0 {
             return Err(format!("remote_handle64_open({URI}): 0x{err:x}"));
         }
-        Ok(Dsp { rpc, handle })
+        let dsp = Dsp { rpc, handle };
+        if let Some(mode) = std::env::var("AETHER_DSP_POWER").ok().and_then(|v| v.parse().ok()) {
+            dsp.power(mode)?;
+        }
+        Ok(dsp)
     }
 
     /// One call: `ins` are copied to the DSP, `outs` back from it.
@@ -176,6 +181,14 @@ impl Dsp {
     }
 
     /// x + 1, computed on the DSP: one round trip.
+    /// The DSP's clock vote: 0 (as opened) core and bus at their highest
+    /// corner and no sleep; 1 the same, sleep allowed between calls; 2 DCVS
+    /// free from the lowest corner, sleep allowed; 3 the nominal corner,
+    /// sleep allowed. `AETHER_DSP_POWER` sets it at [`Dsp::open`].
+    pub fn power(&self, mode: u32) -> Result<()> {
+        self.call(POWER, &[&mode.to_le_bytes()], &mut [])
+    }
+
     pub fn ping(&self, x: u32) -> Result<u32> {
         let mut y = [0u8; 4];
         self.call(PING, &[&x.to_le_bytes()], &mut [&mut y])?;

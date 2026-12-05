@@ -76,4 +76,8 @@ interface aether_dsp : remote_handle64 {
     // byte offsets: a = {w_fd, w_off, fmt, rows, nb, x_fd, x_off, out_fd,
     // out_off, tokens, threads}.
     long hmx_product(in sequence<uint32> a, rout uint64 us);
+    // The clock vote (aether_dsp.c): 0 core and bus at the highest corner,
+    // no sleep (as opened); 1 the same, sleep allowed between calls; 2 DCVS
+    // free, sleep allowed; 3 the nominal corner, sleep allowed.
+    long power(in uint32 mode);
 };

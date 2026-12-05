@@ -29,6 +29,35 @@ struct ctx {
     int unused;
 };
 
+// The clock vote. 0: core and bus held at their highest corner, no sleep
+// (the fastest call, and the most power between calls). 1: the same
+// corners, sleep allowed between calls. 2: DCVS free between the lowest
+// corner and the highest (performance thresholds), sleep allowed. 3: core
+// and bus held at the nominal corner, sleep allowed.
+AEEResult aether_dsp_power(remote_handle64 h, uint32 mode) {
+    void *c = (void *) h;
+    if (mode > 3) return AEE_EBADPARM;
+    const int top = mode == 3 ? HAP_DCVS_VCORNER_NOM : HAP_DCVS_VCORNER_MAX;
+    const int floor = mode == 2 ? HAP_DCVS_VCORNER_DISABLE : top;
+    HAP_power_request_t r;
+    memset(&r, 0, sizeof(r));
+    r.type = HAP_power_set_DCVS_v3;
+    r.dcvs_v3.set_dcvs_enable = TRUE;
+    r.dcvs_v3.dcvs_enable = TRUE;
+    r.dcvs_v3.dcvs_option = HAP_DCVS_V2_PERFORMANCE_MODE;
+    r.dcvs_v3.set_bus_params = TRUE;
+    r.dcvs_v3.bus_params.min_corner = floor;
+    r.dcvs_v3.bus_params.max_corner = top;
+    r.dcvs_v3.bus_params.target_corner = top;
+    r.dcvs_v3.set_core_params = TRUE;
+    r.dcvs_v3.core_params.min_corner = floor;
+    r.dcvs_v3.core_params.max_corner = top;
+    r.dcvs_v3.core_params.target_corner = top;
+    r.dcvs_v3.set_sleep_disable = TRUE;
+    r.dcvs_v3.sleep_disable = mode == 0;
+    return HAP_power_set(c, &r);
+}
+
 AEEResult aether_dsp_open(const char *uri, remote_handle64 *h) {
     (void) uri;
     struct ctx *c = calloc(1, sizeof(*c));
@@ -43,23 +72,9 @@ AEEResult aether_dsp_open(const char *uri, remote_handle64 *h) {
     int err = HAP_power_set(c, &r);
     if (err) return err;
     // Clocks: core and bus at their highest voltage corner, and no sleep
-    // between calls (else every call wakes a sleeping DSP).
-    memset(&r, 0, sizeof(r));
-    r.type = HAP_power_set_DCVS_v3;
-    r.dcvs_v3.set_dcvs_enable = TRUE;
-    r.dcvs_v3.dcvs_enable = TRUE;
-    r.dcvs_v3.dcvs_option = HAP_DCVS_V2_PERFORMANCE_MODE;
-    r.dcvs_v3.set_bus_params = TRUE;
-    r.dcvs_v3.bus_params.min_corner = HAP_DCVS_VCORNER_MAX;
-    r.dcvs_v3.bus_params.max_corner = HAP_DCVS_VCORNER_MAX;
-    r.dcvs_v3.bus_params.target_corner = HAP_DCVS_VCORNER_MAX;
-    r.dcvs_v3.set_core_params = TRUE;
-    r.dcvs_v3.core_params.min_corner = HAP_DCVS_VCORNER_MAX;
-    r.dcvs_v3.core_params.max_corner = HAP_DCVS_VCORNER_MAX;
-    r.dcvs_v3.core_params.target_corner = HAP_DCVS_VCORNER_MAX;
-    r.dcvs_v3.set_sleep_disable = TRUE;
-    r.dcvs_v3.sleep_disable = TRUE;
-    err = HAP_power_set(c, &r);
+    // between calls (else every call wakes a sleeping DSP); aether_dsp_power
+    // changes it.
+    err = aether_dsp_power((remote_handle64) c, 0);
     if (err) return err;
     memset(&r, 0, sizeof(r));
     r.type = HAP_power_set_HVX;
