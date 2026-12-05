@@ -242,7 +242,7 @@ pub struct GemmaGpu {
     step: Commands,
     /// [`GemmaGpu::forward_few_with`]'s passes, recorded at first use, by
     /// the number of rows (index n − 2).
-    few_steps: Vec<Option<Commands>>,
+    few_steps: Vec<Option<(Commands, Vec<&'static str>)>>,
     /// The few-row products, `q4_0_gemv_t` for (split, rows).
     few_ks: Vec<((u32, u32), Kernel)>,
     /// The few-row pass's grouped-query attention, by rows (index n − 2),
@@ -1219,10 +1219,16 @@ impl GemmaGpu {
         if self.few_steps[n - 2].is_none() {
             let nl = self.layers.len();
             let mut stages = Vec::new();
-            let cmds = gpu.record(|r| self.record_pass(r, n, 0, false, 0..nl, true, true, &mut stages))?;
-            self.few_steps[n - 2] = Some(cmds);
+            let rec = |r: &mut Recorder| self.record_pass(r, n, 0, false, 0..nl, true, true, &mut stages);
+            let cmds = if self.profile { gpu.record_timed(rec)? } else { gpu.record(rec)? };
+            self.few_steps[n - 2] = Some((cmds, stages));
         }
-        gpu.submit(self.few_steps[n - 2].as_ref().unwrap(), self.spin)?;
+        let (cmds, stages) = self.few_steps[n - 2].as_ref().unwrap();
+        gpu.submit(cmds, self.spin)?;
+        if self.profile {
+            // Into `batch_profile`, as a prompt pass's.
+            self.batch_profile = per_stage(stages, &gpu.stamps(cmds)?);
+        }
         Ok(&self.logits.as_slice::<f32>()[..self.config.vocab_size])
     }
 

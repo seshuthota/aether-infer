@@ -2,11 +2,13 @@
 //! timestamps `GemmaGpu` writes with `Options::profile`.
 //!
 //!   cargo run --release --features vulkan --example profile_lfm3 -- \
-//!       testdata/gguf/LFM3-1.7B-Q4_K_M.gguf [STEPS] [SEQ_LEN] [POS]
+//!       testdata/gguf/LFM3-1.7B-Q4_K_M.gguf [STEPS] [SEQ_LEN] [POS] [ROWS]
 //!
 //! The tokens are arbitrary ids (the decode step's cost does not depend on
 //! them); positions start at POS (default 0) in a cache of SEQ_LEN
-//! positions (default 256; the positions before POS hold zeros).
+//! positions (default 256; the positions before POS hold zeros). ROWS > 1:
+//! each step is a few-row pass of that many rows (a duplex step's), its
+//! times per pass.
 
 use aether::kernels::vulkan::Gpu;
 use aether::model::gpu::{GemmaGpu, Options};
@@ -18,10 +20,11 @@ fn main() {
     let steps: usize = args.next().map_or(16, |v| v.parse().unwrap());
     let seq_len: usize = args.next().map_or(256, |v| v.parse().unwrap());
     let pos0: usize = args.next().map_or(0, |v| v.parse().unwrap());
+    let rows: usize = args.next().map_or(1, |v| v.parse().unwrap());
     let (config, weights, _) = aether::model::gguf::load(&path, seq_len).unwrap();
     let gpu = Gpu::new().unwrap();
     let mut m = GemmaGpu::with(&gpu, config, weights, Options { profile: true, ..Options::default() }).unwrap_or_else(|e| panic!("{e}"));
-    println!("# {} on {} | {} decode steps at {} of {}", path.display(), gpu.info.name, steps, pos0, seq_len);
+    println!("# {} on {} | {} decode steps of {} rows at {} of {}", path.display(), gpu.info.name, steps, rows, pos0, seq_len);
     // The timestamps hold the last submission only: read them after every
     // step (until 2026-11-25 this read them once, after the last step, and
     // divided one step's time by STEPS).
@@ -29,9 +32,17 @@ fn main() {
     let mut wall = std::time::Duration::ZERO;
     for p in 0..steps {
         let t = std::time::Instant::now();
-        m.forward(&gpu, 100 + p, pos0 + p).unwrap();
-        wall += t.elapsed();
-        for (name, t) in m.profile(&gpu).unwrap() {
+        let stages = if rows == 1 {
+            m.forward(&gpu, 100 + p, pos0 + p).unwrap();
+            wall += t.elapsed();
+            m.profile(&gpu).unwrap()
+        } else {
+            let ids: Vec<usize> = (0..rows).map(|i| 100 + p + i).collect();
+            m.forward_few_with(&gpu, &ids, pos0 + p * rows, &[]).unwrap();
+            wall += t.elapsed();
+            m.batch_profile.clone()
+        };
+        for (name, t) in stages {
             match profile.iter_mut().find(|(s, _)| *s == name) {
                 Some(e) => e.1 += t,
                 None => profile.push((name, t)),
