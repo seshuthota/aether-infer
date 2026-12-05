@@ -1222,6 +1222,69 @@ pub struct BenchSetup {
     pub paced: std::time::Duration,
     /// Each paced tick also speaks (the worst case: an answer that never ends).
     pub paced_speaking: bool,
+    /// The LM on the DSP (`Some((dir, threads))`: the DSP library's
+    /// directory and its threads); the depth decoder and the codec stay on
+    /// the CPU over `cores`. `None`: the LM on the CPU.
+    pub dsp: Option<(std::path::PathBuf, u32)>,
+    /// A paced tick runs the ear on its own thread while the LM steps,
+    /// instead of before it (the row it feeds the LM is the one before, as
+    /// a live loop's `u(k − 1)`).
+    pub overlap_ear: bool,
+}
+
+/// The duplex LM on the DSP (LFM3 on Gemma's DSP path): one step's rows as
+/// one HMX pass, as the CPU's batched pass; the depth decoder and the
+/// codec on `pool`.
+#[cfg(all(feature = "internals", feature = "hexagon"))]
+pub(crate) struct DspDuplexLm {
+    pub(crate) s: crate::session::DspSession,
+    pub(crate) pool: Option<ThreadPool>,
+}
+
+#[cfg(all(feature = "internals", feature = "hexagon"))]
+impl SpeechLm for DspDuplexLm {
+    fn step(&mut self, token: usize, pos: usize) -> Result<&[f32], String> {
+        let s = &mut self.s;
+        s.model.forward(&s.dsp, token, pos)
+    }
+
+    fn step_embed(&mut self, row: &[f32], pos: usize) -> Result<&[f32], String> {
+        let s = &mut self.s;
+        s.model.forward_embed(&s.dsp, row, pos)
+    }
+
+    fn hidden(&self) -> &[f32] {
+        self.s.model.hidden().expect("LFM3 runs on Gemma's DSP path")
+    }
+
+    fn pool(&self) -> Option<&ThreadPool> {
+        self.pool.as_ref()
+    }
+
+    fn step_inputs(&mut self, inputs: &[Input<'_>], pos: usize) -> Result<&[f32], String> {
+        dsp_step_inputs(&mut self.s, inputs, pos)
+    }
+}
+
+/// A duplex step's rows on the DSP, as the CPU's batched pass: a step's few
+/// rows in one decode pass (HVX, the weights streamed once); more (the
+/// prompt) as a prefill on HMX, which re-tiles every matrix per pass (258 ms
+/// for two rows on the phone, against a step's budget of 80).
+#[cfg(feature = "hexagon")]
+pub(crate) fn dsp_step_inputs<'s>(s: &'s mut crate::session::DspSession, inputs: &[Input<'_>], pos: usize) -> Result<&'s [f32], String> {
+    let mut tokens = vec![0usize; inputs.len()];
+    let mut embeds: Vec<(usize, &[f32])> = Vec::new();
+    for (i, input) in inputs.iter().enumerate() {
+        match input {
+            Input::Token(t) => tokens[i] = *t,
+            Input::Embed(row) => embeds.push((pos + i, row)),
+        }
+    }
+    if inputs.len() <= crate::kernels::hexagon::MAX_FEW {
+        s.model.rows_with(&s.dsp, &tokens, pos, &embeds)
+    } else {
+        s.model.prefill_with(&s.dsp, &tokens, pos, &embeds)
+    }
 }
 
 /// Times the parts of a duplex step at several KV depths, for
@@ -1276,9 +1339,35 @@ pub fn bench(
     for &depth in depths {
         let ticks = (setup.paced.as_secs_f64() / 0.08).ceil() as usize;
         let context = depth + 3 * runs + 2 * ticks + 4096;
-        let mut s = crate::session::Session::open(lm, None, context, crate::weight::Format::F32, cores)?;
-        s.model.set_kv_type(setup.kv);
-        let ids = SpeechIds::find(&|t| s.text.token_id(t)).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let mut cpu_s;
+        #[cfg(feature = "hexagon")]
+        let mut dsp_s;
+        let (model, text): (&mut dyn SpeechLm, Arc<crate::session::Text>) = match &setup.dsp {
+            None => {
+                cpu_s = crate::session::Session::open(lm, None, context, crate::weight::Format::F32, cores)?;
+                cpu_s.model.set_kv_type(setup.kv);
+                let text = Arc::clone(&cpu_s.text);
+                (&mut cpu_s.model, text)
+            }
+            #[cfg(feature = "hexagon")]
+            Some((dir, threads)) => {
+                let s = crate::session::DspSession::open(lm, context, dir, *threads)?;
+                let all: Vec<usize>;
+                let cores = match cores {
+                    Some(c) => c,
+                    None => {
+                        all = crate::sys::affinity::online_cpus()?;
+                        &all
+                    }
+                };
+                let text = Arc::clone(&s.text);
+                dsp_s = DspDuplexLm { s, pool: Some(ThreadPool::new(cores)?) };
+                (&mut dsp_s, text)
+            }
+            #[cfg(not(feature = "hexagon"))]
+            Some(_) => return Err(io::Error::new(io::ErrorKind::Unsupported, "the LM on the DSP needs the `hexagon` feature")),
+        };
+        let ids = SpeechIds::find(&|t| text.token_id(t)).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let mut engine = Duplex::new(Arc::clone(&audio), ids, opt.clone(), tables.clone(), head.clone(), &prompt, context);
         let mut ear = audio.encoder.ear_stream();
         let chunk = vec![0f32; 1280];
@@ -1295,7 +1384,7 @@ pub fn bench(
                 feed(&mut ear, &mut rows, &mut rms);
             }
             let (row, r) = (rows.remove(0), rms.remove(0));
-            engine.step(&mut s.model, &row, r, None).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            engine.step(model, &row, r, None).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         }
         // One more row for the timed listening steps.
         while rows.is_empty() {
@@ -1321,7 +1410,7 @@ pub fn bench(
         let mut d = Vec::with_capacity(runs);
         for _ in 0..runs {
             let t0 = Instant::now();
-            let out = engine.step(&mut s.model, &row, 0.02, None).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let out = engine.step(model, &row, 0.02, None).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
             std::hint::black_box(&out);
             d.push(t0.elapsed());
         }
@@ -1348,10 +1437,10 @@ pub fn bench(
         }
 
         // The speaking frame's parts, on the hidden state just read.
-        let h: Vec<f32> = s.model.hidden().to_vec();
+        let h: Vec<f32> = model.hidden().to_vec();
         let mut samplers: Vec<Sampler> = (0..codebooks).map(|c| Sampler::unchecked(1.0, 1.0, 1, 7 + c as u64)).collect();
         let mut rng = 7u64;
-        let pool = s.model.pool();
+        let pool = model.pool();
         let mut d = Vec::with_capacity(runs);
         for _ in 0..runs {
             let t0 = Instant::now();
@@ -1381,12 +1470,23 @@ pub fn bench(
             let (start, mut d) = (Instant::now(), Vec::with_capacity(ticks));
             for i in 0..ticks {
                 let t0 = Instant::now();
-                ear.push(&audio.mel, &audio.encoder, &chunk, None, &mut |_, _, _| {});
-                let out = engine.step(&mut s.model, &row, 0.02, None).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                let out = if setup.overlap_ear {
+                    let (ear, enc, chunk) = (&mut ear, &audio, &chunk);
+                    std::thread::scope(|sc| {
+                        let h = sc.spawn(move || ear.push(&enc.mel, &enc.encoder, chunk, None, &mut |_, _, _| {}));
+                        let out = engine.step(&mut *model, &row, 0.02, None);
+                        h.join().expect("the ear's thread");
+                        out
+                    })
+                } else {
+                    ear.push(&audio.mel, &audio.encoder, &chunk, None, &mut |_, _, _| {});
+                    engine.step(model, &row, 0.02, None)
+                }
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
                 std::hint::black_box(&out);
                 if setup.paced_speaking {
-                    let pool = s.model.pool();
-                    let h: Vec<f32> = s.model.hidden().to_vec();
+                    let pool = model.pool();
+                    let h: Vec<f32> = model.hidden().to_vec();
                     let first = depth_dec.stop_logits(&h, pool);
                     let order = random_order(codebooks, &mut rng);
                     let mut pick = |c: usize, l: &mut [f32]| samplers[c].pick_suppressed(l, &[eos]);

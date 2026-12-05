@@ -71,13 +71,15 @@ duplex release: see docs/duplex.md and the model's license.
                           power in the rest, the timed listening steps and the paced
                           run, and the energy of a step and of an 80 ms frame
   --paced-speaking        with --paced: every tick also speaks (depth decoder + codec)
+  --overlap-ear           with --paced: the ear runs on its own thread while the LM steps
   -s, --seed N            the sampler's seed (default: the sidecar's 0, a seed)
   -c, --ctx-size N        the conversation's context in tokens (default 4096)
   -ctk, -ctv T            the KV cache's format: f32 (default), f16 or q8_0
   -t, --threads N         the LM's CPU threads, one per core
   -C, --cpu-mask M        the cores, as a hex mask
   --cores LIST            the cores as a list (2-7)
-  -dev, --device DEV      cpu (the duplex session runs on the CPU for now)
+  -dev, --device DEV      cpu, or dsp: the LM on the DSP, the ear, the depth decoder
+                          and the codec on the CPU
 
 The CPU runs this command.";
 
@@ -101,7 +103,7 @@ pub fn main(items: Vec<String>) {
     let mut context = 4096usize;
     let mut cache = CacheType::default();
     let (mut bench, mut depths, mut runs, mut rest) = (false, vec![0usize, 2_000, 6_000], 100usize, 0f64);
-    let (mut paced, mut paced_speaking) = (0f64, false);
+    let (mut paced, mut paced_speaking, mut overlap_ear) = (0f64, false, false);
     let (mut live, mut list_devices, mut silent) = (false, false, false);
     let (mut replay, mut mic, mut speaker) = (None::<PathBuf>, None::<String>, None::<String>);
     let (mut seconds, mut buffer, mut max_late) = (None::<f64>, 160u32, 30_000u32);
@@ -171,6 +173,7 @@ pub fn main(items: Vec<String>) {
             "--rest" => rest = args.parse(&flag),
             "--paced" => paced = args.parse(&flag),
             "--paced-speaking" => paced_speaking = true,
+            "--overlap-ear" => overlap_ear = true,
             _ => args.unknown(&flag),
         }
     }
@@ -201,14 +204,22 @@ pub fn main(items: Vec<String>) {
     if live_flags && !live {
         args.fail("--replay, --mic, --speaker, --silent, --seconds, --buffer and --max-late are for --live");
     }
-    if dev.kind != Kind::Cpu {
-        args.fail("the duplex session runs on the CPU for now");
+    if dev.kind == Kind::Gpu {
+        args.fail("the duplex session runs on the CPU or the DSP");
     }
     let model = model.unwrap_or_else(|| args.fail("-m MODEL is required"));
     let mmproj = mmproj.unwrap_or_else(|| args.fail("--mmproj is required (LFM3-Audio's audio mmproj)"));
     let sidecar = sidecar.unwrap_or_else(|| args.fail("--duplex is required (duplex.json)"));
     if bench {
-        let Backend::Cpu { cores } = dev.backend() else { args.fail("the duplex bench runs on the CPU") };
+        let (cores, dsp) = match dev.backend() {
+            Backend::Cpu { cores } => (cores.map(|c| c.to_vec()), None),
+            // The DSP library sits beside the binary, as `Backend::Dsp`'s default.
+            Backend::Dsp { threads, .. } | Backend::DspWithCpuDecode { threads, .. } => {
+                let dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())).unwrap_or_else(|| ".".into());
+                (Some(dev.cpu_cores()), Some((dir, threads)))
+            }
+            _ => args.fail("the duplex bench runs on the CPU or the DSP"),
+        };
         let kv = cache.get(&args, aether::KvCache::F32);
         if !(rest.is_finite() && rest >= 0.0 && paced.is_finite() && paced >= 0.0) {
             args.fail("--rest and --paced take seconds (0 or more)");
@@ -216,11 +227,13 @@ pub fn main(items: Vec<String>) {
         let setup = aether::model::lfm3_duplex::BenchSetup {
             depths,
             runs,
-            cores: cores.map(|c| c.to_vec()),
+            cores,
             kv,
             rest: std::time::Duration::from_secs_f64(rest),
             paced: std::time::Duration::from_secs_f64(paced),
             paced_speaking,
+            dsp,
+            overlap_ear,
         };
         return run_bench(&args, &model, &mmproj, &sidecar, &setup, json.as_deref());
     }
@@ -506,10 +519,12 @@ fn run_bench(args: &Args, lm: &Path, mm: &Path, sidecar: &Path, setup: &aether::
             })
             .collect();
         let doc = format!(
-            "{{\n \"runs\": {runs},\n \"kv\": {},\n \"paced_s\": {},\n \"paced_speaking\": {},\n \"parts\": [\n  {}\n ],\n \"power\": [\n  {}\n ]\n}}",
+            "{{\n \"runs\": {runs},\n \"kv\": {},\n \"paced_s\": {},\n \"paced_speaking\": {},\n \"device\": {},\n \"overlap_ear\": {},\n \"parts\": [\n  {}\n ],\n \"power\": [\n  {}\n ]\n}}",
             quote(setup.kv.name()),
             setup.paced.as_secs_f64(),
             setup.paced_speaking,
+            quote(if setup.dsp.is_some() { "dsp" } else { "cpu" }),
+            setup.overlap_ear,
             rows.join(",\n  "),
             power_rows.join(",\n  ")
         );

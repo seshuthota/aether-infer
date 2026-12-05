@@ -789,9 +789,6 @@ impl DuplexSession {
         if media.speech.is_none() {
             return Err(Error::unsupported("this mmproj has no speech generator (clip.has_gen_audio_encoder)"));
         }
-        if model.shared.cpu.is_none() {
-            return Err(Error::unsupported("a duplex session runs on the cpu backend for now"));
-        }
         let (mut o, mut tables) = lfm3_duplex::load_sidecar(sidecar).map_err(|e| Error::load(sidecar, e))?;
         if let Some(v) = opts.seed {
             o.seed = v;
@@ -851,8 +848,16 @@ impl DuplexSession {
         let ids = SpeechIds::find(&|t| model.shared.text.token_id(t)).map_err(Error::unsupported)?;
         let (lm, draft) = model.engine(None)?;
         let lm = ManuallyDrop::new(lm);
-        if !matches!(&*lm, Engine::Cpu(_)) {
-            return Err(Error::unsupported("a duplex session runs on the cpu backend for now"));
+        let on_dsp = || {
+            #[cfg(feature = "hexagon")]
+            if let Engine::Dsp(s) = &*lm {
+                // LFM3 runs on Gemma's DSP path, which gives the hidden state.
+                return s.model.hidden().is_some();
+            }
+            false
+        };
+        if !matches!(&*lm, Engine::Cpu(_)) && !on_dsp() {
+            return Err(Error::unsupported("a duplex session runs on the cpu or the dsp backend"));
         }
         let settings = DuplexSettings {
             start_over: o.start_over,
@@ -898,10 +903,19 @@ impl DuplexSession {
                 // `finish` for the tail and the open turns.
                 break;
             }
-            let DuplexSession { lm, engine: flow, .. } = self;
-            let step = {
-                let cpu = cpu_mut(lm);
-                flow.step(&mut cpu.model, &row, rms, None).map_err(Error::invalid)?
+            #[cfg_attr(not(feature = "hexagon"), allow(unused_variables))]
+            let DuplexSession { lm, engine: flow, model, .. } = self;
+            let step = match &mut **lm {
+                Engine::Cpu(cpu) => flow.step(&mut cpu.model, &row, rms, None).map_err(Error::invalid)?,
+                #[cfg(feature = "hexagon")]
+                Engine::Dsp(s) => {
+                    // The depth decoder and the codec on the media pool.
+                    let guard = model.shared.media_pool()?;
+                    let mut dsp = DspLm { s, pool: guard.as_ref() };
+                    flow.step(&mut dsp, &row, rms, None).map_err(Error::invalid)?
+                }
+                #[allow(unreachable_patterns)]
+                _ => unreachable!("a duplex session opens on the cpu or the dsp engine"),
             };
             events(&mut out, step);
             if flow.is_closed() {
@@ -993,16 +1007,6 @@ impl DuplexSession {
         let text: Vec<u32> = tokens.iter().copied().filter(|t| self.special.binary_search(t).is_err()).collect();
         let bytes = self.model.detokenize(&text)?;
         Ok(String::from_utf8_lossy(&bytes).trim().to_string())
-    }
-}
-
-/// The CPU session inside an engine (a duplex session opens only on the
-/// CPU; with the GPU or DSP features built, the variants exist anyway).
-#[allow(unreachable_patterns)]
-fn cpu_mut(engine: &mut ManuallyDrop<Engine>) -> &mut CpuSession {
-    match &mut **engine {
-        Engine::Cpu(s) => s,
-        _ => unreachable!("a duplex session opens on the cpu engine"),
     }
 }
 
@@ -1743,6 +1747,10 @@ impl crate::model::lfm3_audio::SpeechLm for DspLm<'_> {
 
     fn pool(&self) -> Option<&ThreadPool> {
         self.pool
+    }
+
+    fn step_inputs(&mut self, inputs: &[crate::model::lfm3_audio::Input<'_>], pos: usize) -> Result<&[f32], String> {
+        lfm3_duplex::dsp_step_inputs(self.s, inputs, pos)
     }
 }
 

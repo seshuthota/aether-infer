@@ -605,6 +605,28 @@ impl DspModel {
         Ok(rows)
     }
 
+    /// `tokens` (at most [`MAX_FEW`]) at positions `pos`.. in one decode
+    /// pass (HVX, the weights streamed once for every row), given rows for
+    /// some as [`DspModel::prefill_with`]; the last row's logits, its hidden
+    /// state in [`DspModel::hidden`]. Gemma's path only. Unlike
+    /// [`DspModel::few_with`] this runs LFM3 too: the caller keeps every
+    /// row (nothing rolls back), as the duplex step does.
+    pub fn rows_with(&mut self, dsp: &Dsp, tokens: &[usize], pos: usize, embeds: &[(usize, &[f32])]) -> Result<&[f32]> {
+        let c = &self.config;
+        let n = tokens.len();
+        assert!((1..=MAX_FEW).contains(&n) && pos + n <= c.seq_len);
+        assert!(tokens.iter().all(|&t| t < c.vocab_size));
+        if self.gemma.is_none() {
+            return Err("a few-row decode pass with given rows runs on Gemma's DSP path (Gemma 4, LFM3) only".into());
+        }
+        for (i, &t) in tokens.iter().enumerate() {
+            self.put_row(i, t, pos + i);
+        }
+        self.put_embeds(pos, n, embeds)?;
+        self.gemma_pass(dsp, pos, n, 0, self.dma)?;
+        Ok(&self.state.as_slice::<f32>()[self.logits_at / 4..][..self.config.vocab_size])
+    }
+
     /// Microseconds the DSP spent in each of [`STAGES`] since the last
     /// call, summed over the steps; resets them.
     pub fn take_profile(&mut self) -> Vec<f64> {
