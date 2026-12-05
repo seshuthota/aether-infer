@@ -9,12 +9,16 @@
 //!
 //! Sources, the first that works: `/sys/class/power_supply/battery`
 //! (`current_now` µA, `voltage_now` µV, `charge_counter` µAh; sampled every
-//! 20 ms), else, where SELinux keeps the shell out of it (the iQOO 13),
-//! Android's battery service: `cmd battery get current_now` / `counter` /
-//! `status` and `dumpsys battery`'s `voltage` (mV), every 250 ms. That
-//! service only refreshes its values when the battery reports a change,
-//! so its samples are coarse; each window also counts how many distinct
-//! currents it saw.
+//! 20 ms), else, where SELinux keeps the shell out of it (the iQOO 13), the
+//! battery HAL through the `batteryproperties` binder service, as an app's
+//! `BatteryManager.getIntProperty` reads it: `service call
+//! batteryproperties 1 i32 ID` (2: current µA, 1: charge counter µAh), a
+//! fresh reading each call (the iQOO 13's gauge moves about every 300 ms),
+//! every 100 ms, with `dumpsys battery`'s `voltage` (mV) every few seconds.
+//! Last, Android's battery service: `cmd battery get current_now` /
+//! `counter` / `status`, every 250 ms; it only refreshes its values when the
+//! battery reports a change (1–3 times a minute on the iQOO 13), so its
+//! samples are coarse. Each window counts how many distinct currents it saw.
 //!
 //! Only meaningful on battery: while the phone charges the battery's
 //! current is the charger's surplus, not what the SoC draws, so
@@ -63,6 +67,7 @@ impl Window {
 #[derive(Clone, Copy, PartialEq)]
 enum Source {
     Sysfs,
+    Hal,
     Service,
 }
 
@@ -81,6 +86,24 @@ fn sysfs(name: &str) -> Option<f64> {
 fn cmd_battery(what: &str) -> Option<f64> {
     let out = Command::new("cmd").args(["battery", "get", what]).output().ok()?;
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// `IBatteryPropertiesRegistrar.getProperty(id)` (transaction 1): the
+/// reply parcel is the exception code, the status, the property's non-null
+/// marker, then its 64-bit value, low word first.
+fn hal_property(id: u32) -> Option<f64> {
+    let out = Command::new("service").args(["call", "batteryproperties", "1", "i32", &id.to_string()]).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let words: Vec<u32> = text
+        .lines()
+        .filter_map(|l| l.trim().split_once(": "))
+        .flat_map(|(_, rest)| rest.split_whitespace().take_while(|w| w.len() == 8))
+        .filter_map(|w| u32::from_str_radix(w, 16).ok())
+        .collect();
+    match words.as_slice() {
+        [0, 0, 1, lo, hi, ..] => Some((((*hi as u64) << 32) | *lo as u64) as i64 as f64),
+        _ => None,
+    }
 }
 
 fn dumpsys_volts() -> Option<f64> {
@@ -102,7 +125,7 @@ impl Source {
     fn status(self) -> Option<String> {
         match self {
             Source::Sysfs => Some(std::fs::read_to_string(format!("{BATTERY}/status")).ok()?.trim().to_string()),
-            Source::Service => {
+            Source::Hal | Source::Service => {
                 // BatteryManager.BATTERY_STATUS_*: 2 charging, 3 discharging, 4 not charging, 5 full.
                 Some(
                     match cmd_battery("status")? as i64 {
@@ -126,6 +149,8 @@ impl Source {
                 ma: sysfs("current_now")?.abs() * 1e-3,
                 volts: sysfs("voltage_now")? * 1e-6,
             }),
+            // µA, Android's sign (negative = discharging).
+            Source::Hal => Some(Reading { ma: -hal_property(2)? * 1e-3, volts: volts.or_else(dumpsys_volts)? }),
             Source::Service => Some(Reading { ma: service_ma(cmd_battery("current_now")?), volts: volts.or_else(dumpsys_volts)? }),
         }
     }
@@ -133,6 +158,7 @@ impl Source {
     fn counter(self) -> Option<f64> {
         match self {
             Source::Sysfs => sysfs("charge_counter"),
+            Source::Hal => hal_property(1),
             Source::Service => cmd_battery("counter"),
         }
     }
@@ -140,6 +166,7 @@ impl Source {
     fn period(self) -> Duration {
         match self {
             Source::Sysfs => Duration::from_millis(20),
+            Source::Hal => Duration::from_millis(100),
             Source::Service => Duration::from_millis(250),
         }
     }
@@ -175,6 +202,8 @@ impl Meter {
     pub fn start() -> Result<Meter, String> {
         let source = if sysfs("current_now").is_some() && sysfs("voltage_now").is_some() {
             Source::Sysfs
+        } else if hal_property(2).is_some() {
+            Source::Hal
         } else if cmd_battery("current_now").is_some() {
             Source::Service
         } else {
@@ -185,7 +214,14 @@ impl Meter {
             return Err(format!("the battery is {status}: no power figures (they need the phone on battery, e.g. adb over Wi-Fi)"));
         }
         let first = source.read(None).ok_or("the battery gives no current / voltage: no power figures")?;
-        eprintln!("bench: power from {}", if source == Source::Sysfs { BATTERY } else { "the battery service (cmd battery, dumpsys battery)" });
+        eprintln!(
+            "bench: power from {}",
+            match source {
+                Source::Sysfs => BATTERY,
+                Source::Hal => "the battery HAL (service call batteryproperties, dumpsys battery)",
+                Source::Service => "the battery service (cmd battery, dumpsys battery)",
+            }
+        );
         let state = Arc::new(Mutex::new(State { open: None, all: Vec::new(), volts: first.volts }));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
@@ -193,8 +229,13 @@ impl Meter {
             std::thread::spawn(move || {
                 let mut n = 0usize;
                 while !stop.load(Ordering::Relaxed) {
-                    // The service's voltage costs a dumpsys: every 4 s.
-                    let volts = if source == Source::Service && !n.is_multiple_of(16) { Some(state.lock().unwrap().volts) } else { None };
+                    // The voltage costs a dumpsys: every 4 s.
+                    let every = match source {
+                        Source::Sysfs => 1,
+                        Source::Hal => 40,
+                        Source::Service => 16,
+                    };
+                    let volts = if !n.is_multiple_of(every) { Some(state.lock().unwrap().volts) } else { None };
                     n += 1;
                     if let Some(r) = source.read(volts) {
                         let mut g = state.lock().unwrap();
