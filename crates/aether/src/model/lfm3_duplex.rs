@@ -1230,6 +1230,10 @@ pub struct BenchSetup {
     /// instead of before it (the row it feeds the LM is the one before, as
     /// a live loop's `u(k − 1)`).
     pub overlap_ear: bool,
+    /// The paced ticks leave out the ear (`Some(false)`: the LM alone) or the
+    /// LM (`Some(true)`: the ear alone), to split the tick's power. `None`:
+    /// both.
+    pub paced_only_ear: Option<bool>,
 }
 
 /// The duplex LM on the DSP (LFM3 on Gemma's DSP path): one step's rows as
@@ -1470,7 +1474,16 @@ pub fn bench(
             let (start, mut d) = (Instant::now(), Vec::with_capacity(ticks));
             for i in 0..ticks {
                 let t0 = Instant::now();
-                let out = if setup.overlap_ear {
+                let out = if let Some(only_ear) = setup.paced_only_ear {
+                    if only_ear {
+                        ear.push(&audio.mel, &audio.encoder, &chunk, None, &mut |_, _, _| {});
+                        None
+                    } else {
+                        Some(engine.step(model, &row, 0.02, None))
+                    }
+                    .transpose()
+                    .map(|o| o.unwrap_or_default())
+                } else if setup.overlap_ear {
                     let (ear, enc, chunk) = (&mut ear, &audio, &chunk);
                     std::thread::scope(|sc| {
                         let h = sc.spawn(move || ear.push(&enc.mel, &enc.encoder, chunk, None, &mut |_, _, _| {}));
@@ -1503,7 +1516,13 @@ pub fn bench(
             }
             on_phase(depth, "paced-done");
             let late = d.iter().filter(|&&t| t > tick).count();
-            summarize(depth, if setup.paced_speaking { "paced tick (ear + listen + speak)" } else { "paced tick (ear + listen)" }, d, &mut parts);
+            let what = match (setup.paced_only_ear, setup.paced_speaking) {
+                (Some(true), _) => "paced tick (ear only)",
+                (Some(false), _) => "paced tick (listen only)",
+                (None, true) => "paced tick (ear + listen + speak)",
+                (None, false) => "paced tick (ear + listen)",
+            };
+            summarize(depth, what, d, &mut parts);
             parts.last_mut().expect("just pushed").late = late;
         }
     }

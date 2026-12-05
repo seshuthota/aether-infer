@@ -72,6 +72,7 @@ duplex release: see docs/duplex.md and the model's license.
                           run, and the energy of a step and of an 80 ms frame
   --paced-speaking        with --paced: every tick also speaks (depth decoder + codec)
   --overlap-ear           with --paced: the ear runs on its own thread while the LM steps
+  --paced-only WHAT       with --paced: each tick runs only the ear or only the listening step (listen)
   -s, --seed N            the sampler's seed (default: the sidecar's 0, a seed)
   -c, --ctx-size N        the conversation's context in tokens (default 4096)
   -ctk, -ctv T            the KV cache's format: f32 (default), f16 or q8_0
@@ -103,7 +104,7 @@ pub fn main(items: Vec<String>) {
     let mut context = 4096usize;
     let mut cache = CacheType::default();
     let (mut bench, mut depths, mut runs, mut rest) = (false, vec![0usize, 2_000, 6_000], 100usize, 0f64);
-    let (mut paced, mut paced_speaking, mut overlap_ear) = (0f64, false, false);
+    let (mut paced, mut paced_speaking, mut overlap_ear, mut paced_only) = (0f64, false, false, None);
     let (mut live, mut list_devices, mut silent) = (false, false, false);
     let (mut replay, mut mic, mut speaker) = (None::<PathBuf>, None::<String>, None::<String>);
     let (mut seconds, mut buffer, mut max_late) = (None::<f64>, 160u32, 30_000u32);
@@ -174,6 +175,13 @@ pub fn main(items: Vec<String>) {
             "--paced" => paced = args.parse(&flag),
             "--paced-speaking" => paced_speaking = true,
             "--overlap-ear" => overlap_ear = true,
+            "--paced-only" => {
+                paced_only = Some(match args.value(&flag).as_str() {
+                    "ear" => true,
+                    "listen" => false,
+                    v => args.fail(&format!("--paced-only {v}: ear or listen")),
+                })
+            }
             _ => args.unknown(&flag),
         }
     }
@@ -234,6 +242,7 @@ pub fn main(items: Vec<String>) {
             paced_speaking,
             dsp,
             overlap_ear,
+            paced_only_ear: paced_only,
         };
         return run_bench(&args, &model, &mmproj, &sidecar, &setup, json.as_deref());
     }
@@ -519,12 +528,17 @@ fn run_bench(args: &Args, lm: &Path, mm: &Path, sidecar: &Path, setup: &aether::
             })
             .collect();
         let doc = format!(
-            "{{\n \"runs\": {runs},\n \"kv\": {},\n \"paced_s\": {},\n \"paced_speaking\": {},\n \"device\": {},\n \"overlap_ear\": {},\n \"parts\": [\n  {}\n ],\n \"power\": [\n  {}\n ]\n}}",
+            "{{\n \"runs\": {runs},\n \"kv\": {},\n \"paced_s\": {},\n \"paced_speaking\": {},\n \"device\": {},\n \"overlap_ear\": {},\n \"paced_only\": {},\n \"parts\": [\n  {}\n ],\n \"power\": [\n  {}\n ]\n}}",
             quote(setup.kv.name()),
             setup.paced.as_secs_f64(),
             setup.paced_speaking,
             quote(if setup.dsp.is_some() { "dsp" } else { "cpu" }),
             setup.overlap_ear,
+            match setup.paced_only_ear {
+                Some(true) => quote("ear"),
+                Some(false) => quote("listen"),
+                None => "null".to_string(),
+            },
             rows.join(",\n  "),
             power_rows.join(",\n  ")
         );
