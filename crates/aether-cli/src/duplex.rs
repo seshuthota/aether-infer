@@ -11,7 +11,7 @@
 //! mixes it. The engine hands backchannel samples over at `bc_gain` already
 //! (`on_step`'s contract), so the mix adds them as they are.
 
-use crate::args::{Args, CacheType, Device, Kind};
+use crate::args::{Args, CacheType, Device};
 use crate::wav;
 use aether::{Backend, DuplexEvent, DuplexOptions, DuplexSession, LoadOptions, Model};
 use std::path::{Path, PathBuf};
@@ -79,8 +79,8 @@ duplex release: see docs/duplex.md and the model's license.
   -t, --threads N         the LM's CPU threads, one per core
   -C, --cpu-mask M        the cores, as a hex mask
   --cores LIST            the cores as a list (2-7)
-  -dev, --device DEV      cpu, or dsp: the LM on the DSP, the ear, the depth decoder
-                          and the codec on the CPU; gpu (--bench only): the LM on the GPU
+  -dev, --device DEV      cpu; gpu or dsp: the LM there, the ear, the depth decoder
+                          and the codec on the CPU
 
 The CPU runs this command.";
 
@@ -211,9 +211,6 @@ pub fn main(items: Vec<String>) {
     #[cfg(feature = "live")]
     if live_flags && !live {
         args.fail("--replay, --mic, --speaker, --silent, --seconds, --buffer and --max-late are for --live");
-    }
-    if dev.kind == Kind::Gpu && !bench {
-        args.fail("the duplex session runs on the CPU or the DSP (the GPU: --bench only)");
     }
     let model = model.unwrap_or_else(|| args.fail("-m MODEL is required"));
     let mmproj = mmproj.unwrap_or_else(|| args.fail("--mmproj is required (LFM3-Audio's audio mmproj)"));

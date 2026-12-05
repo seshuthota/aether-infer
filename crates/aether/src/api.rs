@@ -856,8 +856,16 @@ impl DuplexSession {
             }
             false
         };
-        if !matches!(&*lm, Engine::Cpu(_)) && !on_dsp() {
-            return Err(Error::unsupported("a duplex session runs on the cpu or the dsp backend"));
+        let on_gpu = || {
+            #[cfg(feature = "vulkan")]
+            if let Engine::Gpu(s) = &*lm {
+                // LFM3's per-layer GPU path, whose steps stay on the GPU.
+                return s.model.hidden().is_some() && s.decode.is_none();
+            }
+            false
+        };
+        if !matches!(&*lm, Engine::Cpu(_)) && !on_dsp() && !on_gpu() {
+            return Err(Error::unsupported("a duplex session runs on the cpu, the gpu (its decode there) or the dsp backend"));
         }
         let settings = DuplexSettings {
             start_over: o.start_over,
@@ -903,7 +911,7 @@ impl DuplexSession {
                 // `finish` for the tail and the open turns.
                 break;
             }
-            #[cfg_attr(not(feature = "hexagon"), allow(unused_variables))]
+            #[cfg_attr(not(any(feature = "hexagon", feature = "vulkan")), allow(unused_variables))]
             let DuplexSession { lm, engine: flow, model, .. } = self;
             let step = match &mut **lm {
                 Engine::Cpu(cpu) => flow.step(&mut cpu.model, &row, rms, None).map_err(Error::invalid)?,
@@ -914,8 +922,14 @@ impl DuplexSession {
                     let mut dsp = DspLm { s, pool: guard.as_ref() };
                     flow.step(&mut dsp, &row, rms, None).map_err(Error::invalid)?
                 }
+                #[cfg(feature = "vulkan")]
+                Engine::Gpu(s) => {
+                    let guard = model.shared.media_pool()?;
+                    let mut gpu = GpuLm { s, pool: guard.as_ref() };
+                    flow.step(&mut gpu, &row, rms, None).map_err(Error::invalid)?
+                }
                 #[allow(unreachable_patterns)]
-                _ => unreachable!("a duplex session opens on the cpu or the dsp engine"),
+                _ => unreachable!("a duplex session opens on the cpu, the gpu or the dsp engine"),
             };
             events(&mut out, step);
             if flow.is_closed() {
@@ -1717,6 +1731,11 @@ impl crate::model::lfm3_audio::SpeechLm for GpuLm<'_> {
 
     fn pool(&self) -> Option<&ThreadPool> {
         self.pool
+    }
+
+    /// A duplex step's rows in one few-row pass (each matrix read once).
+    fn step_inputs(&mut self, inputs: &[crate::model::lfm3_audio::Input<'_>], pos: usize) -> Result<&[f32], String> {
+        crate::model::lfm3_duplex::gpu_step_inputs(self.s, inputs, pos, crate::model::lfm3_duplex::GpuRows::Few)
     }
 }
 

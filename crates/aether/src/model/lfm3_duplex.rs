@@ -1287,7 +1287,8 @@ pub(crate) struct GpuDuplexLm {
     pub(crate) rows: GpuRows,
 }
 
-#[cfg(all(feature = "internals", feature = "vulkan"))]
+/// How [`gpu_step_inputs`] runs a step's few rows.
+#[cfg(feature = "vulkan")]
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum GpuRows {
     Few,
@@ -1316,59 +1317,60 @@ impl SpeechLm for GpuDuplexLm {
     }
 
     fn step_inputs(&mut self, inputs: &[Input<'_>], pos: usize) -> Result<&[f32], String> {
-        let n = inputs.len();
-        if n > 1 && n <= self.s.model.few_rows() && self.rows == GpuRows::Few {
-            let mut tokens = vec![0usize; n];
-            let mut embeds: Vec<(usize, &[f32])> = Vec::new();
-            for (i, input) in inputs.iter().enumerate() {
-                match input {
-                    Input::Token(t) => tokens[i] = *t,
-                    Input::Embed(row) => embeds.push((pos + i, *row)),
-                }
-            }
-            let s = &mut self.s;
-            return s.model.forward_few_with(&s.gpu, &tokens, pos, &embeds);
-        }
-        if n <= 8 && self.rows != GpuRows::Batch {
-            // Row by row (the trait's default), each a recorded decode step.
-            let last = inputs.len() - 1;
-            for (i, input) in inputs.iter().enumerate().take(last) {
-                match input {
-                    Input::Token(t) => self.step(*t, pos + i)?,
-                    Input::Embed(row) => self.step_embed(row, pos + i)?,
-                };
-            }
-            return match inputs[last] {
-                Input::Token(t) => self.step(t, pos + last),
-                Input::Embed(row) => self.step_embed(row, pos + last),
-            };
-        }
-        // Prompt passes of at most `batch` rows; the last one's logits and
-        // hidden state are the step's.
-        let batch = self.s.model.batch();
-        let split = |at: usize| {
-            let part = &inputs[at..(at + batch).min(inputs.len())];
-            let mut tokens = vec![0usize; part.len()];
-            let mut embeds: Vec<(usize, &[f32])> = Vec::new();
-            for (i, input) in part.iter().enumerate() {
-                match input {
-                    Input::Token(t) => tokens[i] = *t,
-                    Input::Embed(row) => embeds.push((pos + at + i, *row)),
-                }
-            }
-            (tokens, embeds)
-        };
-        let last = (inputs.len() - 1) / batch * batch;
-        let s = &mut self.s;
-        for at in (0..last).step_by(batch) {
-            let (tokens, embeds) = split(at);
-            s.model.forward_batch_with(&s.gpu, &tokens, pos + at, &embeds)?;
-        }
-        let (tokens, embeds) = split(last);
-        s.model.forward_batch_with(&s.gpu, &tokens, pos + last, &embeds)
+        gpu_step_inputs(&mut self.s, inputs, pos, self.rows)
     }
 }
 
+/// A duplex step's rows on the GPU (LFM3's per-layer path): 2 to
+/// `FEW_ROWS` rows in one few-row pass (each matrix read once), as the
+/// CPU's batched pass ([`GpuRows::Few`]); one decode step a row
+/// ([`GpuRows::Steps`]); more (the prompt), or with [`GpuRows::Batch`], prompt
+/// passes of at most `batch` rows. The logits after the last row, whose
+/// hidden state the model keeps.
+#[cfg(feature = "vulkan")]
+pub(crate) fn gpu_step_inputs<'s>(s: &'s mut crate::session::GpuSession, inputs: &[Input<'_>], pos: usize, rows: GpuRows) -> Result<&'s [f32], String> {
+    let n = inputs.len();
+    // The rows' tokens, and the given rows by position (the first at `at`).
+    fn gather<'a>(part: &[Input<'a>], at: usize) -> (Vec<usize>, Vec<(usize, &'a [f32])>) {
+        let mut tokens = vec![0usize; part.len()];
+        let mut embeds = Vec::new();
+        for (i, input) in part.iter().enumerate() {
+            match input {
+                Input::Token(t) => tokens[i] = *t,
+                Input::Embed(row) => embeds.push((at + i, *row)),
+            }
+        }
+        (tokens, embeds)
+    }
+    if n > 1 && n <= s.model.few_rows() && rows == GpuRows::Few {
+        let (tokens, embeds) = gather(inputs, pos);
+        return s.model.forward_few_with(&s.gpu, &tokens, pos, &embeds);
+    }
+    if n <= 8 && rows != GpuRows::Batch {
+        // Row by row, each a recorded decode step.
+        let last = n - 1;
+        for (i, input) in inputs.iter().enumerate().take(last) {
+            match input {
+                Input::Token(t) => s.model.forward(&s.gpu, *t, pos + i)?,
+                Input::Embed(row) => s.model.forward_embed(&s.gpu, row, pos + i)?,
+            };
+        }
+        return match inputs[last] {
+            Input::Token(t) => s.model.forward(&s.gpu, t, pos + last),
+            Input::Embed(row) => s.model.forward_embed(&s.gpu, row, pos + last),
+        };
+    }
+    // Prompt passes of at most `batch` rows; the last one's logits and
+    // hidden state are the step's.
+    let batch = s.model.batch();
+    let last = (n - 1) / batch * batch;
+    for at in (0..last).step_by(batch) {
+        let (tokens, embeds) = gather(&inputs[at..at + batch], pos + at);
+        s.model.forward_batch_with(&s.gpu, &tokens, pos + at, &embeds)?;
+    }
+    let (tokens, embeds) = gather(&inputs[last..], pos + last);
+    s.model.forward_batch_with(&s.gpu, &tokens, pos + last, &embeds)
+}
 /// A duplex step's rows on the DSP, as the CPU's batched pass: a step's few
 /// rows in one decode pass (HVX, the weights streamed once); more (the
 /// prompt) as a prefill on HMX, which re-tiles every matrix per pass (258 ms
