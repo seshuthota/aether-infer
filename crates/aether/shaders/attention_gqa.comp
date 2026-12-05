@@ -1,4 +1,14 @@
 #version 450
+#ifdef KV16
+// The KV cache in f16 (built a second time as NAME_kv16.spv).
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define KT float16_t
+#define KT4 f16vec4
+#else
+#define KT float
+#define KT4 vec4
+#endif
 // Attention of one token (decode), part 1 of 2, for grouped-query heads:
 // attention.comp's job (read that first) with workgroup (j, c) taking K/V
 // head j over the 64 positions of chunk c for all G query heads that share
@@ -30,8 +40,8 @@
 // needs G · NT · hs ≤ 4096 and G · NT ≤ 64.
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer Qv { vec4 q[]; };
-layout(std430, binding = 1) readonly buffer Kc { vec4 kc[]; };
-layout(std430, binding = 2) readonly buffer Vc { vec4 vc[]; };
+layout(std430, binding = 1) readonly buffer Kc { KT4 kc[]; };
+layout(std430, binding = 2) readonly buffer Vc { KT4 vc[]; };
 layout(std430, binding = 3) writeonly buffer Pt { float parts[]; };
 layout(std430, binding = 4) readonly buffer Pm { uint pos; };
 layout(push_constant) uniform P { uint n_heads; uint n_kv; uint hs; uint chunks; uint layer_off; uint qstride; uint window; };
@@ -77,7 +87,7 @@ void main() {
         barrier();
         for (uint i = id; i < 512; i += 64) {
             uint r = i / 8, col = i % 8;
-            tile[r * RS + col] = r < n ? kc[kvo4 + (t0 + r) * kv4 + d4 + col] : vec4(0.0);
+            tile[r * RS + col] = r < n ? vec4(kc[kvo4 + (t0 + r) * kv4 + d4 + col]) : vec4(0.0);
         }
         barrier();
         for (uint col = 0; col < 8; col++) {
@@ -129,7 +139,7 @@ void main() {
         barrier();
         for (uint i = id; i < 512; i += 64) {
             uint r = i / 8, cc = i % 8;
-            tile[r * RS + cc] = r < n ? vc[kvo4 + (t0 + r) * kv4 + d4 + cc] : vec4(0.0);
+            tile[r * RS + cc] = r < n ? vec4(vc[kvo4 + (t0 + r) * kv4 + d4 + cc]) : vec4(0.0);
         }
         barrier();
         for (uint g = id / 8; g < GQ; g += 8) {

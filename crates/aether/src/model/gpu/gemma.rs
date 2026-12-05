@@ -231,6 +231,8 @@ pub struct GemmaGpu {
     /// [`GemmaGpu::download_cache`] can read it after the prompt.
     kc: Buffer,
     vc: Buffer,
+    /// `kc` and `vc` hold f16 ([`super::Options::kv_f16`]).
+    kv_f16: bool,
     /// The prompt's attention as plain products (the default for one K/V
     /// head with fp16; `Options::attn_flash` keeps the one-pass shader),
     /// with its five buffers (`Gpu::attn_gemm_sizes`).
@@ -429,7 +431,9 @@ impl GemmaGpu {
                 cache_off[l] = cache_off[c.kv_source_of(l)];
             }
         }
-        let (kc, vc) = (zeros(total)?, zeros(total)?);
+        // f32, or f16 with `kv_f16` (zeroed as f32 words: zeros either way).
+        let kv_words = if opt.kv_f16 { total.div_ceil(2) } else { total };
+        let (kc, vc) = (zeros(kv_words)?, zeros(kv_words)?);
 
         // The conv state: six rows per channel per conv layer.
         let mut conv_off = vec![0usize; nl];
@@ -466,18 +470,22 @@ impl GemmaGpu {
         let params = zeros(4 + batch * 2 * rot_stride)?;
 
         let rms = Kernel::new(gpu, crate::spirv!("rmsnorm"), 3, 12)?;
-        let post = Kernel::new(gpu, crate::spirv!("qkv_norm"), 6, 48)?;
-        let attn = Kernel::new(gpu, crate::spirv!("attention"), 5, 28)?;
+        let kv16 = opt.kv_f16;
+        if kv16 && !gpu.info.fp16 {
+            return Err("an f16 KV cache needs 16-bit storage buffers and fp16 arithmetic".into());
+        }
+        let post = Kernel::new(gpu, if kv16 { crate::spirv!("qkv_norm_kv16") } else { crate::spirv!("qkv_norm") }, 6, 48)?;
+        let attn = Kernel::new(gpu, if kv16 { crate::spirv!("attention_kv16") } else { crate::spirv!("attention") }, 5, 28)?;
         // The grouped-query decode attention, for the layers whose head
         // size it takes (Gemma 4: 256 and 512; LFM3: 64).
         let gqa_fits = |hs: usize| !opt.attn_per_head && Gpu::attention_gqa_fits(c.n_heads, c.n_kv_heads, hs);
         let gqa_hs = (0..c.n_layers).filter(|&l| c.is_attention(l) && gqa_fits(c.head_dim_of(l))).map(|l| c.head_dim_of(l)).max();
         let attn_gqa = match gqa_hs {
-            Some(hs) => Some(gpu.attention_gqa_kernel((c.n_heads / c.n_kv_heads) as u32, hs as u32)?),
+            Some(hs) => Some(gpu.attention_gqa_n_kernel((c.n_heads / c.n_kv_heads) as u32, hs as u32, 1, kv16)?),
             None => None,
         };
         let merge = Kernel::new(gpu, crate::spirv!("attention_merge"), 3, 12)?;
-        let flash = gpu.attention_flash_gemma_kernel(opt.flash_sub)?;
+        let flash = gpu.attention_flash_gemma_kv_kernel(opt.flash_sub, kv16)?;
         let geglu = Kernel::new(gpu, crate::spirv!("geglu"), 3, 16)?;
         let silu = u32::from(c.activation == crate::model::config::Activation::SwiGlu);
         let glu = Kernel::with_spec(gpu, crate::spirv!("geglu"), 3, 16, &[silu])?;
@@ -754,7 +762,7 @@ impl GemmaGpu {
 
         // The prototype's buffers: one K/V head (every Gemma 4 layer's),
         // the batch's query rows by the longest head, every position.
-        let attn_gemm = if !opt.attn_flash && c.n_kv_heads == 1 && gpu.info.fp16 {
+        let attn_gemm = if !opt.attn_flash && !kv16 && c.n_kv_heads == 1 && gpu.info.fp16 {
             let ks = gpu.attn_gemm_kernels()?;
             let sizes = Gpu::attn_gemm_sizes(batch, c.n_heads, max_hs, c.seq_len);
             let bufs: [Buffer; 5] = [gpu.buffer(sizes[0])?, gpu.buffer(sizes[1])?, gpu.buffer(sizes[2])?, gpu.buffer(sizes[3])?, gpu.buffer(sizes[4])?];
@@ -794,7 +802,7 @@ impl GemmaGpu {
             let g = (c.n_heads / c.n_kv_heads) as u32;
             if (2..=FEW_ROWS as u32).all(|nt| nt * g * hs as u32 <= 4096 && nt * g <= 64) {
                 for nt in 2..=FEW_ROWS as u32 {
-                    few_attn.push(gpu.attention_gqa_n_kernel(g, hs as u32, nt)?);
+                    few_attn.push(gpu.attention_gqa_n_kernel(g, hs as u32, nt, kv16)?);
                 }
             }
         }
@@ -827,6 +835,7 @@ impl GemmaGpu {
             conv_state,
             kc,
             vc,
+            kv_f16: kv16,
             attn_gemm,
             logits,
             logits_all,
@@ -1430,6 +1439,9 @@ impl GemmaGpu {
     pub fn download_cache(&self, cpu: &mut crate::model::transformer::Transformer, n: usize) -> Result<()> {
         let c = &self.config;
         assert!(n <= c.seq_len, "{n} positions, seq_len {}", c.seq_len);
+        if self.kv_f16 {
+            return Err("the CPU-decode handover reads an f32 KV cache (Options::kv_f16 is set)".into());
+        }
         let (k, v) = (self.kc.as_slice::<f32>(), self.vc.as_slice::<f32>());
         for (l, ly) in self.layers.iter().enumerate() {
             match &ly.mixer {
@@ -1661,6 +1673,51 @@ mod tests {
         let (_, rel) = crate::testutil::max_errors(&got, &want);
         println!("the decode step after: rel {rel:.2e}");
         Some(worst.max(rel))
+    }
+
+    /// LFM3 with its KV cache in f16 (`Options::kv_f16`) against f32,
+    /// everything else the same: a 70-token prompt pass (flash attention),
+    /// decode steps, then few-row passes (f32), the logits compared at each.
+    /// Only the keys' and values' rounding to f16 differs (2^-11 relative);
+    /// the prompt pass is equal (its flash attention takes the cache through
+    /// f16 either way).
+    #[test]
+    fn lfm3_kv_f16_matches_f32() {
+        let Ok(gpu) = Gpu::new() else { return };
+        if !gpu.info.fp16 {
+            return;
+        }
+        let Some(path) = crate::testutil::golden("gguf/LFM3-1.7B-QAD-Q4_0.gguf") else { return };
+        let open = |kv_f16: bool| {
+            let (c, w, _) = crate::model::gguf::load(&path, 256).unwrap();
+            // The few-row products in f32: int8's rounding of x would
+            // amplify the cache's difference (1.3e-2 seen).
+            GemmaGpu::with(&gpu, c, w, crate::model::gpu::Options { kv_f16, few_f32: true, ..Default::default() }).unwrap()
+        };
+        let (mut a, mut b) = (open(false), open(true));
+        let ids: Vec<usize> = (0..70).map(|i| 100 + (i * 37) % 5000).collect();
+        let mut worst = 0f32;
+        let mut check = |what: &str, x: &[f32], y: &[f32]| {
+            let (_, rel) = crate::testutil::max_errors(y, x);
+            println!("{what}: rel {rel:.2e}");
+            worst = worst.max(rel);
+        };
+        let (x, y) = (a.forward_batch(&gpu, &ids, 0).unwrap().to_vec(), b.forward_batch(&gpu, &ids, 0).unwrap().to_vec());
+        check("prompt", &x, &y);
+        let mut pos = ids.len();
+        for t in [7, 70, 700] {
+            let (x, y) = (a.forward(&gpu, t, pos).unwrap().to_vec(), b.forward(&gpu, t, pos).unwrap().to_vec());
+            check("decode", &x, &y);
+            pos += 1;
+        }
+        if a.few_ok {
+            for ids in [&[1usize, 2][..], &[3, 4, 5, 6]] {
+                let (x, y) = (a.forward_few_with(&gpu, ids, pos, &[]).unwrap().to_vec(), b.forward_few_with(&gpu, ids, pos, &[]).unwrap().to_vec());
+                check("few rows", &x, &y);
+                pos += ids.len();
+            }
+        }
+        assert!(worst < 5e-3, "worst rel {worst:.2e}");
     }
 
     /// The f32 few-row pass: the decode step's products in the same order

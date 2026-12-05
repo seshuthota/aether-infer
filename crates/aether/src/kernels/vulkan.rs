@@ -1025,6 +1025,12 @@ impl Gpu {
     /// otherwise); the kernel itself needs subgroup shuffles.
     /// `sub`: positions a shared-memory tile (4 or 8; 0 is 4).
     pub fn attention_flash_gemma_kernel(&self, sub: u32) -> Result<Kernel> {
+        self.attention_flash_gemma_kv_kernel(sub, false)
+    }
+
+    /// [`Gpu::attention_flash_gemma_kernel`] reading an f16 KV cache when
+    /// `kv16` (`attention_flash_gemma_kv16.spv`).
+    pub fn attention_flash_gemma_kv_kernel(&self, sub: u32, kv16: bool) -> Result<Kernel> {
         if !self.info.subgroup_ops.contains(vk::SubgroupFeatureFlags::SHUFFLE) {
             return Err(format!("Gemma's flash attention needs subgroup shuffles ({:?})", self.info.subgroup_ops));
         }
@@ -1032,23 +1038,25 @@ impl Gpu {
         if sub != 4 && sub != 8 {
             return Err(format!("flash attention tiles of {sub} positions: 4 or 8"));
         }
-        Kernel::with_spec(self, crate::spirv!("attention_flash_gemma"), 5, 32, &[sub])
+        let spv: &[u8] = if kv16 { crate::spirv!("attention_flash_gemma_kv16") } else { crate::spirv!("attention_flash_gemma") };
+        Kernel::with_spec(self, spv, 5, 32, &[sub])
     }
 
     /// `attention_gqa.comp` (decode attention, one workgroup per K/V head
     /// and chunk for the whole query group) for groups of `g` query heads.
     /// `hs`: the largest head size it runs (the shared query buffer's size).
     pub fn attention_gqa_kernel(&self, g: u32, hs: u32) -> Result<Kernel> {
-        self.attention_gqa_n_kernel(g, hs, 1)
+        self.attention_gqa_n_kernel(g, hs, 1, false)
     }
 
     /// [`Gpu::attention_gqa_kernel`] taking `nt` tokens a workgroup (a
     /// few-row pass's rows, each chunk of keys and values read once for all
     /// of them): dispatch [n_kv, chunks, tokens / nt], the same bindings and
-    /// push.
-    pub fn attention_gqa_n_kernel(&self, g: u32, hs: u32, nt: u32) -> Result<Kernel> {
+    /// push. `kv16`: the cache in f16 (`attention_gqa_kv16.spv`).
+    pub fn attention_gqa_n_kernel(&self, g: u32, hs: u32, nt: u32, kv16: bool) -> Result<Kernel> {
         assert!(nt * g * hs <= 4096 && nt * g <= 64);
-        Kernel::with_spec(self, crate::spirv!("attention_gqa"), 5, 28, &[g, nt * g * hs / 4, nt])
+        let spv: &[u8] = if kv16 { crate::spirv!("attention_gqa_kv16") } else { crate::spirv!("attention_gqa") };
+        Kernel::with_spec(self, spv, 5, 28, &[g, nt * g * hs / 4, nt])
     }
 
     /// Whether `attention_gqa.comp` takes this shape: head size a multiple

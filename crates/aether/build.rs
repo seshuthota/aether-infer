@@ -98,8 +98,19 @@ fn shaders(out: &std::path::Path) {
         if src.extension().is_none_or(|x| x != "comp") {
             continue;
         }
-        let spv = out.join(src.file_stem().unwrap()).with_extension("spv");
+        let stem = src.file_stem().unwrap().to_str().unwrap().to_string();
+        let spv = out.join(&stem).with_extension("spv");
         let st = Command::new(&glslc).args(["--target-env=vulkan1.1", "-O", "-o"]).arg(&spv).arg(&src).status().expect("run glslc");
         assert!(st.success(), "glslc failed on {}", src.display());
+        // The KV cache in f16 (`Options::kv_f16`): the shaders that write or
+        // read it, again with KV16 defined, as NAME_kv16.spv.
+        if KV16.contains(&stem.as_str()) {
+            let spv = out.join(format!("{stem}_kv16.spv"));
+            let st = Command::new(&glslc).args(["--target-env=vulkan1.1", "-O", "-DKV16", "-o"]).arg(&spv).arg(&src).status().expect("run glslc");
+            assert!(st.success(), "glslc failed on {} with KV16", src.display());
+        }
     }
 }
+
+/// The shaders compiled a second time for an f16 KV cache.
+const KV16: [&str; 4] = ["qkv_norm", "attention", "attention_gqa", "attention_flash_gemma"];

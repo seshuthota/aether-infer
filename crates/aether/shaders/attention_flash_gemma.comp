@@ -1,4 +1,14 @@
 #version 450
+#ifdef KV16
+// The KV cache in f16 (built a second time as NAME_kv16.spv).
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define KT float16_t
+#define KT4 f16vec4
+#else
+#define KT float
+#define KT4 vec4
+#endif
 #extension GL_KHR_shader_subgroup_shuffle : enable
 #extension GL_EXT_control_flow_attributes : enable
 // Gemma 4's prompt attention in one pass (flash attention, Dao et al.
@@ -31,8 +41,8 @@
 // specialization constant) is 4 by default; 8 halves the barriers.
 layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer Q { float q[]; };
-layout(std430, binding = 1) readonly buffer Kc { float kc[]; };
-layout(std430, binding = 2) readonly buffer Vc { float vc[]; };
+layout(std430, binding = 1) readonly buffer Kc { KT kc[]; };
+layout(std430, binding = 2) readonly buffer Vc { KT vc[]; };
 layout(std430, binding = 3) writeonly buffer O { float o[]; };
 layout(std430, binding = 4) readonly buffer Pm { uint pos; };
 layout(push_constant) uniform P {
@@ -89,8 +99,8 @@ void main() {
         for (uint k = id; k < n * h4; k += THREADS) {
             uint j = k / h4, vi = k % h4;
             uint src = kvo + (j0 + j) * kv_dim + 4 * vi;
-            ks[j * h4 + vi] = pack4(vec4(kc[src], kc[src + 1], kc[src + 2], kc[src + 3]));
-            vs[j * h4 + vi] = pack4(vec4(vc[src], vc[src + 1], vc[src + 2], vc[src + 3]));
+            ks[j * h4 + vi] = pack4(vec4(float(kc[src]), float(kc[src + 1]), float(kc[src + 2]), float(kc[src + 3])));
+            vs[j * h4 + vi] = pack4(vec4(float(vc[src]), float(vc[src + 1]), float(vc[src + 2]), float(vc[src + 3])));
         }
         barrier();
         for (uint j = 0; j < n; j++) {

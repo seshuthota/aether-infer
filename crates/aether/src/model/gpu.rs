@@ -329,6 +329,11 @@ pub struct Options {
     /// [`GemmaGpu`] likewise for its matrices on `qx_gemv`'s layout (every
     /// format but its `MatQ4_0T` Q4_0, the classifier included).
     pub decode_f32: bool,
+    /// [`GemmaGpu`]'s KV cache in f16 (half the bytes attention reads and
+    /// the cache's memory) instead of f32: the `_kv16` builds of the shaders
+    /// that write and read it; no prompt attention as products
+    /// (`attn_gemm`), no CPU-decode handover.
+    pub kv_f16: bool,
     /// A prompt's attention with one workgroup per token
     /// (`attention.comp`, as decode) instead of the tiled shader
     /// (A/B timing only).

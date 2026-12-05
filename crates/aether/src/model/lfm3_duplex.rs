@@ -1450,7 +1450,13 @@ pub fn bench(
         let (model, text): (&mut dyn SpeechLm, Arc<crate::session::Text>) = match &setup.dsp {
             #[cfg(feature = "vulkan")]
             None if setup.gpu => {
-                let s = crate::session::GpuSession::open(lm, context)?;
+                // The KV cache in f16 with `-ctk f16`, as on the CPU.
+                use crate::model::kvcache::KvCache;
+                if !matches!(setup.kv, KvCache::F32 | KvCache::F16) {
+                    return Err(io::Error::new(io::ErrorKind::Unsupported, "the GPU's KV cache is f32 or f16"));
+                }
+                let kv_f16 = setup.kv == KvCache::F16;
+                let s = crate::session::GpuSession::open_with(lm, context, crate::model::gpu::Options { kv_f16, ..Default::default() })?;
                 if s.model.hidden().is_none() {
                     return Err(io::Error::new(io::ErrorKind::Unsupported, "the duplex LM on the GPU needs the per-layer path (LFM3)"));
                 }

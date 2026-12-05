@@ -1,4 +1,14 @@
 #version 450
+#ifdef KV16
+// The KV cache in f16 (built a second time as NAME_kv16.spv).
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define KT float16_t
+#define KT4 f16vec4
+#else
+#define KT float
+#define KT4 vec4
+#endif
 // Gemma 4's step after the q, k, v projections of one layer (the CPU
 // path's order in `forward_traced`): per head, RMSNorm (q and k with their
 // gain, v without one when `vnorm`), then RoPE on q and k for the first
@@ -17,8 +27,8 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer Qkv { float qkv[]; };
 layout(std430, binding = 1) readonly buffer Qn { float qn[]; };
 layout(std430, binding = 2) readonly buffer Kn { float kn[]; };
-layout(std430, binding = 3) writeonly buffer Kc { float kc[]; };
-layout(std430, binding = 4) writeonly buffer Vc { float vc[]; };
+layout(std430, binding = 3) writeonly buffer Kc { KT kc[]; };
+layout(std430, binding = 4) writeonly buffer Vc { KT vc[]; };
 layout(std430, binding = 5) readonly buffer Pm { uint pos; uint pad0; uint pad1; uint pad2; vec2 rot[]; };
 layout(push_constant) uniform P {
     uint hs; uint n_q; uint n_kv; uint stride; uint layer_off; uint rot_off; uint rot_stride; uint pairs;
@@ -70,7 +80,7 @@ void main() {
     } else if (own != 0) {
         uint dst = layer_off + (pos + t) * kv_dim + h * hs;
         for (uint i = id; i < hs; i += 256) {
-            if (kind == 1) kc[dst + i] = head[i]; else vc[dst + i] = head[i];
+            if (kind == 1) kc[dst + i] = KT(head[i]); else vc[dst + i] = KT(head[i]);
         }
     }
 }

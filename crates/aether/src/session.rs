@@ -737,7 +737,7 @@ impl GpuSession {
         GpuSession::open_with(path, max_seq, crate::model::gpu::Options::default())
     }
 
-    fn open_with(path: &Path, max_seq: usize, opt: crate::model::gpu::Options) -> io::Result<GpuSession> {
+    pub(crate) fn open_with(path: &Path, max_seq: usize, opt: crate::model::gpu::Options) -> io::Result<GpuSession> {
         let (config, weights, g) = gguf::load(path, max_seq)?;
         let text = Text::from_gguf(&g)?;
         config.device_path().map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
