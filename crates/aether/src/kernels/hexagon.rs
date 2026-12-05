@@ -183,8 +183,8 @@ impl Dsp {
     /// x + 1, computed on the DSP: one round trip.
     /// The DSP's clock vote: 0 (as opened) core and bus at their highest
     /// corner and no sleep; 1 the same, sleep allowed between calls; 2 DCVS
-    /// free from the lowest corner, sleep allowed; 3 the nominal corner,
-    /// sleep allowed. `AETHER_DSP_POWER` sets it at [`Dsp::open`].
+    /// free from the lowest corner, sleep allowed; 3-6 one fixed corner,
+    /// sleep allowed: nominal, SVS+, SVS, nominal+. `AETHER_DSP_POWER` sets it at [`Dsp::open`].
     pub fn power(&self, mode: u32) -> Result<()> {
         self.call(POWER, &[&mode.to_le_bytes()], &mut [])
     }

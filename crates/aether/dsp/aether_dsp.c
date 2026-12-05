@@ -36,8 +36,11 @@ struct ctx {
 // and bus held at the nominal corner, sleep allowed.
 AEEResult aether_dsp_power(remote_handle64 h, uint32 mode) {
     void *c = (void *) h;
-    if (mode > 3) return AEE_EBADPARM;
-    const int top = mode == 3 ? HAP_DCVS_VCORNER_NOM : HAP_DCVS_VCORNER_MAX;
+    // 0-2: the highest corner (see the Rust side); 3-6: one fixed corner,
+    // sleep allowed: nominal, SVS+, SVS, nominal+.
+    static const int fixed[] = {HAP_DCVS_VCORNER_NOM, HAP_DCVS_VCORNER_SVS_PLUS, HAP_DCVS_VCORNER_SVS, HAP_DCVS_VCORNER_NOM_PLUS};
+    if (mode > 6) return AEE_EBADPARM;
+    const int top = mode >= 3 ? fixed[mode - 3] : HAP_DCVS_VCORNER_MAX;
     const int floor = mode == 2 ? HAP_DCVS_VCORNER_DISABLE : top;
     HAP_power_request_t r;
     memset(&r, 0, sizeof(r));
