@@ -245,6 +245,9 @@ pub struct GemmaGpu {
     few_steps: Vec<Option<Commands>>,
     /// The few-row products, `q4_0_gemv_t` for (split, rows).
     few_ks: Vec<((u32, u32), Kernel)>,
+    /// The few-row pass's grouped-query attention, by rows (index n − 2),
+    /// where the decode attention is `attention_gqa`.
+    few_attn: Vec<Kernel>,
     /// Whether the few-row pass runs this model: every layer's matrix in
     /// [`Mat::Q4_0T`]'s layout, no per-layer embeddings.
     pub few_ok: bool,
@@ -782,6 +785,15 @@ impl GemmaGpu {
                 mixer && ly.gate_up.iter().all(|(m, _)| t(m)) && t(&ly.down)
             });
         let mut few_ks = Vec::new();
+        let mut few_attn = Vec::new();
+        if let (true, Some(hs)) = (few_ok, gqa_hs) {
+            let g = (c.n_heads / c.n_kv_heads) as u32;
+            if (2..=FEW_ROWS as u32).all(|nt| nt * g * hs as u32 <= 4096 && nt * g <= 64) {
+                for nt in 2..=FEW_ROWS as u32 {
+                    few_attn.push(gpu.attention_gqa_n_kernel(g, hs as u32, nt)?);
+                }
+            }
+        }
         if few_ok {
             for ks in [1, 2, 4, 8] {
                 for nt in 2..=FEW_ROWS as u32 {
@@ -816,6 +828,7 @@ impl GemmaGpu {
             step: gpu.record(|_| {})?,
             few_steps: (2..=FEW_ROWS).map(|_| None).collect(),
             few_ks,
+            few_attn,
             few_ok,
             stages: Vec::new(),
             profile: opt.profile,
@@ -968,11 +981,12 @@ impl GemmaGpu {
                     );
                     end(r, "q/k/v norm + RoPE + cache");
                     if n == 1 || few {
-                        r.dispatch(
-                            &a.attn,
-                            &push(&[c.n_heads as u32, c.n_kv_heads as u32, a.hs as u32, chunks, a.cache_off as u32, a.qkv_dim as u32, a.window as u32]),
-                            [if a.attn_kv { c.n_kv_heads } else { c.n_heads } as u32, chunks, nt],
-                        );
+                        let p = push(&[c.n_heads as u32, c.n_kv_heads as u32, a.hs as u32, chunks, a.cache_off as u32, a.qkv_dim as u32, a.window as u32]);
+                        match self.few_attn.get(n.wrapping_sub(2)) {
+                            // The rows together: each chunk read once.
+                            Some(k) if few && a.attn_kv => r.dispatch_as(&a.attn, k, &p, [c.n_kv_heads as u32, chunks, 1]),
+                            _ => r.dispatch(&a.attn, &p, [if a.attn_kv { c.n_kv_heads } else { c.n_heads } as u32, chunks, nt]),
+                        }
                         end(r, "attention");
                         r.dispatch(&a.merge, &push(&[a.hs as u32, chunks, a.window as u32]), [c.n_heads as u32, nt, 1]);
                         end(r, "attention merge");
@@ -1571,8 +1585,9 @@ mod tests {
 
     /// LFM3's few-row pass (each Q4_0 matrix read once for 2 to 4 rows,
     /// the duplex step's) against the same rows one decode step at a time:
-    /// the last row's logits and hidden state per group, then a decode step
-    /// after them (the conv states and the cache the pass left). The
+    /// the last row's logits and hidden state per group (across the
+    /// attention's chunk boundary), then a decode step after them (the conv
+    /// states and the cache the pass left). The
     /// products are the decode step's in the same order per row, so the
     /// bound is f32 rounding.
     #[test]
@@ -1592,7 +1607,14 @@ mod tests {
         let row: Vec<f32> = (0..dim).map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5).collect();
         // (tokens, the index of a given row among them or none)
         let groups: [(&[usize], Option<usize>); 4] = [(&[100, 2000, 37], None), (&[5, 900], Some(0)), (&[4000, 12, 77, 300], Some(3)), (&[64, 65], None)];
-        let mut pos = 0;
+        // 61 decode steps first, so the groups straddle the attention's
+        // 64-position chunks (61-63 | 64, 65-66 | ...).
+        let mut pos = 61;
+        for p in 0..pos {
+            let t = 100 + (p * 37) % 5000;
+            one.forward(&gpu, t, p).unwrap();
+            few.forward(&gpu, t, p).unwrap();
+        }
         for (g, &(ids, embed)) in groups.iter().enumerate() {
             let mut want = Vec::new();
             for (i, &t) in ids.iter().enumerate() {

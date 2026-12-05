@@ -1039,8 +1039,16 @@ impl Gpu {
     /// and chunk for the whole query group) for groups of `g` query heads.
     /// `hs`: the largest head size it runs (the shared query buffer's size).
     pub fn attention_gqa_kernel(&self, g: u32, hs: u32) -> Result<Kernel> {
-        assert!(g * hs <= 4096);
-        Kernel::with_spec(self, crate::spirv!("attention_gqa"), 5, 28, &[g, g * hs / 4])
+        self.attention_gqa_n_kernel(g, hs, 1)
+    }
+
+    /// [`Gpu::attention_gqa_kernel`] taking `nt` tokens a workgroup (a
+    /// few-row pass's rows, each chunk of keys and values read once for all
+    /// of them): dispatch [n_kv, chunks, tokens / nt], the same bindings and
+    /// push.
+    pub fn attention_gqa_n_kernel(&self, g: u32, hs: u32, nt: u32) -> Result<Kernel> {
+        assert!(nt * g * hs <= 4096 && nt * g <= 64);
+        Kernel::with_spec(self, crate::spirv!("attention_gqa"), 5, 28, &[g, nt * g * hs / 4, nt])
     }
 
     /// Whether `attention_gqa.comp` takes this shape: head size a multiple
