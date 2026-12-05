@@ -80,7 +80,7 @@ duplex release: see docs/duplex.md and the model's license.
   -C, --cpu-mask M        the cores, as a hex mask
   --cores LIST            the cores as a list (2-7)
   -dev, --device DEV      cpu, or dsp: the LM on the DSP, the ear, the depth decoder
-                          and the codec on the CPU
+                          and the codec on the CPU; gpu (--bench only): the LM on the GPU
 
 The CPU runs this command.";
 
@@ -212,21 +212,22 @@ pub fn main(items: Vec<String>) {
     if live_flags && !live {
         args.fail("--replay, --mic, --speaker, --silent, --seconds, --buffer and --max-late are for --live");
     }
-    if dev.kind == Kind::Gpu {
-        args.fail("the duplex session runs on the CPU or the DSP");
+    if dev.kind == Kind::Gpu && !bench {
+        args.fail("the duplex session runs on the CPU or the DSP (the GPU: --bench only)");
     }
     let model = model.unwrap_or_else(|| args.fail("-m MODEL is required"));
     let mmproj = mmproj.unwrap_or_else(|| args.fail("--mmproj is required (LFM3-Audio's audio mmproj)"));
     let sidecar = sidecar.unwrap_or_else(|| args.fail("--duplex is required (duplex.json)"));
     if bench {
-        let (cores, dsp) = match dev.backend() {
-            Backend::Cpu { cores } => (cores.map(|c| c.to_vec()), None),
+        let (cores, dsp, gpu) = match dev.backend() {
+            Backend::Cpu { cores } => (cores.map(|c| c.to_vec()), None, false),
+            Backend::Gpu => (Some(dev.cpu_cores()), None, true),
             // The DSP library sits beside the binary, as `Backend::Dsp`'s default.
             Backend::Dsp { threads, .. } | Backend::DspWithCpuDecode { threads, .. } => {
                 let dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())).unwrap_or_else(|| ".".into());
-                (Some(dev.cpu_cores()), Some((dir, threads)))
+                (Some(dev.cpu_cores()), Some((dir, threads)), false)
             }
-            _ => args.fail("the duplex bench runs on the CPU or the DSP"),
+            _ => args.fail("the duplex bench runs on the CPU, the GPU or the DSP"),
         };
         let kv = cache.get(&args, aether::KvCache::F32);
         if !(rest.is_finite() && rest >= 0.0 && paced.is_finite() && paced >= 0.0) {
@@ -241,6 +242,7 @@ pub fn main(items: Vec<String>) {
             paced: std::time::Duration::from_secs_f64(paced),
             paced_speaking,
             dsp,
+            gpu,
             overlap_ear,
             paced_only_ear: paced_only,
         };
@@ -532,7 +534,13 @@ fn run_bench(args: &Args, lm: &Path, mm: &Path, sidecar: &Path, setup: &aether::
             quote(setup.kv.name()),
             setup.paced.as_secs_f64(),
             setup.paced_speaking,
-            quote(if setup.dsp.is_some() { "dsp" } else { "cpu" }),
+            quote(if setup.dsp.is_some() {
+                "dsp"
+            } else if setup.gpu {
+                "gpu"
+            } else {
+                "cpu"
+            }),
             setup.overlap_ear,
             match setup.paced_only_ear {
                 Some(true) => quote("ear"),

@@ -1226,6 +1226,9 @@ pub struct BenchSetup {
     /// directory and its threads); the depth decoder and the codec stay on
     /// the CPU over `cores`. `None`: the LM on the CPU.
     pub dsp: Option<(std::path::PathBuf, u32)>,
+    /// The LM on the GPU (Vulkan; the depth decoder and the codec on the
+    /// CPU over `cores`), instead of the CPU. Not with `dsp`.
+    pub gpu: bool,
     /// A paced tick runs the ear on its own thread while the LM steps,
     /// instead of before it (the row it feeds the LM is the one before, as
     /// a live loop's `u(k − 1)`).
@@ -1267,6 +1270,79 @@ impl SpeechLm for DspDuplexLm {
 
     fn step_inputs(&mut self, inputs: &[Input<'_>], pos: usize) -> Result<&[f32], String> {
         dsp_step_inputs(&mut self.s, inputs, pos)
+    }
+}
+
+/// The duplex LM on the GPU (LFM3 on the per-layer path): a step's few rows
+/// as one decode step each (the pass recorded once, one submission), or with
+/// `AETHER_GPU_ROWS=batch` as one prompt pass (recorded per call, one
+/// submission per layer); a prompt's rows as prompt passes. The depth
+/// decoder and the codec on `pool`.
+#[cfg(all(feature = "internals", feature = "vulkan"))]
+pub(crate) struct GpuDuplexLm {
+    pub(crate) s: crate::session::GpuSession,
+    pub(crate) pool: Option<ThreadPool>,
+    pub(crate) batch_rows: bool,
+}
+
+#[cfg(all(feature = "internals", feature = "vulkan"))]
+impl SpeechLm for GpuDuplexLm {
+    fn step(&mut self, token: usize, pos: usize) -> Result<&[f32], String> {
+        let s = &mut self.s;
+        s.model.forward(&s.gpu, token, pos)
+    }
+
+    fn step_embed(&mut self, row: &[f32], pos: usize) -> Result<&[f32], String> {
+        let s = &mut self.s;
+        s.model.forward_embed(&s.gpu, row, pos)
+    }
+
+    fn hidden(&self) -> &[f32] {
+        self.s.model.hidden().expect("LFM3 runs on the per-layer GPU path")
+    }
+
+    fn pool(&self) -> Option<&ThreadPool> {
+        self.pool.as_ref()
+    }
+
+    fn step_inputs(&mut self, inputs: &[Input<'_>], pos: usize) -> Result<&[f32], String> {
+        if inputs.len() <= 8 && !self.batch_rows {
+            // Row by row (the trait's default), each a recorded decode step.
+            let last = inputs.len() - 1;
+            for (i, input) in inputs.iter().enumerate().take(last) {
+                match input {
+                    Input::Token(t) => self.step(*t, pos + i)?,
+                    Input::Embed(row) => self.step_embed(row, pos + i)?,
+                };
+            }
+            return match inputs[last] {
+                Input::Token(t) => self.step(t, pos + last),
+                Input::Embed(row) => self.step_embed(row, pos + last),
+            };
+        }
+        // Prompt passes of at most `batch` rows; the last one's logits and
+        // hidden state are the step's.
+        let batch = self.s.model.batch();
+        let split = |at: usize| {
+            let part = &inputs[at..(at + batch).min(inputs.len())];
+            let mut tokens = vec![0usize; part.len()];
+            let mut embeds: Vec<(usize, &[f32])> = Vec::new();
+            for (i, input) in part.iter().enumerate() {
+                match input {
+                    Input::Token(t) => tokens[i] = *t,
+                    Input::Embed(row) => embeds.push((pos + at + i, *row)),
+                }
+            }
+            (tokens, embeds)
+        };
+        let last = (inputs.len() - 1) / batch * batch;
+        let s = &mut self.s;
+        for at in (0..last).step_by(batch) {
+            let (tokens, embeds) = split(at);
+            s.model.forward_batch_with(&s.gpu, &tokens, pos + at, &embeds)?;
+        }
+        let (tokens, embeds) = split(last);
+        s.model.forward_batch_with(&s.gpu, &tokens, pos + last, &embeds)
     }
 }
 
@@ -1346,7 +1422,30 @@ pub fn bench(
         let mut cpu_s;
         #[cfg(feature = "hexagon")]
         let mut dsp_s;
+        #[cfg(feature = "vulkan")]
+        let mut gpu_s;
         let (model, text): (&mut dyn SpeechLm, Arc<crate::session::Text>) = match &setup.dsp {
+            #[cfg(feature = "vulkan")]
+            None if setup.gpu => {
+                let s = crate::session::GpuSession::open(lm, context)?;
+                if s.model.hidden().is_none() {
+                    return Err(io::Error::new(io::ErrorKind::Unsupported, "the duplex LM on the GPU needs the per-layer path (LFM3)"));
+                }
+                let all: Vec<usize>;
+                let cores = match cores {
+                    Some(c) => c,
+                    None => {
+                        all = crate::sys::affinity::online_cpus()?;
+                        &all
+                    }
+                };
+                let text = Arc::clone(&s.text);
+                let batch_rows = std::env::var("AETHER_GPU_ROWS").is_ok_and(|v| v == "batch");
+                gpu_s = GpuDuplexLm { s, pool: Some(ThreadPool::new(cores)?), batch_rows };
+                (&mut gpu_s, text)
+            }
+            #[cfg(not(feature = "vulkan"))]
+            None if setup.gpu => return Err(io::Error::new(io::ErrorKind::Unsupported, "the LM on the GPU needs the `vulkan` feature")),
             None => {
                 cpu_s = crate::session::Session::open(lm, None, context, crate::weight::Format::F32, cores)?;
                 cpu_s.model.set_kv_type(setup.kv);
