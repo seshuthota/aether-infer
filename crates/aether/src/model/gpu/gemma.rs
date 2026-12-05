@@ -251,6 +251,9 @@ pub struct GemmaGpu {
     /// Whether the few-row pass runs this model: every layer's matrix in
     /// [`Mat::Q4_0T`]'s layout, no per-layer embeddings.
     pub few_ok: bool,
+    /// The few-row products in int8, `q4_0_gemv_t_q8` for (split, rows),
+    /// where the GPU has int8 dot products (else `few_ks`, in f32).
+    few_ks8: Vec<((u32, u32), Kernel)>,
     stages: Vec<&'static str>,
     profile: bool,
     pub batch_profile: Vec<(&'static str, f64)>,
@@ -785,6 +788,7 @@ impl GemmaGpu {
                 mixer && ly.gate_up.iter().all(|(m, _)| t(m)) && t(&ly.down)
             });
         let mut few_ks = Vec::new();
+        let mut few_ks8 = Vec::new();
         let mut few_attn = Vec::new();
         if let (true, Some(hs)) = (few_ok, gqa_hs) {
             let g = (c.n_heads / c.n_kv_heads) as u32;
@@ -798,6 +802,9 @@ impl GemmaGpu {
             for ks in [1, 2, 4, 8] {
                 for nt in 2..=FEW_ROWS as u32 {
                     few_ks.push(((ks, nt), gpu.q4_0_gemv_t_n_kernel(ks, nt)?));
+                    if i8 && !opt.few_f32 {
+                        few_ks8.push(((ks, nt), gpu.q4_0_gemv_t_q8_kernel(ks, nt)?));
+                    }
                 }
             }
         }
@@ -830,6 +837,7 @@ impl GemmaGpu {
             few_ks,
             few_attn,
             few_ok,
+            few_ks8,
             stages: Vec::new(),
             profile: opt.profile,
             batch_profile: Vec::new(),
@@ -891,6 +899,19 @@ impl GemmaGpu {
         // rest keep the f32 GEMM.
         let product = |r: &mut Recorder, qi: &QIn, v: &[Bound], g: &[Bound], i8: &[Option<Bound>], ms: &[&Mat], stride: usize| {
             let q = &qi.pairs;
+            if few && !self.few_ks8.is_empty() && i8.iter().all(Option::is_some) {
+                // In int8: x quantized once for the products that read it,
+                // then each Q4_0 matrix read once for the n rows, on the int8
+                // GEMM's bound sets.
+                Gpu::record_quant_x(r, q, 32 * ms[0].nb(), n);
+                r.barrier();
+                for (k, m) in i8.iter().flatten().zip(ms) {
+                    let key = (Gpu::q4_0_gemv_t_split(m.rows()), nt);
+                    let fk = &self.few_ks8.iter().find(|(k, _)| *k == key).expect("made for every split and row count").1;
+                    r.dispatch_as(k, fk, &push(&[m.rows() as u32, m.nb() as u32, stride as u32, 0]), [m.rows().div_ceil(64) as u32, 1, 1]);
+                }
+                return;
+            }
             if few {
                 // Each Q4_0 matrix read once for the n rows, on the decode
                 // product's bound buffers (row t's output at t · stride).
@@ -1589,25 +1610,25 @@ mod tests {
         }
     }
 
-    /// LFM3's few-row pass (each Q4_0 matrix read once for 2 to 4 rows,
-    /// the duplex step's) against the same rows one decode step at a time:
-    /// the last row's logits and hidden state per group (across the
-    /// attention's chunk boundary), then a decode step after them (the conv
-    /// states and the cache the pass left). The
-    /// products are the decode step's in the same order per row, so the
-    /// bound is f32 rounding.
-    #[test]
-    fn lfm3_few_rows_match_decode() {
-        let Ok(gpu) = Gpu::new() else { return };
-        let Some(path) = crate::testutil::golden("gguf/LFM3-1.7B-QAD-Q4_0.gguf") else { return };
-        let open = || {
+    /// LFM3's few-row pass (each Q4_0 matrix read once for 2 to 4 rows, the
+    /// duplex step's) against the same rows one decode step at a time: the
+    /// last row's logits and hidden state per group (across the attention's
+    /// 64-position chunks), then a decode step after them (the conv states
+    /// and the cache the pass left). Returns the worst relative error.
+    fn lfm3_few_rows_against_decode(few_f32: bool) -> Option<f32> {
+        let gpu = Gpu::new().ok()?;
+        if !few_f32 && !gpu.info.int_dot {
+            return None;
+        }
+        let path = crate::testutil::golden("gguf/LFM3-1.7B-QAD-Q4_0.gguf")?;
+        let open = |few_f32: bool| {
             let (c, w, _) = crate::model::gguf::load(&path, 256).unwrap();
-            GemmaGpu::with(&gpu, c, w, crate::model::gpu::Options::default()).unwrap()
+            GemmaGpu::with(&gpu, c, w, crate::model::gpu::Options { few_f32, ..Default::default() }).unwrap()
         };
-        let (mut one, mut few) = (open(), open());
+        let (mut one, mut few) = (open(true), open(few_f32));
         if !few.few_ok {
             println!("this file's matrices are not all Q4_0: no few-row pass");
-            return;
+            return None;
         }
         let dim = one.config.dim;
         let row: Vec<f32> = (0..dim).map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5).collect();
@@ -1621,6 +1642,7 @@ mod tests {
             one.forward(&gpu, t, p).unwrap();
             few.forward(&gpu, t, p).unwrap();
         }
+        let mut worst = 0f32;
         for (g, &(ids, embed)) in groups.iter().enumerate() {
             let mut want = Vec::new();
             for (i, &t) in ids.iter().enumerate() {
@@ -1629,15 +1651,36 @@ mod tests {
             let embeds: Vec<(usize, &[f32])> = embed.map(|i| (pos + i, row.as_slice())).into_iter().collect();
             let got = few.forward_few_with(&gpu, ids, pos, &embeds).unwrap().to_vec();
             let (_, rel) = crate::testutil::max_errors(&got, &want);
-            assert!(rel < 1e-4, "group {g}: logits rel {rel:.2e}");
-            let (_, rel) = crate::testutil::max_errors(few.hidden(), one.hidden());
-            assert!(rel < 1e-4, "group {g}: hidden rel {rel:.2e}");
+            let (_, hrel) = crate::testutil::max_errors(few.hidden(), one.hidden());
+            println!("group {g}: logits rel {rel:.2e}, hidden rel {hrel:.2e}");
+            worst = worst.max(rel).max(hrel);
             pos += ids.len();
         }
         let want = one.forward(&gpu, 1234, pos).unwrap().to_vec();
         let got = few.forward(&gpu, 1234, pos).unwrap().to_vec();
         let (_, rel) = crate::testutil::max_errors(&got, &want);
-        assert!(rel < 1e-4, "the decode step after: rel {rel:.2e}");
+        println!("the decode step after: rel {rel:.2e}");
+        Some(worst.max(rel))
+    }
+
+    /// The f32 few-row pass: the decode step's products in the same order
+    /// per row, so the bound is f32 rounding.
+    #[test]
+    fn lfm3_few_rows_match_decode() {
+        if let Some(worst) = lfm3_few_rows_against_decode(true) {
+            assert!(worst < 1e-4, "worst rel {worst:.2e}");
+        }
+    }
+
+    /// The int8 few-row pass (the default where the GPU has int8 dot
+    /// products) against the f32 decode step: the 8-bit activations are
+    /// the bound, as `lfm3_int8_decode_matches_f32`'s.
+    #[test]
+    fn lfm3_int8_few_rows_match_decode() {
+        if let Some(worst) = lfm3_few_rows_against_decode(false) {
+            println!("LFM3 int8 few-row pass against f32 decode: worst rel {worst:.2e}");
+            assert!(worst < 8e-2, "worst rel {worst:.2e}");
+        }
     }
 
     /// LFM3's decode step with x in 8 bits and int8 dot products (the

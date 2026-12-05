@@ -1461,6 +1461,19 @@ impl Gpu {
         Kernel::with_spec(self, crate::spirv!("q4_0_gemm_q8"), 4, 16, &[accum.into()])
     }
 
+    /// The few-row product in int8 (`shaders/q4_0_gemv_t_q8.comp`): `nt`
+    /// tokens of x quantized with PAIRS against a [`MatQT`] Q4_0 matrix, a
+    /// thread a row split `ks` ways; [`Gpu::q4_0_gemm_q8_kernel`]'s bindings
+    /// and push range, so it runs on that kernel's bound sets
+    /// ([`Recorder::dispatch_as`]). Push: rows, nb, the output's row stride,
+    /// an unused word.
+    pub fn q4_0_gemv_t_q8_kernel(&self, ks: u32, nt: u32) -> Result<Kernel> {
+        if !self.info.int_dot {
+            return Err("q4_0_gemv_t_q8 needs int8 dot products (VK_KHR_shader_integer_dot_product)".into());
+        }
+        Kernel::with_spec(self, crate::spirv!("q4_0_gemv_t_q8"), 4, 16, &[ks, nt])
+    }
+
     /// Records the quantization of `tokens` rows of `cols` activations
     /// (`quant_x.comp`), the int8 counterpart of [`Gpu::record_f16t`].
     pub fn record_quant_x(r: &mut Recorder, t: &Bound, cols: usize, tokens: usize) {

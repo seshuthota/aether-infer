@@ -316,7 +316,8 @@ pub struct Options {
     /// (`q4_0_gemm_h.comp`) even where the int8 one ([`F16::int8`]) could run.
     pub f16_gemm: bool,
     /// The few-token pass with the f32 shader (`qx_gemv_n`) even where
-    /// the int8 one ([`Q8`]) could run.
+    /// the int8 one ([`Q8`]) could run; [`GemmaGpu`]'s few-row pass likewise
+    /// (`q4_0_gemv_t.comp` × NT instead of `q4_0_gemv_t_q8.comp`).
     pub few_f32: bool,
     /// The decode step's layer products with x in f32 (`qx_gemv`), instead
     /// of x in 8 bits and int8 dot products ([`Q8`] at one token), where the
