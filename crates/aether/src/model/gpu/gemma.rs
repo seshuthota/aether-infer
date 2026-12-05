@@ -1677,10 +1677,14 @@ mod tests {
 
     /// LFM3 with its KV cache in f16 (`Options::kv_f16`) against f32,
     /// everything else the same: a 70-token prompt pass (flash attention),
-    /// decode steps, then few-row passes (f32), the logits compared at each.
-    /// Only the keys' and values' rounding to f16 differs (2^-11 relative);
-    /// the prompt pass is equal (its flash attention takes the cache through
-    /// f16 either way).
+    /// decode steps, then few-row passes. The stored cache is held exactly:
+    /// every f16 within half an f16 step of the f32 cache's value. The
+    /// logits are held to the GPU's Q4_0 prompt against the CPU's bound
+    /// (5e-2, `lfm3_q4_0_prompt_matches_the_cpu`): the products run without
+    /// int8 here, and the cache's rounding moves them 1.4e-3 on the PC's
+    /// Intel GPU but 1.5e-2 on the Adreno 830 (2026-12-06), where even the
+    /// prompt pass, whose flash attention takes an f32 cache through f16
+    /// too, differs: the conversions round differently there.
     #[test]
     fn lfm3_kv_f16_matches_f32() {
         let Ok(gpu) = Gpu::new() else { return };
@@ -1690,9 +1694,10 @@ mod tests {
         let Some(path) = crate::testutil::golden("gguf/LFM3-1.7B-QAD-Q4_0.gguf") else { return };
         let open = |kv_f16: bool| {
             let (c, w, _) = crate::model::gguf::load(&path, 256).unwrap();
-            // The few-row products in f32: int8's rounding of x would
-            // amplify the cache's difference (1.3e-2 seen).
-            GemmaGpu::with(&gpu, c, w, crate::model::gpu::Options { kv_f16, few_f32: true, ..Default::default() }).unwrap()
+            // The products without int8: its rounding of x amplifies the
+            // cache's difference (1.3–1.6e-2 seen on the Adreno and Intel).
+            let opt = crate::model::gpu::Options { kv_f16, few_f32: true, decode_f32: true, f16_gemm: true, ..Default::default() };
+            GemmaGpu::with(&gpu, c, w, opt).unwrap()
         };
         let (mut a, mut b) = (open(false), open(true));
         let ids: Vec<usize> = (0..70).map(|i| 100 + (i * 37) % 5000).collect();
@@ -1703,6 +1708,27 @@ mod tests {
             worst = worst.max(rel);
         };
         let (x, y) = (a.forward_batch(&gpu, &ids, 0).unwrap().to_vec(), b.forward_batch(&gpu, &ids, 0).unwrap().to_vec());
+        // The caches themselves: every stored f16 within half an f16 step
+        // of the f32 value (2^-11 relative, or 2^-24 near zero).
+        {
+            let (k32, v32) = (a.kc.as_slice::<f32>(), a.vc.as_slice::<f32>());
+            let (k16, v16) = (b.kc.as_slice::<u16>(), b.vc.as_slice::<u16>());
+            let la = a.layers.iter().position(|l| matches!(l.mixer, Mixer::Attn(_))).unwrap();
+            let Mixer::Attn(at) = &a.layers[la].mixer else { unreachable!() };
+            let n = ids.len() * a.config.kv_dim_of(la);
+            let mut bad = 0;
+            let mut worst_e = 0f32;
+            for (x32, x16) in [(k32, k16), (v32, v16)] {
+                for i in at.cache_off..at.cache_off + n {
+                    let (f, h) = (x32[i], crate::format::safetensors::f16_to_f32(x16[i]));
+                    let e = (f - h).abs() / f.abs().max(6.1e-5);
+                    worst_e = worst_e.max(e);
+                    bad += usize::from(e > 2f32.powi(-11) * 1.01);
+                }
+            }
+            println!("cache layer {la}: worst rel {worst_e:.2e}, {bad} of {} beyond half an f16 step", 2 * n);
+            assert_eq!(bad, 0, "f16 cache elements beyond half a step of the f32 cache");
+        }
         check("prompt", &x, &y);
         let mut pos = ids.len();
         for t in [7, 70, 700] {
@@ -1717,7 +1743,7 @@ mod tests {
                 pos += ids.len();
             }
         }
-        assert!(worst < 5e-3, "worst rel {worst:.2e}");
+        assert!(worst < 5e-2, "worst rel {worst:.2e}");
     }
 
     /// The f32 few-row pass: the decode step's products in the same order
