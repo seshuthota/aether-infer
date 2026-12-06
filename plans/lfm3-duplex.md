@@ -1584,6 +1584,49 @@ reported as mJ per frame above idle, beside its times.
 | L7 | the audio encoder on the GPU / DSP, overlapped with the CPU's step | not started |
 | L8 | the LM step on the GPU, then the DSP, on energy per frame | DSP done first (`duplex-dsp`, f34de24): a step's rows in one HVX decode pass (`DspModel::rows_with`; HMX's prefill took 258 ms for 2 rows), the ear on the CPU beside it. Phone (charging): paced tick p50 34 / 41 / 49 ms at depth 2000 / 6000 / 12000, 0 / 2 / 0 of 750 late; `q1.wav` as the CPU (reply, turn, decisions; p_start within 0.012). `DuplexSession` and `aether duplex -dev dsp` run it. On battery, depth 6000, 5 min paced, two runs each: DSP 1 / 4 of 3750 ticks late, CPU 1153 / 1164; paced power 2.0–2.8 W on both, not separable with the battery service, and the CPU zones still reach 65 °C on the DSP route (`phone-2026-12-05-energy.md`). Then with the battery HAL meter (`service call batteryproperties`, 78573ba; `phone-2026-12-05-energy-hal.md`): paced 2.4–2.5 W and 193–204 mJ a frame on both routes, DSP 1 of 1500 late against the CPU's 618–635; same heat (63–65 °C). Split (`phone-2026-12-05-split.md`): the LM's step is 120–134 of the 134–141 mJ above idle, the ear 12–27; an open DSP session cost 0.3 W idle (the library held core and bus at the top corner, no sleep). Clock vote (`AETHER_DSP_POWER`, 74a5331; `phone-2026-12-05-dsp-power.md`): the nominal corner with sleep 152 mJ a frame against 197, paced 1.90 W against 2.47, idle as a CPU session, tick p50 55 ms (3 of 1500 late). Corners, timing only, charging (modes 4-6, e344b65; `phone-2026-12-05-dsp-corners.md`): depth 12000 tick p95 nominal 66 ms, nominal+ 68 (no faster: dropped), SVS+ 73, SVS 78 with 47 of 1500 late (dropped). On battery, two runs each (`phone-2026-12-05-dsp-battery.md`): SVS+ more energy and more late than nominal at both depths (dropped); nominal 148–167 mJ at 6000 (1–10 late), 214–221 mJ at 12000 with tick p95 79 ms and 55–62 of 1500 late (at the edge). Open: the top corner at 12000 on battery, then the session's vote by depth; the API's ear overlap, paced speaking ticks. GPU: `aether duplex --bench -dev gpu` (72bbc18). Listen step p50 at 2000 / 6000 / 12000 (`phone-2026-12-06-gpu-step.md`): two decode steps 107 / 142 / 147 ms; decode attention's shared memory sized for the model (9483513: 41.6 → 20.7 ms a row at 12000) and a few-row pass, each Q4_0 matrix read once (3297c6e) 48 / 70 / 90; the rows' attention together (98cb319) 52 / 64 / 78; the few-row products in int8 (ac2d015) **33 / 47 / 61**. Energy on battery against the DSP's nominal vote (`phone-2026-12-06-gpu-energy.md`): GPU 124–133 mJ a frame at 6000 against 144, 138 at 12000 against 207, paced 1.55–1.72 W against 1.80–2.58, cooler, fewer late ticks at 12000 (20 against 38). The GPU is the better route. f16 KV on the GPU (`Options::kv_f16`, 71ada90; `-ctk f16`): attention 28.1 → 24.7 ms (bound by its shared-memory reads, not bytes). Decode attention straight from the cache and tall few-row products 4 rows a thread (8acbc29): listen step 30 / 41 / 50 ms; final on battery 119 mJ a frame at 6000 and 143 at 12000 (98 above idle), 0 of 1500 late at both. `DuplexSession` and `aether duplex -dev gpu` run on the GPU (b50ed9c); `q1.wav`: the CPU's reply and start, length within the seeds' spread (`phone-2026-12-06-gpu-output.md`). The C ABI's and the AAR's duplex open on the GPU by default (`AETHER_DUPLEX_AUTO` / `Duplex.Device.AUTO`: the GPU where it opens, else the CPU); the GPU session opens on a 32 MB-stack thread (the Adreno compiler overflowed an app thread's 1 MB). Phone: `DuplexTest` (CPU: the branch CLI's turn list; AUTO → GPU: the CLI's start and text) and `DuplexLiveTest` on the GPU (97 steps, 1 late) pass (`phone-2026-12-06-aar-device.md`). Paced speaking ticks on the GPU route (d83ae0e times a tick's parts; `phone-2026-12-06-gpu-speaking.md`), from a cool phone: tick p50 74 / 85 / 102 ms at 2000 / 6000 / 12000, 195 / 553 / 745 of 750 late; a tick is the sum of its parts (6000: ear 11.7, LM step 52.6, depth decoder 15.7, codec 2.6), each slower than alone (the step by 8–11 ms, the depth decoder by 5–7) as the CPU heats to 57 °C in 2 minutes. Speaking does not fit past about 2000 positions; listening does. The ear overlap does not help a step (its row is the step's input). Next: the depth decoder on the GPU, and the codec a tick late beside the next step (`../Aether/results/lfm3-duplex/phone-2026-12-05-dsp.md`) |
 
+## 4l. Speaking on the GPU route (2026-12-06, next)
+
+**Why.** Paced speaking ticks on the GPU route miss 80 ms past about 2000
+positions (L8: 74 / 85 / 102 ms p50 at 2000 / 6000 / 12000). A tick is ear +
+LM step (GPU) + depth decoder + codec (CPU), in series, and each part is
+slower than alone as the CPU heats. The depth decoder is 16–17 ms of a
+paced tick (p95 32–42 ms), the largest CPU part.
+
+**What a frame's depth decoder does now** (`DepthDecoder::logits`, three
+times a frame: `stop_logits` for `r`, then MaskGIT's passes 2 and 3):
+`proj_in` (the LM's hidden state to 12 slots of 1024, with bias), plus each
+slot's code embedding or `mask_embd`, three bidirectional LFM3 blocks over
+the 12 slots, then each codebook's head (`head_norm`, then logits against
+its tied `[2017][1024]` table).
+
+**Steps, each with its own check:**
+
+- **S1. Exact trims on the CPU.** (a) `proj_in(h)` does not change within a
+  frame: compute it once and add the embeddings to a copy for each pass.
+  This removes 2 of 3 `proj_in` products. (b) Passes 2 and 3 use only the 4
+  codebooks they reveal: compute only those heads (12 + 4 + 4 tables a
+  frame instead of 36). Check: the codes and the stop score are identical
+  to today's on the four reference clips (the greedy, overlay and overlap
+  goldens), and `q1.wav` gives the same audio (md5). Bench: the paced
+  depth decoder's p50 and p95.
+- **S2. The codec a tick late.** The codec's frame is played, never fed
+  back. Decode frame k beside step k+1's GPU work, on the CPU while the GPU
+  computes. Costs 80 ms of playback delay. Check: the same samples (the
+  file conversation's WAV md5); the paced tick without the codec.
+- **S3. The depth decoder on the GPU.** The LFM2 blocks already have GPU
+  shaders (`lfm3_audio_gpu.rs`: `vis_qk`, `vis_attention` without a window
+  for bidirectional, `qx_gemm_q8` products). A pass is one submission for
+  12 rows, reading back 12 × 2017 logits (pass 1) or 4 × 2017 (passes 2,
+  3), with sampling on the CPU between passes. It takes the decoder's heat
+  off the CPU and its contention with the LM step. Check against the CPU
+  decoder's logits (the GPU-against-CPU bound, as the LM's), then the
+  reference clips' codes. Bench: the paced speaking tick at 2000 / 6000 /
+  12000, on battery from a cool phone, against `phone-2026-12-06-gpu-
+  speaking.md`.
+
+The ear stays where it is: its row is the step's input, so it cannot
+overlap its own step.
+
 ## 5. Things that must match exactly (from the reference)
 
 1. Chunking: one LM call per pending-row group (`[a(k−1), u(k−o)]`, or
