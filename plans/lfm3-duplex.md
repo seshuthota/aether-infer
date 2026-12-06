@@ -1584,7 +1584,7 @@ reported as mJ per frame above idle, beside its times.
 | L7 | the audio encoder on the GPU / DSP, overlapped with the CPU's step | not started |
 | L8 | the LM step on the GPU, then the DSP, on energy per frame | DSP done first (`duplex-dsp`, f34de24): a step's rows in one HVX decode pass (`DspModel::rows_with`; HMX's prefill took 258 ms for 2 rows), the ear on the CPU beside it. Phone (charging): paced tick p50 34 / 41 / 49 ms at depth 2000 / 6000 / 12000, 0 / 2 / 0 of 750 late; `q1.wav` as the CPU (reply, turn, decisions; p_start within 0.012). `DuplexSession` and `aether duplex -dev dsp` run it. On battery, depth 6000, 5 min paced, two runs each: DSP 1 / 4 of 3750 ticks late, CPU 1153 / 1164; paced power 2.0–2.8 W on both, not separable with the battery service, and the CPU zones still reach 65 °C on the DSP route (`phone-2026-12-05-energy.md`). Then with the battery HAL meter (`service call batteryproperties`, 78573ba; `phone-2026-12-05-energy-hal.md`): paced 2.4–2.5 W and 193–204 mJ a frame on both routes, DSP 1 of 1500 late against the CPU's 618–635; same heat (63–65 °C). Split (`phone-2026-12-05-split.md`): the LM's step is 120–134 of the 134–141 mJ above idle, the ear 12–27; an open DSP session cost 0.3 W idle (the library held core and bus at the top corner, no sleep). Clock vote (`AETHER_DSP_POWER`, 74a5331; `phone-2026-12-05-dsp-power.md`): the nominal corner with sleep 152 mJ a frame against 197, paced 1.90 W against 2.47, idle as a CPU session, tick p50 55 ms (3 of 1500 late). Corners, timing only, charging (modes 4-6, e344b65; `phone-2026-12-05-dsp-corners.md`): depth 12000 tick p95 nominal 66 ms, nominal+ 68 (no faster: dropped), SVS+ 73, SVS 78 with 47 of 1500 late (dropped). On battery, two runs each (`phone-2026-12-05-dsp-battery.md`): SVS+ more energy and more late than nominal at both depths (dropped); nominal 148–167 mJ at 6000 (1–10 late), 214–221 mJ at 12000 with tick p95 79 ms and 55–62 of 1500 late (at the edge). Open: the top corner at 12000 on battery, then the session's vote by depth; the API's ear overlap, paced speaking ticks. GPU: `aether duplex --bench -dev gpu` (72bbc18). Listen step p50 at 2000 / 6000 / 12000 (`phone-2026-12-06-gpu-step.md`): two decode steps 107 / 142 / 147 ms; decode attention's shared memory sized for the model (9483513: 41.6 → 20.7 ms a row at 12000) and a few-row pass, each Q4_0 matrix read once (3297c6e) 48 / 70 / 90; the rows' attention together (98cb319) 52 / 64 / 78; the few-row products in int8 (ac2d015) **33 / 47 / 61**. Energy on battery against the DSP's nominal vote (`phone-2026-12-06-gpu-energy.md`): GPU 124–133 mJ a frame at 6000 against 144, 138 at 12000 against 207, paced 1.55–1.72 W against 1.80–2.58, cooler, fewer late ticks at 12000 (20 against 38). The GPU is the better route. f16 KV on the GPU (`Options::kv_f16`, 71ada90; `-ctk f16`): attention 28.1 → 24.7 ms (bound by its shared-memory reads, not bytes). Decode attention straight from the cache and tall few-row products 4 rows a thread (8acbc29): listen step 30 / 41 / 50 ms; final on battery 119 mJ a frame at 6000 and 143 at 12000 (98 above idle), 0 of 1500 late at both. `DuplexSession` and `aether duplex -dev gpu` run on the GPU (b50ed9c); `q1.wav`: the CPU's reply and start, length within the seeds' spread (`phone-2026-12-06-gpu-output.md`). The C ABI's and the AAR's duplex open on the GPU by default (`AETHER_DUPLEX_AUTO` / `Duplex.Device.AUTO`: the GPU where it opens, else the CPU); the GPU session opens on a 32 MB-stack thread (the Adreno compiler overflowed an app thread's 1 MB). Phone: `DuplexTest` (CPU: the branch CLI's turn list; AUTO → GPU: the CLI's start and text) and `DuplexLiveTest` on the GPU (97 steps, 1 late) pass (`phone-2026-12-06-aar-device.md`). Paced speaking ticks on the GPU route (d83ae0e times a tick's parts; `phone-2026-12-06-gpu-speaking.md`), from a cool phone: tick p50 74 / 85 / 102 ms at 2000 / 6000 / 12000, 195 / 553 / 745 of 750 late; a tick is the sum of its parts (6000: ear 11.7, LM step 52.6, depth decoder 15.7, codec 2.6), each slower than alone (the step by 8–11 ms, the depth decoder by 5–7) as the CPU heats to 57 °C in 2 minutes. Speaking does not fit past about 2000 positions; listening does. The ear overlap does not help a step (its row is the step's input). Next: the depth decoder on the GPU, and the codec a tick late beside the next step (`../Aether/results/lfm3-duplex/phone-2026-12-05-dsp.md`) |
 
-## 4l. Speaking on the GPU route (2026-12-06, next)
+## 4l. Speaking on the GPU route (2026-12-06; S1 done, S3 built and opt-in, S2 next)
 
 **Why.** Paced speaking ticks on the GPU route miss 80 ms past about 2000
 positions (L8: 74 / 85 / 102 ms p50 at 2000 / 6000 / 12000). A tick is ear +
@@ -1626,6 +1626,30 @@ its tied `[2017][1024]` table).
 
 The ear stays where it is: its row is the step's input, so it cannot
 overlap its own step.
+
+**Status (2026-12-07).**
+
+- S1 done (fd0c15d): exact (q1's WAV md5 and turns, the reference tests).
+  Alone the depth decoder is 25% faster on the phone (8.7 → 6.6 ms at
+  2000), but inside paced ticks it stays at 16–17 ms, twice its time
+  alone, with 2 cores as with 8 (`--cores 6-7` was worse at every depth):
+  the CPU's clocks fall while the GPU runs the step.
+- S3 built, opt-in (`AETHER_DEPTH_GPU=1`; `DepthGpu` in
+  `lfm3_audio_gpu.rs`, reached through `SpeechLm::depth_gpu` from the C
+  ABI's and the bench's GPU sessions). As exact as the CPU's decoder on
+  the Q8_0 file (logits within 2.06e-2 of transformers against the CPU's
+  2.05e-2; 61 of 101 teacher-forced frames against 57). Not faster: on the
+  phone a frame takes about 25 ms against the CPU's 7 alone. Per pass
+  (`AETHER_DEPTH_PROFILE=1`): 1.5–1.6 ms of GPU per block, `gate_up`
+  0.7–1.0 ms, 4 heads 1.1 ms, about 1.3 ms a submission. The Q8_0
+  products run at 6–8 GB/s (`qx_gemv_q8`, 1–12 slots a dispatch; the
+  encoder's `qx_gemm_q8` was about 17 ms a frame), where the LM's
+  transposed Q4_0 few-row kernel reads about 30 GB/s.
+- What S3 would need: a few-row kernel for Q8_0 on the transposed layout
+  (as `q4_0_gemv_t_q8`), the three passes recorded once and resubmitted.
+  At 30 GB/s a frame's 174 MB of weights is about 6 ms of GPU plus the
+  submissions: about the CPU's time alone, with the CPU idle. Worth it
+  only for the heat and the paced penalty; S2 first.
 
 ## 5. Things that must match exactly (from the reference)
 

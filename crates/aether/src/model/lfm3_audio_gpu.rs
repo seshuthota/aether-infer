@@ -17,7 +17,7 @@
 //! The buffers hold `cap` rows; a longer clip makes them again (the
 //! matrices stay).
 
-use super::{AudioEncoder, PROJ_EPS};
+use super::{AudioEncoder, DepthDecoder, PROJ_EPS};
 use crate::kernels::vulkan::{Bound, Buffer, Gpu, Kernel, Recorder, groups_for};
 use crate::model::lfm_stack::{Mask, Operator};
 use crate::model::vision_lfm3::gpu::{Product, QxKernels, push};
@@ -361,6 +361,404 @@ impl AudioGpu {
     }
 }
 
+/// One of the depth decoder's few-row int8 products: its matrix (`qx_gemv_q8`'s layout) and the kernel bound
+/// to each group of slots, the quantized input and its output. The encoder's [`Product`] (`qx_gemm_q8`) takes
+/// 256 rows × 8 tokens a workgroup, which leaves the GPU nearly idle on 12 slots; `qx_gemv_q8` takes 16 rows a
+/// workgroup, [`depth_group`] slots per dispatch (each thread holds 4 accumulators per slot: 12 at once spilled
+/// on the Adreno).
+struct Few {
+    m: crate::kernels::vulkan::MatQ,
+    /// Per group of slots: its first slot and the kernel bound to its views of the input and output.
+    groups: Vec<(usize, Bound)>,
+    /// The output row length (floats).
+    ostride: usize,
+}
+
+/// The `qx_gemv_q8` pipelines for [`Few`], one per (matrix type, accumulate, slots per dispatch).
+#[derive(Default)]
+struct FewKernels(Vec<((u32, bool, usize), Kernel)>);
+
+/// Slots per `qx_gemv_q8` dispatch (`AETHER_DEPTH_NT`, 1 to 12; 6 by default, the phone's best of 1, 2, 3, 4, 6
+/// and 12: 25 ms a frame against 27–36).
+fn depth_group() -> usize {
+    std::env::var("AETHER_DEPTH_NT").ok().and_then(|v| v.parse().ok()).filter(|n| (1..=12).contains(n)).unwrap_or(6)
+}
+
+impl Few {
+    /// The product of the joined `ws` for `slots` rows of `xq` into `out`, whose rows are `ostride` floats (0:
+    /// the matrix's rows).
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        gpu: &Gpu,
+        ws: &[(&crate::weight::Weight, usize)],
+        xq: &Buffer,
+        out: &Buffer,
+        ostride: usize,
+        accum: bool,
+        slots: usize,
+        ks: &mut FewKernels,
+        what: &str,
+    ) -> Result<Few> {
+        let joined;
+        let w = match ws {
+            [(w, _)] => *w,
+            _ => {
+                joined = crate::model::gpu::concat(ws).ok_or_else(|| format!("{what}: matrices of different formats"))?;
+                &joined
+            }
+        };
+        let rows = ws.iter().map(|w| w.1).sum();
+        let m = crate::kernels::vulkan::MatQ::new(gpu, w, rows).map_err(|e| format!("{what}: {e}"))?;
+        let nt = depth_group().min(slots);
+        let i = match ks.0.iter().position(|(k, _)| *k == (m.ty, accum, nt)) {
+            Some(i) => i,
+            None => {
+                ks.0.push(((m.ty, accum, nt), gpu.qx_gemv_q8_kernel(m.ty, accum, nt as u32)?));
+                ks.0.len() - 1
+            }
+        };
+        let ostride = if ostride == 0 { rows } else { ostride };
+        let align = gpu.info.storage_offset_align as usize;
+        let groups = (0..slots)
+            .step_by(nt)
+            .map(|t0| {
+                let (xo, oo) = (t0 * m.nb * 48, t0 * ostride * 4);
+                if !(xo.is_multiple_of(align) && oo.is_multiple_of(align)) {
+                    return Err(format!("{what}: slot {t0}'s views are not aligned to {align} bytes"));
+                }
+                ks.0[i].1.bind_at(gpu, &[(&m.qs, 0), (&m.sc, 0), (xq, xo), (out, oo)])
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Few { groups: (0..slots).step_by(nt).zip(groups).collect(), m, ostride })
+    }
+
+    fn record(&self, r: &mut Recorder, n: usize) {
+        let nt = self.groups.get(1).map_or(n, |g| g.0);
+        for (t0, b) in &self.groups {
+            if *t0 < n {
+                r.dispatch(b, &push(&[self.m.rows as u32, self.m.nb as u32, nt.min(n - t0) as u32, self.ostride as u32]), groups_for(self.m.rows, 16));
+            }
+        }
+    }
+}
+
+/// One of the depth decoder's gated attention blocks on the GPU.
+struct DepthBlock {
+    norm1: Bound,
+    norm2: Bound,
+    qkv: Few,
+    qk: Bound,
+    att: Bound,
+    gate: Bound,
+    out: Few,
+    gate_up: Few,
+    down: Few,
+}
+
+/// LFM3-Audio's depth decoder ([`DepthDecoder`]) on the GPU (plans/lfm3-duplex.md, 4l S3): one pass is one
+/// submission over the 12 slots: `proj_in` (a frame's first pass only, kept for its other passes), the slots'
+/// code embeddings or `mask_embd` (added on the GPU from a host-written buffer), the 3 bidirectional gated
+/// attention blocks in few-row int8 products ([`Few`]), the output norm, each codebook's `head_norm`, and the
+/// logits of only the codebooks the pass reveals. Sampling stays on the CPU between passes.
+pub(crate) struct DepthGpu {
+    nc: usize,
+    cs: usize,
+    dim: usize,
+    lm_dim: usize,
+    heads: usize,
+    kv_heads: usize,
+    hs: usize,
+    ffn: usize,
+    eps: f32,
+    blocks: Vec<DepthBlock>,
+    q_in: Bound,
+    proj: Few,
+    proj_bias: Bound,
+    copy: Bound,
+    add_rows: Bound,
+    q_h: Bound,
+    q_att: Bound,
+    q_glu: Bound,
+    final_norm: Bound,
+    head_norm: Bound,
+    heads_out: Vec<(Few, Buffer)>,
+    input: Buffer,
+    add: Buffer,
+    _bufs: Vec<Buffer>,
+    _kernels: Vec<Kernel>,
+    _few: FewKernels,
+}
+
+impl DepthGpu {
+    /// Checks that `dd` fits the shaders and puts its matrices up. Needs int8 dot products.
+    pub(crate) fn new(gpu: &Gpu, dd: &DepthDecoder) -> Result<DepthGpu> {
+        if !gpu.info.int_dot {
+            return Err("the GPU depth decoder needs int8 dot products (VK_KHR_shader_integer_dot_product)".into());
+        }
+        let s = &dd.stack.shape;
+        let (nc, cs, dim, lm_dim, hs, ffn) = (dd.codebooks, dd.codebook_size, dd.dim, dd.lm_dim, s.head_dim, s.ffn);
+        let gated = dd.stack.blocks.iter().all(|b| matches!(&b.op, Operator::Attention { gate: Some(_), .. }));
+        if s.mask != Mask::Bidirectional
+            || !gated
+            || !hs.is_multiple_of(32)
+            || hs > 128
+            || s.rope_pairs != hs / 2
+            || !dim.is_multiple_of(32)
+            || !ffn.is_multiple_of(32)
+            || !lm_dim.is_multiple_of(32)
+            || s.sandwich
+            || nc > 256
+        {
+            return Err(format!("head size {hs}, width {dim}, FFN {ffn}: not a shape the GPU depth decoder takes"));
+        }
+        let (qd, kvd) = (s.heads * hs, s.kv_heads * hs);
+        let stride = qd + 2 * kvd + s.heads;
+        let f32buf = |data: &[f32]| -> Result<Buffer> {
+            let mut b = gpu.buffer(data.len().max(1) * 4)?;
+            b.as_mut_slice::<f32>()[..data.len()].copy_from_slice(data);
+            Ok(b)
+        };
+        let zeros = |floats: usize| f32buf(&vec![0f32; floats]);
+        let rms = Kernel::new(gpu, crate::spirv!("rmsnorm"), 3, 12)?;
+        let rms_rows = Kernel::with_spec(gpu, crate::spirv!("rmsnorm"), 3, 12, &[1])?;
+        let quant = gpu.quant_x_kernel(false)?;
+        let quant_glu = gpu.quant_x_kernel(true)?;
+        let qk = Kernel::new(gpu, crate::spirv!("vis_qk"), 4, 16)?;
+        let att_k = Kernel::with_spec(gpu, crate::spirv!("vis_attention"), 2, 32, &[hs as u32])?;
+        let gate_k = Kernel::new(gpu, crate::spirv!("gate_heads"), 2, 16)?;
+        let bias = Kernel::with_spec(gpu, crate::spirv!("bias_act"), 2, 8, &[0])?;
+        let copy = Kernel::new(gpu, crate::spirv!("copy"), 2, 4)?;
+        let input = zeros(lm_dim)?;
+        let projected = zeros(nc * dim)?;
+        let add = zeros(nc * dim)?;
+        let x = zeros(nc * dim)?;
+        let h = zeros(nc * dim)?;
+        let att = zeros(nc * qd.max(dim))?;
+        let big = zeros(nc * stride.max(2 * ffn))?;
+        let xq = zeros(nc * dim.max(ffn).max(lm_dim).max(qd).div_ceil(32) * 12)?;
+        // (sin, cos) per slot and rotating pair: the slots are positions 0 .. nc.
+        let mut rot = zeros(nc * hs)?;
+        {
+            let r = rot.as_mut_slice::<f32>();
+            for t in 0..nc {
+                for j in 0..hs / 2 {
+                    let f = 1.0 / s.theta.powf((2 * j) as f32 / hs as f32);
+                    let (sn, c) = (t as f32 * f).sin_cos();
+                    r[2 * (t * hs / 2 + j)] = sn;
+                    r[2 * (t * hs / 2 + j) + 1] = c;
+                }
+            }
+        }
+        let mut qx = FewKernels::default();
+        let mut small = Vec::new();
+        let mut blocks = Vec::new();
+        for (l, b) in dd.stack.blocks.iter().enumerate() {
+            let Operator::Attention { q, k, v, out, q_norm, k_norm, gate: Some(g) } = &b.op else { unreachable!("checked above") };
+            let what = |s: &str| format!("a.gen.code.blk.{l}.{s}");
+            let (n1, n2, qn, kn) = (f32buf(&b.op_norm)?, f32buf(&b.ffn_norm)?, f32buf(q_norm)?, f32buf(k_norm)?);
+            blocks.push(DepthBlock {
+                norm1: rms.bind(gpu, &[&x, &n1, &h])?,
+                norm2: rms.bind(gpu, &[&x, &n2, &h])?,
+                qkv: Few::new(gpu, &[(q, qd), (k, kvd), (v, kvd), (g, s.heads)], &xq, &big, 0, false, nc, &mut qx, &what("attn_qkv_gate"))?,
+                qk: qk.bind(gpu, &[&big, &qn, &kn, &rot])?,
+                att: att_k.bind(gpu, &[&big, &att])?,
+                gate: gate_k.bind(gpu, &[&att, &big])?,
+                out: Few::new(gpu, &[(out, dim)], &xq, &x, 0, true, nc, &mut qx, &what("attn_out"))?,
+                gate_up: Few::new(gpu, &[(&b.w1, ffn), (&b.w3, ffn)], &xq, &big, 0, false, nc, &mut qx, &what("ffn_gate_up"))?,
+                down: Few::new(gpu, &[(&b.w2, dim)], &xq, &x, 0, true, nc, &mut qx, &what("ffn_down"))?,
+            });
+            small.extend([n1, n2, qn, kn]);
+        }
+        let out_norm = f32buf(dd.stack.final_norm.as_ref().ok_or("the depth decoder has an output norm")?)?;
+        let head_w = f32buf(&dd.head_norm)?;
+        let proj_b = f32buf(&dd.proj_in.b)?;
+        // The heads' rows padded to 64 bytes, so that each group of slots has an aligned view of its output.
+        let hstride = cs.next_multiple_of(16);
+        let heads_out = dd
+            .embd
+            .iter()
+            .enumerate()
+            .map(|(c, w)| -> Result<(Few, Buffer)> {
+                let o = zeros(nc * hstride)?;
+                Ok((Few::new(gpu, &[(w, cs)], &xq, &o, hstride, false, nc, &mut qx, &format!("a.gen.code.embd[{c}]"))?, o))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let d = DepthGpu {
+            nc,
+            cs,
+            dim,
+            lm_dim,
+            heads: s.heads,
+            kv_heads: s.kv_heads,
+            hs,
+            ffn,
+            eps: s.eps,
+            q_in: quant.bind(gpu, &[&input, &xq])?,
+            proj: Few::new(gpu, &[(&dd.proj_in.w, nc * dim)], &xq, &projected, 0, false, 1, &mut qx, "a.gen.code.proj_in")?,
+            proj_bias: bias.bind(gpu, &[&projected, &proj_b])?,
+            copy: copy.bind(gpu, &[&projected, &x])?,
+            add_rows: bias.bind(gpu, &[&x, &add])?,
+            q_h: quant.bind(gpu, &[&h, &xq])?,
+            q_att: quant.bind(gpu, &[&att, &xq])?,
+            q_glu: quant_glu.bind(gpu, &[&big, &xq])?,
+            final_norm: rms.bind(gpu, &[&x, &out_norm, &h])?,
+            head_norm: rms_rows.bind(gpu, &[&h, &head_w, &att])?,
+            blocks,
+            heads_out,
+            input,
+            add,
+            _bufs: vec![projected, x, h, att, big, xq, rot, out_norm, head_w, proj_b].into_iter().chain(small).collect(),
+            _kernels: vec![rms, rms_rows, quant, quant_glu, qk, att_k, gate_k, bias, copy],
+            _few: qx,
+        };
+        Ok(d)
+    }
+
+    /// One decoding pass: with `h` (the LM's hidden state, a frame's first pass), `proj_in(h)` first, kept for
+    /// the frame's later passes. `codes[c]` is known where `!masked[c]`. Writes the logits of the codebooks in
+    /// `heads` at their places in `logits` (`[codebooks][codebook_size]`); the other rows are left as they are.
+    pub(crate) fn pass(
+        &mut self,
+        gpu: &Gpu,
+        dd: &DepthDecoder,
+        h: Option<&[f32]>,
+        codes: &[usize],
+        masked: &[bool],
+        heads: &[usize],
+        logits: &mut [f32],
+    ) -> Result<()> {
+        let (nc, cs, dim, hs) = (self.nc, self.cs, self.dim, self.hs);
+        let profile = std::env::var_os("AETHER_DEPTH_PROFILE").is_some();
+        let t0 = std::time::Instant::now();
+        if let Some(h) = h {
+            self.input.as_mut_slice::<f32>()[..self.lm_dim].copy_from_slice(h);
+        }
+        {
+            let add = self.add.as_mut_slice::<f32>();
+            for (c, slot) in add[..nc * dim].chunks_exact_mut(dim).enumerate() {
+                if masked[c] {
+                    slot.copy_from_slice(&dd.mask);
+                } else {
+                    dd.embd[c].row_f32(codes[c], slot);
+                }
+            }
+        }
+        let (n, nt, nb, fb) = (nc, nc as u32, (dim / 32) as u32, (self.ffn / 32) as u32);
+        let eps = self.eps.to_bits();
+        let (qd, kvd) = (self.heads * hs, self.kv_heads * hs);
+        let stride = (qd + 2 * kvd + self.heads) as u32;
+        let all = (nc * dim) as u32;
+        let quant = |rec: &mut Recorder, b: &Bound, nb: u32, tokens: usize| {
+            rec.dispatch(b, &push(&[nb, tokens as u32]), groups_for(tokens * nb as usize, 64));
+            rec.barrier();
+        };
+        let t1 = std::time::Instant::now();
+        let c = gpu.record_with_stamps(profile, |rec| {
+            if h.is_some() {
+                quant(rec, &self.q_in, (self.lm_dim / 32) as u32, 1);
+                self.proj.record(rec, 1);
+                rec.barrier();
+                rec.dispatch(&self.proj_bias, &push(&[all, all]), groups_for(nc * dim, 256));
+                rec.barrier();
+            }
+            rec.stamp();
+            rec.dispatch(&self.copy, &push(&[all / 4]), groups_for(nc * dim / 4, 256));
+            rec.barrier();
+            rec.dispatch(&self.add_rows, &push(&[all, all]), groups_for(nc * dim, 256));
+            rec.barrier();
+            for b in &self.blocks {
+                rec.dispatch(&b.norm1, &push(&[dim as u32, eps, 0]), [nt, 1, 1]);
+                rec.barrier();
+                if profile {
+                    rec.stamp();
+                }
+                quant(rec, &self.q_h, nb, n);
+                b.qkv.record(rec, n);
+                rec.barrier();
+                if profile {
+                    rec.stamp();
+                }
+                rec.dispatch(&b.qk, &push(&[hs as u32, self.heads as u32, stride, eps]), [nt, (self.heads + self.kv_heads) as u32, 1]);
+                rec.barrier();
+                if profile {
+                    rec.stamp();
+                }
+                rec.dispatch(
+                    &b.att,
+                    &push(&[nt, self.heads as u32, self.kv_heads as u32, stride, qd as u32, (qd + kvd) as u32, qd as u32, 0]),
+                    [n.div_ceil(16) as u32, self.heads as u32, 1],
+                );
+                rec.barrier();
+                if profile {
+                    rec.stamp();
+                }
+                rec.dispatch(&b.gate, &push(&[hs as u32, stride, (qd + 2 * kvd) as u32, qd as u32]), [self.heads as u32, nt, 1]);
+                rec.barrier();
+                if profile {
+                    rec.stamp();
+                }
+                quant(rec, &self.q_att, (qd / 32) as u32, n);
+                b.out.record(rec, n);
+                rec.barrier();
+                if profile {
+                    rec.stamp();
+                }
+                rec.dispatch(&b.norm2, &push(&[dim as u32, eps, 0]), [nt, 1, 1]);
+                rec.barrier();
+                if profile {
+                    rec.stamp();
+                }
+                quant(rec, &self.q_h, nb, n);
+                b.gate_up.record(rec, n);
+                rec.barrier();
+                if profile {
+                    rec.stamp();
+                }
+                quant(rec, &self.q_glu, fb, n);
+                b.down.record(rec, n);
+                rec.barrier();
+                if profile {
+                    rec.stamp();
+                }
+                rec.stamp();
+            }
+            rec.dispatch(&self.final_norm, &push(&[dim as u32, eps, 0]), [nt, 1, 1]);
+            rec.barrier();
+            rec.dispatch(&self.head_norm, &push(&[dim as u32, eps, 0]), [nt, 1, 1]);
+            rec.barrier();
+            quant(rec, &self.q_att, nb, n);
+            for &c in heads {
+                self.heads_out[c].0.record(rec, n);
+            }
+            rec.stamp();
+        })?;
+        let t2 = std::time::Instant::now();
+        gpu.submit(&c, false)?;
+        let t3 = std::time::Instant::now();
+        for &c in heads {
+            // Slot c's row of codebook c's logits.
+            let hs = self.heads_out[c].0.ostride;
+            logits[c * cs..(c + 1) * cs].copy_from_slice(&self.heads_out[c].1.as_slice::<f32>()[c * hs..c * hs + cs]);
+        }
+        if profile {
+            let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1e3;
+            let st = gpu.stamps(&c)?;
+            let gpu_ms: Vec<String> = st.windows(2).map(|w| format!("{:.2}", (w[1] - w[0]) * 1e3)).collect();
+            eprintln!(
+                "depth pass ({} heads{}): prep {:.2} record {:.2} submit+wait {:.2} read {:.2} ms; GPU [proj, blocks.., heads] {}",
+                heads.len(),
+                if h.is_some() { ", proj_in" } else { "" },
+                ms(t0, t1),
+                ms(t1, t2),
+                ms(t2, t3),
+                ms(t3, std::time::Instant::now()),
+                gpu_ms.join(" ")
+            );
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,6 +778,95 @@ mod tests {
         assert_eq!(ours.len(), want.len());
         let scale = want.iter().fold(0f32, |m, x| m.max(x.abs()));
         ours.iter().zip(want).fold(0f32, |m, (a, b)| m.max((a - b).abs())) / scale
+    }
+
+    fn ints(st: &SafeTensors, name: &str) -> Vec<usize> {
+        get(st, name).iter().map(|&x| x as usize).collect()
+    }
+
+    /// 4l S3: the GPU depth decoder (Q8_0 mmproj, 8-bit activations) against transformers on the three TTS
+    /// prompts, every pass's logits, beside the CPU's decoder on the same file; then MaskGIT teacher forced
+    /// (greedy with the reference's penalty), the frames equal to the reference's.
+    #[test]
+    fn lfm3_audio_depth_gpu_matches_transformers() {
+        let (Some(p), Some(mm)) = (golden("lfm3-audio/tts.safetensors"), host_golden("lfm3-audio/gguf/mmproj-LFM3-Audio-2B-Q8_0.gguf")) else { return };
+        let Ok(gpu) = Gpu::new() else { return };
+        let st = SafeTensors::open(p).unwrap();
+        let dd = DepthDecoder::load(&crate::format::gguf::Gguf::open(&mm).unwrap()).unwrap();
+        let mut dg = DepthGpu::new(&gpu, &dd).unwrap();
+        let pool = ThreadPool::new(&(0..std::thread::available_parallelism().map_or(4, |n| n.get()).min(8)).collect::<Vec<_>>()).unwrap();
+        let (nc, cs) = (dd.codebooks, dd.codebook_size);
+        let all: Vec<usize> = (0..nc).collect();
+        let (mut worst_gpu, mut worst_cpu, mut worst_between) = (0f32, 0f32, 0f32);
+        for i in 0..3 {
+            let hidden = get(&st, &format!("tts{i}.hidden"));
+            let frames = hidden.len() / 2048;
+            for q in 0..3 {
+                let want = get(&st, &format!("tts{i}.pass{q}"));
+                let known = ints(&st, &format!("tts{i}.known{q}"));
+                let masked: Vec<bool> = get(&st, &format!("tts{i}.masked{q}")).iter().map(|&x| x != 0.0).collect();
+                for f in 0..want.len() / (nc * cs) {
+                    let h = &hidden[f * 2048..(f + 1) * 2048];
+                    let (kn, mk) = (&known[f * nc..(f + 1) * nc], &masked[f * nc..(f + 1) * nc]);
+                    let w = &want[f * nc * cs..(f + 1) * nc * cs];
+                    let mut ours = vec![0f32; nc * cs];
+                    dg.pass(&gpu, &dd, Some(h), kn, mk, &all, &mut ours).unwrap();
+                    let cpu = dd.logits(h, kn, mk, Some(&pool));
+                    worst_gpu = worst_gpu.max(rel(&ours, w));
+                    worst_cpu = worst_cpu.max(rel(&cpu, w));
+                    worst_between = worst_between.max(rel(&ours, &cpu));
+                    // A later pass reuses the frame's proj_in and computes only the heads it asks for.
+                    let some = [all[1], all[7]];
+                    let mut again = vec![0f32; nc * cs];
+                    dg.pass(&gpu, &dd, None, kn, mk, &some, &mut again).unwrap();
+                    for c in 0..nc {
+                        let (a, b) = (&again[c * cs..(c + 1) * cs], &ours[c * cs..(c + 1) * cs]);
+                        if some.contains(&c) {
+                            assert_eq!(a, b, "prompt {i} frame {f} pass {q}: codebook {c} differs on the later pass");
+                        } else {
+                            assert!(a.iter().all(|&x| x == 0.0), "codebook {c} written though not asked for");
+                        }
+                    }
+                }
+            }
+            let order = ints(&st, &format!("tts{i}.order"));
+            let codes = ints(&st, &format!("tts{i}.codes"));
+            let mut history: Vec<usize> = Vec::new();
+            let (mut equal, mut equal_cpu) = (0, 0);
+            for f in 0..frames {
+                let hist = history.clone();
+                let mut pick_cpu = |c: usize, l: &mut [f32]| {
+                    crate::model::lfm3_audio::penalize(l, hist.chunks_exact(nc).map(|fr| fr[c]), 1.1);
+                    crate::kernels::argmax(l)
+                };
+                let cpu = dd.frame(&dd.project(&hidden[f * 2048..(f + 1) * 2048], Some(&pool)), &order[f * nc..(f + 1) * nc], None, &mut pick_cpu, Some(&pool));
+                let mut pick = |c: usize, l: &mut [f32]| {
+                    crate::model::lfm3_audio::penalize(l, hist.chunks_exact(nc).map(|fr| fr[c]), 1.1);
+                    crate::kernels::argmax(l)
+                };
+                let h = &hidden[f * 2048..(f + 1) * 2048];
+                let mut first = true;
+                let mut pass = |codes: &[usize], masked: &[bool], heads: &[usize]| {
+                    let mut l = vec![0f32; nc * cs];
+                    dg.pass(&gpu, &dd, if first { Some(h) } else { None }, codes, masked, heads, &mut l)?;
+                    first = false;
+                    Ok(l)
+                };
+                let got = dd.frame_by(&order[f * nc..(f + 1) * nc], None, &mut pass, &mut pick).unwrap();
+                let want = &codes[f * nc..(f + 1) * nc];
+                let same = |got: &[usize]| usize::from(if want.contains(&2016) { got.contains(&2016) } else { got == want });
+                equal += same(&got);
+                equal_cpu += same(&cpu);
+                history.extend_from_slice(want);
+            }
+            println!("depth GPU prompt {i}: {equal} of {frames} frames equal (the CPU's on this file: {equal_cpu})");
+            // The Q8_0 file's own frames are a little over half the reference's (the CPU's 22, 20, 15 of 41, 37,
+            // 23); the GPU's agree as often, within a frame or two.
+            assert!(equal + 2 >= equal_cpu, "prompt {i}: {equal} of {frames} frames, the CPU's {equal_cpu}");
+        }
+        println!("depth GPU: logits within {worst_gpu:.2e} of transformers (CPU {worst_cpu:.2e}), {worst_between:.2e} of the CPU's");
+        // First run (PC, Intel GPU): 1.98e-2 against the CPU's 2.05e-2, 1.48e-2 between them.
+        assert!(worst_gpu < 1.25 * worst_cpu, "GPU {worst_gpu:.2e} against the CPU's {worst_cpu:.2e}");
     }
 
     /// M2: the GPU encoder (Q8_0 mmproj, 8-bit activations) against

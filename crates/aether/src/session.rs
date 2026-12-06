@@ -707,6 +707,8 @@ pub struct GpuSession {
     /// LFM3-Audio's audio encoder on this GPU, likewise
     /// ([`GpuSession::encode_audio`]).
     pub(crate) audio: Option<Result<crate::model::lfm3_audio::gpu::AudioGpu, String>>,
+    /// LFM3-Audio's depth decoder on this GPU, likewise ([`GpuSession::depth_gpu`]).
+    pub(crate) depth: Option<Result<crate::model::lfm3_audio::gpu::DepthGpu, String>>,
     pub gpu: crate::kernels::vulkan::Gpu,
     pub text: Arc<Text>,
     /// With [`GpuSession::open_hybrid`]: the CPU model that runs the
@@ -760,7 +762,18 @@ impl GpuSession {
         // Its refusals (a layer kind, a format, a head size) are what this
         // backend has no path for: the CPU may run the model.
         let model = crate::model::gpu::GpuNet::with(&gpu, config, weights, opt).map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
-        Ok(GpuSession { model, gpu, text: Arc::new(text), cpu: None, decode: None, decode_cores: Vec::new(), lookup_fixed: false, vision: None, audio: None })
+        Ok(GpuSession {
+            model,
+            gpu,
+            text: Arc::new(text),
+            cpu: None,
+            decode: None,
+            decode_cores: Vec::new(),
+            lookup_fixed: false,
+            vision: None,
+            audio: None,
+            depth: None,
+        })
     }
 
     /// [`GpuSession::open`] plus a CPU copy of the model on `cores` for the
@@ -845,6 +858,7 @@ impl GpuSession {
             lookup_fixed: false,
             vision: None,
             audio: None,
+            depth: None,
         })
     }
 
@@ -931,6 +945,26 @@ impl GpuSession {
         }
         match self.audio.as_mut() {
             Some(Ok(ag)) => Some(ag.encode(&self.gpu, enc, features, pool)),
+            _ => None,
+        }
+    }
+
+    /// LFM3-Audio's depth decoder `dd` on this GPU with `AETHER_DEPTH_GPU=1`, made at the first speech frame;
+    /// `None` otherwise or where the GPU cannot run it, for the CPU's. Off by default: on the phone it took about
+    /// 25 ms a frame against the CPU's 7 (plans/lfm3-duplex.md, 4l S3).
+    pub(crate) fn depth_gpu(
+        &mut self,
+        dd: &crate::model::lfm3_audio::DepthDecoder,
+    ) -> Option<(&crate::kernels::vulkan::Gpu, &mut crate::model::lfm3_audio::gpu::DepthGpu)> {
+        if self.depth.is_none() {
+            self.depth = Some(if !std::env::var("AETHER_DEPTH_GPU").is_ok_and(|v| v == "1") {
+                Err("the depth decoder on the GPU is off (AETHER_DEPTH_GPU=1 turns it on)".into())
+            } else {
+                crate::model::lfm3_audio::gpu::DepthGpu::new(&self.gpu, dd)
+            });
+        }
+        match self.depth.as_mut() {
+            Some(Ok(d)) => Some((&self.gpu, d)),
             _ => None,
         }
     }

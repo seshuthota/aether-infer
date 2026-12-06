@@ -1733,6 +1733,13 @@ impl crate::model::lfm3_audio::SpeechLm for GpuLm<'_> {
         self.pool
     }
 
+    fn depth_gpu(
+        &mut self,
+        dd: &crate::model::lfm3_audio::DepthDecoder,
+    ) -> Option<(&crate::kernels::vulkan::Gpu, &mut crate::model::lfm3_audio::gpu::DepthGpu)> {
+        self.s.depth_gpu(dd)
+    }
+
     /// A duplex step's rows in one few-row pass (each matrix read once).
     fn step_inputs(&mut self, inputs: &[crate::model::lfm3_audio::Input<'_>], pos: usize) -> Result<&[f32], String> {
         crate::model::lfm3_duplex::gpu_step_inputs(self.s, inputs, pos, crate::model::lfm3_duplex::GpuRows::Few)

@@ -692,6 +692,11 @@ impl Gpu {
         self.record_with(true, f)
     }
 
+    /// [`Gpu::record_timed`] when `timed`, else [`Gpu::record`].
+    pub fn record_with_stamps(&self, timed: bool, f: impl FnOnce(&mut Recorder)) -> Result<Commands> {
+        self.record_with(timed, f)
+    }
+
     /// Seconds from the start of the last submit of `c` to each stamp
     /// (the first entry is the start itself, 0).
     pub fn stamps(&self, c: &Commands) -> Result<Vec<f64>> {
@@ -1325,10 +1330,11 @@ impl Gpu {
 
     /// `qx_gemv_q8.comp`: the few-token product of [`Gpu::qx_gemv_n_kernel`]
     /// with x quantized by [`Gpu::quant_x`] and int8 dot products, for up
-    /// to `max_tokens` tokens (1 to 8). Needs [`Info::int_dot`]. Pushes
-    /// rows, nb, tokens and the output row length (0: rows).
+    /// to `max_tokens` tokens (1 to 12: the depth decoder's 12 slots). Needs
+    /// [`Info::int_dot`]. Pushes rows, nb, tokens and the output row length
+    /// (0: rows).
     pub fn qx_gemv_q8_kernel(&self, ty: u32, accum: bool, max_tokens: u32) -> Result<Kernel> {
-        assert!((1..=8).contains(&max_tokens), "1 to 8 tokens");
+        assert!((1..=12).contains(&max_tokens), "1 to 12 tokens");
         assert!([2, 6, 8, 12, 14, 41].contains(&ty), "ggml type {ty} has no GPU kernel");
         if !self.info.int_dot {
             return Err("qx_gemv_q8 needs int8 dot products (VK_KHR_shader_integer_dot_product)".into());

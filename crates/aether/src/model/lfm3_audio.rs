@@ -643,7 +643,7 @@ impl DepthDecoder {
     /// One pass from the projected slots ([`DepthDecoder::project`]): the
     /// logits of the codebooks in `heads` only, at their places in a
     /// `[codebooks][codebook_size]` buffer (the other rows are zero).
-    fn logits_of(&self, projected: &[f32], codes: &[usize], masked: &[bool], heads: &[usize], pool: Option<&ThreadPool>) -> Vec<f32> {
+    pub(crate) fn logits_of(&self, projected: &[f32], codes: &[usize], masked: &[bool], heads: &[usize], pool: Option<&ThreadPool>) -> Vec<f32> {
         let (dim, nc, cs) = (self.dim, self.codebooks, self.codebook_size);
         let mut slots = projected.to_vec();
         let mut row = vec![0f32; dim];
@@ -710,22 +710,35 @@ impl DepthDecoder {
         &self,
         projected: &[f32],
         order: &[usize],
-        mut first: Option<&mut [f32]>,
+        first: Option<&mut [f32]>,
         pick: &mut dyn FnMut(usize, &mut [f32]) -> usize,
         pool: Option<&ThreadPool>,
     ) -> Vec<usize> {
+        let mut pass = |codes: &[usize], masked: &[bool], heads: &[usize]| Ok(self.logits_of(projected, codes, masked, heads, pool));
+        self.frame_by(order, first, &mut pass, pick).expect("the CPU's passes do not fail")
+    }
+
+    /// [`DepthDecoder::frame`] with the passes from `pass(codes, masked, heads)`: the logits
+    /// (`[codebooks][codebook_size]`) of the codebooks in `heads`, the CPU's or a device's.
+    pub(crate) fn frame_by(
+        &self,
+        order: &[usize],
+        mut first: Option<&mut [f32]>,
+        pass: &mut DepthPass<'_>,
+        pick: &mut dyn FnMut(usize, &mut [f32]) -> usize,
+    ) -> Result<Vec<usize>, String> {
         let (nc, cs) = (self.codebooks, self.codebook_size);
         assert_eq!(order.len(), nc);
         let mut codes = vec![0usize; nc];
         let mut masked = vec![true; nc];
         let mut start = 0;
-        for (pass, size) in schedule(nc, MASKGIT_STEPS).into_iter().enumerate() {
+        for (i, size) in schedule(nc, MASKGIT_STEPS).into_iter().enumerate() {
             let mut computed;
             let reveal = &order[start..start + size];
-            let logits: &mut [f32] = match pass {
+            let logits: &mut [f32] = match i {
                 0 if first.is_some() => first.take().expect("the first pass"),
                 _ => {
-                    computed = self.logits_of(projected, &codes, &masked, reveal, pool);
+                    computed = pass(&codes, &masked, reveal)?;
                     &mut computed
                 }
             };
@@ -737,7 +750,7 @@ impl DepthDecoder {
             }
             start += size;
         }
-        codes
+        Ok(codes)
     }
 
     /// The LM's input row for one frame: the sum of its codes' rows.
@@ -750,6 +763,10 @@ impl DepthDecoder {
         }
     }
 }
+
+/// One depth decoder pass for [`DepthDecoder::frame_by`]: `(codes, masked, heads)` to the logits
+/// (`[codebooks][codebook_size]`) of the codebooks in `heads`.
+pub(crate) type DepthPass<'a> = dyn FnMut(&[usize], &[bool], &[usize]) -> Result<Vec<f32>, String> + 'a;
 
 /// The LiquidCodec decoder (`a.gen.wav.*`), 12 codes per 80 ms frame to
 /// 24 kHz samples:
@@ -1089,6 +1106,13 @@ pub(crate) trait SpeechLm {
     fn hidden(&self) -> &[f32];
     /// Threads for the depth decoder and the codec.
     fn pool(&self) -> Option<&ThreadPool>;
+
+    /// The depth decoder on this LM's GPU, when it runs on one and the decoder fits
+    /// ([`gpu::DepthGpu`]); `None` runs it on [`SpeechLm::pool`].
+    #[cfg(feature = "vulkan")]
+    fn depth_gpu(&mut self, _dd: &DepthDecoder) -> Option<(&crate::kernels::vulkan::Gpu, &mut gpu::DepthGpu)> {
+        None
+    }
 
     /// One pass over `inputs` at positions `pos ..` (the duplex step's
     /// chunking: one call per pending group); the logits after the last row,

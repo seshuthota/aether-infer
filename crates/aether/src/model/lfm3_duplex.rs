@@ -510,6 +510,10 @@ impl Head {
 }
 
 /// The mmproj's speech generator (depth decoder and codec decoder).
+/// A frame's depth decoder pass for [`Duplex::draw`]: `(h, codes, masked, heads)`, with `h` (the
+/// LM's hidden state) on the frame's first pass.
+type FramePass<'a> = dyn FnMut(Option<&[f32]>, &[usize], &[bool], &[usize]) -> Result<Vec<f32>, String> + 'a;
+
 fn speech_of(audio: &Lfm3Audio) -> &(DepthDecoder, CodecDecoder) {
     audio.speech.as_ref().expect("a duplex model has a speech generator")
 }
@@ -1120,6 +1124,33 @@ impl Duplex {
         self.forced.clear();
     }
 
+    /// A frame's codes from the LM's hidden state `h`: the first pass (`pass(Some(h), ..)`, every codebook
+    /// masked) gives the stop score `r`; at `r >= end_over` the frame is all 2016, otherwise MaskGIT's later
+    /// passes (`pass(None, ..)`) with 2016 suppressed. `(codes, r, ended)`.
+    fn draw(&mut self, depth: &DepthDecoder, h: &[f32], pass: &mut FramePass<'_>) -> Result<(Vec<usize>, f32, bool), String> {
+        let (eos, nc) = (depth.eos_code(), depth.codebooks);
+        let all: Vec<usize> = (0..nc).collect();
+        let mut first = pass(Some(h), &vec![0; nc], &vec![true; nc], &all)?;
+        let r = depth.stop_score(&first);
+        // `r >= bar`: the reference's `decide.fires` (non-strict).
+        let ended = r >= self.opt.end_over;
+        let mut codes = vec![eos; nc];
+        if !ended {
+            #[cfg(test)]
+            let order = self.orders.pop_front().unwrap_or_else(|| random_order(nc, &mut self.rng));
+            #[cfg(not(test))]
+            let order = random_order(nc, &mut self.rng);
+            let samplers = &mut self.samplers;
+            let mut pick = |c: usize, l: &mut [f32]| samplers[c].pick_suppressed(l, &[eos]);
+            let mut later = |codes: &[usize], masked: &[bool], heads: &[usize]| pass(None, codes, masked, heads);
+            codes = depth.frame_by(&order, Some(first.as_mut_slice()), &mut later, &mut pick)?;
+            for (s, &c) in self.samplers.iter_mut().zip(&codes) {
+                s.accept(c);
+            }
+        }
+        Ok((codes, r, ended))
+    }
+
     /// One own frame: the first pass gives `r`; at `r >= end_over` the frame
     /// is all 2016 (no draw, not decoded), otherwise MaskGIT with 2016
     /// suppressed and the codec streams it. A forced clip row takes the
@@ -1131,37 +1162,45 @@ impl Duplex {
         if forced.is_none() {
             self.read(lm)?;
         }
-        // The depth decoder and the codec run on the LM's threads.
-        let pool = pool.or_else(|| lm.pool());
         let eos = self.depth().eos_code();
         let (codes, r, ended, forced) = if let Some(codes) = forced {
             let ended = codes.contains(&eos);
             (codes, f32::NAN, ended, true)
         } else {
             let h: Vec<f32> = lm.hidden().to_vec();
-            let projected = self.depth().project(&h, pool);
-            let first = self.depth().stop_logits(&projected, pool);
-            let r = self.depth().stop_score(&first);
-            // `r >= bar`: the reference's `decide.fires` (non-strict).
-            let ended = r >= self.opt.end_over;
-            let mut codes = vec![eos; self.depth().codebooks];
-            if !ended {
-                #[cfg(test)]
-                let order = self.orders.pop_front().unwrap_or_else(|| random_order(self.depth().codebooks, &mut self.rng));
-                #[cfg(not(test))]
-                let order = random_order(self.depth().codebooks, &mut self.rng);
-                let media = Arc::clone(&self.audio);
-                let depth = &speech_of(&media).0;
-                let samplers = &mut self.samplers;
-                let mut pick = |c: usize, l: &mut [f32]| samplers[c].pick_suppressed(l, &[eos]);
-                let mut first = first;
-                codes = depth.frame(&projected, &order, Some(first.as_mut_slice()), &mut pick, pool);
-                for (s, &c) in self.samplers.iter_mut().zip(&codes) {
-                    s.accept(c);
-                }
+            let media = Arc::clone(&self.audio);
+            let depth = &speech_of(&media).0;
+            #[allow(unused_mut)]
+            let mut drawn = None;
+            // The depth decoder on the LM's GPU where it has one; otherwise on the LM's threads.
+            #[cfg(feature = "vulkan")]
+            if let Some((g, d)) = lm.depth_gpu(depth) {
+                let (nc, cs) = (depth.codebooks, depth.codebook_size);
+                let mut pass = |h: Option<&[f32]>, codes: &[usize], masked: &[bool], heads: &[usize]| {
+                    let mut l = vec![0f32; nc * cs];
+                    d.pass(g, depth, h, codes, masked, heads, &mut l)?;
+                    Ok(l)
+                };
+                drawn = Some(self.draw(depth, &h, &mut pass)?);
             }
+            let (codes, r, ended) = match drawn {
+                Some(d) => d,
+                None => {
+                    let pool = pool.or_else(|| lm.pool());
+                    let mut projected = Vec::new();
+                    let mut pass = |h: Option<&[f32]>, codes: &[usize], masked: &[bool], heads: &[usize]| {
+                        if let Some(h) = h {
+                            projected = depth.project(h, pool);
+                        }
+                        Ok(depth.logits_of(&projected, codes, masked, heads, pool))
+                    };
+                    self.draw(depth, &h, &mut pass)?
+                }
+            };
             (codes, r, ended, false)
         };
+        // The codec runs on the LM's threads.
+        let pool = pool.or_else(|| lm.pool());
         self.put_own(&codes, out)?;
         self.last_own = Some(k);
         let gain = self.turn_gain();
@@ -1184,6 +1223,37 @@ impl Duplex {
 }
 
 // ---------------------------------------------------------------- the bench
+
+/// The bench's speaking frame: the stop score and MaskGIT's codes, on the LM's GPU where it has one (as
+/// [`Duplex::draw`]), otherwise on its threads.
+#[cfg(feature = "internals")]
+fn bench_frame(
+    lm: &mut dyn SpeechLm,
+    dd: &DepthDecoder,
+    h: &[f32],
+    order: &[usize],
+    pick: &mut dyn FnMut(usize, &mut [f32]) -> usize,
+) -> Result<(f32, Vec<usize>), String> {
+    #[cfg(feature = "vulkan")]
+    if let Some((g, d)) = lm.depth_gpu(dd) {
+        let (nc, cs) = (dd.codebooks, dd.codebook_size);
+        let all: Vec<usize> = (0..nc).collect();
+        let mut first = vec![0f32; nc * cs];
+        d.pass(g, dd, Some(h), &vec![0; nc], &vec![true; nc], &all, &mut first)?;
+        let r = dd.stop_score(&first);
+        let mut pass = |codes: &[usize], masked: &[bool], heads: &[usize]| {
+            let mut l = vec![0f32; nc * cs];
+            d.pass(g, dd, None, codes, masked, heads, &mut l)?;
+            Ok(l)
+        };
+        return Ok((r, dd.frame_by(order, Some(&mut first), &mut pass, pick)?));
+    }
+    let pool = lm.pool();
+    let projected = dd.project(h, pool);
+    let mut first = dd.stop_logits(&projected, pool);
+    let r = dd.stop_score(&first);
+    Ok((r, dd.frame(&projected, order, Some(&mut first), pick, pool)))
+}
 
 /// One part's cost in [`bench`] (D6's 80 ms budget): nanoseconds, from a
 /// sorted sample of `runs`.
@@ -1315,6 +1385,10 @@ impl SpeechLm for GpuDuplexLm {
 
     fn pool(&self) -> Option<&ThreadPool> {
         self.pool.as_ref()
+    }
+
+    fn depth_gpu(&mut self, dd: &DepthDecoder) -> Option<(&crate::kernels::vulkan::Gpu, &mut crate::model::lfm3_audio::gpu::DepthGpu)> {
+        self.s.depth_gpu(dd)
     }
 
     fn step_inputs(&mut self, inputs: &[Input<'_>], pos: usize) -> Result<&[f32], String> {
@@ -1579,21 +1653,17 @@ pub fn bench(
         let h: Vec<f32> = model.hidden().to_vec();
         let mut samplers: Vec<Sampler> = (0..codebooks).map(|c| Sampler::unchecked(1.0, 1.0, 1, 7 + c as u64)).collect();
         let mut rng = 7u64;
-        let pool = model.pool();
         let mut d = Vec::with_capacity(runs);
         for _ in 0..runs {
             let t0 = Instant::now();
-            let projected = depth_dec.project(&h, pool);
-            let first = depth_dec.stop_logits(&projected, pool);
-            std::hint::black_box(depth_dec.stop_score(&first));
             let order = random_order(codebooks, &mut rng);
             let mut pick = |c: usize, l: &mut [f32]| samplers[c].pick_suppressed(l, &[eos]);
-            let mut logits = first;
-            std::hint::black_box(depth_dec.frame(&projected, &order, Some(logits.as_mut_slice()), &mut pick, pool));
+            std::hint::black_box(bench_frame(model, depth_dec, &h, &order, &mut pick).map_err(io::Error::other)?);
             d.push(t0.elapsed());
         }
         summarize(depth, "r + 2 MaskGIT passes + sampling", d, &mut parts);
 
+        let pool = model.pool();
         let mut d = Vec::with_capacity(runs);
         let mut stream = codec.stream();
         let codes = tables.silence[0].clone();
@@ -1642,16 +1712,13 @@ pub fn bench(
                 std::hint::black_box(&out);
                 if setup.paced_speaking {
                     let t2 = Instant::now();
-                    let pool = model.pool();
                     let h: Vec<f32> = model.hidden().to_vec();
-                    let projected = depth_dec.project(&h, pool);
-                    let first = depth_dec.stop_logits(&projected, pool);
                     let order = random_order(codebooks, &mut rng);
                     let mut pick = |c: usize, l: &mut [f32]| samplers[c].pick_suppressed(l, &[eos]);
-                    let mut logits = first;
-                    std::hint::black_box(depth_dec.frame(&projected, &order, Some(logits.as_mut_slice()), &mut pick, pool));
+                    std::hint::black_box(bench_frame(model, depth_dec, &h, &order, &mut pick).map_err(io::Error::other)?);
                     split[2].push(t2.elapsed());
                     let t3 = Instant::now();
+                    let pool = model.pool();
                     std::hint::black_box(codec.decode_next(&mut stream, &codes, pool));
                     split[3].push(t3.elapsed());
                 }
