@@ -623,12 +623,29 @@ impl DepthDecoder {
         self.lm_dim
     }
 
+    /// `proj_in(h)`: the 12 slots of `dim` every pass of a frame starts
+    /// from. It depends on `h` alone, so a frame computes it once
+    /// ([`DepthDecoder::stop_logits`], [`DepthDecoder::frame`]).
+    pub(crate) fn project(&self, h: &[f32], pool: Option<&ThreadPool>) -> Vec<f32> {
+        let mut slots = vec![0f32; self.codebooks * self.dim];
+        self.proj_in.run(pool, &mut slots, h, 1);
+        slots
+    }
+
     /// The logits of every codebook (`[codebooks][codebook_size]`) for the
     /// hidden state `h`, with `codes[c]` known where `!masked[c]`.
+    #[cfg(test)]
     pub(crate) fn logits(&self, h: &[f32], codes: &[usize], masked: &[bool], pool: Option<&ThreadPool>) -> Vec<f32> {
+        let heads: Vec<usize> = (0..self.codebooks).collect();
+        self.logits_of(&self.project(h, pool), codes, masked, &heads, pool)
+    }
+
+    /// One pass from the projected slots ([`DepthDecoder::project`]): the
+    /// logits of the codebooks in `heads` only, at their places in a
+    /// `[codebooks][codebook_size]` buffer (the other rows are zero).
+    fn logits_of(&self, projected: &[f32], codes: &[usize], masked: &[bool], heads: &[usize], pool: Option<&ThreadPool>) -> Vec<f32> {
         let (dim, nc, cs) = (self.dim, self.codebooks, self.codebook_size);
-        let mut slots = vec![0f32; nc * dim];
-        self.proj_in.run(pool, &mut slots, h, 1);
+        let mut slots = projected.to_vec();
         let mut row = vec![0f32; dim];
         for (c, slot) in slots.chunks_exact_mut(dim).enumerate() {
             let add: &[f32] = if masked[c] {
@@ -640,24 +657,30 @@ impl DepthDecoder {
             slot.iter_mut().zip(add).for_each(|(s, &a)| *s += a);
         }
         self.stack.run(&mut slots, None, pool, &mut |_, _| {});
-        let mut logits = vec![0f32; nc * cs];
-        par_chunks_mut(pool, &mut logits, cs, &|c, out| {
+        let mut some = vec![0f32; heads.len() * cs];
+        par_chunks_mut(pool, &mut some, cs, &|i, out| {
+            let c = heads[i];
             let mut normed = vec![0f32; dim];
             k::rmsnorm(&mut normed, &slots[c * dim..(c + 1) * dim], &self.head_norm[c * dim..(c + 1) * dim], self.stack.shape.eps);
             k::linear_on(None, out, &normed, &self.embd[c]);
         });
+        let mut logits = vec![0f32; nc * cs];
+        for (i, &c) in heads.iter().enumerate() {
+            logits[c * cs..(c + 1) * cs].copy_from_slice(&some[i * cs..(i + 1) * cs]);
+        }
         logits
     }
 
-    /// The first decoding pass's raw logits (`[12][2017]`) for `h`: every
-    /// codebook masked, the state the stop score `r` is read from
-    /// (`decide.first_pass`). MaskGIT's first pass is this same computation,
-    /// so [`DepthDecoder::frame_with`] takes them back instead of repeating it.
-    #[allow(dead_code)] // D5's API is the first caller outside the tests
-    pub(crate) fn stop_logits(&self, h: &[f32], pool: Option<&ThreadPool>) -> Vec<f32> {
+    /// The first decoding pass's raw logits (`[12][2017]`) from the
+    /// projected slots: every codebook masked, the state the stop score `r`
+    /// is read from (`decide.first_pass`). MaskGIT's first pass is this same
+    /// computation, so [`DepthDecoder::frame`] takes them back instead of
+    /// repeating it.
+    pub(crate) fn stop_logits(&self, projected: &[f32], pool: Option<&ThreadPool>) -> Vec<f32> {
         let codes = vec![0usize; self.codebooks];
         let masked = vec![true; self.codebooks];
-        self.logits(h, &codes, &masked, pool)
+        let heads: Vec<usize> = (0..self.codebooks).collect();
+        self.logits_of(projected, &codes, &masked, &heads, pool)
     }
 
     /// The stop score: the mean over the codebooks of `softmax(logits)[2016]`
@@ -679,11 +702,13 @@ impl DepthDecoder {
     /// `MASKGIT_STEPS` passes (4, 4, 4 for 12), each pass running the
     /// decoder with the codebooks not yet revealed masked. `pick` chooses a
     /// codebook's code from its logits (it may change them: penalties,
-    /// temperature). `first`, when given, is the already-computed first
-    /// pass ([`DepthDecoder::stop_logits`]) and saves that pass.
+    /// temperature). `projected` is [`DepthDecoder::project`] of the
+    /// frame's hidden state. `first`, when given, is the already-computed
+    /// first pass ([`DepthDecoder::stop_logits`]) and saves that pass. A
+    /// pass computes only the heads of the codebooks it reveals.
     pub(crate) fn frame(
         &self,
-        h: &[f32],
+        projected: &[f32],
         order: &[usize],
         mut first: Option<&mut [f32]>,
         pick: &mut dyn FnMut(usize, &mut [f32]) -> usize,
@@ -696,17 +721,18 @@ impl DepthDecoder {
         let mut start = 0;
         for (pass, size) in schedule(nc, MASKGIT_STEPS).into_iter().enumerate() {
             let mut computed;
+            let reveal = &order[start..start + size];
             let logits: &mut [f32] = match pass {
                 0 if first.is_some() => first.take().expect("the first pass"),
                 _ => {
-                    computed = self.logits(h, &codes, &masked, pool);
+                    computed = self.logits_of(projected, &codes, &masked, reveal, pool);
                     &mut computed
                 }
             };
-            for &c in &order[start..start + size] {
+            for &c in reveal {
                 codes[c] = pick(c, &mut logits[c * cs..(c + 1) * cs]);
             }
-            for &c in &order[start..start + size] {
+            for &c in reveal {
                 masked[c] = false;
             }
             start += size;
@@ -1172,7 +1198,7 @@ pub(crate) fn generate(
             let pool = lm.pool();
             // `pick` applies the codebook's penalties itself.
             let mut pick = |c: usize, l: &mut [f32]| audio[c].pick(l);
-            let mut codes = depth.frame(&hidden, &order(), None, &mut pick, pool);
+            let mut codes = depth.frame(&depth.project(&hidden, pool), &order(), None, &mut pick, pool);
             if codes.contains(&eos_code) {
                 codes.fill(eos_code);
                 mode = Mode::Text;
@@ -1353,7 +1379,7 @@ mod tests {
                     k::argmax(l)
                 };
                 // Teacher forced: the reference's frames are the history.
-                let got = dd.frame(&hidden[f * 2048..(f + 1) * 2048], &order[f * nc..(f + 1) * nc], None, &mut pick, Some(&pool));
+                let got = dd.frame(&dd.project(&hidden[f * 2048..(f + 1) * 2048], Some(&pool)), &order[f * nc..(f + 1) * nc], None, &mut pick, Some(&pool));
                 let want = &codes[f * nc..(f + 1) * nc];
                 // The reference stores an end-of-audio frame as all 2016.
                 equal += usize::from(if want.contains(&2016) { got.contains(&2016) } else { got == want });

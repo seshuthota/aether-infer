@@ -1139,7 +1139,8 @@ impl Duplex {
             (codes, f32::NAN, ended, true)
         } else {
             let h: Vec<f32> = lm.hidden().to_vec();
-            let first = self.depth().stop_logits(&h, pool);
+            let projected = self.depth().project(&h, pool);
+            let first = self.depth().stop_logits(&projected, pool);
             let r = self.depth().stop_score(&first);
             // `r >= bar`: the reference's `decide.fires` (non-strict).
             let ended = r >= self.opt.end_over;
@@ -1154,7 +1155,7 @@ impl Duplex {
                 let samplers = &mut self.samplers;
                 let mut pick = |c: usize, l: &mut [f32]| samplers[c].pick_suppressed(l, &[eos]);
                 let mut first = first;
-                codes = depth.frame(&h, &order, Some(first.as_mut_slice()), &mut pick, pool);
+                codes = depth.frame(&projected, &order, Some(first.as_mut_slice()), &mut pick, pool);
                 for (s, &c) in self.samplers.iter_mut().zip(&codes) {
                     s.accept(c);
                 }
@@ -1582,12 +1583,13 @@ pub fn bench(
         let mut d = Vec::with_capacity(runs);
         for _ in 0..runs {
             let t0 = Instant::now();
-            let first = depth_dec.stop_logits(&h, pool);
+            let projected = depth_dec.project(&h, pool);
+            let first = depth_dec.stop_logits(&projected, pool);
             std::hint::black_box(depth_dec.stop_score(&first));
             let order = random_order(codebooks, &mut rng);
             let mut pick = |c: usize, l: &mut [f32]| samplers[c].pick_suppressed(l, &[eos]);
             let mut logits = first;
-            std::hint::black_box(depth_dec.frame(&h, &order, Some(logits.as_mut_slice()), &mut pick, pool));
+            std::hint::black_box(depth_dec.frame(&projected, &order, Some(logits.as_mut_slice()), &mut pick, pool));
             d.push(t0.elapsed());
         }
         summarize(depth, "r + 2 MaskGIT passes + sampling", d, &mut parts);
@@ -1642,11 +1644,12 @@ pub fn bench(
                     let t2 = Instant::now();
                     let pool = model.pool();
                     let h: Vec<f32> = model.hidden().to_vec();
-                    let first = depth_dec.stop_logits(&h, pool);
+                    let projected = depth_dec.project(&h, pool);
+                    let first = depth_dec.stop_logits(&projected, pool);
                     let order = random_order(codebooks, &mut rng);
                     let mut pick = |c: usize, l: &mut [f32]| samplers[c].pick_suppressed(l, &[eos]);
                     let mut logits = first;
-                    std::hint::black_box(depth_dec.frame(&h, &order, Some(logits.as_mut_slice()), &mut pick, pool));
+                    std::hint::black_box(depth_dec.frame(&projected, &order, Some(logits.as_mut_slice()), &mut pick, pool));
                     split[2].push(t2.elapsed());
                     let t3 = Instant::now();
                     std::hint::black_box(codec.decode_next(&mut stream, &codes, pool));
@@ -1784,7 +1787,7 @@ mod tests {
                     li += 1;
                 }
                 2 => {
-                    let first = depth.stop_logits(&h, None);
+                    let first = depth.stop_logits(&depth.project(&h, None), None);
                     wr = wr.max((depth.stop_score(&first) - frame_r[fi]).abs());
                     if pi < pass_frame.len() && pass_frame[pi] == frame_k[fi] {
                         wl = wl.max(rel(&first, &pass0[pi * 12 * depth.codebook_size..(pi + 1) * 12 * depth.codebook_size]));
