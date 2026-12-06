@@ -1606,6 +1606,9 @@ pub fn bench(
             on_phase(depth, "paced");
             let tick = std::time::Duration::from_millis(80);
             let (start, mut d) = (Instant::now(), Vec::with_capacity(ticks));
+            // A paced tick's own parts (ear, step, depth decoder, codec), in
+            // the default order: what a tick costs beyond the parts timed alone.
+            let mut split: [Vec<std::time::Duration>; 4] = Default::default();
             for i in 0..ticks {
                 let t0 = Instant::now();
                 let out = if let Some(only_ear) = setup.paced_only_ear {
@@ -1627,11 +1630,16 @@ pub fn bench(
                     })
                 } else {
                     ear.push(&audio.mel, &audio.encoder, &chunk, None, &mut |_, _, _| {});
-                    engine.step(model, &row, 0.02, None)
+                    split[0].push(t0.elapsed());
+                    let t1 = Instant::now();
+                    let out = engine.step(model, &row, 0.02, None);
+                    split[1].push(t1.elapsed());
+                    out
                 }
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
                 std::hint::black_box(&out);
                 if setup.paced_speaking {
+                    let t2 = Instant::now();
                     let pool = model.pool();
                     let h: Vec<f32> = model.hidden().to_vec();
                     let first = depth_dec.stop_logits(&h, pool);
@@ -1639,7 +1647,10 @@ pub fn bench(
                     let mut pick = |c: usize, l: &mut [f32]| samplers[c].pick_suppressed(l, &[eos]);
                     let mut logits = first;
                     std::hint::black_box(depth_dec.frame(&h, &order, Some(logits.as_mut_slice()), &mut pick, pool));
+                    split[2].push(t2.elapsed());
+                    let t3 = Instant::now();
                     std::hint::black_box(codec.decode_next(&mut stream, &codes, pool));
+                    split[3].push(t3.elapsed());
                 }
                 d.push(t0.elapsed());
                 // The next tick is on the clock, not after this one's work: a
@@ -1658,6 +1669,12 @@ pub fn bench(
             };
             summarize(depth, what, d, &mut parts);
             parts.last_mut().expect("just pushed").late = late;
+            let names = ["paced: ear", "paced: listen step", "paced: r + passes + sampling", "paced: codec"];
+            for (name, v) in names.into_iter().zip(split) {
+                if !v.is_empty() {
+                    summarize(depth, name, v, &mut parts);
+                }
+            }
         }
     }
     Ok(parts)

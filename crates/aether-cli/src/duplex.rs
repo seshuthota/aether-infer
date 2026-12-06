@@ -443,7 +443,7 @@ fn run_bench(args: &Args, lm: &Path, mm: &Path, sidecar: &Path, setup: &aether::
             depth = p.depth;
         }
         println!("{:>6}  {:<34} {:>7.2} {:>7.2} {:>7.2}", p.depth, p.part, p.p50_ms, p.p95_ms, p.max_ms);
-        if p.part.starts_with("paced") {
+        if p.part.starts_with("paced tick") {
             println!("{:>6}  {:<34} {} of {} ticks over 80 ms", "", "", p.late, p.runs);
         }
     }
