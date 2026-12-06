@@ -547,7 +547,19 @@ typedef struct {
     float text_penalty;     /* the text sampler's repetition penalty; < 0: the sidecar's */
     int speech_top_k;       /* -1: the sidecar's; 0 the argmax (the reference's test input) */
     int backchannels;       /* -1 (default) the sidecar's (on), 0 off, 1 on */
+    int device;             /* AETHER_DUPLEX_AUTO (default) / _CPU / _GPU / _DSP */
+    const char *dsp_dir;    /* _DSP: a writable directory, as aether_open_dsp's dir */
 } AetherDuplexOptions;
+
+/* Where the LM's steps run (AetherDuplexOptions.device). AUTO: the GPU where
+ * this build and phone open it, else the CPU. On the GPU and the DSP, cores
+ * and kv_cache are unused (their own f32 cache; the ear and the speech run
+ * on all the CPU's cores). On the iQOO 13 the GPU is the fastest and the
+ * least energy a frame (plans/lfm3-duplex.md L8). */
+#define AETHER_DUPLEX_AUTO 0
+#define AETHER_DUPLEX_CPU 1
+#define AETHER_DUPLEX_GPU 2
+#define AETHER_DUPLEX_DSP 3
 
 /* Fills out with the defaults. */
 void aether_duplex_options_default(AetherDuplexOptions *out);
@@ -568,8 +580,8 @@ void aether_duplex_options_default(AetherDuplexOptions *out);
 typedef int (*AetherDuplexCallback)(const char *event, const float *pcm, size_t n_pcm, void *user);
 
 /* Opens a conversation on an LFM3-Audio GGUF (with its audio mmproj and the
- * sidecar). opts NULL: the defaults. On the CPU; one conversation per
- * handle, one call at a time. A model without the speech generator or a
+ * sidecar). opts NULL: the defaults (the GPU where it opens, else the
+ * CPU: opts.device). One conversation per handle, one call at a time. A model without the speech generator or a
  * sidecar without a prompt is AETHER_ERR_UNSUPPORTED / AETHER_ERR_LOAD. */
 int aether_duplex_open(const char *model, const char *mmproj, const char *sidecar,
                        const AetherDuplexOptions *opts, AetherDuplex **out);
@@ -609,6 +621,10 @@ int aether_duplex_ended(const AetherDuplex *d);
  * give the time left. 0 for NULL. Not during another call on d. */
 uint32_t aether_duplex_positions(const AetherDuplex *d);
 uint32_t aether_duplex_context(const AetherDuplex *d);
+
+/* Where the LM's steps run: AETHER_DUPLEX_CPU, _GPU or _DSP (what AUTO
+ * chose). 0 for NULL. */
+int aether_duplex_device(const AetherDuplex *d);
 
 /* A turn's tokens as text (the speech markers and the turn's end tokens
  * dropped, UTF-8 bytes), as the CLI's --json writes it. *n_bytes is the

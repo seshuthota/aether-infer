@@ -2447,7 +2447,22 @@ pub struct AetherDuplex {
     session: DuplexSession,
     /// The callback returned 0: the caller stopped it.
     stopped: bool,
+    /// Where the LM's steps run: `AETHER_DUPLEX_CPU`, `_GPU` or `_DSP`.
+    device: c_int,
 }
+
+/// [`AetherDuplexOptions::device`]: the GPU where this build and phone have
+/// it, else the CPU (the default).
+pub const AETHER_DUPLEX_AUTO: c_int = 0;
+/// The LM's steps on the CPU, on `cores`.
+pub const AETHER_DUPLEX_CPU: c_int = 1;
+/// The LM's steps on the GPU (Vulkan), the ear and the speech on the CPU's
+/// cores: on the iQOO 13 the fastest and the least energy a frame
+/// (plans/lfm3-duplex.md L8).
+pub const AETHER_DUPLEX_GPU: c_int = 2;
+/// The LM's steps on the Hexagon DSP (`dsp_dir`), the ear and the speech on
+/// the CPU's cores.
+pub const AETHER_DUPLEX_DSP: c_int = 3;
 
 /// What [`aether_duplex_open`] runs with. Fill it with
 /// [`aether_duplex_options_default`], then change fields; `size` says how
@@ -2479,6 +2494,14 @@ pub struct AetherDuplexOptions {
     pub speech_top_k: c_int,
     /// Murmurs: -1 (default) the sidecar's (on), 0 off, 1 on.
     pub backchannels: c_int,
+    /// Where the LM's steps run: `AETHER_DUPLEX_AUTO` (default: the GPU
+    /// where it opens, else the CPU), `_CPU`, `_GPU` or `_DSP`. On the GPU
+    /// and the DSP `cores` and `kv_cache` are unused (they keep their own
+    /// f32 cache; the ear and the speech run on all the CPU's cores).
+    pub device: c_int,
+    /// `AETHER_DUPLEX_DSP`'s writable directory for the DSP library, as
+    /// [`aether_open_dsp`]'s `dir`.
+    pub dsp_dir: *const c_char,
 }
 
 impl Default for AetherDuplexOptions {
@@ -2495,6 +2518,8 @@ impl Default for AetherDuplexOptions {
             text_penalty: -1.0,
             speech_top_k: -1,
             backchannels: -1,
+            device: AETHER_DUPLEX_AUTO,
+            dsp_dir: std::ptr::null(),
         }
     }
 }
@@ -2603,7 +2628,8 @@ unsafe fn duplex_arg<'a>(d: *mut AetherDuplex) -> Result<&'a mut AetherDuplex, c
 
 /// Opens a full-duplex conversation on an LFM3-Audio GGUF with its audio
 /// mmproj and the reference's sidecar (`duplex.json`, next to
-/// `earhead.safetensors`). On the CPU, one conversation per handle, one call
+/// `earhead.safetensors`). On the device `opts.device` names (by default the
+/// GPU where it opens, else the CPU), one conversation per handle, one call
 /// at a time. The weights, the clips and the ear head are the reference's
 /// non-commercial duplex release (docs/duplex.md): an app must load the
 /// user's own files and bundle none.
@@ -2658,13 +2684,23 @@ pub unsafe extern "C" fn aether_duplex_open(
             Ok(c) => c,
             Err(code) => return code,
         };
-        let backend = Backend::Cpu { cores };
-        let context = if o.context == 0 { 4096 } else { o.context as usize };
-        let load = LoadOptions { backend, context, mmproj: Some(PathBuf::from(mmproj)), kv_cache, ..Default::default() };
-        let model = match Model::load(path, &load) {
-            Ok(m) => m,
-            Err(e) => return error_code(&e),
+        let dsp_dir = match o.device {
+            AETHER_DUPLEX_DSP if o.dsp_dir.is_null() => {
+                set_error("AETHER_DUPLEX_DSP needs dsp_dir");
+                return AETHER_ERR_ARGUMENT;
+            }
+            // SAFETY: caller's contract.
+            AETHER_DUPLEX_DSP => match unsafe { str_arg(o.dsp_dir, "dsp_dir") } {
+                Ok(d) => Some(PathBuf::from(d)),
+                Err(code) => return code,
+            },
+            AETHER_DUPLEX_AUTO | AETHER_DUPLEX_CPU | AETHER_DUPLEX_GPU => None,
+            v => {
+                set_error(format!("device {v}: AETHER_DUPLEX_AUTO, _CPU, _GPU or _DSP"));
+                return AETHER_ERR_ARGUMENT;
+            }
         };
+        let context = if o.context == 0 { 4096 } else { o.context as usize };
         let dup = DuplexOptions {
             seed: (o.seed >= 0).then_some(o.seed as u64),
             start_over: (o.start_over >= 0.0).then_some(o.start_over),
@@ -2676,12 +2712,25 @@ pub unsafe extern "C" fn aether_duplex_open(
             speech_top_k: (o.speech_top_k >= 0).then_some((o.speech_top_k as usize).max(1)),
             offset: 1,
         };
-        let session = match DuplexSession::open(&model, sidecar, &dup) {
-            Ok(s) => s,
+        let open = |backend: Backend| {
+            let load = LoadOptions { backend, context, mmproj: Some(PathBuf::from(mmproj)), kv_cache, ..Default::default() };
+            DuplexSession::open(&Model::load(path, &load)?, sidecar, &dup)
+        };
+        let cpu = || Backend::Cpu { cores: cores.clone() };
+        let opened = match o.device {
+            // A GPU that fails to open (no `vulkan` in this build, no
+            // Vulkan or int8 dot products on the phone) leaves the CPU.
+            AETHER_DUPLEX_AUTO => open(Backend::Gpu).map(|s| (s, AETHER_DUPLEX_GPU)).or_else(|_| open(cpu()).map(|s| (s, AETHER_DUPLEX_CPU))),
+            AETHER_DUPLEX_CPU => open(cpu()).map(|s| (s, AETHER_DUPLEX_CPU)),
+            AETHER_DUPLEX_GPU => open(Backend::Gpu).map(|s| (s, AETHER_DUPLEX_GPU)),
+            _ => open(Backend::Dsp { dir: dsp_dir, threads: 6 }).map(|s| (s, AETHER_DUPLEX_DSP)),
+        };
+        let (session, device) = match opened {
+            Ok(v) => v,
             Err(e) => return error_code(&e),
         };
         // SAFETY: writable (caller's contract).
-        unsafe { *out = Box::into_raw(Box::new(AetherDuplex { session, stopped: false })) };
+        unsafe { *out = Box::into_raw(Box::new(AetherDuplex { session, stopped: false, device })) };
         AETHER_OK
     })
 }
@@ -2840,6 +2889,20 @@ pub unsafe extern "C" fn aether_duplex_positions(d: *const AetherDuplex) -> u32 
     // SAFETY: caller's contract.
     let d = unsafe { &*d };
     d.session.positions().min(u32::MAX as usize) as u32
+}
+
+/// Where the conversation's LM steps run: `AETHER_DUPLEX_CPU`, `_GPU` or
+/// `_DSP` (what `AETHER_DUPLEX_AUTO` chose). 0 for null.
+///
+/// # Safety
+/// `d` null or as [`aether_duplex_open`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_duplex_device(d: *const AetherDuplex) -> c_int {
+    if d.is_null() {
+        return 0;
+    }
+    // SAFETY: caller's contract.
+    unsafe { &*d }.device
 }
 
 /// The LM positions the conversation may use (the options' `context`). 0

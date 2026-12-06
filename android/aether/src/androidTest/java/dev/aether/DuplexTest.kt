@@ -60,11 +60,13 @@ class DuplexTest {
         var samples = 0
     }
 
-    @Test
-    fun theTurnsMatchTheCli() {
+    /** One conversation over the clip: the turns, the listening readings, and the open session after [Duplex.finish]. */
+    private data class Talk(val duplex: Duplex, val turns: List<Turn>, val listening: Int)
+
+    /** Pushes the clip in 80 ms blocks through a conversation on [device], then calls [check] before closing it. */
+    private fun talk(device: Duplex.Device, check: (Talk) -> Unit) {
         val files = listOf(model, mmproj, sidecar, head, clip, cli)
         assumeTrue("${files.joinToString()} missing; adb push them first", files.all { it.isFile })
-        val want = JSONObject(cli.readText())
         val samples = wav(clip)
         // A resumed activity keeps the vendor freezer off this process (see
         // DuplexTestActivity).
@@ -75,7 +77,12 @@ class DuplexTest {
         val turns = ArrayList<Turn>()
         var answer: Turn? = null
         var listening = 0
-        val duplex = Duplex.open(model.path, mmproj.path, sidecar.path, cores = "0-7", context = 8192, kvCache = Duplex.KvCache.F16)
+        val duplex = try {
+            Duplex.open(model.path, mmproj.path, sidecar.path, cores = "0-7", context = 8192, kvCache = Duplex.KvCache.F16, device = device)
+        } catch (e: Throwable) {
+            visible.finish()
+            throw e
+        }
         duplex.listener = object : Duplex.Listener {
             override fun onListening(frame: Int, pStart: Float, pAudioStart: Float, pBc: Float, started: Boolean, backchannel: Boolean) {
                 listening++
@@ -113,30 +120,53 @@ class DuplexTest {
                 at = end
             }
             duplex.finish()
-            assertEquals("the session's next frame (the CLI's `frames`)", want.getInt("frames"), duplex.frame())
-            assertFalse("the clip ends, the model does not close the turn", duplex.done())
-            val rows = want.getJSONArray("turns")
-            val answers = turns.filter { !it.backchannel }
-            assertEquals("turns", rows.length(), answers.size)
-            for (i in 0 until rows.length()) {
-                val row = rows.getJSONObject(i)
-                val t = answers[i]
-                assertEquals("turn $i start_s", row.getDouble("start_s"), t.start * 0.08, 0.005)
-                assertEquals("turn $i speech_frames", row.getInt("speech_frames"), (t.samples + 1_919) / 1_920)
-                assertEquals("turn $i ended_by_itself", row.getBoolean("ended_by_itself"), t.end != null)
-                assertEquals("turn $i text", row.getString("text"), duplex.detokenize(t.tokens.toIntArray()).trim())
-            }
-            // The live C ABI reads every row; the offline CLI hears its last one but does not read it.
-            assertEquals("listening readings", want.getJSONArray("listening").length() + 1, listening)
-            assertTrue("a turn is missing", answers.isNotEmpty())
-            // DE3: the room left. Every step feeds at least two rows (the user's and a
-            // frame), so the positions pass twice the steps and stay inside the context.
-            assertEquals("contextLength", 8192, duplex.contextLength)
-            assertTrue("positions ${duplex.positions} for ${duplex.frame()} frames", duplex.positions > 2 * (duplex.frame() - 1))
-            assertTrue("positions ${duplex.positions} inside the context", duplex.positions < duplex.contextLength - 256)
+            check(Talk(duplex, turns, listening))
         } finally {
             duplex.close()
             visible.finish()
         }
+    }
+
+    @Test
+    fun theTurnsMatchTheCli() = talk(Duplex.Device.CPU) { (duplex, turns, listening) ->
+        val want = JSONObject(cli.readText())
+        assertEquals(Duplex.Device.CPU, duplex.device)
+        assertEquals("the session's next frame (the CLI's `frames`)", want.getInt("frames"), duplex.frame())
+        assertFalse("the clip ends, the model does not close the turn", duplex.done())
+        val rows = want.getJSONArray("turns")
+        val answers = turns.filter { !it.backchannel }
+        assertEquals("turns", rows.length(), answers.size)
+        for (i in 0 until rows.length()) {
+            val row = rows.getJSONObject(i)
+            val t = answers[i]
+            assertEquals("turn $i start_s", row.getDouble("start_s"), t.start * 0.08, 0.005)
+            assertEquals("turn $i speech_frames", row.getInt("speech_frames"), (t.samples + 1_919) / 1_920)
+            assertEquals("turn $i ended_by_itself", row.getBoolean("ended_by_itself"), t.end != null)
+            assertEquals("turn $i text", row.getString("text"), duplex.detokenize(t.tokens.toIntArray()).trim())
+        }
+        // The live C ABI reads every row; the offline CLI hears its last one but does not read it.
+        assertEquals("listening readings", want.getJSONArray("listening").length() + 1, listening)
+        assertTrue("a turn is missing", answers.isNotEmpty())
+        // DE3: the room left. Every step feeds at least two rows (the user's and a
+        // frame), so the positions pass twice the steps and stay inside the context.
+        assertEquals("contextLength", 8192, duplex.contextLength)
+        assertTrue("positions ${duplex.positions} for ${duplex.frame()} frames", duplex.positions > 2 * (duplex.frame() - 1))
+        assertTrue("positions ${duplex.positions} inside the context", duplex.positions < duplex.contextLength - 256)
+    }
+
+    /**
+     * [Duplex.Device.AUTO] opens on the GPU here, and the GPU answers as the CPU does: the
+     * first answer at the same frame with the same text. Its speech's length is the
+     * sampler's (the CPU's own spread over seeds was 57-68 frames on this clip,
+     * `results/lfm3-duplex/phone-2026-12-06-gpu-output.md`), so it is not compared.
+     */
+    @Test
+    fun theGpuAnswersAsTheCpu() = talk(Duplex.Device.AUTO) { (duplex, turns, listening) ->
+        assumeTrue("AUTO chose ${duplex.device}: no GPU in this build or phone", duplex.device == Duplex.Device.GPU)
+        val want = JSONObject(cli.readText()).getJSONArray("turns").getJSONObject(0)
+        val first = turns.first { !it.backchannel }
+        assertEquals("start_s", want.getDouble("start_s"), first.start * 0.08, 0.005)
+        assertEquals("text", want.getString("text"), duplex.detokenize(first.tokens.toIntArray()).trim())
+        assertTrue("no listening readings", listening > 0)
     }
 }

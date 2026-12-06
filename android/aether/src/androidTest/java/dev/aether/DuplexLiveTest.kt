@@ -75,7 +75,7 @@ class DuplexLiveTest {
             assertEquals("steps", (frames - 1).toLong(), stats.steps)
             assertTrue("late ${stats.lateSteps} of ${stats.steps}", stats.lateSteps <= stats.steps && stats.maxStepMs > 0.0)
             assertTrue("live stats grow: $during then $stats", during.steps in 1..stats.steps)
-            android.util.Log.i("DuplexLiveTest", "frames $frames, positions ${duplex.positions}/${duplex.contextLength}, $stats")
+            android.util.Log.i("DuplexLiveTest", "on the ${duplex.device}: frames $frames, positions ${duplex.positions}/${duplex.contextLength}, $stats")
         } finally {
             duplex.close()
             visible.finish()

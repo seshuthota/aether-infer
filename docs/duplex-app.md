@@ -51,6 +51,7 @@ val duplex = Duplex.open(
     cores = "0-7",          // the phone's 8 cores; "" is one unpinned thread
     context = 4096,         // about 2.7 minutes; more costs KV memory
     kvCache = Duplex.KvCache.F16,
+    device = Duplex.Device.AUTO,  // the GPU where it opens, else the CPU (cores and kvCache are the CPU's)
 )
 duplex.listener = object : Duplex.Listener {
     override fun onListening(frame: Int, pStart: Float, pAudioStart: Float, pBc: Float, started: Boolean, backchannel: Boolean) {}

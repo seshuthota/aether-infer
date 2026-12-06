@@ -88,8 +88,9 @@ while [ "$waited" -lt "$timeout" ]; do
 done
 
 mkdir -p ../Aether/results/lfm3-duplex
-adbq pull "$out" ../Aether/results/lfm3-duplex/phone-2026-12-02-duplex-test.txt >/dev/null 2>&1 || true
-adbq pull "$dir/q1-cli.json" ../Aether/results/lfm3-duplex/phone-2026-12-02-q1-cli.json >/dev/null 2>&1 || true
+day=$(date +%F)
+adbq pull "$out" ../Aether/results/lfm3-duplex/phone-$day-duplex-test.txt >/dev/null 2>&1 || true
+adbq pull "$dir/q1-cli.json" ../Aether/results/lfm3-duplex/phone-$day-q1-cli.json >/dev/null 2>&1 || true
 echo "$text" | tail -40
 case "$text" in
     *"OK ("*) echo "D8: the AAR's Duplex gives the CLI's turn list"; exit 0 ;;

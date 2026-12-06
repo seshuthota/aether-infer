@@ -111,6 +111,18 @@ class Duplex private constructor(@Volatile private var handle: Long) : AutoClose
     /** The KV cache's element format (the C ABI's `AETHER_KV_*`). */
     enum class KvCache { F32, F16, Q8_0 }
 
+    /**
+     * Where the LM's steps run (the C ABI's `AETHER_DUPLEX_*`, in order). [AUTO]: the GPU
+     * where this build and phone open it, else the CPU. On the GPU and the DSP the ear and
+     * the speech run on all the CPU's cores, and `cores` and `kvCache` are unused. On the
+     * iQOO 13 the GPU is the fastest and the least energy a frame.
+     */
+    enum class Device { AUTO, CPU, GPU, DSP }
+
+    /** Where this conversation's LM steps run: [Device.CPU], [Device.GPU] or [Device.DSP] (what [Device.AUTO] chose). */
+    var device: Device = Device.CPU
+        private set
+
     /** Receives the steps' events; set it before [push] or [start]. */
     var listener: Listener? = null
 
@@ -479,7 +491,9 @@ class Duplex private constructor(@Volatile private var handle: Long) : AutoClose
          * reference's sidecar (`sidecar`: duplex.json, next to earhead.safetensors). [cores]
          * as in [Aether.open] ("" one unpinned thread; "0-7" one per core on an 8-core
          * phone). The rest default to the CLI's: the sidecar's thresholds and samplers, a
-         * 4096-token context (about 2.7 minutes) and the f32 KV cache.
+         * 4096-token context (about 2.7 minutes) and the f32 KV cache. [device] picks where
+         * the LM runs ([Device.AUTO]: the GPU where it opens, else the CPU); [Device.DSP]
+         * needs [dspDir], a writable directory for the DSP library (as [Aether.openDsp]'s).
          */
         fun open(
             model: String,
@@ -495,6 +509,8 @@ class Duplex private constructor(@Volatile private var handle: Long) : AutoClose
             textPenalty: Float = -1f,
             speechTopK: Int = -1,
             backchannels: Boolean = true,
+            device: Device = Device.AUTO,
+            dspDir: String? = null,
         ): Duplex {
             // The shim keeps the object for its callback, so it needs it before
             // the handle exists.
@@ -513,9 +529,12 @@ class Duplex private constructor(@Volatile private var handle: Long) : AutoClose
                 textPenalty,
                 speechTopK,
                 if (backchannels) 1 else 0,
+                device.ordinal,
+                dspDir?.toByteArray(),
                 duplex,
             )
             duplex.handle = handle
+            duplex.device = Device.entries[nativeDevice(handle)]
             duplex.contextLength = nativeContext(handle)
             duplex.cachedPositions = nativePositions(handle)
             return duplex
@@ -536,6 +555,8 @@ class Duplex private constructor(@Volatile private var handle: Long) : AutoClose
             textPenalty: Float,
             speechTopK: Int,
             backchannels: Int,
+            device: Int,
+            dspDir: ByteArray?,
             listener: Any?,
         ): Long
 
@@ -553,6 +574,9 @@ class Duplex private constructor(@Volatile private var handle: Long) : AutoClose
         private external fun nativePositions(handle: Long): Int
         @JvmStatic
         private external fun nativeContext(handle: Long): Int
+
+        @JvmStatic
+        private external fun nativeDevice(handle: Long): Int
         @JvmStatic
         private external fun nativeDetokenize(handle: Long, tokens: IntArray, n: Int): ByteArray
         @JvmStatic

@@ -1,7 +1,7 @@
 /* Pushes a 16 kHz mono WAV through aether_duplex_* exactly as an app would, and prints
  * the turns as the CLI's --json writes them (crates/aether-capi/include/aether.h):
  *   cc -O2 -Iinclude examples/c/duplex.c -Ltarget/release -laether -o duplex
- *   LD_LIBRARY_PATH=target/release ./duplex MODEL MMPROJ SIDECAR IN.wav [CORES]
+ *   LD_LIBRARY_PATH=target/release ./duplex MODEL MMPROJ SIDECAR IN.wav [CORES] [auto|cpu|gpu|dsp:DIR]
  * The model, the sidecar and the clip are the reference's non-commercial duplex release
  * (docs/duplex.md); this is a smoke test of the ABI, not a shipped program. */
 #include <stdint.h>
@@ -116,7 +116,7 @@ static int on_event(const char *event, const float *pcm, size_t n, void *user) {
 
 int main(int argc, char **argv) {
     if (argc < 5) {
-        fprintf(stderr, "usage: %s MODEL MMPROJ SIDECAR IN.wav [CORES]\n", argv[0]);
+        fprintf(stderr, "usage: %s MODEL MMPROJ SIDECAR IN.wav [CORES] [auto|cpu|gpu|dsp:DIR]\n", argv[0]);
         return 2;
     }
     size_t n = 0;
@@ -127,6 +127,11 @@ int main(int argc, char **argv) {
     o.context = 8192;
     o.kv_cache = AETHER_KV_F16;
     o.cores = argc > 5 ? argv[5] : NULL;
+    const char *dev = argc > 6 ? argv[6] : "auto";
+    if (!strcmp(dev, "cpu")) o.device = AETHER_DUPLEX_CPU;
+    else if (!strcmp(dev, "gpu")) o.device = AETHER_DUPLEX_GPU;
+    else if (!strncmp(dev, "dsp:", 4)) { o.device = AETHER_DUPLEX_DSP; o.dsp_dir = dev + 4; }
+    else if (strcmp(dev, "auto")) { fprintf(stderr, "device %s: auto, cpu, gpu or dsp:DIR\n", dev); free(samples); return 2; }
     AetherDuplex *d = NULL;
     if (aether_duplex_open(argv[1], argv[2], argv[3], &o, &d) != AETHER_OK) {
         fprintf(stderr, "open: %s\n", aether_last_error());
@@ -147,8 +152,10 @@ int main(int argc, char **argv) {
     }
     static const char *ended[] = {"audio ended", "closed by the model", "context full", "stopped"};
     int why = aether_duplex_ended(d);
-    printf("frames %u, positions %u of %u, %s\n", aether_duplex_frame(d), aether_duplex_positions(d), aether_duplex_context(d),
-           why >= 0 && why <= 3 ? ended[why] : "?");
+    static const char *devices[] = {"?", "cpu", "gpu", "dsp"};
+    int on = aether_duplex_device(d);
+    printf("frames %u, positions %u of %u, %s, on the %s\n", aether_duplex_frame(d), aether_duplex_positions(d), aether_duplex_context(d),
+           why >= 0 && why <= 3 ? ended[why] : "?", on >= 1 && on <= 3 ? devices[on] : "?");
     aether_duplex_close(d);
     free(samples);
     return 0;

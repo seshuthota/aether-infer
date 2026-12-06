@@ -978,13 +978,14 @@ static int duplex_event(const char *json, const float *pcm, size_t n, void *user
 JNIEXPORT jlong JNICALL
 Java_dev_aether_Duplex_nativeOpen(JNIEnv *env, jclass cls, jbyteArray model, jbyteArray mmproj, jbyteArray sidecar, jint context,
                                   jint kv_cache, jbyteArray cores, jlong seed, jfloat start_over, jfloat end_over, jfloat bc_gain,
-                                  jfloat text_penalty, jint speech_top_k, jint backchannels, jobject listener) {
+                                  jfloat text_penalty, jint speech_top_k, jint backchannels, jint device, jbyteArray dsp_dir,
+                                  jobject listener) {
     (void)cls;
     if (!listener) {
         (*env)->ThrowNew(env, (*env)->FindClass(env, "java/io/IOException"), "duplex: no listener");
         return 0;
     }
-    char *m = cstr(env, model), *p = cstr(env, mmproj), *s = cstr(env, sidecar), *c = cstr(env, cores);
+    char *m = cstr(env, model), *p = cstr(env, mmproj), *s = cstr(env, sidecar), *c = cstr(env, cores), *dd = cstr(env, dsp_dir);
     AetherDuplexOptions o;
     aether_duplex_options_default(&o);
     o.context = (uint32_t)context;
@@ -997,12 +998,15 @@ Java_dev_aether_Duplex_nativeOpen(JNIEnv *env, jclass cls, jbyteArray model, jby
     o.text_penalty = text_penalty;
     o.speech_top_k = speech_top_k;
     o.backchannels = backchannels;
+    o.device = device;
+    o.dsp_dir = dd;
     AetherDuplex *d = NULL;
     int code = aether_duplex_open(m, p, s, &o, &d);
     free(m);
     free(p);
     free(s);
     free(c);
+    free(dd);
     if (code != AETHER_OK) {
         throw_error(env);
         return 0;
@@ -1080,6 +1084,13 @@ Java_dev_aether_Duplex_nativePositions(JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
     (void)cls;
     return (jint)aether_duplex_positions(((DuplexHandle *)(intptr_t)handle)->d);
+}
+
+JNIEXPORT jint JNICALL
+Java_dev_aether_Duplex_nativeDevice(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    return (jint)aether_duplex_device(((DuplexHandle *)(intptr_t)handle)->d);
 }
 
 JNIEXPORT jint JNICALL

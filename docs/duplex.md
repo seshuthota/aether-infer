@@ -2,7 +2,8 @@
 
 A conversation, not a turn: the model listens to 16 kHz audio as it arrives,
 answers in speech and text when it hears a question, and murmurs ("mm-hmm")
-while it listens. Everything runs in one stream of 80 ms steps, on the CPU.
+while it listens. Everything runs in one stream of 80 ms steps: the LM on the
+CPU, the GPU or the DSP, the ear and the speech on the CPU.
 
 The model is `MAdel121/LFM3-Audio-2B-Full-Duplex` (LiquidAI's LFM3-Audio-2B
 with a LoRA adapter and an ear head), on reference commit `6e1cdbc`. The base
@@ -196,8 +197,10 @@ offline run where the audio ends, so its last listening row is heard but not
 read, as the reference's offline loop does; a live stream leaves it unset.
 `settings()` reports the values the session runs with; `detokenize` turns a
 turn's tokens into text, dropping the speech markers (the reference's
-`skip_special_tokens`). The session runs on the CPU; the GPU and the DSP
-refuse it (`Unsupported`) for now.
+`skip_special_tokens`). The session runs on the CPU, or with its LM steps on
+the GPU (`Backend::Gpu`, LFM3's per-layer path) or the DSP (`Backend::Dsp`);
+the ear and the speech run on the CPU's cores either way. The CLI's `-dev gpu`
+/ `-dev dsp` choose them.
 
 ## The AAR and the C ABI
 
@@ -206,7 +209,10 @@ The C ABI (`crates/aether-capi/include/aether.h`) mirrors the Rust API:
 - `aether_duplex_open(model, mmproj, sidecar, opts, &d)`, with an
   `AetherDuplexOptions` filled by `aether_duplex_options_default`: the
   context, the KV cache's format, the cores, the seed, the two bars, a
-  murmur's gain, the text penalty, the speech top-k and murmurs. (A
+  murmur's gain, the text penalty, the speech top-k, murmurs, and the
+  `device`: `AETHER_DUPLEX_AUTO` (the default: the GPU where the build and
+  the phone open it, else the CPU), `_CPU`, `_GPU` or `_DSP` (with
+  `dsp_dir`); `aether_duplex_device(d)` says which one it got. (A
   size-prefixed struct, as `AetherOptions`, rather than the plan's
   `opts_json`: the C ABI has no JSON parser, and C callers get the schema
   in the header.)
@@ -231,7 +237,8 @@ The C ABI (`crates/aether-capi/include/aether.h`) mirrors the Rust API:
   and `frames 131, positions 294 of 8192, audio ended`.
 
 Kotlin `dev.aether.Duplex` in the AAR wraps it: `Duplex.open(model, mmproj,
-sidecar, cores, context, kvCache, ...)` and a `Listener` with the same
+sidecar, cores, context, kvCache, ..., device)` (`Duplex.Device.AUTO` by
+default; `duplex.device` is the one it got) and a `Listener` with the same
 events (`onListening`, `onText`, `onTurnStart`, `onTurnEnd`, `onAudio`).
 `push`/`finish` drive it from a file; `start(input, output, usage)`/`stop()`
 run the microphone (`AudioRecord`, `VOICE_COMMUNICATION`, 16 kHz mono
@@ -290,7 +297,13 @@ The reference is the only oracle: its Python (`duplex/conversation.py`,
   `VOICE_COMMUNICATION` source may be enough; it is not measured yet.
 - **English, research use.** The reference's prompt and clips are English;
   the license is non-commercial.
-- **CPU only for now.** On the phone (iQOO 13, 8 threads) the quantized
+- **The devices.** On the iQOO 13 the GPU is the default and the best
+  route: a listening step 30 / 41 / 50 ms at 2000 / 6000 / 12000 positions,
+  119-143 mJ a frame on battery, no late ticks; the DSP (nominal clock vote)
+  48-58 ms and 144-207 mJ; the CPU is the slowest and the hottest
+  (`plans/lfm3-duplex.md`, L8). The GPU's reply on `q1` is the CPU's (start
+  and text); its length is the sampler's, as across seeds on the CPU. On
+  the CPU (8 threads) the quantized
   configuration (Q4_0 LM, Q8_0 mmproj, f16 KV) runs a listening step in
   33-57 ms and a speaking frame in 45-72 ms at 0-6000 positions: 1.2-1.8x
   real time end to end, depending on the phone's temperature. **Q4_K_M**

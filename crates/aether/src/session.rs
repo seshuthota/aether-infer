@@ -738,6 +738,20 @@ impl GpuSession {
     }
 
     pub(crate) fn open_with(path: &Path, max_seq: usize, opt: crate::model::gpu::Options) -> io::Result<GpuSession> {
+        // The Adreno driver's shader compiler (vkCreateComputePipelines,
+        // all of them made here) overflowed an Android app thread's 1 MB
+        // stack on LFM3's pipelines (DuplexTest, 2026-12-06): open on a
+        // thread of our own with room to spare (reserved, not committed).
+        std::thread::scope(|s| {
+            let open = std::thread::Builder::new().name("aether-gpu-open".into()).stack_size(32 << 20);
+            match open.spawn_scoped(s, || GpuSession::open_on_this_thread(path, max_seq, opt))?.join() {
+                Ok(r) => r,
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        })
+    }
+
+    fn open_on_this_thread(path: &Path, max_seq: usize, opt: crate::model::gpu::Options) -> io::Result<GpuSession> {
         let (config, weights, g) = gguf::load(path, max_seq)?;
         let text = Text::from_gguf(&g)?;
         config.device_path().map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;

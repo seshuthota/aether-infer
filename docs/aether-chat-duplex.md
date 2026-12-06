@@ -482,7 +482,9 @@ main app's (a test install must not touch the user's imported files).
   duplex model would need its own budget and memory measurement).
 - Speaker mode with echo cancellation (`AcousticEchoCanceler` on the
   `VOICE_COMMUNICATION` source): the engine plan's "later".
-- Duplex on the GPU or DSP (engine plan 7).
+- Choosing the device in the app: `Duplex.open` defaults to the GPU where it
+  opens, else the CPU (`Duplex.Device`; engine plan L8), and the app keeps
+  that default.
 - Continuing a talk after it ends (the KV only grows; a rollover past the
   context is engine work not planned).
 - Downloading the files from anywhere.
