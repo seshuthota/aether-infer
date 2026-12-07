@@ -68,7 +68,7 @@ Keep it opt-in. Do not change the default; report and let the user decide.
     cargo clippy --workspace --all-targets -- -D warnings
     cargo clippy --workspace --target aarch64-linux-android --all-targets -- -D warnings
     cargo clippy -p aether-infer --all-targets --features vulkan -- -D warnings
-    # PC (takes more than 10 minutes: run it in the background)
+    # PC (about an hour: run it in the background, with no time limit)
     cargo test --release -p aether-infer --lib --features vulkan -- lfm3_duplex lfm3_audio_depth --test-threads=1
     # phone binary
     cargo build --release --target aarch64-linux-android -p aether-cli --features vulkan
