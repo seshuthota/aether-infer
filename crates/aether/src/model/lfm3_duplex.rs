@@ -127,6 +127,12 @@ pub(crate) struct DuplexOptions {
     pub speech_penalty: f32,
     pub speech_window: usize,
     pub seed: u64,
+    /// A frame's codec runs a tick late, beside the next step's LM call,
+    /// where the LM steps off the CPU ([`SpeechLm::overlaps`]): 80 ms more
+    /// playback delay, the codec off the tick's critical path. A turn's last
+    /// samples still come before its `TurnEnd` (the stop frame flushes
+    /// without decoding). On unless `AETHER_LATE_CODEC=0`.
+    pub late_codec: bool,
 }
 
 impl Default for DuplexOptions {
@@ -146,6 +152,8 @@ impl Default for DuplexOptions {
             speech_penalty: 1.1,
             speech_window: 4096,
             seed: 0,
+            // `AETHER_LATE_CODEC=0`: in its own tick (the A/B against S2).
+            late_codec: std::env::var("AETHER_LATE_CODEC").map_or(true, |v| v != "0"),
         }
     }
 }
@@ -537,6 +545,13 @@ struct Overlay {
     stream: Option<CodecStream>,
 }
 
+/// An own frame whose codec runs a tick late, on the voice's stream, at
+/// its turn's gain.
+struct Held {
+    codes: Vec<usize>,
+    gain: f32,
+}
+
 /// A duplex conversation: the step machine, the mmproj's speech parts
 /// (depth decoder and codec, which never change) and an optional backchannel
 /// head. The LM is handed to each step, so the owner can keep it in the same
@@ -582,6 +597,12 @@ pub(crate) struct Duplex {
     clip_turn: bool,
     // the codec
     voice: Option<CodecStream>,
+    /// The last own frame, decoded at the next step ([`DuplexOptions::late_codec`]).
+    held: Option<Held>,
+    /// This step's held frame: decoded beside its first LM call, or at its end.
+    due: Option<Held>,
+    /// The held frames' samples, ahead of the step's own.
+    late_audio: Vec<f32>,
     // the backchannel head and what it reads
     head: Option<Head>,
     ear_feats: VecDeque<Vec<f32>>,
@@ -647,6 +668,9 @@ impl Duplex {
             forced: VecDeque::new(),
             clip_turn: false,
             voice: None,
+            held: None,
+            due: None,
+            late_audio: Vec::new(),
             head,
             ear_feats: VecDeque::new(),
             rms: VecDeque::new(),
@@ -682,6 +706,15 @@ impl Duplex {
     /// The mmproj's codec decoder.
     fn codec(&self) -> &CodecDecoder {
         &speech_of(&self.audio).1
+    }
+
+    /// Hold `codes` for the next step's codec, as an own frame does with
+    /// [`DuplexOptions::late_codec`] (the bench's paced speaking ticks).
+    #[cfg(feature = "internals")]
+    fn hold(&mut self, codes: &[usize]) {
+        let media = Arc::clone(&self.audio);
+        self.voice.get_or_insert_with(|| speech_of(&media).1.stream());
+        self.held = Some(Held { codes: codes.to_vec(), gain: 1.0 });
     }
 
     /// The frame index of the next step (the reference's `seq.k`).
@@ -721,6 +754,7 @@ impl Duplex {
         }
         self.rms.push_back(chunk_rms);
         let mut out = StepOut::default();
+        self.due = self.held.take();
         loop {
             match self.next_slot() {
                 Slot::Closed => break,
@@ -739,7 +773,30 @@ impl Duplex {
                 Slot::Silence => unreachable!("a listening step fills the silence slot"),
             }
         }
+        // A step without an LM call (a forced clip frame) decodes it here.
+        self.decode_due(pool.or_else(|| lm.pool()));
+        self.prepend_late(&mut out);
         Ok(out)
+    }
+
+    /// Decode this step's held frame now, in order on the voice's stream
+    /// (before anything else touches it).
+    fn decode_due(&mut self, pool: Option<&ThreadPool>) {
+        if let Some(h) = self.due.take() {
+            let media = Arc::clone(&self.audio);
+            let codec = &speech_of(&media).1;
+            let stream = self.voice.as_mut().expect("a held frame keeps its voice open");
+            self.late_audio.extend(codec.decode_next(stream, &h.codes, pool).iter().map(|&v| v * h.gain));
+        }
+    }
+
+    /// The held frames' samples go ahead of the step's own.
+    fn prepend_late(&mut self, out: &mut StepOut) {
+        if !self.late_audio.is_empty() {
+            let mut audio = std::mem::take(&mut self.late_audio);
+            audio.append(&mut out.audio);
+            out.audio = audio;
+        }
     }
 
     /// The end of the audio: flush the open codec stream (the 480 samples a
@@ -747,6 +804,10 @@ impl Duplex {
     /// does when the input runs out.
     pub(crate) fn finish(&mut self) -> StepOut {
         let mut out = StepOut::default();
+        if self.due.is_none() {
+            self.due = self.held.take();
+        }
+        self.decode_due(None);
         let voice = self.voice.take();
         let overlay = self.overlay.take();
         let gain = self.turn_gain();
@@ -769,6 +830,7 @@ impl Duplex {
         }
         self.clip_turn = false;
         self.forced.clear();
+        self.prepend_late(&mut out);
         out
     }
 
@@ -836,7 +898,18 @@ impl Duplex {
         if pos + n > self.context {
             return Err(format!("the conversation passed its context ({pos} + {n} > {} positions): widen it", self.context));
         }
-        let logits = lm.step_inputs(&inputs, pos)?.to_vec();
+        // A held frame's codec runs beside the call.
+        let logits = match self.due.take() {
+            Some(h) => {
+                let media = Arc::clone(&self.audio);
+                let codec = &speech_of(&media).1;
+                let stream = self.voice.as_mut().ok_or("duplex: a held frame without its voice")?;
+                let late = &mut self.late_audio;
+                let mut beside = |pool: Option<&ThreadPool>| late.extend(codec.decode_next(stream, &h.codes, pool).iter().map(|&v| v * h.gain));
+                lm.step_inputs_beside(&inputs, pos, &mut beside)?.to_vec()
+            }
+            None => lm.step_inputs(&inputs, pos)?.to_vec(),
+        };
         self.pos += n;
         self.pending.clear();
         self.logits.clear();
@@ -1072,6 +1145,7 @@ impl Duplex {
         if self.closed {
             // The reference closes the voice at a text slot (`Session._put_text`);
             // its live loop drops the flush, we hand it to this step.
+            self.decode_due(None);
             let voice = self.voice.take();
             let gain = self.turn_gain();
             let media = Arc::clone(&self.audio);
@@ -1199,19 +1273,26 @@ impl Duplex {
             };
             (codes, r, ended, false)
         };
-        // The codec runs on the LM's threads.
+        // The codec runs on the LM's threads; a tick late beside the next LM
+        // call where that overlaps. A frame not yet decoded goes first.
         let pool = pool.or_else(|| lm.pool());
+        self.decode_due(pool);
+        let late = self.opt.late_codec && lm.overlaps() && !ended;
         self.put_own(&codes, out)?;
         self.last_own = Some(k);
         let gain = self.turn_gain();
         let media = Arc::clone(&self.audio);
         let codec = &speech_of(&media).1;
         let stream = self.voice.get_or_insert_with(|| codec.stream());
-        let samples = if ended { codec.finish(stream) } else { codec.decode_next(stream, &codes, pool) };
-        if ended {
-            self.voice = None;
+        if late {
+            self.held = Some(Held { codes: codes.clone(), gain });
+        } else {
+            let samples = if ended { codec.finish(stream) } else { codec.decode_next(stream, &codes, pool) };
+            if ended {
+                self.voice = None;
+            }
+            out.audio.extend(samples.iter().map(|&s| s * gain));
         }
-        out.audio.extend(samples.iter().map(|&s| s * gain));
         out.frame = Some(FrameOut { k, codes, r, ended });
         if ended {
             // A forced end frame closes the clip's turn at its frame, as
@@ -1308,6 +1389,10 @@ pub struct BenchSetup {
     /// LM (`Some(true)`: the ear alone), to split the tick's power. `None`:
     /// both.
     pub paced_only_ear: Option<bool>,
+    /// A paced speaking tick's codec runs a tick late, beside the next
+    /// tick's LM call ([`DuplexOptions::late_codec`]), where the LM steps
+    /// off the CPU.
+    pub late_codec: bool,
 }
 
 /// The duplex LM on the DSP (LFM3 on Gemma's DSP path): one step's rows as
@@ -1393,6 +1478,15 @@ impl SpeechLm for GpuDuplexLm {
 
     fn step_inputs(&mut self, inputs: &[Input<'_>], pos: usize) -> Result<&[f32], String> {
         gpu_step_inputs(&mut self.s, inputs, pos, self.rows)
+    }
+
+    fn overlaps(&self) -> bool {
+        true
+    }
+
+    fn step_inputs_beside(&mut self, inputs: &[Input<'_>], pos: usize, beside: &mut (dyn FnMut(Option<&ThreadPool>) + Send)) -> Result<&[f32], String> {
+        let (s, rows) = (&mut self.s, self.rows);
+        crate::model::lfm3_audio::step_beside(self.pool.as_ref(), beside, move || gpu_step_inputs(s, inputs, pos, rows))
     }
 }
 
@@ -1717,10 +1811,14 @@ pub fn bench(
                     let mut pick = |c: usize, l: &mut [f32]| samplers[c].pick_suppressed(l, &[eos]);
                     std::hint::black_box(bench_frame(model, depth_dec, &h, &order, &mut pick).map_err(io::Error::other)?);
                     split[2].push(t2.elapsed());
-                    let t3 = Instant::now();
-                    let pool = model.pool();
-                    std::hint::black_box(codec.decode_next(&mut stream, &codes, pool));
-                    split[3].push(t3.elapsed());
+                    if setup.late_codec && model.overlaps() {
+                        engine.hold(&codes);
+                    } else {
+                        let t3 = Instant::now();
+                        let pool = model.pool();
+                        std::hint::black_box(codec.decode_next(&mut stream, &codes, pool));
+                        split[3].push(t3.elapsed());
+                    }
                 }
                 d.push(t0.elapsed());
                 // The next tick is on the clock, not after this one's work: a

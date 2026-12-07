@@ -1744,6 +1744,22 @@ impl crate::model::lfm3_audio::SpeechLm for GpuLm<'_> {
     fn step_inputs(&mut self, inputs: &[crate::model::lfm3_audio::Input<'_>], pos: usize) -> Result<&[f32], String> {
         crate::model::lfm3_duplex::gpu_step_inputs(self.s, inputs, pos, crate::model::lfm3_duplex::GpuRows::Few)
     }
+
+    fn overlaps(&self) -> bool {
+        true
+    }
+
+    fn step_inputs_beside(
+        &mut self,
+        inputs: &[crate::model::lfm3_audio::Input<'_>],
+        pos: usize,
+        beside: &mut (dyn FnMut(Option<&ThreadPool>) + Send),
+    ) -> Result<&[f32], String> {
+        let s = &mut *self.s;
+        crate::model::lfm3_audio::step_beside(self.pool, beside, move || {
+            crate::model::lfm3_duplex::gpu_step_inputs(s, inputs, pos, crate::model::lfm3_duplex::GpuRows::Few)
+        })
+    }
 }
 
 /// A DSP session's LM for LFM3-Audio's speech replies

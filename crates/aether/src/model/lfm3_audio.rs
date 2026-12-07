@@ -1137,6 +1137,36 @@ pub(crate) trait SpeechLm {
             Input::Embed(row) => self.step_embed(row, pos + last),
         }
     }
+
+    /// Whether [`SpeechLm::step_inputs_beside`] runs its CPU work while the
+    /// step computes (the step is off the CPU), rather than before it.
+    fn overlaps(&self) -> bool {
+        false
+    }
+
+    /// [`SpeechLm::step_inputs`] with `beside(pool)` run on [`SpeechLm::pool`]'s
+    /// threads: while the step computes where [`SpeechLm::overlaps`],
+    /// otherwise before it.
+    fn step_inputs_beside(&mut self, inputs: &[Input<'_>], pos: usize, beside: &mut (dyn FnMut(Option<&ThreadPool>) + Send)) -> Result<&[f32], String> {
+        beside(self.pool());
+        self.step_inputs(inputs, pos)
+    }
+}
+
+/// [`SpeechLm::step_inputs_beside`] for an LM whose step runs off the CPU
+/// (a GPU's): `step` on a thread of its own while `beside(pool)` runs on
+/// this one (the pool's share 0 is the calling thread).
+#[cfg(feature = "vulkan")]
+pub(crate) fn step_beside<'s>(
+    pool: Option<&ThreadPool>,
+    beside: &mut (dyn FnMut(Option<&ThreadPool>) + Send),
+    step: impl FnOnce() -> Result<&'s [f32], String> + Send,
+) -> Result<&'s [f32], String> {
+    std::thread::scope(|sc| {
+        let h = sc.spawn(step);
+        beside(pool);
+        h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+    })
 }
 
 impl SpeechLm for super::Transformer {
