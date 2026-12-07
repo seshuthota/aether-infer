@@ -1657,6 +1657,16 @@ overlap its own step.
   of tick p50 at 2000 and 6000, -4 to -6 ms at 12000, p95 mixed, perhaps
   4-7% more energy a frame; no depth fits 80 ms because of it. Not worth
   its 80 ms of playback delay as a default: opt-in.
+- **S3's kernel, 2026-12-08** (`duplex-depth-gpu`, 0b8a196; report in
+  `results/lfm3-duplex/s3-q8-kernel/REPORT.md`). A transposed Q8_0 few-row
+  kernel (`q8_0_gemv_t_q8`, `MatQT`'s layout) reads each weight once for all
+  12 slots: gate_up 0.7-1.0 → 0.3 ms, 12 heads 3.2-3.5 → 1.4, a frame alone
+  on the phone 19.6 ms against the CPU's 6.7 (best clean leg 18.2, from
+  about 25). Below the gate's target of 10 but above its stop line of 15:
+  stopped there. The int8 dot of 12 slots, not the read pattern, binds (at
+  4 slots the same kernel reaches ~27 GB/s of traffic but reads the weights
+  three times, 17-22 ms a frame); recording is 0.1 ms a pass, so
+  pre-recording cannot close the gap. Still opt-in, not worth enabling.
 
 ## 5. Things that must match exactly (from the reference)
 
