@@ -1490,6 +1490,22 @@ impl Gpu {
         Kernel::with_spec(self, crate::spirv!("q4_0_gemv_t_q8"), 4, 16, &[ks, nt])
     }
 
+    /// The few-row Q8_0 product on the transposed layout (`shaders/q8_0_gemv_t_q8.comp`): `nt` tokens of x
+    /// quantized to 8 bits (`quant_x.comp`'s plain order) against a [`MatQT`] Q8_0 matrix, a thread a row, `wg` rows
+    /// and `ks` splits a workgroup, `bc` pieces of x staged together; with `accum` it adds to `out`. Push: rows, nb,
+    /// tokens (at most `nt`) and the output's row stride (0: rows). Dispatch ceil(rows / `wg`). Needs
+    /// [`Info::int_dot`].
+    pub fn q8_0_gemv_t_q8_kernel(&self, accum: bool, ks: u32, nt: u32, bc: u32, wg: u32) -> Result<Kernel> {
+        if !self.info.int_dot {
+            return Err("q8_0_gemv_t_q8 needs int8 dot products (VK_KHR_shader_integer_dot_product)".into());
+        }
+        assert!((1..=12).contains(&nt), "1 to 12 tokens");
+        assert!((1..=32).contains(&bc), "1 to 32 pieces staged");
+        assert!((16..=256).contains(&wg) && wg.is_power_of_two(), "16 to 256 rows a workgroup, a power of two");
+        assert!(wg * ks <= 1024, "at most 1024 threads a workgroup");
+        Kernel::with_spec(self, crate::spirv!("q8_0_gemv_t_q8"), 4, 16, &[ks, nt, accum.into(), bc, wg])
+    }
+
     /// [`Gpu::q4_0_gemv_t_q8_kernel`] with a thread taking 4 rows
     /// (`shaders/q4_0_gemv_t4_q8.comp`: 16-byte weight loads, 256 rows a
     /// workgroup; dispatch ceil(rows / 256)): faster for tall matrices,
@@ -2226,6 +2242,30 @@ mod tests {
                     gpu.qx_gemv_q8(&k, &m, &part, n, &out, 1).unwrap();
                     let (_, rel) = crate::testutil::max_errors(&out.as_slice::<f32>()[..n * rows], &want[t0 * rows..(t0 + n) * rows]);
                     assert!(rel < 1e-6 * (cols as f32).sqrt().max(4.0), "{} {name}, {nt} a dispatch, tokens {t0}..{}: rel {rel:.2e}", dir.display(), t0 + n);
+                }
+            }
+            // The transposed few-row kernel (`q8_0_gemv_t_q8.comp`, MatQT's
+            // layout) against the same reference: the Q8_0 depth decoder's
+            // product, up to its 12 slots a dispatch.
+            if let Weight::Q8_0(_) = &w {
+                let mt = MatQT::new(&gpu, &w, rows).unwrap();
+                for (nt, ks, bc) in [(1usize, 1u32, 32u32), (3, 4, 32), (8, 4, 32), (12, 4, 32), (12, 1, 4)] {
+                    let k = gpu.q8_0_gemv_t_q8_kernel(false, ks, nt as u32, bc, 64).unwrap();
+                    for t0 in (0..tokens).step_by(nt) {
+                        let n = (tokens - t0).min(nt);
+                        let mut part = gpu.buffer(n * nb * 48).unwrap();
+                        part.as_mut_slice::<u8>().copy_from_slice(&xq.as_slice::<u8>()[t0 * nb * 48..(t0 + n) * nb * 48]);
+                        let out = gpu.buffer(n * rows * 4).unwrap();
+                        let push: Vec<u8> = [rows as u32, nb as u32, n as u32, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+                        gpu.run(&k, &[&mt.q, &mt.s, &part, &out], &push, [rows.div_ceil(64) as u32, 1, 1], 1).unwrap();
+                        let (_, rel) = crate::testutil::max_errors(&out.as_slice::<f32>()[..n * rows], &want[t0 * rows..(t0 + n) * rows]);
+                        assert!(
+                            rel < 1e-6 * (cols as f32).sqrt().max(4.0),
+                            "{} {name}, transposed {nt} a dispatch at KS {ks}, BC {bc}, tokens {t0}..{}: rel {rel:.2e}",
+                            dir.display(),
+                            t0 + n
+                        );
+                    }
                 }
             }
             // The prefill product: the same codes in the order of nibble

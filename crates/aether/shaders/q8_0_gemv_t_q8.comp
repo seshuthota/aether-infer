@@ -1,0 +1,84 @@
+#version 450
+#extension GL_EXT_spirv_intrinsics : require
+// out[t][row] = W[row] · x[t] for a Q8_0 matrix W in `MatQT`'s layout (8
+// words a 32-value piece, row-interleaved: word h of block b of row r at
+// (8b + h) · rows4 + r, the block's f16 scale at b · rows4 + r) and up to
+// NT tokens of x quantized to 8 bits (quant_x.comp, plain order), in int8
+// dot products. The work split is q4_0_gemv_t_q8.comp's (read that first: a
+// thread a row, split KS ways along the blocks, each weight word read once
+// for all NT tokens, x staged in shared memory, the splits summed through
+// shared memory at the end) with Q8_0's 32 int8 bytes a piece: word h holds
+// values 4h..4h+3 as signed bytes, so a piece's 8 words dot the token's x0
+// (codes 0..15) and x1 (16..31) four words each. Q8_0 keeps its values
+// signed, so there is no offset to take off with the codes' sums.
+//
+// Bindings: q (words), s (the f16 scales, two a u32), the quantized x and
+// out. Push: rows, nb, tokens (at most NT), the output's row stride (token
+// t's row at t · ostride; 0: rows). Dispatch ceil(rows / ROWS): a workgroup
+// is ROWS rows × KS splits. The workgroup's shared memory is the staged x
+// (NT · BC · 3 uvec4, 18 KB for all 12 slots at BC = 32) and, with KS > 1,
+// the splits' partial sums (NT · ROWS · KS floats): at most 30 KB.
+layout(constant_id = 0) const uint KS = 1;
+layout(constant_id = 1) const uint NT = 1;
+layout(constant_id = 2) const uint ACCUM = 0;
+layout(constant_id = 3) const uint BC = 32;
+layout(constant_id = 4) const uint ROWS = 64;
+layout(local_size_x_id = 4, local_size_y_id = 0) in;
+layout(std430, binding = 0) readonly buffer Q { uint q[]; };
+layout(std430, binding = 1) readonly buffer S { uint s[]; };
+layout(std430, binding = 2) readonly buffer X { uvec4 xq[]; };
+layout(std430, binding = 3) buffer O { float o[]; };
+layout(push_constant) uniform P { uint rows; uint nb; uint tokens; uint ostride; };
+
+spirv_instruction(extensions = ["SPV_KHR_integer_dot_product"], capabilities = [6019, 6018], id = 4450)
+int sdot(uint a, uint b, spirv_literal int fmt);
+int dot4(uint a, uint b) { return sdot(a, b, 0); }
+
+shared uvec4 sx[NT * BC * 3];
+shared float part[ROWS * KS * NT];
+
+void main() {
+    uint row = gl_GlobalInvocationID.x, rows4 = ((rows + 3) / 4) * 4;
+    uint split = gl_LocalInvocationID.y, tid = split * ROWS + gl_LocalInvocationID.x;
+    bool live = row < rows;
+    uint nt = min(tokens, NT);
+    float acc[NT];
+    for (uint t = 0; t < nt; t++) acc[t] = 0.0;
+    for (uint b0 = 0; b0 < nb; b0 += BC) {
+        uint nc = min(BC, nb - b0);
+        barrier();
+        for (uint t = 0; t < nt; t++)
+            for (uint i = tid; i < nc * 3; i += ROWS * KS) sx[t * BC * 3 + i] = xq[3 * (t * nb + b0) + i];
+        barrier();
+        if (!live) continue;
+        for (uint bb = split; bb < nc; bb += KS) {
+            uint b = b0 + bb;
+            // The block's eight words: values 4h .. 4h + 3 in word h.
+            uint w[8];
+            for (uint h = 0; h < 8; h++) w[h] = q[(8 * b + h) * rows4 + row];
+            uint sd = s[(b * rows4 + row) >> 1];
+            float sw = (row & 1u) == 0 ? unpackHalf2x16(sd).x : unpackHalf2x16(sd).y;
+            for (uint t = 0; t < nt; t++) {
+                uint at = (t * BC + bb) * 3;
+                uvec4 xa = sx[at], xb = sx[at + 1], xm = sx[at + 2];
+                int sum = dot4(w[0], xa.x) + dot4(w[1], xa.y) + dot4(w[2], xa.z) + dot4(w[3], xa.w)
+                        + dot4(w[4], xb.x) + dot4(w[5], xb.y) + dot4(w[6], xb.z) + dot4(w[7], xb.w);
+                acc[t] += uintBitsToFloat(xm.x) * sw * float(sum);
+            }
+        }
+    }
+    if (KS > 1) {
+        for (uint t = 0; t < nt; t++) part[t * ROWS * KS + tid] = acc[t];
+        barrier();
+        if (split > 0) return;
+        for (uint t = 0; t < nt; t++)
+            for (uint k = 1; k < KS; k++) acc[t] += part[t * ROWS * KS + k * ROWS + gl_LocalInvocationID.x];
+    }
+    if (live) {
+        uint stride = ostride == 0 ? rows : ostride;
+        for (uint t = 0; t < nt; t++) {
+            uint i = t * stride + row;
+            o[i] = ACCUM != 0 ? o[i] + acc[t] : acc[t];
+        }
+    }
+}

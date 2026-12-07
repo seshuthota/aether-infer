@@ -950,8 +950,8 @@ impl GpuSession {
     }
 
     /// LFM3-Audio's depth decoder `dd` on this GPU with `AETHER_DEPTH_GPU=1`, made at the first speech frame;
-    /// `None` otherwise or where the GPU cannot run it, for the CPU's. Off by default: on the phone it took about
-    /// 25 ms a frame against the CPU's 7 (plans/lfm3-duplex.md, 4l S3).
+    /// `None` otherwise or where the GPU cannot run it, for the CPU's. Off by default: on the phone it took 18–20 ms
+    /// a frame against the CPU's 7 even with the transposed Q8_0 kernel (plans/lfm3-duplex.md, 4l S3).
     pub(crate) fn depth_gpu(
         &mut self,
         dd: &crate::model::lfm3_audio::DepthDecoder,

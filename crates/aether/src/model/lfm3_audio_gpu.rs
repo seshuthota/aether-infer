@@ -18,10 +18,11 @@
 //! matrices stay).
 
 use super::{AudioEncoder, DepthDecoder, PROJ_EPS};
-use crate::kernels::vulkan::{Bound, Buffer, Gpu, Kernel, Recorder, groups_for};
+use crate::kernels::vulkan::{Bound, Buffer, Gpu, Kernel, MatQT, Recorder, groups_for};
 use crate::model::lfm_stack::{Mask, Operator};
 use crate::model::vision_lfm3::gpu::{Product, QxKernels, push};
 use crate::pool::ThreadPool;
+use crate::weight::Weight;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -361,27 +362,62 @@ impl AudioGpu {
     }
 }
 
-/// One of the depth decoder's few-row int8 products: its matrix (`qx_gemv_q8`'s layout) and the kernel bound
-/// to each group of slots, the quantized input and its output. The encoder's [`Product`] (`qx_gemm_q8`) takes
-/// 256 rows × 8 tokens a workgroup, which leaves the GPU nearly idle on 12 slots; `qx_gemv_q8` takes 16 rows a
-/// workgroup, [`depth_group`] slots per dispatch (each thread holds 4 accumulators per slot: 12 at once spilled
-/// on the Adreno).
+/// One of the depth decoder's few-row int8 products: its Q8_0 matrix in [`MatQT`]'s transposed layout and the
+/// kernel bound to each group of slots, the quantized input and its output. The encoder's [`Product`]
+/// (`qx_gemm_q8`) takes 256 rows × 8 tokens a workgroup, which leaves the GPU nearly idle on 12 slots; the
+/// transposed few-row kernel (`q8_0_gemv_t_q8`) reads each weight word once for the group's slots, [`depth_group`]
+/// slots per dispatch.
 struct Few {
-    m: crate::kernels::vulkan::MatQ,
+    m: MatQT,
     /// Per group of slots: its first slot and the kernel bound to its views of the input and output.
     groups: Vec<(usize, Bound)>,
     /// The output row length (floats).
     ostride: usize,
+    /// The rows a workgroup takes.
+    wg: u32,
 }
 
-/// The `qx_gemv_q8` pipelines for [`Few`], one per (matrix type, accumulate, slots per dispatch).
-#[derive(Default)]
-struct FewKernels(Vec<((u32, bool, usize), Kernel)>);
+/// What a [`Few`] pipeline is made for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FewKey {
+    accum: bool,
+    /// Slots a dispatch.
+    nt: usize,
+    /// Splits a workgroup.
+    ks: u32,
+    /// Pieces of x staged together.
+    bc: u32,
+    /// Rows a workgroup.
+    wg: u32,
+}
 
-/// Slots per `qx_gemv_q8` dispatch (`AETHER_DEPTH_NT`, 1 to 12; 6 by default, the phone's best of 1, 2, 3, 4, 6
-/// and 12: 25 ms a frame against 27–36).
+/// The `q8_0_gemv_t_q8` pipelines for [`Few`], one per [`FewKey`].
+#[derive(Default)]
+struct FewKernels(Vec<(FewKey, Kernel)>);
+
+/// Slots per `q8_0_gemv_t_q8` dispatch (`AETHER_DEPTH_NT`, 1 to 12; all 12 by default: one dispatch a product).
 fn depth_group() -> usize {
-    std::env::var("AETHER_DEPTH_NT").ok().and_then(|v| v.parse().ok()).filter(|n| (1..=12).contains(n)).unwrap_or(6)
+    std::env::var("AETHER_DEPTH_NT").ok().and_then(|v| v.parse().ok()).filter(|n| (1..=12).contains(n)).unwrap_or(12)
+}
+
+/// Pieces of x a workgroup stages together (`AETHER_DEPTH_BC`, 1 to 32; 4 by default, the phone's best: the staged x
+/// is the workgroup's shared memory, and 32 pieces (18 KB at 12 slots) starved it of resident workgroups).
+fn depth_bc() -> u32 {
+    std::env::var("AETHER_DEPTH_BC").ok().and_then(|v| v.parse().ok()).filter(|n| (1..=32).contains(n)).unwrap_or(4)
+}
+
+/// Rows a workgroup takes (`AETHER_DEPTH_ROWS`, 16 to 256; 64 by default).
+fn depth_rows() -> u32 {
+    std::env::var("AETHER_DEPTH_ROWS").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| (16..=256).contains(n) && n.is_power_of_two()).unwrap_or(64)
+}
+
+/// The split a [`Few`] product takes (`AETHER_DEPTH_KS`, 1 to 8; 1 by default): more threads a row group never measured
+/// faster than one at 12 slots (each split re-stages the group's x and adds a partial sum), and the split is capped so
+/// the workgroup's staged x and partial sums stay within 30 KB and 1024 threads.
+fn depth_ks(nt: usize, bc: u32, wg: u32) -> u32 {
+    let want = std::env::var("AETHER_DEPTH_KS").ok().and_then(|v| v.parse().ok()).filter(|k| (1..=8).contains(k)).unwrap_or(1);
+    let by_shared = ((30720 - 48 * bc as usize * nt) / (4 * wg as usize * nt)).max(1) as u32;
+    want.min(by_shared).min(1024 / wg)
 }
 
 impl Few {
@@ -390,7 +426,7 @@ impl Few {
     #[allow(clippy::too_many_arguments)]
     fn new(
         gpu: &Gpu,
-        ws: &[(&crate::weight::Weight, usize)],
+        ws: &[(&Weight, usize)],
         xq: &Buffer,
         out: &Buffer,
         ostride: usize,
@@ -407,13 +443,20 @@ impl Few {
                 &joined
             }
         };
+        if !matches!(w, Weight::Q8_0(_)) {
+            return Err(format!("{what}: the GPU depth decoder reads a Q8_0 mmproj, {} here", w.format_name()));
+        }
         let rows = ws.iter().map(|w| w.1).sum();
-        let m = crate::kernels::vulkan::MatQ::new(gpu, w, rows).map_err(|e| format!("{what}: {e}"))?;
+        let m = MatQT::new(gpu, w, rows).map_err(|e| format!("{what}: {e}"))?;
         let nt = depth_group().min(slots);
-        let i = match ks.0.iter().position(|(k, _)| *k == (m.ty, accum, nt)) {
+        let bc = depth_bc();
+        let wg = depth_rows();
+        let ksv = depth_ks(nt, bc, wg);
+        let key = FewKey { accum, nt, ks: ksv, bc, wg };
+        let i = match ks.0.iter().position(|(k, _)| *k == key) {
             Some(i) => i,
             None => {
-                ks.0.push(((m.ty, accum, nt), gpu.qx_gemv_q8_kernel(m.ty, accum, nt as u32)?));
+                ks.0.push((key, gpu.q8_0_gemv_t_q8_kernel(accum, ksv, nt as u32, bc, wg)?));
                 ks.0.len() - 1
             }
         };
@@ -426,17 +469,21 @@ impl Few {
                 if !(xo.is_multiple_of(align) && oo.is_multiple_of(align)) {
                     return Err(format!("{what}: slot {t0}'s views are not aligned to {align} bytes"));
                 }
-                ks.0[i].1.bind_at(gpu, &[(&m.qs, 0), (&m.sc, 0), (xq, xo), (out, oo)])
+                ks.0[i].1.bind_at(gpu, &[(&m.q, 0), (&m.s, 0), (xq, xo), (out, oo)])
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(Few { groups: (0..slots).step_by(nt).zip(groups).collect(), m, ostride })
+        Ok(Few { groups: (0..slots).step_by(nt).zip(groups).collect(), m, ostride, wg })
     }
 
     fn record(&self, r: &mut Recorder, n: usize) {
         let nt = self.groups.get(1).map_or(n, |g| g.0);
         for (t0, b) in &self.groups {
             if *t0 < n {
-                r.dispatch(b, &push(&[self.m.rows as u32, self.m.nb as u32, nt.min(n - t0) as u32, self.ostride as u32]), groups_for(self.m.rows, 16));
+                r.dispatch(
+                    b,
+                    &push(&[self.m.rows as u32, self.m.nb as u32, nt.min(n - t0) as u32, self.ostride as u32]),
+                    [self.m.rows.div_ceil(self.wg as usize) as u32, 1, 1],
+                );
             }
         }
     }
