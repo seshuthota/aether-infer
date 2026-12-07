@@ -1650,13 +1650,13 @@ overlap its own step.
   At 30 GB/s a frame's 174 MB of weights is about 6 ms of GPU plus the
   submissions: about the CPU's time alone, with the CPU idle. Worth it
   only for the heat and the paced penalty; S2 first.
-- S2 built (b98627e): GPU route only (`SpeechLm::overlaps`), on unless
-  `AETHER_LATE_CODEC=0`; a turn's last frame is not held. Same audio (q1's
+- S2 built (b98627e): GPU route only (`SpeechLm::overlaps`), off unless
+  `AETHER_LATE_CODEC=1`; a turn's last frame is not held. Same audio (q1's
   WAV on the PC GPU and on the phone). Phone, rerun late-first
   (`results/lfm3-duplex/phone-2026-12-07-late-codec.md`): -1.3 to -1.8 ms
   of tick p50 at 2000 and 6000, -4 to -6 ms at 12000, p95 mixed, perhaps
-  4-7% more energy a frame; no depth fits 80 ms because of it. For 80 ms of
-  playback delay: whether it stays the default is the user's call.
+  4-7% more energy a frame; no depth fits 80 ms because of it. Not worth
+  its 80 ms of playback delay as a default: opt-in.
 
 ## 5. Things that must match exactly (from the reference)
 

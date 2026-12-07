@@ -131,7 +131,9 @@ pub(crate) struct DuplexOptions {
     /// where the LM steps off the CPU ([`SpeechLm::overlaps`]): 80 ms more
     /// playback delay, the codec off the tick's critical path. A turn's last
     /// samples still come before its `TurnEnd` (the stop frame flushes
-    /// without decoding). On unless `AETHER_LATE_CODEC=0`.
+    /// without decoding). Off unless `AETHER_LATE_CODEC=1`: on the phone it
+    /// saved 1–2 ms a tick at 2000 and 6000 positions, for that delay and
+    /// perhaps more energy.
     pub late_codec: bool,
 }
 
@@ -152,8 +154,8 @@ impl Default for DuplexOptions {
             speech_penalty: 1.1,
             speech_window: 4096,
             seed: 0,
-            // `AETHER_LATE_CODEC=0`: in its own tick (the A/B against S2).
-            late_codec: std::env::var("AETHER_LATE_CODEC").map_or(true, |v| v != "0"),
+            // `AETHER_LATE_CODEC=1`: a tick late (4l S2, opt-in).
+            late_codec: std::env::var("AETHER_LATE_CODEC").is_ok_and(|v| v == "1"),
         }
     }
 }
