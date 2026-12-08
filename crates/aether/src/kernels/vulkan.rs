@@ -762,7 +762,12 @@ impl Gpu {
     /// Runs recorded commands and waits until they are done. With `spin`,
     /// the CPU polls the fence (for up to 100 ms, then sleeps on it) instead
     /// of sleeping until the driver wakes it: the next step starts sooner.
+    /// `AETHER_GPU_SPIN=1` turns it on for every submission (an experiment:
+    /// whether a CPU kept busy through the wait keeps its clocks for the CPU
+    /// work after it, plans/lfm3-duplex.md 4l).
     pub fn submit(&self, c: &Commands, spin: bool) -> Result<()> {
+        static SPIN_ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let spin = spin || *SPIN_ALL.get_or_init(|| std::env::var("AETHER_GPU_SPIN").is_ok_and(|v| v == "1"));
         let d = &self.device;
         let cbs = [c.cb];
         // SAFETY: the command buffer is fully recorded and not running (the
