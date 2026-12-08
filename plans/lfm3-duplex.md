@@ -1667,7 +1667,7 @@ overlap its own step.
   4 slots the same kernel reaches ~27 GB/s of traffic but reads the weights
   three times, 17-22 ms a frame); recording is 0.1 ms a pass, so
   pre-recording cannot close the gap. Still opt-in, not worth enabling.
-- **S3b, 2026-12-08** (PC only so far; phone owed). Three changes to the
+- **S3b, 2026-12-08**. Three changes to the
   same kernel: (1) its slot loops run to the constant `NT`, so `acc` can
   stay in registers (a loop to the runtime count indexes it dynamically;
   no change on the PC's Intel GPU, the Adreno's compiler may differ);
@@ -1682,7 +1682,18 @@ overlap its own step.
   256 and 512 the same). Checks: the numpy reference at 2, 3 and 8 splits
   with `ACCUM`; the depth test at WGS 0 / 64 / 128 (2.26e-2 at 64 against
   the test's 1.25 × CPU bound of 2.56e-2; 1.4e-2 of the CPU's logits).
-  Default WGS 0 until the phone picks the value.
+  Default WGS 0. Phone (results `lfm3-duplex/s3b-split/`): a frame alone
+  at 2000 17.8-19.5 ms (WGS 0) → 11.3-11.7 (64 / 128 / 256, equal within
+  noise), against the CPU's 7.1-8.2. Gate 3 at WGS 128 (ABBA, 2000 / 6000
+  / 12000) **fails on latency**: tick p50 81.3-81.6 against 76.8-77.6 at
+  2000 (425-448 ticks over 80 ms against 260-286), 90.0-91.1 against
+  84.1-84.3 at 6000, 102.9-109.9 against 94.7-95.3 at 12000. The decoder
+  in a tick is 15.3-15.8 ms (CPU 13.9-14.5), and the CPU work after it
+  slows: the codec 5.8-6.8 against 2.6-3.0 ms, the ear 2-6 ms (likely the
+  cores' clocks dropping while they wait on the GPU; not measured). It
+  does use 15-20 % less energy a frame from 6000 on (116-133 against
+  150-158 mJ). The GPU decoder stays opt-in; a busy-wait or frequency
+  hint during its wait is the one thing left worth a re-test.
 
 ## 5. Things that must match exactly (from the reference)
 
