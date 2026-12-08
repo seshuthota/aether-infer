@@ -2267,6 +2267,32 @@ mod tests {
                         );
                     }
                 }
+                // Split along the pieces across KG workgroup rows, the partial
+                // sums added in order by split_sum.comp (with ACCUM, onto ones).
+                let k = gpu.q8_0_gemv_t_q8_kernel(false, 1, 12, 4, 64).unwrap();
+                let sum = Kernel::with_spec(&gpu, crate::spirv!("split_sum"), 2, 16, &[1]).unwrap();
+                for kg in [2u32, 3, 8] {
+                    for t0 in (0..tokens).step_by(12) {
+                        let n = (tokens - t0).min(12);
+                        let mut x = gpu.buffer(n * nb * 48).unwrap();
+                        x.as_mut_slice::<u8>().copy_from_slice(&xq.as_slice::<u8>()[t0 * nb * 48..(t0 + n) * nb * 48]);
+                        let part = gpu.buffer(kg as usize * n * rows * 4).unwrap();
+                        let mut out = gpu.buffer(n * rows * 4).unwrap();
+                        out.as_mut_slice::<f32>().fill(1.0);
+                        let push: Vec<u8> = [rows as u32, nb as u32, n as u32, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+                        gpu.run(&k, &[&mt.q, &mt.s, &x, &part], &push, [rows.div_ceil(64) as u32, kg, 1], 1).unwrap();
+                        let push: Vec<u8> = [rows as u32, n as u32, 0, kg].iter().flat_map(|v| v.to_le_bytes()).collect();
+                        gpu.run(&sum, &[&part, &out], &push, [(n * rows).div_ceil(256) as u32, 1, 1], 1).unwrap();
+                        let got: Vec<f32> = out.as_slice::<f32>()[..n * rows].iter().map(|v| v - 1.0).collect();
+                        let (_, rel) = crate::testutil::max_errors(&got, &want[t0 * rows..(t0 + n) * rows]);
+                        assert!(
+                            rel < 1e-6 * (cols as f32).sqrt().max(4.0),
+                            "{} {name}, transposed split {kg} ways, tokens {t0}..{}: rel {rel:.2e}",
+                            dir.display(),
+                            t0 + n
+                        );
+                    }
+                }
             }
             // The prefill product: the same codes in the order of nibble
             // pairs, then q4_0_gemm_q8.comp against the same reference.

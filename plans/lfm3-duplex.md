@@ -1667,6 +1667,22 @@ overlap its own step.
   4 slots the same kernel reaches ~27 GB/s of traffic but reads the weights
   three times, 17-22 ms a frame); recording is 0.1 ms a pass, so
   pre-recording cannot close the gap. Still opt-in, not worth enabling.
+- **S3b, 2026-12-08** (PC only so far; phone owed). Three changes to the
+  same kernel: (1) its slot loops run to the constant `NT`, so `acc` can
+  stay in registers (a loop to the runtime count indexes it dynamically;
+  no change on the PC's Intel GPU, the Adreno's compiler may differ);
+  (2) each codebook's head dots only its own slot, the only row read back
+  (12× less dot work in the heads; PC 1.72 → 0.78 ms in the 12-head pass,
+  0.60 → 0.31 in the 4-head ones; same logits); (3) `AETHER_DEPTH_WGS`:
+  a product with fewer workgroups than that is split along its pieces
+  across workgroup rows, each staging only its own x, the partial sums
+  added in order by `split_sum.comp`. The 1024-row products had 16
+  workgroups: PC `attn_out` 0.37 → 0.14 ms, `down` 0.95 → 0.30. A frame
+  alone at depth 2000 on the PC: 26.5 ms (WGS 0) → 18.0 (64) → 16.1 (128;
+  256 and 512 the same). Checks: the numpy reference at 2, 3 and 8 splits
+  with `ACCUM`; the depth test at WGS 0 / 64 / 128 (2.26e-2 at 64 against
+  the test's 1.25 × CPU bound of 2.56e-2; 1.4e-2 of the CPU's logits).
+  Default WGS 0 until the phone picks the value.
 
 ## 5. Things that must match exactly (from the reference)
 

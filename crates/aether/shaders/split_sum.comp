@@ -1,0 +1,21 @@
+#version 450
+// out[t][row] (+)= Σ_y part[y][t][row]: the sum of a product split along its
+// pieces across KG workgroup rows (q8_0_gemv_t_q8.comp dispatched with more
+// than one workgroup row writes its partial sums as part[y][t][row], rows
+// apart). The splits are added in order, so the result does not depend on
+// the GPU's schedule. Bindings: part, out. Push: rows, tokens, the output's
+// row stride (0: rows), KG. ACCUM adds to out.
+layout(constant_id = 0) const uint ACCUM = 0;
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Part { float part[]; };
+layout(std430, binding = 1) buffer O { float o[]; };
+layout(push_constant) uniform P { uint rows; uint tokens; uint ostride; uint kg; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x, n = rows * tokens;
+    if (i >= n) return;
+    float s = 0.0;
+    for (uint y = 0; y < kg; y++) s += part[y * n + i];
+    uint t = i / rows, at = t * (ostride == 0 ? rows : ostride) + i % rows;
+    o[at] = ACCUM != 0 ? o[at] + s : s;
+}

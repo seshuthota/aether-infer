@@ -375,6 +375,16 @@ struct Few {
     ostride: usize,
     /// The rows a workgroup takes.
     wg: u32,
+    /// The split of each row's pieces across workgroup rows, when the product has few rows ([`depth_kg`]).
+    split: Option<Split>,
+}
+
+/// A [`Few`] product split along its pieces across `kg` workgroup rows: the partial sums go to `part`, and
+/// `sum` (`split_sum.comp`) adds them into the product's output.
+struct Split {
+    kg: u32,
+    _part: Buffer,
+    sum: Bound,
 }
 
 /// What a [`Few`] pipeline is made for.
@@ -391,9 +401,10 @@ struct FewKey {
     wg: u32,
 }
 
-/// The `q8_0_gemv_t_q8` pipelines for [`Few`], one per [`FewKey`].
+/// The `q8_0_gemv_t_q8` pipelines for [`Few`], one per [`FewKey`], and `split_sum`'s (without and with
+/// `ACCUM`).
 #[derive(Default)]
-struct FewKernels(Vec<(FewKey, Kernel)>);
+struct FewKernels(Vec<(FewKey, Kernel)>, [Option<Kernel>; 2]);
 
 /// Slots per `q8_0_gemv_t_q8` dispatch (`AETHER_DEPTH_NT`, 1 to 12; all 12 by default: one dispatch a product).
 fn depth_group() -> usize {
@@ -420,9 +431,21 @@ fn depth_ks(nt: usize, bc: u32, wg: u32) -> u32 {
     want.min(by_shared).min(1024 / wg)
 }
 
+/// How many workgroup rows a [`Few`] product of `groups` workgroups and `nb` pieces a row is split across
+/// (`AETHER_DEPTH_WGS`: the workgroups a product should fill, 0 by default: no split). The 1024-row
+/// products (`attn_out`, `down`) are 16 workgroups of 64 rows, too few to fill the GPU; a split across
+/// workgroups stages only its own pieces of x and adds a `split_sum` pass.
+fn depth_kg(groups: usize, nb: usize) -> u32 {
+    let want = std::env::var("AETHER_DEPTH_WGS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    if want <= groups {
+        return 1;
+    }
+    want.div_ceil(groups).min(8).min(nb) as u32
+}
+
 impl Few {
-    /// The product of the joined `ws` for `slots` rows of `xq` into `out`, whose rows are `ostride` floats (0:
-    /// the matrix's rows).
+    /// The product of the joined `ws` for the `slots` rows of `xq` into the same rows of `out`, whose rows are
+    /// `ostride` floats (0: the matrix's rows). [`Few::record`] counts slots from `slots.start`.
     #[allow(clippy::too_many_arguments)]
     fn new(
         gpu: &Gpu,
@@ -431,7 +454,7 @@ impl Few {
         out: &Buffer,
         ostride: usize,
         accum: bool,
-        slots: usize,
+        slots: std::ops::Range<usize>,
         ks: &mut FewKernels,
         what: &str,
     ) -> Result<Few> {
@@ -448,6 +471,7 @@ impl Few {
         }
         let rows = ws.iter().map(|w| w.1).sum();
         let m = MatQT::new(gpu, w, rows).map_err(|e| format!("{what}: {e}"))?;
+        let (first, slots) = (slots.start, slots.len());
         let nt = depth_group().min(slots);
         let bc = depth_bc();
         let wg = depth_rows();
@@ -462,20 +486,43 @@ impl Few {
         };
         let ostride = if ostride == 0 { rows } else { ostride };
         let align = gpu.info.storage_offset_align as usize;
+        // A split product is one dispatch for all its slots, its partial sums at the start of `part`.
+        let kg = if nt == slots { depth_kg(rows.div_ceil(wg as usize), m.nb) } else { 1 };
+        if kg > 1 {
+            let (xo, oo) = (first * m.nb * 48, first * ostride * 4);
+            if !(xo.is_multiple_of(align) && oo.is_multiple_of(align)) {
+                return Err(format!("{what}: slot {first}'s views are not aligned to {align} bytes"));
+            }
+            let part = gpu.buffer(kg as usize * slots * rows * 4)?;
+            let g = ks.0[i].1.bind_at(gpu, &[(&m.q, 0), (&m.s, 0), (xq, xo), (&part, 0)])?;
+            let sk = &mut ks.1[accum as usize];
+            if sk.is_none() {
+                *sk = Some(Kernel::with_spec(gpu, crate::spirv!("split_sum"), 2, 16, &[accum.into()])?);
+            }
+            let sum = sk.as_ref().expect("made above").bind_at(gpu, &[(&part, 0), (out, oo)])?;
+            return Ok(Few { groups: vec![(0, g)], m, ostride, wg, split: Some(Split { kg, _part: part, sum }) });
+        }
         let groups = (0..slots)
             .step_by(nt)
             .map(|t0| {
-                let (xo, oo) = (t0 * m.nb * 48, t0 * ostride * 4);
+                let (xo, oo) = ((first + t0) * m.nb * 48, (first + t0) * ostride * 4);
                 if !(xo.is_multiple_of(align) && oo.is_multiple_of(align)) {
                     return Err(format!("{what}: slot {t0}'s views are not aligned to {align} bytes"));
                 }
                 ks.0[i].1.bind_at(gpu, &[(&m.q, 0), (&m.s, 0), (xq, xo), (out, oo)])
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(Few { groups: (0..slots).step_by(nt).zip(groups).collect(), m, ostride, wg })
+        Ok(Few { groups: (0..slots).step_by(nt).zip(groups).collect(), m, ostride, wg, split: None })
     }
 
     fn record(&self, r: &mut Recorder, n: usize) {
+        if let Some(sp) = &self.split {
+            let rows = self.m.rows as u32;
+            r.dispatch(&self.groups[0].1, &push(&[rows, self.m.nb as u32, n as u32, 0]), [rows.div_ceil(self.wg), sp.kg, 1]);
+            r.barrier();
+            r.dispatch(&sp.sum, &push(&[rows, n as u32, self.ostride as u32, sp.kg]), groups_for(n * self.m.rows, 256));
+            return;
+        }
         let nt = self.groups.get(1).map_or(n, |g| g.0);
         for (t0, b) in &self.groups {
             if *t0 < n {
@@ -606,13 +653,13 @@ impl DepthGpu {
             blocks.push(DepthBlock {
                 norm1: rms.bind(gpu, &[&x, &n1, &h])?,
                 norm2: rms.bind(gpu, &[&x, &n2, &h])?,
-                qkv: Few::new(gpu, &[(q, qd), (k, kvd), (v, kvd), (g, s.heads)], &xq, &big, 0, false, nc, &mut qx, &what("attn_qkv_gate"))?,
+                qkv: Few::new(gpu, &[(q, qd), (k, kvd), (v, kvd), (g, s.heads)], &xq, &big, 0, false, 0..nc, &mut qx, &what("attn_qkv_gate"))?,
                 qk: qk.bind(gpu, &[&big, &qn, &kn, &rot])?,
                 att: att_k.bind(gpu, &[&big, &att])?,
                 gate: gate_k.bind(gpu, &[&att, &big])?,
-                out: Few::new(gpu, &[(out, dim)], &xq, &x, 0, true, nc, &mut qx, &what("attn_out"))?,
-                gate_up: Few::new(gpu, &[(&b.w1, ffn), (&b.w3, ffn)], &xq, &big, 0, false, nc, &mut qx, &what("ffn_gate_up"))?,
-                down: Few::new(gpu, &[(&b.w2, dim)], &xq, &x, 0, true, nc, &mut qx, &what("ffn_down"))?,
+                out: Few::new(gpu, &[(out, dim)], &xq, &x, 0, true, 0..nc, &mut qx, &what("attn_out"))?,
+                gate_up: Few::new(gpu, &[(&b.w1, ffn), (&b.w3, ffn)], &xq, &big, 0, false, 0..nc, &mut qx, &what("ffn_gate_up"))?,
+                down: Few::new(gpu, &[(&b.w2, dim)], &xq, &x, 0, true, 0..nc, &mut qx, &what("ffn_down"))?,
             });
             small.extend([n1, n2, qn, kn]);
         }
@@ -627,7 +674,8 @@ impl DepthGpu {
             .enumerate()
             .map(|(c, w)| -> Result<(Few, Buffer)> {
                 let o = zeros(nc * hstride)?;
-                Ok((Few::new(gpu, &[(w, cs)], &xq, &o, hstride, false, nc, &mut qx, &format!("a.gen.code.embd[{c}]"))?, o))
+                // Codebook c's logits are read only for slot c: dot that slot alone.
+                Ok((Few::new(gpu, &[(w, cs)], &xq, &o, hstride, false, c..c + 1, &mut qx, &format!("a.gen.code.embd[{c}]"))?, o))
             })
             .collect::<Result<Vec<_>>>()?;
         let d = DepthGpu {
@@ -641,7 +689,7 @@ impl DepthGpu {
             ffn,
             eps: s.eps,
             q_in: quant.bind(gpu, &[&input, &xq])?,
-            proj: Few::new(gpu, &[(&dd.proj_in.w, nc * dim)], &xq, &projected, 0, false, 1, &mut qx, "a.gen.code.proj_in")?,
+            proj: Few::new(gpu, &[(&dd.proj_in.w, nc * dim)], &xq, &projected, 0, false, 0..1, &mut qx, "a.gen.code.proj_in")?,
             proj_bias: bias.bind(gpu, &[&projected, &proj_b])?,
             copy: copy.bind(gpu, &[&projected, &x])?,
             add_rows: bias.bind(gpu, &[&x, &add])?,
@@ -775,7 +823,7 @@ impl DepthGpu {
             rec.barrier();
             quant(rec, &self.q_att, nb, n);
             for &c in heads {
-                self.heads_out[c].0.record(rec, n);
+                self.heads_out[c].0.record(rec, 1);
             }
             rec.stamp();
         })?;

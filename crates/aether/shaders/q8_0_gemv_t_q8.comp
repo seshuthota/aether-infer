@@ -18,6 +18,12 @@
 // is ROWS rows × KS splits. The workgroup's shared memory is the staged x
 // (NT · BC · 3 uvec4, 18 KB for all 12 slots at BC = 32) and, with KS > 1,
 // the splits' partial sums (NT · ROWS · KS floats): at most 30 KB.
+//
+// Dispatched with KG > 1 workgroup rows (y), workgroup row y takes pieces
+// nb · y / KG to nb · (y + 1) / KG and writes its partial sums to out as
+// [y][t][row] (rows apart; ACCUM and the row stride are then
+// split_sum.comp's): a product of few rows fills more of the GPU that way,
+// and each workgroup stages only its own pieces of x.
 layout(constant_id = 0) const uint KS = 1;
 layout(constant_id = 1) const uint NT = 1;
 layout(constant_id = 2) const uint ACCUM = 0;
@@ -41,14 +47,20 @@ void main() {
     uint row = gl_GlobalInvocationID.x, rows4 = ((rows + 3) / 4) * 4;
     uint split = gl_LocalInvocationID.y, tid = split * ROWS + gl_LocalInvocationID.x;
     bool live = row < rows;
+    // The token loops run to the constant NT (guarded by nt) so that they
+    // unroll and acc stays in registers: a loop to the runtime nt indexes acc
+    // dynamically, which can put it in private memory.
     uint nt = min(tokens, NT);
     float acc[NT];
-    for (uint t = 0; t < nt; t++) acc[t] = 0.0;
-    for (uint b0 = 0; b0 < nb; b0 += BC) {
-        uint nc = min(BC, nb - b0);
+    for (uint t = 0; t < NT; t++) acc[t] = 0.0;
+    uint kg = gl_NumWorkGroups.y, gy = gl_WorkGroupID.y;
+    uint blo = nb * gy / kg, bhi = nb * (gy + 1) / kg;
+    for (uint b0 = blo; b0 < bhi; b0 += BC) {
+        uint nc = min(BC, bhi - b0);
         barrier();
-        for (uint t = 0; t < nt; t++)
-            for (uint i = tid; i < nc * 3; i += ROWS * KS) sx[t * BC * 3 + i] = xq[3 * (t * nb + b0) + i];
+        for (uint t = 0; t < NT; t++)
+            if (t < nt)
+                for (uint i = tid; i < nc * 3; i += ROWS * KS) sx[t * BC * 3 + i] = xq[3 * (t * nb + b0) + i];
         barrier();
         if (!live) continue;
         for (uint bb = split; bb < nc; bb += KS) {
@@ -58,7 +70,8 @@ void main() {
             for (uint h = 0; h < 8; h++) w[h] = q[(8 * b + h) * rows4 + row];
             uint sd = s[(b * rows4 + row) >> 1];
             float sw = (row & 1u) == 0 ? unpackHalf2x16(sd).x : unpackHalf2x16(sd).y;
-            for (uint t = 0; t < nt; t++) {
+            for (uint t = 0; t < NT; t++) {
+                if (t >= nt) break;
                 uint at = (t * BC + bb) * 3;
                 uvec4 xa = sx[at], xb = sx[at + 1], xm = sx[at + 2];
                 int sum = dot4(w[0], xa.x) + dot4(w[1], xa.y) + dot4(w[2], xa.z) + dot4(w[3], xa.w)
@@ -68,15 +81,21 @@ void main() {
         }
     }
     if (KS > 1) {
-        for (uint t = 0; t < nt; t++) part[t * ROWS * KS + tid] = acc[t];
+        for (uint t = 0; t < NT; t++) part[t * ROWS * KS + tid] = acc[t];
         barrier();
         if (split > 0) return;
-        for (uint t = 0; t < nt; t++)
+        for (uint t = 0; t < NT; t++)
             for (uint k = 1; k < KS; k++) acc[t] += part[t * ROWS * KS + k * ROWS + gl_LocalInvocationID.x];
     }
-    if (live) {
+    if (live && kg > 1) {
+        for (uint t = 0; t < NT; t++) {
+            if (t >= nt) break;
+            o[(gy * nt + t) * rows + row] = acc[t];
+        }
+    } else if (live) {
         uint stride = ostride == 0 ? rows : ostride;
-        for (uint t = 0; t < nt; t++) {
+        for (uint t = 0; t < NT; t++) {
+            if (t >= nt) break;
             uint i = t * stride + row;
             o[i] = ACCUM != 0 ? o[i] + acc[t] : acc[t];
         }
