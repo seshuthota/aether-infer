@@ -1184,7 +1184,7 @@ fn read_ahead(pool: Option<&ThreadPool>, c: &Config, w: &Weights, s: &mut State,
             let last = sel(s.moe_pred[m.used - 1]);
             s.moe_pred.iter().take_while(|&&e| sel(e) >= last + t).count()
         }
-        None => super::moe::prefetch_count(m.used),
+        None => super::moe::prefetch_count(m.used, nr.pred.is_some()),
     };
     store.prefetch(l + 1, &s.moe_pred[..n]);
 }

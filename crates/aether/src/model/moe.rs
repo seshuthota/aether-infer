@@ -270,12 +270,17 @@ pub fn io_cores(compute: &[usize]) -> Vec<usize> {
 }
 
 /// How many of the next layer's predicted experts (the best scored first)
-/// a cache reads ahead: `AETHER_EXPERT_PREFETCH_N`, default three quarters
-/// (12 of MiniCPM5's 16; on the phone as fast as all 16 or faster, with
-/// 14-18 % fewer bytes read: the last guesses are the likeliest wrong).
-pub fn prefetch_count(used: usize) -> usize {
+/// a cache reads ahead: `AETHER_EXPERT_PREFETCH_N`, else from the next
+/// layer's router (`trained` false) three quarters (12 of MiniCPM5's 16; on
+/// the phone as fast as all 16 or faster, with 14-18 % fewer bytes read: the
+/// last guesses are the likeliest wrong), and from OpenBMB's trained
+/// predictor all of them (its last guesses are right often enough: 2 GB
+/// 12.2 -> 12.5 tok/s, 3 GB 15.9 -> 16.5 against its top 12, the same bytes
+/// as without a predictor; results/minicpm5/phone-2026-12-10-pred).
+pub fn prefetch_count(used: usize, trained: bool) -> usize {
     static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    N.get_or_init(|| std::env::var("AETHER_EXPERT_PREFETCH_N").ok().and_then(|v| v.parse().ok())).map_or(used * 3 / 4, |n| n.min(used))
+    let default = if trained { used } else { used * 3 / 4 };
+    N.get_or_init(|| std::env::var("AETHER_EXPERT_PREFETCH_N").ok().and_then(|v| v.parse().ok())).map_or(default, |n| n.min(used))
 }
 
 /// Read-ahead by confidence instead of a count: `AETHER_EXPERT_PREFETCH_MARGIN`

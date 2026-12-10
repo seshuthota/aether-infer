@@ -73,6 +73,9 @@ In the C ABI that is `AETHER_ERR_UNSUPPORTED`, in the AAR an
   routing traces it finds 85 % of a layer's experts in its top 16 (the
   router's guess 75 %), for 13 % fewer reads at 2 GB with the top 12; on
   the PC, 24 tokens at about 1 GB: 15 % fewer misses, 5 % fewer bytes.
+  With it the cache reads ahead all 16 predicted experts (12 without):
+  on the iQOO 13, 256 tokens from the pack, 11.9 -> 12.5 tok/s at 2 GB
+  and 15.1 -> 16.5 at 3 GB against the router's top 12.
   An opt-in approximation, off by default, changes the output for speed: a
   token's lowest-weighted experts that are not in the cache are left out
   instead of read, at most `AETHER_EXPERT_SKIP=K` of them, or only those
