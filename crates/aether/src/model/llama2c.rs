@@ -87,6 +87,8 @@ pub fn load(path: impl AsRef<Path>) -> io::Result<(Config, Weights)> {
         qk_norm: false,
         output_gate: false,
         q_gate: false,
+        gate_elems: false,
+        moe: None,
         mrope: [0; 3],
         delta: Default::default(),
         sandwich_norm: false,
@@ -149,11 +151,12 @@ pub fn load(path: impl AsRef<Path>) -> io::Result<(Config, Weights)> {
                 w_down: Weight::from(next(7)),
                 ple: None,
                 out_scale: None,
+                moe: None,
                 w_up: Weight::from(next(8)),
             }
         })
         .collect();
-    Ok((config, Weights { token_embedding: Weight::from(token_embedding), layers, final_norm, classifier, ple: None }))
+    Ok((config, Weights { token_embedding: Weight::from(token_embedding), layers, final_norm, classifier, ple: None, experts: None }))
 }
 
 struct Cursor<'a> {

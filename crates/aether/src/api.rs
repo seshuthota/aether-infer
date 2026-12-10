@@ -298,6 +298,21 @@ pub struct LoadOptions {
     /// attention reads per token (llama.cpp's default). The GPU and DSP
     /// paths keep their own caches and ignore this.
     pub kv_cache: KvCache,
+    /// For a mixture-of-experts model (MiniCPM5) on the CPU: read the
+    /// routed experts from the model file through a cache of this many
+    /// bytes instead of keeping all of them mapped, so the model runs in
+    /// less memory than its file (`None`: all mapped, the default). The
+    /// output is the same either way; speed depends on how often a token's
+    /// experts are in the cache and on the storage. A model without
+    /// experts ignores it; a budget below one token's experts (16 for
+    /// MiniCPM5, about 33 MB) is [`ErrorKind::InvalidInput`].
+    pub expert_cache: Option<usize>,
+    /// With [`LoadOptions::expert_cache`]: read the experts from this expert
+    /// pack ([`Model::pack_experts`]) instead of the model file: each miss is
+    /// then one read of a whole expert instead of three, which flash serves
+    /// faster. Same output. A pack made from another file is
+    /// [`ErrorKind::Load`].
+    pub expert_pack: Option<PathBuf>,
 }
 
 impl Default for LoadOptions {
@@ -313,8 +328,31 @@ impl Default for LoadOptions {
             image_max_tokens: 256,
             encoders_on_gpu: false,
             kv_cache: KvCache::F32,
+            expert_cache: None,
+            expert_pack: None,
         }
     }
+}
+
+/// What a [`LoadOptions::expert_cache`] did: [`Model::expert_cache_stats`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExpertCacheStats {
+    /// Experts a token needed that were in the cache (or on their way in).
+    pub hits: u64,
+    /// Experts a token needed that had to be read then.
+    pub misses: u64,
+    /// Experts read ahead for the next layer, before it asked.
+    pub prefetched: u64,
+    /// Bytes read from the model file.
+    pub bytes_read: u64,
+    /// Read-ahead guesses dropped before their read started (the layer
+    /// chose other experts).
+    pub cancelled: u64,
+    /// Nanoseconds the model waited for experts to arrive from the file.
+    pub wait_ns: u64,
+    /// Chosen experts left unused because they missed (only with the
+    /// opt-in `AETHER_EXPERT_SKIP`, which changes the output).
+    pub skipped: u64,
 }
 
 /// A model loaded on one backend, ready to make sessions of.
@@ -523,6 +561,41 @@ impl Model {
     /// capped at the model's own sequence length.
     pub fn context(&self) -> usize {
         self.shared.seq_len
+    }
+
+    /// What the [`LoadOptions::expert_cache`] did since the model was
+    /// loaded or [`Model::reset_expert_cache_stats`] (summed over its
+    /// sessions); `None` without one.
+    pub fn expert_cache_stats(&self) -> Option<ExpertCacheStats> {
+        let s = self.shared.cpu.as_ref()?.weights.experts.as_ref()?.stats()?;
+        Some(ExpertCacheStats {
+            hits: s.hits,
+            misses: s.misses,
+            prefetched: s.prefetched,
+            bytes_read: s.bytes_read,
+            cancelled: s.cancelled,
+            wait_ns: s.wait_ns,
+            skipped: s.skipped,
+        })
+    }
+
+    /// Writes the expert pack of the mixture-of-experts model at `model`
+    /// to `out` ([`LoadOptions::expert_pack`]): its routed experts with each
+    /// expert's matrices side by side (8.2 GB for MiniCPM5 Q4_K_M), made once,
+    /// offline or at install. [`ErrorKind::InvalidInput`] for a model without
+    /// experts.
+    pub fn pack_experts(model: impl AsRef<Path>, out: impl AsRef<Path>) -> Result<(), Error> {
+        let model = model.as_ref();
+        let (_, w, _) = crate::model::gguf::load(model, 1).map_err(|e| Error::load(model, e))?;
+        let x = w.experts.as_ref().ok_or_else(|| Error::new(ErrorKind::InvalidInput, format!("{} has no experts to pack", model.display())))?;
+        x.write_pack(out.as_ref()).map_err(|e| Error::load(out.as_ref(), e))
+    }
+
+    /// Zeroes [`Model::expert_cache_stats`].
+    pub fn reset_expert_cache_stats(&self) {
+        if let Some(x) = self.shared.cpu.as_ref().and_then(|c| c.weights.experts.as_ref()) {
+            x.reset_stats();
+        }
     }
 
     /// Tokens in the vocabulary.
@@ -3691,6 +3764,11 @@ fn load_engine(path: &Path, opts: &LoadOptions) -> Result<Engine, Error> {
                 .map_err(|e| Error::load(path, e))?;
             kv_fits(&s.model.config, opts.kv_cache)?;
             s.model.set_kv_type(opts.kv_cache);
+            if let Some(budget) = opts.expert_cache
+                && s.model.config.moe.is_some()
+            {
+                s.model.stream_experts(budget, crate::model::moe::io_threads(), opts.expert_pack.as_deref()).map_err(|e| Error::load(path, e))?;
+            }
             Ok(Engine::Cpu(s))
         }
         Backend::Gpu => gpu(path, opts, None, None),
@@ -3866,13 +3944,22 @@ fn render(text: &Text, prompt: &str, opts: &GenerateOptions) -> String {
 fn summary(engine: &Engine, draft: Option<&Drafter>) -> String {
     let mb = |b: usize| b as f64 / 1e6;
     let mut lines = vec![match engine {
-        Engine::Cpu(s) => format!(
-            "weights: {}, {:.1} MB\nKV cache: {}, {:.1} MB",
-            s.model.weights.format_name(),
-            mb(s.model.weights.bytes()),
-            s.model.kv_type().name(),
-            mb(s.model.kv_bytes())
-        ),
+        Engine::Cpu(s) => {
+            let mut l = format!(
+                "weights: {}, {:.1} MB\nKV cache: {}, {:.1} MB",
+                s.model.weights.format_name(),
+                mb(s.model.weights.bytes()),
+                s.model.kv_type().name(),
+                mb(s.model.kv_bytes())
+            );
+            if let Some(x) = &s.model.weights.experts {
+                l += &match x.streaming() {
+                    true => format!("\nexperts: {:.1} MB in the file, a cache of {:.1} MB ({} experts)", mb(x.total_bytes()), mb(x.cache_bytes()), x.slots()),
+                    false => format!("\nexperts: {:.1} MB, mapped", mb(x.total_bytes())),
+                };
+            }
+            l
+        }
         #[cfg(feature = "vulkan")]
         Engine::Gpu(s) => format!("GPU: {}", s.gpu.info.name),
         #[cfg(feature = "hexagon")]

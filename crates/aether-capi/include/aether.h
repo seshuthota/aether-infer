@@ -126,6 +126,38 @@ int aether_open(const char *path, const char *cores, uint32_t max_seq, AetherSes
  * AETHER_KV_F16 or AETHER_KV_Q8_0 (anything else is AETHER_ERR_ARGUMENT). */
 int aether_open_kv(const char *path, const char *cores, uint32_t max_seq, int kv_cache, AetherSession **out);
 
+/* aether_open_kv for a mixture-of-experts model (MiniCPM5) whose routed
+ * experts are read from the file through a cache of expert_cache_bytes:
+ * the model runs in less memory than its file, with the same output.
+ * 0 keeps every expert mapped. A model without experts ignores it; a budget
+ * below one token's experts (about 33 MB for MiniCPM5) is AETHER_ERR_ARGUMENT.
+ * expert_pack: NULL, or the model's expert pack (aether_pack_experts) to read
+ * them from instead, one read an expert; a pack of another file is
+ * AETHER_ERR_LOAD. AETHER_EXPERT_IO in the environment sets the reading
+ * threads (default 4). */
+int aether_open_experts(const char *path, const char *cores, uint32_t max_seq, int kv_cache, uint64_t expert_cache_bytes,
+                        const char *expert_pack, AetherSession **out);
+
+/* Writes the expert pack of the MoE model at path to out_path, for aether_open_experts' expert_pack: the
+ * experts with each one's matrices side by side, so a cache miss is one read (8.2 GB for MiniCPM5 Q4_K_M; once,
+ * offline or at install). AETHER_ERR_ARGUMENT for a model without experts, AETHER_ERR_LOAD on a read or write
+ * failure. */
+int aether_pack_experts(const char *path, const char *out_path);
+
+/* What the expert cache did since the model was loaded. */
+typedef struct {
+    uint64_t hits;       /* experts a token needed that were in the cache */
+    uint64_t misses;     /* experts read when a token needed them */
+    uint64_t prefetched; /* experts read ahead for the next layer */
+    uint64_t bytes_read; /* bytes read from the model file */
+    uint64_t cancelled;  /* read-ahead dropped before its read: the layer chose others */
+    uint64_t wait_ns;    /* nanoseconds spent waiting for experts to arrive */
+    uint64_t skipped;    /* chosen experts left unused on a miss (opt-in AETHER_EXPERT_SKIP) */
+} AetherExpertStats;
+
+/* Fills out; AETHER_ERR_ARGUMENT for a session without an expert cache. */
+int aether_expert_cache_stats(const AetherSession *session, AetherExpertStats *out);
+
 /* aether_open with a vision encoder: mmproj is llama.cpp's mmproj GGUF of
  * the model, for aether_decide_images (Intern-Decision, e.g.
  * mmproj-Intern-Decision-0.8B-f16.gguf) or aether_chat_vision (LFM3-VL,

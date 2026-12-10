@@ -502,6 +502,23 @@ unsafe fn open_with(
     vision: Option<(PathBuf, usize, bool)>,
     kv_cache: KvCache,
 ) -> c_int {
+    // SAFETY: caller's contract.
+    unsafe { open_experts(path, out, max_seq, backend, fallback, vision, kv_cache, None, None) }
+}
+
+/// [`open_with`] with [`LoadOptions::expert_cache`] and `expert_pack`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn open_experts(
+    path: *const c_char,
+    out: *mut *mut AetherSession,
+    max_seq: u32,
+    backend: Backend,
+    fallback: Option<Backend>,
+    vision: Option<(PathBuf, usize, bool)>,
+    kv_cache: KvCache,
+    expert_cache: Option<usize>,
+    expert_pack: Option<PathBuf>,
+) -> c_int {
     if out.is_null() {
         set_error("out is null");
         return AETHER_ERR_ARGUMENT;
@@ -518,7 +535,17 @@ unsafe fn open_with(
     let load = |backend| {
         Model::load(
             path,
-            &LoadOptions { backend, context: max_seq as usize, mmproj: mmproj.clone(), image_max_tokens, encoders_on_gpu, kv_cache, ..Default::default() },
+            &LoadOptions {
+                backend,
+                context: max_seq as usize,
+                mmproj: mmproj.clone(),
+                image_max_tokens,
+                encoders_on_gpu,
+                kv_cache,
+                expert_cache,
+                expert_pack: expert_pack.clone(),
+                ..Default::default()
+            },
         )
     };
     let mut model = load(backend);
@@ -768,6 +795,129 @@ pub unsafe extern "C" fn aether_open_kv(path: *const c_char, cores: *const c_cha
         };
         // SAFETY: caller's contract.
         unsafe { open_with(path, out, max_seq, Backend::Cpu { cores }, None, None, kv) }
+    })
+}
+
+/// [`aether_open_kv`] for a mixture-of-experts model (MiniCPM5) whose
+/// routed experts are read from the file through a cache of
+/// `expert_cache_bytes` (`LoadOptions::expert_cache`): the model runs in
+/// less memory than its file, with the same output. 0 keeps every expert
+/// mapped. A model without experts ignores it; a budget below one token's
+/// experts is `AETHER_ERR_ARGUMENT`. `expert_pack`: null, or the model's
+/// expert pack ([`aether_pack_experts`]) to read the experts from (one read
+/// an expert); a pack of another file is `AETHER_ERR_LOAD`.
+///
+/// # Safety
+/// As [`aether_open`]; `expert_pack` null or a C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_open_experts(
+    path: *const c_char,
+    cores: *const c_char,
+    max_seq: u32,
+    kv_cache: c_int,
+    expert_cache_bytes: u64,
+    expert_pack: *const c_char,
+    out: *mut *mut AetherSession,
+) -> c_int {
+    guard(|| {
+        let kv = match kv_cache {
+            AETHER_KV_F32 => KvCache::F32,
+            AETHER_KV_F16 => KvCache::F16,
+            AETHER_KV_Q8_0 => KvCache::Q8_0,
+            _ => {
+                set_error(format!("kv_cache {kv_cache}: expected AETHER_KV_F32, AETHER_KV_F16 or AETHER_KV_Q8_0"));
+                return AETHER_ERR_ARGUMENT;
+            }
+        };
+        // SAFETY: caller's contract.
+        let cores = match unsafe { cores_arg(cores) } {
+            Ok(c) => c,
+            Err(code) => return code,
+        };
+        let budget = (expert_cache_bytes > 0).then_some(expert_cache_bytes as usize);
+        let pack = if expert_pack.is_null() {
+            None
+        } else {
+            // SAFETY: caller's contract.
+            match unsafe { str_arg(expert_pack, "expert_pack") } {
+                Ok(p) => Some(PathBuf::from(p)),
+                Err(code) => return code,
+            }
+        };
+        // SAFETY: caller's contract.
+        unsafe { open_experts(path, out, max_seq, Backend::Cpu { cores }, None, None, kv, budget, pack) }
+    })
+}
+
+/// Writes the expert pack of the mixture-of-experts model at `path` to
+/// `out_path` (`Model::pack_experts`), for [`aether_open_experts`]: once,
+/// offline or at install (8.2 GB for MiniCPM5 Q4_K_M). `AETHER_ERR_ARGUMENT`
+/// for a model without experts, `AETHER_ERR_LOAD` if reading or writing
+/// fails.
+///
+/// # Safety
+/// `path` and `out_path` C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_pack_experts(path: *const c_char, out_path: *const c_char) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let (path, out) = match unsafe { (str_arg(path, "path"), str_arg(out_path, "out_path")) } {
+            (Ok(p), Ok(o)) => (p, o),
+            (Err(code), _) | (_, Err(code)) => return code,
+        };
+        match Model::pack_experts(path, out) {
+            Ok(()) => AETHER_OK,
+            Err(e) => error_code(&e),
+        }
+    })
+}
+
+/// What a session's expert cache did since its model was loaded (summed
+/// over the model's sessions), from [`aether_open_experts`].
+#[repr(C)]
+#[derive(Default)]
+pub struct AetherExpertStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub prefetched: u64,
+    pub bytes_read: u64,
+    pub cancelled: u64,
+    pub wait_ns: u64,
+    pub skipped: u64,
+}
+
+/// Fills `out` with the expert cache's counts. Returns `AETHER_OK`, or
+/// `AETHER_ERR_ARGUMENT` for a null argument or a session without an
+/// expert cache.
+///
+/// # Safety
+/// `session` from [`aether_open`] and not freed; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_expert_cache_stats(session: *const AetherSession, out: *mut AetherExpertStats) -> c_int {
+    guard(|| {
+        if session.is_null() || out.is_null() {
+            set_error("session or out is null");
+            return AETHER_ERR_ARGUMENT;
+        }
+        // SAFETY: caller's contract.
+        let s = unsafe { &*session };
+        let Some(x) = s.session.model().expert_cache_stats() else {
+            set_error("the session's model has no expert cache");
+            return AETHER_ERR_ARGUMENT;
+        };
+        // SAFETY: caller's contract.
+        unsafe {
+            *out = AetherExpertStats {
+                hits: x.hits,
+                misses: x.misses,
+                prefetched: x.prefetched,
+                bytes_read: x.bytes_read,
+                cancelled: x.cancelled,
+                wait_ns: x.wait_ns,
+                skipped: x.skipped,
+            }
+        };
+        AETHER_OK
     })
 }
 

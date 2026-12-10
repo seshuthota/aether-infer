@@ -44,6 +44,30 @@ impl Mmap {
         Ok(Mmap { ptr: ptr as *const u8, len })
     }
 
+    /// `len` bytes of zeroed anonymous memory, readable and writable (the
+    /// expert cache's slots, `model::moe`): not backed by a file, so it
+    /// counts as the process's own memory. Written only through
+    /// [`Mmap::as_mut_ptr`], by a caller that keeps every write away from
+    /// the bytes any `&[u8]` view covers at the time.
+    pub fn anonymous(len: usize) -> io::Result<Mmap> {
+        if len == 0 {
+            return Ok(Mmap { ptr: std::ptr::NonNull::<u8>::dangling().as_ptr(), len: 0 });
+        }
+        // SAFETY: a fresh private anonymous mapping; the kernel checks the
+        // arguments and reports failure as MAP_FAILED.
+        let ptr = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Mmap { ptr: ptr as *const u8, len })
+    }
+
+    /// The first byte, for writing into an [`Mmap::anonymous`] mapping
+    /// (writing through it into a file mapping faults: those are read-only).
+    pub fn as_mut_ptr(&self) -> *mut u8 {
+        self.ptr as *mut u8
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         // SAFETY: `ptr` maps `len` readable bytes until `drop` unmaps them;
         // the returned slice borrows `self`, so it cannot outlive that.

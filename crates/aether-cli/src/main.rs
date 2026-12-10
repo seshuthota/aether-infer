@@ -135,6 +135,7 @@ fn main() {
         Some("duplex") => duplex::main(rest(all)),
         Some("quantize") => quantize::main(rest(all)),
         Some("imatrix") => quantize::imatrix(rest(all)),
+        Some("pack-experts") => pack_experts(rest(all)),
         Some("-h" | "--help") => help(),
         None => {
             help();
@@ -142,6 +143,29 @@ fn main() {
         }
         Some(_) => legacy(first.into_iter().chain(all)),
     }
+}
+
+/// `aether pack-experts -m MODEL -o OUT`: [`Model::pack_experts`].
+fn pack_experts(items: Vec<String>) {
+    let mut args = args::Args::new("pack-experts", items);
+    let (mut model, mut out) = (None::<PathBuf>, None::<PathBuf>);
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "-m" | "--model" => model = Some(args.value(&flag).into()),
+            "-o" | "--output" => out = Some(args.value(&flag).into()),
+            "-h" | "--help" => {
+                println!(
+                    "usage: aether pack-experts -m MODEL -o OUT\n\nWrites a mixture-of-experts model's routed experts with each expert's matrices side by side,\nfor --expert-pack (run, bench, perplexity) and LoadOptions::expert_pack: one read an expert."
+                );
+                return;
+            }
+            _ => args.unknown(&flag),
+        }
+    }
+    let (Some(model), Some(out)) = (model, out) else { args.fail("-m MODEL and -o OUT are required") };
+    let t = Instant::now();
+    Model::pack_experts(&model, &out).unwrap_or_else(|e| die(e));
+    eprintln!("{}: {:.1} GB in {:.1} s", out.display(), std::fs::metadata(&out).map_or(0, |m| m.len()) as f64 / 1e9, t.elapsed().as_secs_f64());
 }
 
 fn help() {
@@ -157,6 +181,7 @@ fn help() {
   aether speak -m TTS -p TEXT -o OUT.wav        text to speech (Qwen3-TTS, LFM3-Audio)
   aether duplex -m MODEL --mmproj MM --duplex SIDECAR -f IN.wav   full-duplex voice chat (LFM3-Audio; docs/duplex.md)
   aether imatrix -m MODEL -f TEXT -o OUT        importance matrix (llama-imatrix's)
+  aether pack-experts -m MODEL -o OUT           a MoE model's expert pack (--expert-pack; MiniCPM5)
   aether MODEL [-i PROMPT] [-t temp] ...        the llama2.c-style form (its flags: see main.rs)
 
 `aether <command> --help` lists a command's flags."

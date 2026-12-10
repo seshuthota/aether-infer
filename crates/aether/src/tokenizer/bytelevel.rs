@@ -159,6 +159,46 @@ pub fn llama_bpe_split(s: &str) -> Vec<(usize, usize)> {
     qwen_like_split(s, 3, false)
 }
 
+/// MiniCPM5's pre-tokenizer: two splits in sequence (HF `Sequence` of
+/// `Split`s, llama.cpp's `minicpm5`). First `\p{N}{1,3}` cuts the text into
+/// digit groups of up to three and the pieces between them; then Qwen2's
+/// regex with `\p{N}+` runs over each piece on its own. A piece between two
+/// digit groups holds no digit, so only the letters, symbols and whitespace
+/// rules apply to it, and they apply as if the text ended at the next digit:
+/// `"a  1"` is `"a"`, `"  "`, `"1"` (the whitespace run ends its piece),
+/// where the `llama-bpe` regex would give `"a"`, `" "`, `" "`, `"1"`.
+pub fn minicpm5_split(s: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut piece = 0;
+    let mut it = s.char_indices().peekable();
+    let flush = |out: &mut Vec<(usize, usize)>, a: usize, b: usize| {
+        if b > a {
+            out.extend(qwen_like_split(&s[a..b], 1, false).into_iter().map(|(x, y)| (a + x, a + y)));
+        }
+    };
+    while let Some((b, c)) = it.next() {
+        if !is_number(c) {
+            continue;
+        }
+        flush(&mut out, piece, b);
+        // This digit and at most two more.
+        let mut e = b + c.len_utf8();
+        for _ in 0..2 {
+            match it.peek() {
+                Some(&(nb, nc)) if is_number(nc) => {
+                    e = nb + nc.len_utf8();
+                    it.next();
+                }
+                _ => break,
+            }
+        }
+        out.push((b, e));
+        piece = e;
+    }
+    flush(&mut out, piece, s.len());
+    out
+}
+
 /// `marks`: `\p{M}` belongs to words (Qwen3.5), not to symbols.
 fn qwen_like_split(s: &str, max_digits: usize, marks: bool) -> Vec<(usize, usize)> {
     let is_letter = |c: char| is_letter(c) || (marks && is_mark(c));
@@ -256,6 +296,10 @@ const QWEN35_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{
 /// verbatim; llama.cpp calls the pre-tokenizer `llama-bpe` and `lfm2`).
 const LLAMA_BPE_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+/// MiniCPM5's two split regexes, in this order (recognised verbatim).
+const DIGITS3_REGEX: &str = r"\p{N}{1,3}";
+const MINICPM5_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
 /// How text is split into words before BPE.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum PreTokenizer {
@@ -268,6 +312,9 @@ enum PreTokenizer {
     /// Llama 3 and LFM3 (`llama-bpe`): Qwen2's regex with digit runs of up
     /// to three.
     LlamaBpe,
+    /// MiniCPM5: digit groups of up to three split off first, then Qwen2's
+    /// regex over the rest ([`minicpm5_split`]).
+    MiniCpm5,
 }
 
 /// GPT-2's byte → stand-in character table: printable Latin-1 bytes map to
@@ -379,6 +426,8 @@ impl Tokenizer {
             _ => vec![pre_json],
         };
         let (mut split_digits, mut gpt2, mut qwen2, mut qwen35, mut llama_bpe) = (false, false, false, false, false);
+        // MiniCPM5's pair of splits: the digit groups, then its regex.
+        let (mut digits3, mut minicpm5) = (false, false);
         for step in steps {
             let flag = |k: &str| step.get(k).and_then(Json::as_bool);
             match step.get("type").and_then(Json::as_str) {
@@ -389,6 +438,8 @@ impl Tokenizer {
                         Some(QWEN2_REGEX) => qwen2 = true,
                         Some(QWEN35_REGEX) => qwen35 = true,
                         Some(LLAMA_BPE_REGEX) => llama_bpe = true,
+                        Some(DIGITS3_REGEX) if !minicpm5 => digits3 = true,
+                        Some(MINICPM5_REGEX) if digits3 => minicpm5 = true,
                         other => return Err(bad(format!("unsupported split regex {other:?}"))),
                     }
                 }
@@ -396,6 +447,9 @@ impl Tokenizer {
             }
         }
         let pre = match (gpt2, qwen2, qwen35, llama_bpe) {
+            _ if digits3 && !minicpm5 => return Err(bad("a \\p{N}{1,3} split without MiniCPM5's regex after it is not supported".into())),
+            (false, false, false, false) if minicpm5 && !split_digits => PreTokenizer::MiniCpm5,
+            _ if minicpm5 => return Err(bad("unsupported combination of pre-tokenizers".into())),
             (true, false, false, false) => PreTokenizer::Gpt2 { split_digits },
             (false, true, false, false) if !split_digits => PreTokenizer::Qwen2,
             (false, false, true, false) if !split_digits => PreTokenizer::Qwen35,
@@ -516,6 +570,7 @@ impl Tokenizer {
             "qwen2" => (PreTokenizer::Qwen2, true, false),
             "qwen35" => (PreTokenizer::Qwen35, true, false),
             "llama-bpe" | "llama3" | "lfm2" => (PreTokenizer::LlamaBpe, false, true),
+            "minicpm5" => (PreTokenizer::MiniCpm5, false, false),
             "gpt-2" | "default" => (PreTokenizer::Gpt2 { split_digits: false }, false, false),
             other => return Err(bad(format!("GGUF pre-tokenizer {other:?} is not supported"))),
         };
@@ -591,10 +646,11 @@ impl Tokenizer {
     fn encode_plain(&self, text: &str, out: &mut Vec<usize>) {
         let normalized = if self.nfc { super::nfc::nfc(text) } else { std::borrow::Cow::Borrowed(text) };
         let text: &str = &normalized;
-        if matches!(self.pre, PreTokenizer::Qwen2 | PreTokenizer::Qwen35 | PreTokenizer::LlamaBpe) {
+        if matches!(self.pre, PreTokenizer::Qwen2 | PreTokenizer::Qwen35 | PreTokenizer::LlamaBpe | PreTokenizer::MiniCpm5) {
             let spans = match self.pre {
                 PreTokenizer::Qwen2 => qwen2_split(text),
                 PreTokenizer::Qwen35 => qwen35_split(text),
+                PreTokenizer::MiniCpm5 => minicpm5_split(text),
                 _ => llama_bpe_split(text),
             };
             for (a, b) in spans {
@@ -709,6 +765,30 @@ mod tests {
         assert_eq!(w("(hello) 12345"), ["(hello", ")", " ", "123", "45"]);
         assert_eq!(w("IT'S ok"), ["IT", "'S", " ok"]);
         assert_eq!(w("a\n\n  b"), ["a", "\n\n", " ", " b"]);
+    }
+
+    /// Hand-checked splits of MiniCPM5's two-step pre-tokenizer.
+    #[test]
+    fn minicpm5_regex_cases() {
+        let w = |s: &'static str| minicpm5_split(s).into_iter().map(|(a, b)| &s[a..b]).collect::<Vec<_>>();
+        assert_eq!(w("Hello world"), ["Hello", " world"]);
+        assert_eq!(w("1234567"), ["123", "456", "7"]);
+        assert_eq!(w("a  1"), ["a", "  ", "1"]);
+        assert_eq!(w("x   23 y"), ["x", "   ", "23", " y"]);
+        assert_eq!(w("(12)[345]"), ["(", "12", ")[", "345", "]"]);
+        assert_eq!(w("IT'S ok"), ["IT", "'S", " ok"]);
+        assert_eq!(w(""), Vec::<&str>::new());
+    }
+
+    /// MiniCPM5's tokenizer (130k vocabulary, no normalizer, the digit split
+    /// then its regex) against HF tokenizers, from the tokenizer.json and
+    /// from the GGUF (`tokenizer.ggml.pre` `minicpm5`).
+    #[test]
+    fn minicpm5_matches_hf_tokenizers_on_corpus() {
+        check_corpus("minicpm5/tokenizer.json", "minicpm5");
+        if crate::testutil::host_golden("minicpm5/gguf/MiniCPM5-15B-A2.5B-Q4_K_M.gguf").is_some() {
+            check_corpus("../hostdata/minicpm5/gguf/MiniCPM5-15B-A2.5B-Q4_K_M.gguf", "minicpm5");
+        }
     }
 
     /// Qwen2.5's tokenizer (NFC + its own regex, 151k vocabulary) against

@@ -78,6 +78,18 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         val dropped: Set<Dropped> = emptySet(),
     )
 
+    /**
+     * What a session's expert cache ([openExperts]) did since the model was opened: experts a
+     * token needed that were in memory ([hits]) or had to be read ([misses]), the next layer's
+     * read ahead ([prefetched]; [cancelled]: dropped unread, the layer chose others), bytes read
+     * from flash, the time decode waited for experts, and experts left unused on a miss
+     * ([skipped]: only with the opt-in skip, which changes the output).
+     */
+    data class ExpertCacheStats(
+        val hits: Long, val misses: Long, val prefetched: Long, val bytesRead: Long,
+        val cancelled: Long, val waitMs: Double, val skipped: Long,
+    )
+
     /** A sampling setting a call dropped ([Stats.dropped]): lookup checks drafts against the plain distribution. */
     enum class Dropped { MIN_P, PENALTY }
 
@@ -317,6 +329,13 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         nativeSetThinking(handle, if (thinking == null) -1 else if (thinking) 1 else 0)
     }
 
+    /** The expert cache's counts ([openExperts]); null for a session without one. */
+    fun expertCacheStats(): ExpertCacheStats? {
+        check(handle != 0L) { "session is closed" }
+        val v = nativeExpertCacheStats(handle) ?: return null
+        return ExpertCacheStats(v[0], v[1], v[2], v[3], v[4], v[5] / 1e6, v[6])
+    }
+
     /**
      * Whether prompts run on the CPU: a CPU session, or a GPU one opened with cores for a
      * model that takes a CPU prompt (not Gemma 4: its GPU prompt runs on the GPU).
@@ -404,6 +423,26 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
             Aether(nativeOpen(path.toByteArray(), cores.toByteArray(), maxSeq, kvCache.ordinal))
 
         /**
+         * [open] for a mixture-of-experts model (MiniCPM5-15B-A2.5B) with its routed experts read
+         * from flash through a cache of [expertCacheMb] MB instead of all mapped: the model then
+         * needs about that much memory plus its other weights (~1 GB), with the same output.
+         * [expertPack]: the model's expert pack ([packExperts]) to read them from, one read an
+         * expert (about 20 % faster decode on the iQOO 13), or null for the model file. On the
+         * iQOO 13 (cores "2-7", from the pack): 12.3 tok/s at 2000 MB, 16.0 at 3000. A budget
+         * below one token's experts (~33 MB) or a pack of another file throws.
+         */
+        fun openExperts(path: String, cores: String, maxSeq: Int, expertCacheMb: Int, expertPack: String? = null, kvCache: KvCache = KvCache.F32) =
+            Aether(nativeOpenExperts(path.toByteArray(), cores.toByteArray(), maxSeq, kvCache.ordinal, expertCacheMb.toLong() shl 20, expertPack?.toByteArray()))
+
+        /**
+         * Writes the expert pack of the mixture-of-experts model at [model] to [out], for
+         * [openExperts]: the same expert bytes with each expert's matrices side by side (8.2 GB
+         * for MiniCPM5 Q4_K_M; about 15 s on the iQOO 13). Once, at install or first launch, on
+         * a background thread. Throws for a model without experts or a failed write.
+         */
+        fun packExperts(model: String, out: String) = nativePackExperts(model.toByteArray(), out.toByteArray())
+
+        /**
          * [open] with a vision encoder ([mmproj], llama.cpp's mmproj GGUF): Intern-Decision's
          * (mmproj-Intern-Decision-0.8B-f16.gguf) for [decide] with images, LFM3-VL's
          * (mmproj-LFM3-VL-2B-F16.gguf or -Q8_0) for [chat] with [Message.images].
@@ -463,6 +502,14 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
             Aether(nativeOpenDspCpuDecode(path.toByteArray(), dir.toByteArray(), cores.toByteArray(), maxSeq))
 
         @JvmStatic private external fun nativeOpen(path: ByteArray, cores: ByteArray, maxSeq: Int, kvCache: Int): Long
+
+        @JvmStatic private external fun nativeOpenExperts(
+            path: ByteArray, cores: ByteArray, maxSeq: Int, kvCache: Int, expertCacheBytes: Long, expertPack: ByteArray?,
+        ): Long
+
+        @JvmStatic private external fun nativePackExperts(model: ByteArray, out: ByteArray)
+
+        @JvmStatic private external fun nativeExpertCacheStats(handle: Long): LongArray?
 
         @JvmStatic private external fun nativeOpenVision(path: ByteArray, mmproj: ByteArray, cores: ByteArray, maxSeq: Int, imageMaxTokens: Int): Long
 

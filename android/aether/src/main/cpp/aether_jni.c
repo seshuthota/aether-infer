@@ -52,6 +52,46 @@ Java_dev_aether_Aether_nativeOpen(JNIEnv *env, jclass cls, jbyteArray path, jbyt
 }
 
 JNIEXPORT jlong JNICALL
+Java_dev_aether_Aether_nativeOpenExperts(JNIEnv *env, jclass cls, jbyteArray path, jbyteArray cores, jint max_seq, jint kv_cache,
+                                         jlong expert_cache_bytes, jbyteArray expert_pack) {
+    (void)cls;
+    char *p = cstr(env, path), *c = cstr(env, cores), *k = cstr(env, expert_pack);
+    AetherSession *s = NULL;
+    int code = aether_open_experts(p, c, (uint32_t)max_seq, kv_cache, (uint64_t)expert_cache_bytes, k, &s);
+    free(p);
+    free(c);
+    free(k);
+    if (code != AETHER_OK) {
+        throw_error(env);
+        return 0;
+    }
+    return (jlong)(intptr_t)s;
+}
+
+JNIEXPORT void JNICALL
+Java_dev_aether_Aether_nativePackExperts(JNIEnv *env, jclass cls, jbyteArray model, jbyteArray out) {
+    (void)cls;
+    char *m = cstr(env, model), *o = cstr(env, out);
+    int code = aether_pack_experts(m, o);
+    free(m);
+    free(o);
+    if (code != AETHER_OK) throw_error(env);
+}
+
+/* The expert cache's counts as a long[7] (hits, misses, prefetched, bytes read, cancelled,
+ * wait ns, skipped), or null for a session without one. */
+JNIEXPORT jlongArray JNICALL
+Java_dev_aether_Aether_nativeExpertCacheStats(JNIEnv *env, jclass cls, jlong handle) {
+    (void)cls;
+    AetherExpertStats x;
+    if (aether_expert_cache_stats((const AetherSession *)(intptr_t)handle, &x) != AETHER_OK) return NULL;
+    jlong v[7] = {(jlong)x.hits, (jlong)x.misses, (jlong)x.prefetched, (jlong)x.bytes_read, (jlong)x.cancelled, (jlong)x.wait_ns, (jlong)x.skipped};
+    jlongArray out = (*env)->NewLongArray(env, 7);
+    if (out) (*env)->SetLongArrayRegion(env, out, 0, 7, v);
+    return out;
+}
+
+JNIEXPORT jlong JNICALL
 Java_dev_aether_Aether_nativeOpenVision(JNIEnv *env, jclass cls, jbyteArray path, jbyteArray mmproj, jbyteArray cores, jint max_seq,
                                         jint image_max_tokens) {
     (void)cls;

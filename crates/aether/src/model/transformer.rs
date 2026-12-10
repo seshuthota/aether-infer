@@ -19,6 +19,7 @@
 
 use super::config::{Activation, Config, DeltaShape, LayerKind, RopeLayout};
 use super::kvcache::{KvBuf, KvCache, KvRows, with_kv};
+use super::moe::{ExpertStore, Experts, route};
 use crate::aligned::AlignedBuf;
 use crate::format::imatrix::Imatrix;
 use crate::kernels as k;
@@ -44,7 +45,9 @@ pub struct AttentionWeights {
     /// Per-head RMSNorm gains before RoPE (LFM3).
     pub q_norm: Option<AlignedBuf>,
     pub k_norm: Option<AlignedBuf>,
-    /// One sigmoid gate per query head, from the normed layer input.
+    /// One sigmoid gate per query head, from the normed layer input; or
+    /// one per attention output element when `config.gate_elems`
+    /// (MiniCPM5).
     pub gate: Option<Weight>,
 }
 
@@ -114,6 +117,10 @@ pub struct LayerWeights {
     /// The layer's output is multiplied by this (Gemma 4's
     /// `layer_output_scale`).
     pub out_scale: Option<f32>,
+    /// The router of a mixture-of-experts layer (`config.is_moe`), whose
+    /// routed experts are in [`Weights::experts`]; the `w_*` matrices are
+    /// then its shared expert.
+    pub moe: Option<Router>,
 }
 
 /// Gemma 4's per-layer embedding block of one layer: `x += post_norm(proj ·
@@ -174,8 +181,19 @@ impl LayerWeights {
         if let Some(p) = &self.ple {
             v.extend([("inp_gate", &p.inp_gate), ("proj", &p.proj)]);
         }
+        if let Some(r) = &self.moe {
+            v.push(("ffn_gate_inp", &r.w));
+        }
         v
     }
+}
+
+/// A mixture-of-experts layer's router (`ffn_gate_inp`, `[experts, dim]`,
+/// f32: transformers runs it in f32) and its selection bias
+/// (`exp_probs_b`, DeepSeek-V3's `e_score_correction_bias`).
+pub struct Router {
+    pub w: Weight,
+    pub bias: Option<AlignedBuf>,
 }
 
 pub struct Weights {
@@ -187,6 +205,8 @@ pub struct Weights {
     pub classifier: Option<Weight>,
     /// Gemma 4's per-layer embeddings.
     pub ple: Option<PleTable>,
+    /// The routed experts of a mixture-of-experts model.
+    pub experts: Option<ExpertStore>,
 }
 
 /// The matrices llama.cpp's Q4_K_M keeps in Q6_K, by llama.cpp tensor
@@ -353,6 +373,9 @@ impl Weights {
                         w_up: g(l.w_up, dim, "ffn_up"),
                         ple: l.ple.map(|p| PleWeights { inp_gate: g(p.inp_gate, dim, "inp_gate"), proj: g(p.proj, c.ple_dim, "proj"), post_norm: p.post_norm }),
                         out_scale: l.out_scale,
+                        // The router stays f32, and the routed experts as
+                        // the file has them (see `model::moe`).
+                        moe: l.moe,
                     }
                 })
                 .collect(),
@@ -360,6 +383,7 @@ impl Weights {
             classifier: self.classifier.map(|w| f(w, dim, "output.weight")),
             // The table is only looked up, never converted or repacked.
             ple: self.ple.map(|p| PleTable { table: p.table, proj: f(p.proj, dim, "per_layer_model_proj.weight"), proj_norm: p.proj_norm }),
+            experts: self.experts,
         }
     }
 
@@ -1028,6 +1052,207 @@ fn activate(c: &Config, gate: &mut [f32], up: &[f32]) {
     }
 }
 
+/// One token's mixture-of-experts FFN (plans/minicpm5-moe.md): `s.xb`
+/// holds the normed input and gets the output, the routed experts' outputs
+/// weighted by the router, summed in its order, plus the shared expert's.
+/// With an expert cache the next MoE layer's experts are predicted (its
+/// router, under its own norm, on this layer's state after attention: what
+/// its input will be but for this FFN's output) and read while this layer
+/// computes.
+fn moe_token(pool: Option<&ThreadPool>, c: &Config, w: &Weights, s: &mut State, l: usize, lw: &LayerWeights, r: &Router) {
+    let m = c.moe.expect("a router comes with a MoE config");
+    let dim = c.dim;
+    let store = w.experts.as_ref().expect("a MoE model has its experts");
+    k::linear_on(pool, &mut s.moe_logits, &s.xb[..dim], &r.w);
+    route(&m, &mut s.moe_logits, r.bias.as_deref(), &mut s.moe_ids, &mut s.moe_w);
+    // Opt-in approximation: the lowest-weighted experts that missed are
+    // left out (moved past `n`).
+    let mut n = m.used;
+    let sp = super::moe::skip_policy();
+    if sp.most > 0 && store.streaming() {
+        let total: f32 = s.moe_w[..m.used].iter().sum();
+        let mut by_weight: Vec<usize> = (0..m.used).collect();
+        by_weight.sort_by(|&a, &b| s.moe_w[a].total_cmp(&s.moe_w[b]).then(a.cmp(&b)));
+        let drop: Vec<usize> =
+            by_weight.into_iter().take(sp.most).filter(|&i| sp.share.is_none_or(|t| s.moe_w[i] < t * total) && !store.cached(l, s.moe_ids[i])).collect();
+        if !drop.is_empty() {
+            let keep: Vec<usize> = (0..m.used).filter(|i| !drop.contains(i)).collect();
+            let (ids, w): (Vec<usize>, Vec<f32>) = keep.iter().map(|&i| (s.moe_ids[i], s.moe_w[i])).unzip();
+            n = keep.len();
+            s.moe_ids[..n].copy_from_slice(&ids);
+            s.moe_w[..n].copy_from_slice(&w);
+            if sp.renorm {
+                let kept: f32 = w.iter().sum();
+                for v in &mut s.moe_w[..n] {
+                    *v *= total / kept;
+                }
+            }
+            store.note_skipped(drop.len());
+        }
+    }
+    let mut ex = store.request(l, &s.moe_ids[..n]);
+    if store.streaming()
+        && super::moe::prefetch_enabled()
+        && let Some(next) = w.layers.get(l + 1)
+        && let Some(nr) = &next.moe
+    {
+        k::rmsnorm(&mut s.moe_xp, &s.x, &next.ffn_norm, c.norm_eps);
+        k::linear_on(pool, &mut s.moe_pl, &s.moe_xp, &nr.w);
+        route(&m, &mut s.moe_pl, nr.bias.as_deref(), &mut s.moe_pred, &mut s.moe_pred_w);
+        // The predicted ids are best first: read ahead a prefix of them.
+        let n = match super::moe::prefetch_margin() {
+            Some(t) => {
+                let sel = |e: usize| s.moe_pl[e] + nr.bias.as_ref().map_or(0.0, |b| b[e]);
+                let last = sel(s.moe_pred[m.used - 1]);
+                s.moe_pred.iter().take_while(|&&e| sel(e) >= last + t).count()
+            }
+            None => super::moe::prefetch_count(m.used),
+        };
+        store.prefetch(l + 1, &s.moe_pred[..n]);
+    }
+    // The shared expert and every routed one already in memory first, then
+    // the rest as they arrive: the reads hide behind the products. Each
+    // expert's output has its own place, so the order does not change it.
+    let n = ex.len();
+    let mut done = vec![false; n];
+    let mut first = true;
+    loop {
+        let ready: Vec<usize> = (0..n).filter(|&i| !done[i] && ex.ready(i)).collect();
+        if first || !ready.is_empty() {
+            for &i in &ready {
+                ex.wait(i);
+                done[i] = true;
+            }
+            moe_experts(pool, c, s, l, lw, &ex, &ready, first);
+            first = false;
+        }
+        let pending: Vec<usize> = (0..n).filter(|&i| !done[i]).collect();
+        if pending.is_empty() {
+            break;
+        }
+        ex.wait_any(&pending);
+    }
+    drop(ex);
+    let out = &mut s.xb[..dim];
+    out.fill(0.0);
+    for (i, &wt) in s.moe_w[..n].iter().enumerate() {
+        for (o, &v) in out.iter_mut().zip(&s.moe_out[(i + 1) * dim..(i + 2) * dim]) {
+            *o += wt * v;
+        }
+    }
+    k::add_inplace(out, &s.moe_out[..dim]);
+}
+
+/// The products of [`moe_token`] for the routed experts `which` (indices
+/// into `ex`, all in memory) and, if `shared`, the shared expert: their gate
+/// and up as one job for the pool, then their down projections (each from
+/// its own input) as another, into `s.moe_out` (the shared expert's first,
+/// routed expert `i`'s at `i + 1`).
+#[allow(clippy::too_many_arguments)]
+fn moe_experts(pool: Option<&ThreadPool>, c: &Config, s: &mut State, l: usize, lw: &LayerWeights, ex: &Experts, which: &[usize], shared: bool) {
+    let (dim, hidden, ff) = (c.dim, c.hidden_of(l), c.moe.map_or(0, |m| m.ff));
+    {
+        let mut outs: Vec<&mut [f32]> = Vec::with_capacity(2 * which.len() + 2);
+        let mut ws: Vec<&Weight> = Vec::with_capacity(2 * which.len() + 2);
+        if shared {
+            outs.extend([&mut s.hb[..hidden], &mut s.hb2[..hidden]]);
+            ws.extend([&lw.w_gate, &lw.w_up]);
+        }
+        let mut hs: Vec<Option<&mut [f32]>> = s.moe_h.chunks_exact_mut(ff).map(Some).collect();
+        for &i in which {
+            let [g, up, _] = ex.get(i);
+            outs.push(hs[2 * i].take().expect("each expert once"));
+            outs.push(hs[2 * i + 1].take().expect("each expert once"));
+            ws.extend([g, up]);
+        }
+        k::linear_many_on(pool, &mut outs, &s.xb[..dim], &ws);
+    }
+    if shared {
+        activate(c, &mut s.hb[..hidden], &s.hb2[..hidden]);
+    }
+    for &i in which {
+        let (g, up) = s.moe_h[2 * i * ff..(2 * i + 2) * ff].split_at_mut(ff);
+        activate(c, g, up);
+    }
+    let mut os: Vec<Option<&mut [f32]>> = s.moe_out.chunks_exact_mut(dim).map(Some).collect();
+    let mut outs: Vec<&mut [f32]> = Vec::with_capacity(which.len() + 1);
+    let mut xs: Vec<&[f32]> = Vec::with_capacity(which.len() + 1);
+    let mut ws: Vec<&Weight> = Vec::with_capacity(which.len() + 1);
+    if shared {
+        outs.push(os[0].take().expect("once"));
+        xs.push(&s.hb[..hidden]);
+        ws.push(&lw.w_down);
+    }
+    for &i in which {
+        outs.push(os[i + 1].take().expect("each expert once"));
+        xs.push(&s.moe_h[2 * i * ff..(2 * i + 1) * ff]);
+        ws.push(&ex.get(i)[2]);
+    }
+    k::linear_each_on(pool, &mut outs, &xs, &ws);
+}
+
+/// A prompt's mixture-of-experts FFN: `b.xb` (`[t, dim]`, normed) in and
+/// out. The shared expert runs as a dense FFN over all tokens; the routed
+/// experts one at a time over the tokens that chose each (each expert's
+/// matrices read once for the prompt), their outputs weighted and summed
+/// per token in expert order. With an expert cache the experts come in
+/// groups, the next group read while one computes.
+#[allow(clippy::too_many_arguments)]
+fn moe_batch(pool: Option<&ThreadPool>, c: &Config, w: &Weights, b: &mut Batch, l: usize, lw: &LayerWeights, r: &Router, t: usize) {
+    let m = c.moe.expect("a router comes with a MoE config");
+    let (dim, hidden, ff, u, ne) = (c.dim, c.hidden_of(l), m.ff, m.used, m.experts);
+    let store = w.experts.as_ref().expect("a MoE model has its experts");
+    // The shared expert, into xb2 (free once attention is added in).
+    k::linear_many_batch_on(pool, &mut [&mut b.hb[..t * hidden], &mut b.hb2[..t * hidden]], &b.xb[..t * dim], &[&lw.w_gate, &lw.w_up], t);
+    let hb2 = &b.hb2;
+    par_chunks_mut(pool, &mut b.hb[..t * hidden], hidden, &|i, g| activate(c, g, &hb2[i * hidden..(i + 1) * hidden]));
+    k::linear_batch_on(pool, &mut b.xb2[..t * dim], &b.hb[..t * hidden], &lw.w_down, t);
+    // The routing of every token, then the tokens of each expert.
+    k::linear_batch_on(pool, &mut b.moe_logits[..t * ne], &b.xb[..t * dim], &r.w, t);
+    for i in 0..t {
+        route(&m, &mut b.moe_logits[i * ne..(i + 1) * ne], r.bias.as_deref(), &mut b.moe_ids[i * u..(i + 1) * u], &mut b.moe_w[i * u..(i + 1) * u]);
+    }
+    let mut by: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
+    for i in 0..t {
+        for j in 0..u {
+            by[b.moe_ids[i * u + j]].push((i, b.moe_w[i * u + j]));
+        }
+    }
+    let used: Vec<usize> = (0..ne).filter(|&e| !by[e].is_empty()).collect();
+    b.moe_acc[..t * dim].fill(0.0);
+    // Two groups are pinned at a time (one computing, the next reading).
+    let group = if store.streaming() { (store.slots() / 2).clamp(1, used.len().max(1)) } else { used.len().max(1) };
+    let groups: Vec<&[usize]> = used.chunks(group).collect();
+    let mut next = groups.first().map(|g| store.request(l, g));
+    for gi in 0..groups.len() {
+        let mut cur = next.take().expect("requested a step ahead");
+        next = groups.get(gi + 1).map(|g| store.request(l, g));
+        for (j, &e) in groups[gi].iter().enumerate() {
+            cur.wait(j);
+            let [gw, uw, dw] = cur.get(j);
+            let toks = &by[e];
+            let n = toks.len();
+            for (row, &(i, _)) in toks.iter().enumerate() {
+                b.moe_x[row * dim..(row + 1) * dim].copy_from_slice(&b.xb[i * dim..(i + 1) * dim]);
+            }
+            k::linear_many_batch_on(pool, &mut [&mut b.moe_g[..n * ff], &mut b.moe_u[..n * ff]], &b.moe_x[..n * dim], &[gw, uw], n);
+            let mu = &b.moe_u;
+            par_chunks_mut(pool, &mut b.moe_g[..n * ff], ff, &|row, g| activate(c, g, &mu[row * ff..(row + 1) * ff]));
+            k::linear_batch_on(pool, &mut b.moe_d[..n * dim], &b.moe_g[..n * ff], dw, n);
+            for (row, &(i, wt)) in toks.iter().enumerate() {
+                for (a, &v) in b.moe_acc[i * dim..(i + 1) * dim].iter_mut().zip(&b.moe_d[row * dim..(row + 1) * dim]) {
+                    *a += wt * v;
+                }
+            }
+        }
+    }
+    let (acc, xb2) = (&b.moe_acc, &b.xb2);
+    par_chunks_mut(pool, &mut b.xb[..t * dim], dim, &|i, o| {
+        o.copy_from_slice(&acc[i * dim..(i + 1) * dim]);
+        k::add_inplace(o, &xb2[i * dim..(i + 1) * dim]);
+    });
+}
+
 /// Gemma 4's per-layer inputs of one token, `[n_layers, ple_dim]`, from
 /// the scaled embedding `e` (llama.cpp's `project_per_layer_inputs`):
 /// `(norm(proj · e / √dim) + table[token] · √ple_dim) / √2`, the norm per
@@ -1130,6 +1355,26 @@ struct State {
     da: AlignedBuf,   // [heads]
     db: AlignedBuf,   // [heads]
     dout: AlignedBuf, // [value_dim]
+    /// Mixture of experts: one token's router output `[experts]`, chosen
+    /// experts and their weights `[used]`, the gate and up outputs of each
+    /// `[used, 2, ff]`, the down outputs `[used + 1, dim]` (the shared
+    /// expert's first); and the next layer's predicted experts, from its
+    /// router on `moe_xp` `[dim]` into `moe_pl` `[experts]`.
+    moe_logits: AlignedBuf,
+    moe_ids: Vec<usize>,
+    moe_w: Vec<f32>,
+    moe_h: AlignedBuf,
+    moe_out: AlignedBuf,
+    moe_xp: AlignedBuf,
+    moe_pl: AlignedBuf,
+    moe_pred: Vec<usize>,
+    moe_pred_w: Vec<f32>,
+}
+
+/// The mixture of experts' sizes for the buffers: (experts, used, ff), all
+/// 0 for a dense model.
+fn moe_dims(c: &Config) -> (usize, usize, usize) {
+    c.moe.map_or((0, 0, 0), |m| (m.experts, m.used, m.ff))
 }
 
 /// Buffers for [`Transformer::forward_batch`]: the single-token buffers,
@@ -1157,6 +1402,18 @@ struct Batch {
     dout: AlignedBuf,   // [cap, value_dim]
     k: AlignedBuf,      // [cap, kv_dim] keys before they are stored
     v: AlignedBuf,      // [cap, kv_dim]
+    /// Mixture of experts: the router's outputs `[cap, experts]`, each
+    /// token's chosen experts and weights `[cap, used]`; one expert's
+    /// tokens gathered `[cap, dim]`, its gate, up `[cap, ff]` and down
+    /// `[cap, dim]` outputs; and the routed sum `[cap, dim]`.
+    moe_logits: AlignedBuf,
+    moe_ids: Vec<usize>,
+    moe_w: Vec<f32>,
+    moe_x: AlignedBuf,
+    moe_g: AlignedBuf,
+    moe_u: AlignedBuf,
+    moe_d: AlignedBuf,
+    moe_acc: AlignedBuf,
 }
 
 /// Which logits a batched pass returns.
@@ -1175,9 +1432,14 @@ fn q_rows(c: &Config) -> usize {
 }
 
 /// Floats of the gate buffer per token: one per head (LFM3) or one per
-/// attention output element (Qwen3.5).
+/// attention output element (Qwen3.5, MiniCPM5).
 fn gate_len(c: &Config) -> usize {
-    if c.q_gate { c.max_q_dim() } else { c.n_heads }
+    if c.q_gate || c.gate_elems { c.max_q_dim() } else { c.n_heads }
+}
+
+/// Rows of a layer's `attn_gate`: [`gate_len`].
+fn gate_rows(c: &Config, layer: usize) -> usize {
+    if c.gate_elems { c.q_dim(layer) } else { c.n_heads }
 }
 
 /// Copies `min(n, cap)` K/V rows (position `n - rows` first, contiguous in
@@ -1222,6 +1484,14 @@ impl Batch {
             dout: z(c.delta.value_dim()),
             k: z(c.max_kv_dim()),
             v: z(c.max_kv_dim()),
+            moe_logits: z(moe_dims(c).0),
+            moe_ids: vec![0; cap * moe_dims(c).1],
+            moe_w: vec![0.0; cap * moe_dims(c).1],
+            moe_x: z(if c.moe.is_some() { c.dim } else { 0 }),
+            moe_g: z(moe_dims(c).2),
+            moe_u: z(moe_dims(c).2),
+            moe_d: z(if c.moe.is_some() { c.dim } else { 0 }),
+            moe_acc: z(if c.moe.is_some() { c.dim } else { 0 }),
         }
     }
 }
@@ -1333,9 +1603,32 @@ impl Transformer {
             da: AlignedBuf::zeros(c.delta.v_heads),
             db: AlignedBuf::zeros(c.delta.v_heads),
             dout: AlignedBuf::zeros(c.delta.value_dim()),
+            moe_logits: AlignedBuf::zeros(moe_dims(c).0),
+            moe_ids: vec![0; moe_dims(c).1],
+            moe_w: vec![0.0; moe_dims(c).1],
+            moe_h: AlignedBuf::zeros(2 * moe_dims(c).1 * moe_dims(c).2),
+            moe_out: AlignedBuf::zeros(if c.moe.is_some() { (moe_dims(c).1 + 1) * c.dim } else { 0 }),
+            moe_xp: AlignedBuf::zeros(if c.moe.is_some() { c.dim } else { 0 }),
+            moe_pl: AlignedBuf::zeros(moe_dims(c).0),
+            moe_pred: vec![0; moe_dims(c).1],
+            moe_pred_w: vec![0.0; moe_dims(c).1],
         };
         let batch = Batch::new(&config, 0);
         Transformer { config, weights, state, batch, pool: None }
+    }
+
+    /// Reads a mixture-of-experts model's routed experts from the file, or
+    /// from its expert `pack` ([`super::moe::ExpertStore::write_pack`]),
+    /// through a cache of `budget` bytes (plans/minicpm5-moe.md) instead of
+    /// keeping them mapped, filled by `io_threads` threads. Outputs are the
+    /// same bits as with the experts resident. Fails for a model without
+    /// experts, a budget below one token's experts, a pack of another file,
+    /// or weights shared with another model.
+    pub fn stream_experts(&mut self, budget: usize, io_threads: usize, pack: Option<&std::path::Path>) -> io::Result<()> {
+        let used = self.config.moe.map(|m| m.used).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the model has no experts to stream"))?;
+        let w = Arc::get_mut(&mut self.weights).ok_or_else(|| io::Error::other("the weights are shared; stream the experts before sharing them"))?;
+        let io_cores = super::moe::io_cores(self.pool.as_ref().map_or(&[], |p| p.cores()));
+        w.experts.as_mut().expect("a MoE config comes with experts").stream(budget, io_threads, used, &io_cores, pack)
     }
 
     /// Makes the KV cache's elements `kv`, emptying it: call it before the
@@ -1561,7 +1854,7 @@ impl Transformer {
                         at = pos * kv_dim;
                     }
                     if let Some(g) = &a.gate {
-                        k::linear_on(pool, &mut s.gate, &s.xb[..dim], g);
+                        k::linear_on(pool, &mut s.gate[..gate_rows(c, l)], &s.xb[..dim], g);
                     }
                     // This token's key and value are made in f32 (`k_row`,
                     // `v_row`), then stored in the cache's format, which
@@ -1619,7 +1912,11 @@ impl Transformer {
                     with_kv!(kb.view(off), vb.view(off), |kc, vc| attention(pool, c, l, &mut s.xb[..qd], q, kc, vc, &mut s.att, att_pos));
                     obs.tap("attn", Some(l), pos, &s.xb[..qd]);
                     if a.gate.is_some() {
-                        k::gate_heads(&mut s.xb[..qd], &s.gate, hs);
+                        if c.gate_elems {
+                            k::gate_elems(&mut s.xb[..qd], &s.gate[..qd]);
+                        } else {
+                            k::gate_heads(&mut s.xb[..qd], &s.gate[..c.n_heads], hs);
+                        }
                     }
                     if c.q_gate {
                         k::gate_elems(&mut s.xb[..qd], &s.gate[..qd]);
@@ -1663,13 +1960,17 @@ impl Transformer {
             if let Some(h) = &c.hadamard {
                 h.transform(&mut s.xb[..dim]);
             }
-            k::linear_many_on(pool, &mut [&mut s.hb[..hidden], &mut s.hb2[..hidden]], &s.xb[..dim], &[&lw.w_gate, &lw.w_up]);
-            activate(c, &mut s.hb[..hidden], &s.hb2[..hidden]);
-            obs.tap("swiglu", Some(l), pos, &s.hb[..hidden]);
-            if let Some(h) = &c.hadamard {
-                h.transform(&mut s.hb[..hidden]);
+            if let Some(r) = &lw.moe {
+                moe_token(pool, c, w, s, l, lw, r);
+            } else {
+                k::linear_many_on(pool, &mut [&mut s.hb[..hidden], &mut s.hb2[..hidden]], &s.xb[..dim], &[&lw.w_gate, &lw.w_up]);
+                activate(c, &mut s.hb[..hidden], &s.hb2[..hidden]);
+                obs.tap("swiglu", Some(l), pos, &s.hb[..hidden]);
+                if let Some(h) = &c.hadamard {
+                    h.transform(&mut s.hb[..hidden]);
+                }
+                k::linear_on(pool, &mut s.xb[..dim], &s.hb[..hidden], &lw.w_down);
             }
-            k::linear_on(pool, &mut s.xb[..dim], &s.hb[..hidden], &lw.w_down);
             if let Some(n) = &lw.post_ffn_norm {
                 k::rmsnorm_inplace(&mut s.xb[..dim], n, c.norm_eps);
             }
@@ -1975,7 +2276,7 @@ impl Transformer {
                         }
                     }
                     if let Some(g) = &a.gate {
-                        k::linear_batch_on(pool, &mut b.gate[..t * c.n_heads], &b.xb[..t * dim], g, t);
+                        k::linear_batch_on(pool, &mut b.gate[..t * gate_rows(c, l)], &b.xb[..t * dim], g, t);
                     }
                     for i in 0..t {
                         let pos = start + i;
@@ -1993,7 +2294,11 @@ impl Transformer {
                     for i in 0..t {
                         obs.tap("attn", Some(l), start + i, &b.xb[i * qd..(i + 1) * qd]);
                         if a.gate.is_some() {
-                            k::gate_heads(&mut b.xb[i * qd..(i + 1) * qd], &b.gate[i * c.n_heads..(i + 1) * c.n_heads], hs);
+                            if c.gate_elems {
+                                k::gate_elems(&mut b.xb[i * qd..(i + 1) * qd], &b.gate[i * qd..(i + 1) * qd]);
+                            } else {
+                                k::gate_heads(&mut b.xb[i * qd..(i + 1) * qd], &b.gate[i * c.n_heads..(i + 1) * c.n_heads], hs);
+                            }
                         }
                         if c.q_gate {
                             k::gate_elems(&mut b.xb[i * qd..(i + 1) * qd], &b.gate[i * qd..(i + 1) * qd]);
@@ -2049,18 +2354,22 @@ impl Transformer {
                     h.transform(&mut b.xb[i * dim..(i + 1) * dim]);
                 }
             }
-            k::linear_many_batch_on(pool, &mut [&mut b.hb[..t * hidden], &mut b.hb2[..t * hidden]], &b.xb[..t * dim], &[&lw.w_gate, &lw.w_up], t);
-            let hb2 = &b.hb2;
-            par_chunks_mut(pool, &mut b.hb[..t * hidden], hidden, &|i, g| activate(c, g, &hb2[i * hidden..(i + 1) * hidden]));
-            for i in 0..t {
-                obs.tap("swiglu", Some(l), start + i, &b.hb[i * hidden..(i + 1) * hidden]);
-            }
-            if let Some(h) = &c.hadamard {
+            if let Some(r) = &lw.moe {
+                moe_batch(pool, c, w, b, l, lw, r, t);
+            } else {
+                k::linear_many_batch_on(pool, &mut [&mut b.hb[..t * hidden], &mut b.hb2[..t * hidden]], &b.xb[..t * dim], &[&lw.w_gate, &lw.w_up], t);
+                let hb2 = &b.hb2;
+                par_chunks_mut(pool, &mut b.hb[..t * hidden], hidden, &|i, g| activate(c, g, &hb2[i * hidden..(i + 1) * hidden]));
                 for i in 0..t {
-                    h.transform(&mut b.hb[i * hidden..(i + 1) * hidden]);
+                    obs.tap("swiglu", Some(l), start + i, &b.hb[i * hidden..(i + 1) * hidden]);
                 }
+                if let Some(h) = &c.hadamard {
+                    for i in 0..t {
+                        h.transform(&mut b.hb[i * hidden..(i + 1) * hidden]);
+                    }
+                }
+                k::linear_batch_on(pool, &mut b.xb[..t * dim], &b.hb[..t * hidden], &lw.w_down, t);
             }
-            k::linear_batch_on(pool, &mut b.xb[..t * dim], &b.hb[..t * hidden], &lw.w_down, t);
             if let Some(n) = &lw.post_ffn_norm {
                 par_chunks_mut(pool, &mut b.xb[..t * dim], dim, &|_, o| k::rmsnorm_inplace(o, n, c.norm_eps));
             }
@@ -2250,6 +2559,8 @@ mod tests {
                 qk_norm: false,
                 output_gate: false,
                 q_gate: false,
+                gate_elems: false,
+                moe: None,
                 mrope: [0; 3],
                 delta: Default::default(),
                 sandwich_norm: false,

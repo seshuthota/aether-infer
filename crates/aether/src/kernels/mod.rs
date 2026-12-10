@@ -1024,6 +1024,50 @@ pub fn linear_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w: &Weig
     linear_batch_on(pool, out, x, w, 1)
 }
 
+/// `outs[k] = ws[k] · xs[k]` for one token: several matrices, each with an
+/// input of its own (the chosen experts' down projections in a
+/// mixture-of-experts layer), as one job for the pool, as
+/// [`linear_many_batch_on`] does for one shared input. Each row is computed
+/// exactly as [`linear_on`] computes it.
+pub fn linear_each_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], xs: &[&[f32]], ws: &[&Weight]) {
+    assert!(outs.len() == ws.len() && xs.len() == ws.len(), "one input and one output per matrix");
+    let Some(p) = pool.filter(|p| p.threads() > 1 && !ws.iter().any(|w| matches!(w, Weight::F32(_)))) else {
+        for ((o, x), w) in outs.iter_mut().zip(xs).zip(ws) {
+            linear_on(pool, o, x, w);
+        }
+        return;
+    };
+    // Each input quantized as `linear_on` would quantize it (one token: no
+    // `smmla`), on the calling thread: they are short.
+    let acts: Vec<(Acts, Option<Vec<i32>>, bool)> = xs
+        .iter()
+        .zip(ws)
+        .map(|(x, w)| {
+            let q8_k = wants_q8_k(w, x.len());
+            let mut a = Acts::default();
+            a.fill(None, x, 1, !q8_k, q8_k, &[w]);
+            let xsum = (!q8_k && matches!(w, Weight::Q1_0t(_) | Weight::Q2_0(_) | Weight::Q2_0t(_))).then(|| q8_0_sums(&a.xq));
+            (a, xsum, q8_k)
+        })
+        .collect();
+    let total: usize = outs.iter().map(|o| o.len()).sum();
+    let bytes: usize = ws.iter().map(|w| w.bytes()).sum();
+    let block = rows_block(total, bytes, p.threads(), 1);
+    let pieces: Vec<(usize, std::ops::Range<usize>)> =
+        outs.iter().enumerate().flat_map(|(k, o)| (0..o.len()).step_by(block).map(move |s| (k, s..(s + block).min(o.len())))).collect();
+    let os: Vec<(SharedOut, usize)> = outs.iter_mut().map(|o| (SharedOut(o.as_mut_ptr()), o.len())).collect();
+    p.for_blocks(pieces.len(), 1, &|r| {
+        for (k, rows) in pieces[r].iter().cloned() {
+            let (o, d) = os[k];
+            let (a, xsum, q8_k) = &acts[k];
+            let xk = q8_k.then_some(&a.xk[..]);
+            // SAFETY: each piece's rows belong to one output and every piece
+            // is handed to exactly one thread.
+            unsafe { quant_rows(o, d, rows, ws[k], xs[k].len(), &a.xq, &a.xd, xk, xsum.as_deref(), &a.xb, 1) }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1173,6 +1217,44 @@ mod tests {
                             assert!(rel < 1e-6 * (ws[1] as f32).sqrt().max(4.0), "{} {name} {:?}: rel {rel:.2e}", dir.display(), q.layout());
                         }
                     }
+                }
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Several matrices, each with its own input, in one job for the pool
+    /// (a MoE layer's experts' down projections): the same bits as
+    /// `linear_on` on each, which the test above checks against numpy.
+    #[test]
+    fn linear_each_matches_linear_on() {
+        let Some(root) = golden("quant") else { return };
+        std::thread::spawn(move || {
+            let online = crate::sys::affinity::online_cpus().unwrap();
+            let pool = ThreadPool::new(&online[..3.min(online.len())]).unwrap();
+            let (mut ws, mut xs) = (Vec::new(), Vec::new());
+            for dir in std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path()) {
+                let ((shape, w), x) = (read_npy(&dir.join("w.npy")), arr(&dir, "x"));
+                for format in [crate::weight::Format::Q8_0, crate::weight::Format::Q4_0, crate::weight::Format::Q5_0] {
+                    let mut buf = crate::aligned::AlignedBuf::zeros(w.len());
+                    buf.copy_from_slice(&w);
+                    ws.push((shape[0], Weight::from(buf).convert(shape[1], format)));
+                    xs.push(x.clone());
+                }
+            }
+            for p in [None, Some(&pool)] {
+                let mut want: Vec<Vec<f32>> = ws.iter().map(|(rows, _)| vec![f32::NAN; *rows]).collect();
+                for ((o, x), (_, w)) in want.iter_mut().zip(&xs).zip(&ws) {
+                    linear_on(p, o, x, w);
+                }
+                let mut got: Vec<Vec<f32>> = ws.iter().map(|(rows, _)| vec![f32::NAN; *rows]).collect();
+                let mut outs: Vec<&mut [f32]> = got.iter_mut().map(|o| o.as_mut_slice()).collect();
+                let xr: Vec<&[f32]> = xs.iter().map(|x| x.as_slice()).collect();
+                let wr: Vec<&Weight> = ws.iter().map(|(_, w)| w).collect();
+                linear_each_on(p, &mut outs, &xr, &wr);
+                for (g, w) in got.iter().zip(&want) {
+                    assert!(g.iter().zip(w).all(|(a, b)| a.to_bits() == b.to_bits()), "pool {}", p.is_some());
                 }
             }
         })

@@ -56,6 +56,9 @@ Aether's own:
   --mmproj-gpu              the mmproj's encoders (images, audio) on the GPU, the LM on -dev
   --hide-reasoning          keep a <think> span out of the output
   --lookup K                prompt-lookup decoding with up to K draft tokens
+  --expert-cache MB         a mixture-of-experts model (MiniCPM5): its experts read from the
+                            file through a cache of MB megabytes (default: all mapped)
+  --expert-pack FILE        with --expert-cache: read them from FILE (`aether pack-experts`), one read an expert
 
 Accepted and ignored (with a warning): --mlock, --no-mmap, -fa, -b, -ub, --jinja, --log-disable";
 
@@ -70,6 +73,8 @@ pub fn main(items: Vec<String>) {
     let mut last_n = 64i64;
     let (mut mmproj, mut image_files, mut image_max_tokens) = (None::<PathBuf>, Vec::<PathBuf>::new(), 256usize);
     let mut cache = CacheType::default();
+    let mut experts = None::<usize>;
+    let mut pack = None::<PathBuf>;
     while let Some(flag) = args.next() {
         if dev.take(&flag, &mut args) || cache.take(&flag, &mut args) || args.ignored(&flag) || sampling(&flag, &mut args, &mut opts, &mut last_n) {
             continue;
@@ -108,6 +113,8 @@ pub fn main(items: Vec<String>) {
             "--draft-max" | "--draft" | "--draft-n" => opts.draft_k = args.parse(&flag),
             "--hide-reasoning" => opts.hide_think = true,
             "--lookup" => opts.lookup = args.parse(&flag),
+            "--expert-cache" => experts = Some(args.parse::<usize>(&flag) << 20),
+            "--expert-pack" => pack = Some(args.value(&flag).into()),
             "--mmproj" => mmproj = Some(args.value(&flag).into()),
             "--image" => image_files.push(args.value(&flag).into()),
             "--image-max-tokens" => image_max_tokens = args.parse(&flag),
@@ -160,6 +167,8 @@ pub fn main(items: Vec<String>) {
         image_max_tokens,
         encoders_on_gpu: dev.mmproj_gpu,
         kv_cache: cache.get(&args, LoadOptions::default().kv_cache),
+        expert_cache: experts,
+        expert_pack: pack,
         ..Default::default()
     };
     let model = Model::load(&model_path, &load).unwrap_or_else(|e| crate::die(e));
@@ -200,6 +209,20 @@ pub fn main(items: Vec<String>) {
     .unwrap_or_else(|e| crate::die(e));
     let _ = writeln!(out);
     crate::print_stats(&stats, &session, dev.kind);
+    if let Some(x) = model.expert_cache_stats() {
+        let need = (x.hits + x.misses).max(1);
+        eprintln!(
+            "experts: {} hits, {} misses ({:.1} % hits), {} read ahead ({} dropped unread), {:.1} MB read, {:.1} ms waiting for them, {} skipped",
+            x.hits,
+            x.misses,
+            100.0 * x.hits as f64 / need as f64,
+            x.prefetched,
+            x.cancelled,
+            x.bytes_read as f64 / 1e6,
+            x.wait_ns as f64 / 1e6,
+            x.skipped
+        );
+    }
 }
 
 /// The sampling flags: `--temp`, `--top-k`, `--top-p`, `--min-p` and the

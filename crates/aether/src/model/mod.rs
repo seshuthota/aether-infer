@@ -14,6 +14,7 @@ pub mod lfm3_audio;
 pub mod lfm3_duplex;
 pub mod lfm_stack;
 pub mod llama2c;
+pub mod moe;
 pub mod moonshine;
 pub mod qwen3tts;
 #[cfg(test)]

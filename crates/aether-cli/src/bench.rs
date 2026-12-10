@@ -40,6 +40,9 @@ Aether's own:
   --cores LIST              the cores as a list (2-7)
   --cpu-prompt              with the GPU: the prompt on the CPU, decode on the GPU
   --cpu-decode              with the GPU or the DSP: the prompt there, decode on the CPU (Gemma 4, LFM3)
+  --expert-cache MB         a mixture-of-experts model (MiniCPM5): its experts read from the file into a
+                            cache of MB (default: all mapped); the cache's hits and reads per test on stderr
+  --expert-pack FILE        with --expert-cache: read them from FILE (`aether pack-experts`), one read an expert
 
 Accepted and ignored (with a warning): -fa, -b, -ub, --mlock, --no-mmap, --prio, --poll, --delay";
 
@@ -112,6 +115,8 @@ pub fn main(items: Vec<String>) {
     let (mut threads, mut kinds) = (None::<Vec<usize>>, None::<Vec<Kind>>);
     let (mut reps, mut output, mut progress) = (5usize, String::from("md"), false);
     let mut cache = CacheType::default();
+    let mut experts = None::<usize>;
+    let mut pack = None::<PathBuf>;
     let extend = |v: &mut Option<Vec<usize>>, more: Vec<usize>| v.get_or_insert_with(Vec::new).extend(more);
     while let Some(flag) = args.next() {
         // -t and -ngl take lists here, so they are read before Device's.
@@ -158,6 +163,8 @@ pub fn main(items: Vec<String>) {
             "-r" | "--repetitions" => reps = args.parse(&flag),
             "-o" | "--output" => output = args.value(&flag),
             "--progress" => progress = true,
+            "--expert-cache" => experts = Some(args.parse::<usize>(&flag) << 20),
+            "--expert-pack" => pack = Some(args.value(&flag).into()),
             _ => args.unknown(&flag),
         }
     }
@@ -190,7 +197,7 @@ pub fn main(items: Vec<String>) {
         for &kind in &kinds {
             for (&t, &kv) in threads.iter().flat_map(|t| caches.iter().map(move |c| (t, c))) {
                 let d = Device { kind, threads: t, ..dev.clone() };
-                let load = LoadOptions { backend: d.backend(), context, kv_cache: kv, ..Default::default() };
+                let load = LoadOptions { backend: d.backend(), context, kv_cache: kv, expert_cache: experts, expert_pack: pack.clone(), ..Default::default() };
                 let model = Model::load(path, &load).unwrap_or_else(|e| crate::die(e));
                 let gpu_info = if kind == Kind::Cpu { String::new() } else { model.summary() };
                 let mut s = model.session().unwrap_or_else(|e| crate::die(e));
@@ -206,7 +213,22 @@ pub fn main(items: Vec<String>) {
                     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
                     // Warm-up, as llama-bench: the prompt once, one decode step.
                     run(&mut s, &mut rng, Test { n_gen: test.n_gen.min(1), ..test });
+                    model.reset_expert_cache_stats();
                     let samples_ns = (0..reps).map(|_| run(&mut s, &mut rng, test)).collect();
+                    if let Some(x) = model.expert_cache_stats() {
+                        eprintln!(
+                            "aether bench: {} {}: experts {} hits, {} misses, {} read ahead ({} dropped unread), {:.1} MB read, {:.1} ms waiting ({} runs)",
+                            info.filename,
+                            test.name(),
+                            x.hits,
+                            x.misses,
+                            x.prefetched,
+                            x.cancelled,
+                            x.bytes_read as f64 / 1e6,
+                            x.wait_ns as f64 / 1e6,
+                            reps
+                        );
+                    }
                     records.push(Record {
                         model: info.clone(),
                         backend: kind,

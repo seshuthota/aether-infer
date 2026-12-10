@@ -25,8 +25,9 @@
 //! pressure); f16/bf16 matrices are widened to owned f32. Norm gains and
 //! biases (small, always f32) are copied.
 
-use super::config::{Arch, Config, DeltaShape, LayerKind, LayerPlan, RopePairs};
-use super::transformer::{AttentionWeights, ConvWeights, DeltaNetWeights, LayerWeights, Mixer, PleTable, PleWeights, Weights};
+use super::config::{Arch, Config, DeltaShape, LayerKind, LayerPlan, MoeShape, RopePairs};
+use super::moe::{ExpertStore, ExpertTensor, LayerExperts};
+use super::transformer::{AttentionWeights, ConvWeights, DeltaNetWeights, LayerWeights, Mixer, PleTable, PleWeights, Router, Weights};
 use crate::aligned::AlignedBuf;
 use crate::format::gguf::{GgmlType, Gguf, Value};
 use crate::format::safetensors::{bf16_to_f32, f16_to_f32};
@@ -150,9 +151,38 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
         return Err(bad(format!("{shared} shared KV layers of {n_layers}")));
     }
     let kv_from = n_layers - shared;
-    let ffn: Vec<usize> = match arr("feed_forward_length") {
+    let mut ffn: Vec<usize> = match arr("feed_forward_length") {
         Some(a) => a.iter().map(|v| v.as_u64().unwrap_or(0) as usize).collect(),
         None => vec![num("feed_forward_length")?; n_layers],
+    };
+    // Mixture of experts (MiniCPM5): the layers from `leading_dense_block_count`
+    // on route each token to `expert_used_count` of `expert_count` experts,
+    // and their dense FFN is the shared experts' (`expert_shared_count` of
+    // them side by side, as wide as that many experts).
+    let moe = if a.moe {
+        let gating = num("expert_gating_func")?;
+        if gating != 2 {
+            return Err(bad(format!("expert_gating_func {gating}: only sigmoid gating (2) is supported")));
+        }
+        let m = MoeShape {
+            first: num("leading_dense_block_count")?,
+            experts: num("expert_count")?,
+            used: num("expert_used_count")?,
+            ff: num("expert_feed_forward_length")?,
+            norm: key("expert_weights_norm").and_then(Value::as_bool).unwrap_or(false),
+            scale: key("expert_weights_scale").and_then(Value::as_f64).unwrap_or(1.0) as f32,
+        };
+        if m.used == 0 || m.used > m.experts || m.experts > 256 || m.first > n_layers {
+            return Err(bad(format!("{} of {} experts from layer {}", m.used, m.experts, m.first)));
+        }
+        let shared_width = m.ff * key("expert_shared_count").and_then(Value::as_u64).unwrap_or(0) as usize;
+        if shared_width == 0 {
+            return Err(bad("a MoE model without a shared expert is not supported".into()));
+        }
+        ffn.iter_mut().skip(m.first).for_each(|f| *f = shared_width);
+        Some(m)
+    } else {
+        None
     };
     if ffn.len() != n_layers || ffn.contains(&0) {
         return Err(bad(format!("feed_forward_length {ffn:?} for {n_layers} layers")));
@@ -312,6 +342,8 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
         v_norm: a.norms.v,
         activation: a.activation,
         ple_dim: if a.per_layer_embedding { key("embedding_length_per_layer_input").and_then(Value::as_u64).unwrap_or(0) as usize } else { 0 },
+        gate_elems: a.gate_elems,
+        moe,
     };
     let c = &config;
     if shared > 0 && (0..c.n_layers).any(|l| c.kv_source_of(l) != l && c.window(l) != c.window(c.kv_source_of(l))) {
@@ -335,6 +367,7 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
             // tensors (unsloth's Gemma 4 Q4_K_M) have them ignored.
             let own_matrix = |name: &str| if own { matrix(name, kv_dim, dim).map(Some) } else { Ok(None) };
             let own_vector = |name: &str, n: usize| if own { vector(name, n) } else { Ok(None) };
+            let ffx = if c.is_moe(l) { "_shexp" } else { "" };
             let mixer = match c.kind(l) {
                 LayerKind::Attention { .. } => Mixer::Attention(AttentionWeights {
                     wq: matrix(&format!("{p}.attn_q.weight"), if c.q_gate { 2 * qd } else { qd }, dim)?,
@@ -346,7 +379,7 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
                     bv: own_vector(&format!("{p}.attn_v.bias"), kv_dim)?,
                     q_norm: vector(&format!("{p}.attn_q_norm.weight"), hd)?,
                     k_norm: own_vector(&format!("{p}.attn_k_norm.weight"), hd)?,
-                    gate: optional_matrix(&format!("{p}.attn_gate.weight"), n_heads, dim)?,
+                    gate: optional_matrix(&format!("{p}.attn_gate.weight"), if c.gate_elems { qd } else { n_heads }, dim)?,
                 }),
                 LayerKind::DeltaNet { width } => {
                     let d = c.delta;
@@ -387,9 +420,19 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
                 },
                 ffn_norm: required(&format!("{p}.{}.weight", a.norms.ffn), dim)?,
                 post_ffn_norm: vector(&format!("{p}.post_ffw_norm.weight"), dim)?,
-                w_gate: matrix(&format!("{p}.ffn_gate.weight"), hidden, dim)?,
-                w_up: matrix(&format!("{p}.ffn_up.weight"), hidden, dim)?,
-                w_down: matrix(&format!("{p}.ffn_down.weight"), dim, hidden)?,
+                w_gate: matrix(&format!("{p}.ffn_gate{ffx}.weight"), hidden, dim)?,
+                w_up: matrix(&format!("{p}.ffn_up{ffx}.weight"), hidden, dim)?,
+                w_down: matrix(&format!("{p}.ffn_down{ffx}.weight"), dim, hidden)?,
+                moe: match c.moe {
+                    Some(m) if c.is_moe(l) => Some(Router {
+                        w: match matrix(&format!("{p}.ffn_gate_inp.weight"), m.experts, dim)? {
+                            w @ Weight::F32(_) => w,
+                            _ => return Err(bad(format!("{p}.ffn_gate_inp.weight: the router must be F32, F16 or BF16"))),
+                        },
+                        bias: vector(&format!("{p}.exp_probs_b.bias"), m.experts)?,
+                    }),
+                    _ => None,
+                },
                 ple: if c.ple_dim > 0 {
                     Some(PleWeights {
                         inp_gate: matrix(&format!("{p}.inp_gate.weight"), c.ple_dim, dim)?,
@@ -417,6 +460,31 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
             })
         } else {
             None
+        },
+        experts: match c.moe {
+            Some(m) => {
+                let layers = (0..c.n_layers)
+                    .map(|l| {
+                        if !c.is_moe(l) {
+                            return Ok(None);
+                        }
+                        let part = |name: &str, rows: usize, cols: usize| -> io::Result<ExpertTensor> {
+                            let name = format!("blk.{l}.{name}.weight");
+                            let t = g.tensor(&name).ok_or_else(|| bad(format!("missing tensor {name}")))?;
+                            if t.dims != [cols, rows, m.experts] {
+                                return Err(bad(format!("{name}: dims {:?}, expected [{cols}, {rows}, {}]", t.dims, m.experts)));
+                            }
+                            let bytes = t.ty.bytes(rows * cols).ok_or_else(|| bad(format!("{name}: {:?} does not tile [{rows}, {cols}]", t.ty)))?;
+                            Ok(ExpertTensor { ty: t.ty, offset: t.offset, rows, cols, bytes })
+                        };
+                        Ok(Some(LayerExperts {
+                            parts: [part("ffn_gate_exps", m.ff, dim)?, part("ffn_up_exps", m.ff, dim)?, part("ffn_down_exps", dim, m.ff)?],
+                        }))
+                    })
+                    .collect::<io::Result<Vec<_>>>()?;
+                Some(ExpertStore::new(path.as_ref(), g.map.clone(), layers, m.experts)?)
+            }
+            None => None,
         },
     };
     Ok((config, weights, g))

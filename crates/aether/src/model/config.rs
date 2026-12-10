@@ -160,6 +160,26 @@ impl DeltaShape {
     }
 }
 
+/// A mixture-of-experts FFN (DeepSeek-V3's router, as MiniCPM5 uses it):
+/// from layer `first` on, each token's FFN input goes to `used` of
+/// `experts` routed experts (SwiGLU, `ff` wide) chosen by its router, and
+/// to the layer's shared expert (its dense FFN, [`Config::hidden_of`]),
+/// and the outputs are summed.
+///
+/// The router: `score = sigmoid(W x)` (f32), the `used` largest of `score
+/// + bias` are chosen, and each chosen expert's output is weighted by its
+/// unbiased score, normalized to sum to 1 when `norm` (the sum clamped
+/// from below at 2⁻¹⁴, as llama.cpp does), times `scale`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MoeShape {
+    pub first: usize,
+    pub experts: usize,
+    pub used: usize,
+    pub ff: usize,
+    pub norm: bool,
+    pub scale: f32,
+}
+
 /// The MLP's nonlinearity on the gate branch, multiplied by the up branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Activation {
@@ -268,6 +288,13 @@ pub struct Arch {
     /// The q projection emits an interleaved gate per head (`[q_h, gate_h]`
     /// for each head h).
     pub q_gate: bool,
+    /// `attn_gate` gives a sigmoid gate per attention output element, from
+    /// the normed layer input (MiniCPM5's gated attention), rather than one
+    /// per head.
+    pub gate_elems: bool,
+    /// The FFN of the layers from `leading_dense_block_count` on is a
+    /// mixture of experts (`expert_count`, ...) beside a shared expert.
+    pub moe: bool,
     /// Multimodal RoPE sections (`rope.dimension_sections`).
     pub mrope: bool,
     /// `final_logit_softcapping` caps the logits.
@@ -283,7 +310,7 @@ pub struct Arch {
 }
 
 /// The table, in the order error messages list the families.
-static ARCHES: [Arch; 7] = [
+static ARCHES: [Arch; 8] = [
     Arch {
         name: "llama",
         gguf_rope_layout: RopeLayout::AdjacentPairs,
@@ -296,6 +323,8 @@ static ARCHES: [Arch; 7] = [
         norms: Norms { qk: false, v: false, sandwich: false, ffn: "ffn_norm", post_attn: None },
         output_gate: false,
         q_gate: false,
+        gate_elems: false,
+        moe: false,
         mrope: false,
         logit_softcap: false,
         per_layer_embedding: false,
@@ -316,6 +345,8 @@ static ARCHES: [Arch; 7] = [
         norms: Norms { qk: false, v: false, sandwich: false, ffn: "ffn_norm", post_attn: None },
         output_gate: false,
         q_gate: false,
+        gate_elems: false,
+        moe: false,
         mrope: false,
         logit_softcap: false,
         per_layer_embedding: false,
@@ -336,6 +367,8 @@ static ARCHES: [Arch; 7] = [
         norms: Norms { qk: true, v: false, sandwich: false, ffn: "ffn_norm", post_attn: None },
         output_gate: false,
         q_gate: false,
+        gate_elems: false,
+        moe: false,
         mrope: false,
         logit_softcap: false,
         per_layer_embedding: false,
@@ -356,6 +389,8 @@ static ARCHES: [Arch; 7] = [
         norms: Norms { qk: true, v: false, sandwich: true, ffn: "ffn_norm", post_attn: Some("post_attention_norm") },
         output_gate: true,
         q_gate: false,
+        gate_elems: false,
+        moe: false,
         mrope: false,
         logit_softcap: false,
         per_layer_embedding: false,
@@ -376,6 +411,8 @@ static ARCHES: [Arch; 7] = [
         norms: Norms { qk: true, v: true, sandwich: true, ffn: "ffn_norm", post_attn: Some("post_attention_norm") },
         output_gate: false,
         q_gate: false,
+        gate_elems: false,
+        moe: false,
         mrope: false,
         logit_softcap: true,
         per_layer_embedding: true,
@@ -396,6 +433,8 @@ static ARCHES: [Arch; 7] = [
         norms: Norms { qk: true, v: false, sandwich: true, ffn: "ffn_norm", post_attn: Some("post_attention_norm") },
         output_gate: false,
         q_gate: false,
+        gate_elems: false,
+        moe: false,
         mrope: false,
         logit_softcap: false,
         per_layer_embedding: false,
@@ -416,7 +455,33 @@ static ARCHES: [Arch; 7] = [
         norms: Norms { qk: true, v: false, sandwich: false, ffn: "post_attention_norm", post_attn: None },
         output_gate: false,
         q_gate: true,
+        gate_elems: false,
+        moe: false,
         mrope: true,
+        logit_softcap: false,
+        per_layer_embedding: false,
+        activation: Activation::SwiGlu,
+        embed_scale: EmbedScale::One,
+        attn_scale: None,
+        hf: false,
+    },
+    // MiniCPM5's MoE (plans/minicpm5-moe.md): layer 0 dense, the rest a
+    // mixture of experts beside one shared expert; gated attention.
+    Arch {
+        name: "minicpm5_moe",
+        gguf_rope_layout: RopeLayout::Halves,
+        rope_pairs: RopePairs::Full,
+        layers: LayerPlan::Attention,
+        sliding_window: false,
+        swa_pattern: 0,
+        local_rope_theta: None,
+        shared_kv: false,
+        norms: Norms { qk: false, v: false, sandwich: false, ffn: "ffn_norm", post_attn: None },
+        output_gate: false,
+        q_gate: false,
+        gate_elems: true,
+        moe: true,
+        mrope: false,
         logit_softcap: false,
         per_layer_embedding: false,
         activation: Activation::SwiGlu,
@@ -472,6 +537,11 @@ pub struct Config {
     /// attention output, interleaved per head (`[q_h, gate_h]` for each head
     /// h; Qwen3.5's `attn_output_gate`), so `wq` has `2 · q_dim` rows.
     pub q_gate: bool,
+    /// `attn_gate` has a row per attention output element (MiniCPM5), each
+    /// output element times the sigmoid of its own gate.
+    pub gate_elems: bool,
+    /// The mixture of experts (MiniCPM5); `None` for a dense model.
+    pub moe: Option<MoeShape>,
     /// Gated DeltaNet shapes (zero when there are no such layers).
     pub delta: DeltaShape,
     /// Multimodal RoPE (Qwen3.5): of the rotated pairs, how many turn with
@@ -580,6 +650,8 @@ impl Config {
             && !self.qk_norm
             && !self.output_gate
             && !self.q_gate
+            && !self.gate_elems
+            && self.moe.is_none()
             && !self.sandwich_norm
             && !self.v_norm
             && self.activation == Activation::SwiGlu
@@ -594,6 +666,9 @@ impl Config {
     /// Gated DeltaNet) is CPU-only; the error says so instead of the
     /// per-layer path failing on a tensor the model never had.
     pub fn device_path(&self) -> Result<(), String> {
+        if self.moe.is_some() {
+            return Err("mixture-of-experts models (MiniCPM5) are CPU-only; the GPU path is a later step (plans/minicpm5-moe.md, M3)".into());
+        }
         if self.has_delta() {
             return Err("Gated DeltaNet layers (Qwen3.5) are CPU-only; the GPU and DSP paths are a later plan (plans/new-architectures.md)".into());
         }
@@ -617,6 +692,11 @@ impl Config {
 
     pub fn has_conv(&self) -> bool {
         self.layers.iter().any(|l| matches!(l, LayerKind::Conv { .. }))
+    }
+
+    /// Whether `layer`'s FFN is a mixture of experts.
+    pub fn is_moe(&self, layer: usize) -> bool {
+        self.moe.is_some_and(|m| layer >= m.first)
     }
 
     pub fn has_delta(&self) -> bool {

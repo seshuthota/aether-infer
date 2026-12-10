@@ -29,6 +29,38 @@ In the C ABI that is `AETHER_ERR_UNSUPPORTED`, in the AAR an
   load time (with an importance matrix if given).
 - **Memory.** GGUF weights are memory-mapped, not copied; repacked layouts
   (four rows interleaved for `sdot` / `smmla`) are built once at load.
+- **Mixture of experts** (MiniCPM5-15B-A2.5B, CPU only).
+  `LoadOptions::expert_cache` (bytes; `aether run`, `bench` and `perplexity --expert-cache MB`,
+  `aether_open_experts`) reads the routed experts (8.2 GB of the 9.1 GB
+  Q4_K_M) from the file with direct I/O into a cache of that size, one LRU
+  for all layers, instead of mapping all of them. While a layer computes,
+  the next layer's 12 likeliest experts are read ahead
+  (`AETHER_EXPERT_PREFETCH_N`, `AETHER_EXPERT_PREFETCH=0` turns it off), and
+  each of the layer's own experts is computed as soon as it is in memory; a
+  layer's own misses are read before any read-ahead, and read-ahead it did
+  not choose is dropped if its read has not started. The output is the same
+  bits as with every expert mapped; the speed depends on the hit rate (about
+  88 % of a token's experts at 2 GB, 92 % at 3 GB on the phone) and the
+  storage's bandwidth. On the iQOO 13, 256 tokens of decode: 10.3 tok/s at
+  2 GB, 13.7 at 3 GB (cores 2-7). `Model::expert_cache_stats` gives the
+  hits, misses, bytes read and time spent waiting for experts. An
+  **expert pack** (`aether pack-experts -m MODEL -o FILE`,
+  `Model::pack_experts`, `aether_pack_experts`; 8.2 GB, 14 s on the phone)
+  holds the same expert bytes with each expert's three matrices side by
+  side: with `LoadOptions::expert_pack` (`--expert-pack FILE`) a miss is one
+  read of about 2 MB instead of three, about 20 % faster decode on the
+  phone's flash; same output.
+  `AETHER_EXPERT_IO` sets the reading threads (default 4), pinned to the
+  cores the products leave (`AETHER_EXPERT_IO_CORES` to choose them): on the
+  phone, unpinned readers cost about 9 %.
+  An opt-in approximation, off by default, changes the output for speed: a
+  token's lowest-weighted experts that are not in the cache are left out
+  instead of read, at most `AETHER_EXPERT_SKIP=K` of them, or only those
+  under a share of the token's router weight (`AETHER_EXPERT_SKIP_SHARE`,
+  e.g. 0.03); `AETHER_EXPERT_SKIP_RENORM=1` rescales the kept weights (worse
+  on the phone). At 2 GB from the pack: K=2 +14 % decode at KL 0.0161,
+  share 0.03 +20 % at 0.0190, against exact's 0.0142 (KL to llama.cpp).
+  The counts' `skipped` says how many were left out.
 
 ## GPU (Vulkan)
 

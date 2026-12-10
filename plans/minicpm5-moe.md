@@ -1,6 +1,26 @@
 # Plan: MiniCPM5-15B-A2.5B, a MoE with its experts streamed from flash
 
-Written 2026-12-08 on `main` (5078f5c). Not started. The first MoE in the
+Written 2026-12-08 on `main` (5078f5c).
+
+**Status 2026-12-09:** M0a, M1 (without M1c, M1d) and M2's code and host
+checks done; the phone owes M0b, M2's measurements and M1d (the user ran
+the work without the phone: "only keep the final testing with the
+phone"). Results and the phone scripts: `../Aether/results/minicpm5/`.
+
+| Step | State |
+| --- | --- |
+| M0a trace | done: shared LRU 48.5 / 59.6 / 68.9 / 81.4 / 89.6 % hits at 1 / 1.5 / 2 / 3 / 4 GB; next-layer router recall 75 % |
+| M0b flash reads | phone: `flash-read-phone.sh` (all phone steps in one session: `push-and-run.sh`) |
+| M1a loading | done: `minicpm5_moe` (`Config::moe`, `gate_elems`), its pre-tokenizer (digits in threes) equal to HF on 445 strings, the chat template (`ChatTemplate::MiniCpm5`) equal to `apply_chat_template` on 16 conversations |
+| M1b forward | done: KL against llama.cpp 0.0140, same top 93.5 %, PPL 8.331 vs 8.342 (4 x 512); llama.cpp against itself with `-fa off` 0.0133 / 94.1 %: the model's own noise floor, so greedy token equality is not a usable check here |
+| M1c transformers golden | not done: BF16 is 30 GB, past the PC's 23 GB of RAM, and the KL already sits at llama.cpp's own floor |
+| M1d speed | phone (the PC has no x86 SIMD for quantized products): `m2-phone.sh`'s last legs, llama-bench (a static Android build that knows `minicpm5_moe`) against `aether bench`, which takes `--expert-cache MB` too |
+| M2 cache | done on the host: bit-identical to resident at 16 / 40 / 400 slots; hit rates as the trace; read-ahead on by default, `AETHER_EXPERT_PREFETCH=0` off (fewer bytes, more stalls); API `LoadOptions::expert_cache`, `Model::expert_cache_stats`, CLI `--expert-cache MB`, C `aether_open_experts`, `aether_expert_cache_stats`. Phone: `m2-phone.sh` |
+| M2 phone | done 2026-12-10: correct on the phone (KL 0.0134, cache = mapped bit for bit); decode 10.3 tok/s at 2 GB, 13.7 at 3 GB after the speed work (from 7.8 / 10.5: experts computed as they arrive, read-ahead dropped when unchosen and cut to the top 12, readers pinned off the products' cores); mapped, aether 20.2 tok/s vs llama.cpp 12.3. Flash-bound now (2.9 of 3.5 GB/s): `../Aether/results/minicpm5/README.md` |
+| M2 speed, night 2026-12-10 | expert pack (`aether pack-experts`, `--expert-pack`, `LoadOptions::expert_pack`, `aether_pack_experts`): one 2 MB read a miss, +18-21 %; decode 12.3 tok/s at 2 GB, 16.0 at 3 GB (from 7.8 / 10.5), byte-identical; prompt 59.7 tok/s at 2 GB. KL through decode (`perplexity --decode`) 0.0142. Opt-in approximation `AETHER_EXPERT_SKIP=K` (lowest-weighted misses left out): K=4 +20 % at KL 0.0222; off by default, the user's call. Defaults confirmed: read-ahead top 12, 4 readers. Study: `../Aether/results/minicpm5/sim/strategy.py` |
+| M2 skip + AAR, 2026-12-10 | skip refined (v8, opt-in, no rescaling): `AETHER_EXPERT_SKIP=2` +14 % at KL 0.0161, `AETHER_EXPERT_SKIP_SHARE=0.03` (misses under 3 % of the router weight) +20 % at 0.0190, 0.02 +5 % at 0.0145 (exact 0.0142); off by default. AAR: `Aether.openExperts` (expert pack optional), `packExperts`, `expertCacheStats()`; instrumented `MoeExpertsTest` (file and pack give the same answer, a wrong pack refused); `android/README.md` |
+
+Not started before that. The first MoE in the
 engine, chosen because it is built for exactly this (`plans/architectures-
 and-audio.md` section 6 kept MoE for "when its trigger holds": a small MoE
 with a clear lead, and a reason to page experts from flash). Session
@@ -25,7 +45,7 @@ On the iQOO 13 it does not fit in RAM (Q4_K_M 9.12 GB against about 6.1 GB
 | --- | --- |
 | layers | 28: layer 0 dense (SwiGLU, 8192), layers 1-27 MoE |
 | width / heads | 2048; 32 query heads, 2 KV heads, head size 128 (GQA 16:1) |
-| attention | full on every layer, RoPE theta 5e6 (Llama's rotate-half), no qk norm; **gated**: `q_proj` emits `[q_h, gate_h]` per head (2 x 4096), the output times `sigmoid(gate)` before `o_proj`. The engine's `Config::q_gate` (Qwen3.5) is this layout |
+| attention | full on every layer, RoPE theta 5e6 (rotate-half, "NeoX"), no qk norm; **gated**: a separate `attn_gate` [4096, 2048] (in the GGUF; not packed into `q_proj` as the first reading of config.json had it), the attention output times `sigmoid(gate)` element by element before `o_proj` (`Config::gate_elems`; Qwen3.5's `q_gate` is per head) |
 | MoE layer | 160 routed experts (SwiGLU, 512 wide) choose 16 a token, plus 1 shared expert (512) always on |
 | router | DeepSeek-V3's: f32 `sigmoid(W x)`; choose the top 16 of `score + e_score_correction_bias` (one group, so no group step); weights = the chosen **unbiased** scores, normalized to sum 1, times 3.66 |
 | norms | RMSNorm 1e-6, pre-attention and pre-MLP |

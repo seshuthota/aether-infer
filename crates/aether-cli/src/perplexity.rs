@@ -8,6 +8,7 @@
 use crate::args::{Args, CacheType, Device, Kind};
 use aether::KvCache;
 use aether::eval::{BaseFile, Score};
+use aether::model::transformer::Transformer;
 use aether::session::Session;
 use aether::weight::Format;
 use std::path::{Path, PathBuf};
@@ -32,6 +33,13 @@ Aether's own:
   --cores LIST                  the cores as a list (2-7)
   --kl-model PATH               KL against another model run here on the CPU
                                 (an f32 GGUF or the HF directory)
+  --expert-cache MB             a mixture-of-experts model's experts read from
+                                the file through a cache of MB megabytes
+  --expert-pack FILE            with --expert-cache: read them from FILE
+                                (`aether pack-experts`)
+  --decode                      with --kl-divergence-base: score through
+                                decode, one token at a time (as generation
+                                runs), instead of the prompt path
 
 The CPU runs this command; the GPU's and the DSP's perplexity runs are the
 bench programs vk_ppl and dsp_ppl (docs/benchmarks.md).
@@ -43,6 +51,7 @@ pub fn main(items: Vec<String>) {
     let (mut model, mut file, mut base_file, mut kl_model) = (None::<PathBuf>, None::<PathBuf>, None::<PathBuf>, None::<PathBuf>);
     let (mut ctx, mut chunks, mut kl) = (512usize, usize::MAX, false);
     let mut cache = CacheType::default();
+    let mut experts = None::<usize>;
     while let Some(flag) = args.next() {
         if dev.take(&flag, &mut args) || cache.take(&flag, &mut args) || args.ignored(&flag) {
             continue;
@@ -63,6 +72,11 @@ pub fn main(items: Vec<String>) {
             "--kl-divergence-base" => base_file = Some(args.value(&flag).into()),
             "--kl-divergence" => kl = true,
             "--kl-model" => kl_model = Some(args.value(&flag).into()),
+            "--expert-cache" => experts = Some(args.parse::<usize>(&flag) << 20),
+            "--expert-pack" => {
+                let _ = PACK.set(args.value(&flag).into());
+            }
+            "--decode" => DECODE.store(true, std::sync::atomic::Ordering::Relaxed),
             _ => args.unknown(&flag),
         }
     }
@@ -86,8 +100,8 @@ pub fn main(items: Vec<String>) {
     let kv = cache.get(&args, KvCache::F32);
     let raw = std::fs::read_to_string(&file).unwrap_or_else(|e| crate::fail(&file, e));
     match base_file {
-        Some(base) => vs_base_file(&model, &raw, &file, &base, chunks, &cores, kv),
-        None => plain(&model, &raw, ctx, chunks, kl_model, &cores, kv),
+        Some(base) => vs_base_file(&model, &raw, &file, &base, chunks, &cores, kv, experts),
+        None => plain(&model, &raw, ctx, chunks, kl_model, &cores, kv, experts),
     }
 }
 
@@ -95,12 +109,43 @@ fn open(path: &Path, ctx: usize, cores: &[usize]) -> Session {
     Session::open(path, None, ctx, Format::F32, Some(cores)).unwrap_or_else(|e| crate::fail(path, e))
 }
 
+/// `--decode`: [`rows`] runs one token at a time.
+static DECODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The logits of `c`'s tokens from index `first` on, `[c.len() - first,
+/// vocab]`: the prompt path, or with `--decode` one decode step a token.
+fn rows(model: &mut Transformer, c: &[usize], first: usize) -> Vec<f32> {
+    if !DECODE.load(std::sync::atomic::Ordering::Relaxed) {
+        return model.forward_batch_logits(c, 0, first).to_vec();
+    }
+    let mut out = Vec::new();
+    for (pos, &tok) in c.iter().enumerate() {
+        let l = model.forward(tok, pos);
+        if pos >= first {
+            out.extend_from_slice(l);
+        }
+    }
+    out
+}
+
+/// `--expert-pack`, read where `--expert-cache` is applied.
+static PACK: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// `--expert-cache`: the model's experts through a cache of `budget` bytes.
+fn stream(model: &mut Transformer, path: &Path, budget: Option<usize>) {
+    if let Some(b) = budget {
+        model.stream_experts(b, aether::model::moe::io_threads(), PACK.get().map(PathBuf::as_path)).unwrap_or_else(|e| crate::fail(path, e));
+    }
+}
+
 /// Perplexity, and with `--kl-model` KL against a second model run here.
 /// The model under test gets the `kv` cache; a `--kl-model` reference keeps
 /// f32.
-fn plain(model_path: &Path, raw: &str, ctx: usize, chunks: usize, kl_model: Option<PathBuf>, cores: &[usize], kv: KvCache) {
+#[allow(clippy::too_many_arguments)]
+fn plain(model_path: &Path, raw: &str, ctx: usize, chunks: usize, kl_model: Option<PathBuf>, cores: &[usize], kv: KvCache, experts: Option<usize>) {
     let Session { mut model, text, .. } = open(model_path, ctx, cores);
     model.set_kv_type(kv);
+    stream(&mut model, model_path, experts);
     let mut base = kl_model.as_deref().map(|b| open(b, ctx, cores).model);
     let tokens = text.encode(raw);
     let n_chunks = (tokens.len() / ctx).min(chunks);
@@ -124,11 +169,13 @@ fn plain(model_path: &Path, raw: &str, ctx: usize, chunks: usize, kl_model: Opti
 /// Perplexity and KL against llama-perplexity's `--kl-divergence-base` file,
 /// on that file's tokens (ours must equal them: checked, so a tokenizer
 /// difference cannot hide in the comparison).
-fn vs_base_file(model_path: &Path, raw: &str, file: &Path, base_path: &Path, chunks: usize, cores: &[usize], kv: KvCache) {
+#[allow(clippy::too_many_arguments)]
+fn vs_base_file(model_path: &Path, raw: &str, file: &Path, base_path: &Path, chunks: usize, cores: &[usize], kv: KvCache, experts: Option<usize>) {
     let mut base = BaseFile::open(base_path).unwrap_or_else(|e| crate::fail(base_path, e));
     let ctx = base.n_ctx;
     let Session { mut model, text, .. } = open(model_path, ctx, cores);
     model.set_kv_type(kv);
+    stream(&mut model, model_path, experts);
     let n = base.n_chunk.min(chunks) * ctx;
     let ours = text.encode(raw);
     if ours.len() < n || ours[..n] != base.tokens[..n] {
@@ -150,7 +197,7 @@ fn vs_base_file(model_path: &Path, raw: &str, file: &Path, base_path: &Path, chu
         cores.len()
     );
     let t = Instant::now();
-    let s = aether::eval::perplexity_vs_base(&mut base, text.chunk_bos(), chunks, |c, first| model.forward_batch_logits(c, 0, first).to_vec(), progress)
+    let s = aether::eval::perplexity_vs_base(&mut base, text.chunk_bos(), chunks, |c, first| rows(&mut model, c, first), progress)
         .unwrap_or_else(|e| crate::fail(base_path, e));
     finish(&s, t, true);
 }

@@ -126,6 +126,8 @@ pub fn config_from_json(j: &Json, arch: &str, max_seq: usize) -> io::Result<Conf
         qk_norm: a.norms.qk,
         output_gate: a.output_gate,
         q_gate: a.q_gate,
+        gate_elems: a.gate_elems,
+        moe: None,
         mrope: [0; 3],
         delta: Default::default(),
         sandwich_norm: a.norms.sandwich,
@@ -237,6 +239,7 @@ pub(crate) fn load_weights_from(src: &Tensors, config: &Config, names: &Names) -
                 w_down: mat(&format!("{p}.mlp.down_proj.weight"), &[dim, hidden], &format!("blk.{l}.ffn_down.weight"))?,
                 ple: None,
                 out_scale: None,
+                moe: None,
             })
         })
         .collect::<io::Result<Vec<_>>>()?;
@@ -251,6 +254,7 @@ pub(crate) fn load_weights_from(src: &Tensors, config: &Config, names: &Names) -
         final_norm: tensor(names.norm, &[dim])?,
         classifier,
         ple: None,
+        experts: None,
     })
 }
 

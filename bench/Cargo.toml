@@ -10,6 +10,8 @@ publish = false
 
 [dependencies]
 aether = { path = "../crates/aether", package = "aether-infer", features = ["internals"] }
+# flash_read: O_DIRECT, pread, mmap, posix_fadvise.
+libc = "0.2.191"
 
 # vk_bandwidth names Vulkan flags itself; the rest go through the library.
 [dependencies.ash]
@@ -123,3 +125,6 @@ name = "attn_bench"
 
 [[example]]
 name = "prompt_chunks"
+
+[[example]]
+name = "flash_read"
