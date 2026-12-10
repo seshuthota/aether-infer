@@ -133,10 +133,13 @@ int aether_open_kv(const char *path, const char *cores, uint32_t max_seq, int kv
  * below one token's experts (about 33 MB for MiniCPM5) is AETHER_ERR_ARGUMENT.
  * expert_pack: NULL, or the model's expert pack (aether_pack_experts) to read
  * them from instead, one read an expert; a pack of another file is
- * AETHER_ERR_LOAD. AETHER_EXPERT_IO in the environment sets the reading
- * threads (default 4). */
+ * AETHER_ERR_LOAD. expert_predictor: NULL, or a trained predictor of the
+ * experts (MiniCPM5: OpenBMB's expert_prefetch_predictor.safetensors) to
+ * choose what the cache reads ahead, same output; one of another model is
+ * AETHER_ERR_LOAD, one without an expert cache AETHER_ERR_ARGUMENT.
+ * AETHER_EXPERT_IO in the environment sets the reading threads (default 4). */
 int aether_open_experts(const char *path, const char *cores, uint32_t max_seq, int kv_cache, uint64_t expert_cache_bytes,
-                        const char *expert_pack, AetherSession **out);
+                        const char *expert_pack, const char *expert_predictor, AetherSession **out);
 
 /* Writes the expert pack of the MoE model at path to out_path, for aether_open_experts' expert_pack: the
  * experts with each one's matrices side by side, so a cache miss is one read (8.2 GB for MiniCPM5 Q4_K_M; once,

@@ -313,6 +313,14 @@ pub struct LoadOptions {
     /// faster. Same output. A pack made from another file is
     /// [`ErrorKind::Load`].
     pub expert_pack: Option<PathBuf>,
+    /// With [`LoadOptions::expert_cache`]: a trained predictor of each
+    /// layer's experts (MiniCPM5: OpenBMB's
+    /// `MiniCPM5-15B-A2_5B-expert_prefetch_predictor.safetensors`, 35 MB) to
+    /// choose what the cache reads ahead, instead of the next layer's router
+    /// on this layer's state. Same output; fewer wasted reads and waits. A
+    /// file that is not a predictor of this model is [`ErrorKind::Load`];
+    /// without an expert cache it is [`ErrorKind::InvalidInput`].
+    pub expert_predictor: Option<PathBuf>,
 }
 
 impl Default for LoadOptions {
@@ -330,6 +338,7 @@ impl Default for LoadOptions {
             kv_cache: KvCache::F32,
             expert_cache: None,
             expert_pack: None,
+            expert_predictor: None,
         }
     }
 }
@@ -3751,6 +3760,9 @@ impl Engine {
 }
 
 fn load_engine(path: &Path, opts: &LoadOptions) -> Result<Engine, Error> {
+    if opts.expert_predictor.is_some() && opts.expert_cache.is_none() {
+        return Err(Error::invalid("an expert predictor only chooses what an expert cache reads ahead: set LoadOptions::expert_cache"));
+    }
     match &opts.backend {
         Backend::Cpu { cores } => {
             if let Some(c) = cores {
@@ -3768,6 +3780,9 @@ fn load_engine(path: &Path, opts: &LoadOptions) -> Result<Engine, Error> {
                 && s.model.config.moe.is_some()
             {
                 s.model.stream_experts(budget, crate::model::moe::io_threads(), opts.expert_pack.as_deref()).map_err(|e| Error::load(path, e))?;
+                if let Some(p) = &opts.expert_predictor {
+                    s.model.load_expert_predictor(p).map_err(|e| Error::load(p, e))?;
+                }
             }
             Ok(Engine::Cpu(s))
         }
@@ -4015,6 +4030,15 @@ fn kv_fits(c: &crate::model::config::Config, kv: KvCache) -> Result<(), Error> {
 mod tests {
     use super::*;
     use crate::testutil::{golden, host_golden, max_errors, optional_golden};
+
+    /// An expert predictor only chooses what an expert cache reads ahead:
+    /// without one it is refused before anything is read.
+    #[test]
+    fn expert_predictor_needs_an_expert_cache() {
+        let opts = LoadOptions { expert_predictor: Some("predictor.safetensors".into()), ..Default::default() };
+        let e = Model::load("no-such-model.gguf", &opts).err().expect("refused");
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e}");
+    }
 
     /// A conversation of more than one prompt chunk for Supra2.5 (512 positions).
     fn long_chat() -> Vec<Message> {

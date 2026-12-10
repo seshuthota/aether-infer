@@ -194,6 +194,12 @@ impl LayerWeights {
 pub struct Router {
     pub w: Weight,
     pub bias: Option<AlignedBuf>,
+    /// A trained predictor of this layer's experts
+    /// ([`Transformer::load_expert_predictor`]), `[experts, 2·dim]`: row `e`
+    /// is `W_pred[e]` then `W_prev[e]`, applied to the previous layer's
+    /// normed FFN input of this token then this layer's of the token
+    /// before. Only chooses what an expert cache reads ahead.
+    pub pred: Option<Weight>,
 }
 
 pub struct Weights {
@@ -1055,10 +1061,8 @@ fn activate(c: &Config, gate: &mut [f32], up: &[f32]) {
 /// One token's mixture-of-experts FFN (plans/minicpm5-moe.md): `s.xb`
 /// holds the normed input and gets the output, the routed experts' outputs
 /// weighted by the router, summed in its order, plus the shared expert's.
-/// With an expert cache the next MoE layer's experts are predicted (its
-/// router, under its own norm, on this layer's state after attention: what
-/// its input will be but for this FFN's output) and read while this layer
-/// computes.
+/// With an expert cache the next MoE layer's likely experts are read while
+/// this layer computes ([`read_ahead`]).
 fn moe_token(pool: Option<&ThreadPool>, c: &Config, w: &Weights, s: &mut State, l: usize, lw: &LayerWeights, r: &Router) {
     let m = c.moe.expect("a router comes with a MoE config");
     let dim = c.dim;
@@ -1091,24 +1095,10 @@ fn moe_token(pool: Option<&ThreadPool>, c: &Config, w: &Weights, s: &mut State, 
         }
     }
     let mut ex = store.request(l, &s.moe_ids[..n]);
-    if store.streaming()
-        && super::moe::prefetch_enabled()
-        && let Some(next) = w.layers.get(l + 1)
-        && let Some(nr) = &next.moe
-    {
-        k::rmsnorm(&mut s.moe_xp, &s.x, &next.ffn_norm, c.norm_eps);
-        k::linear_on(pool, &mut s.moe_pl, &s.moe_xp, &nr.w);
-        route(&m, &mut s.moe_pl, nr.bias.as_deref(), &mut s.moe_pred, &mut s.moe_pred_w);
-        // The predicted ids are best first: read ahead a prefix of them.
-        let n = match super::moe::prefetch_margin() {
-            Some(t) => {
-                let sel = |e: usize| s.moe_pl[e] + nr.bias.as_ref().map_or(0.0, |b| b[e]);
-                let last = sel(s.moe_pred[m.used - 1]);
-                s.moe_pred.iter().take_while(|&&e| sel(e) >= last + t).count()
-            }
-            None => super::moe::prefetch_count(m.used),
-        };
-        store.prefetch(l + 1, &s.moe_pred[..n]);
+    read_ahead(pool, c, w, s, l);
+    // The next token's prediction of this layer reads this input.
+    if r.pred.is_some() {
+        s.moe_prev[l * dim..(l + 1) * dim].copy_from_slice(&s.xb[..dim]);
     }
     // The shared expert and every routed one already in memory first, then
     // the rest as they arrive: the reads hide behind the products. Each
@@ -1141,6 +1131,42 @@ fn moe_token(pool: Option<&ThreadPool>, c: &Config, w: &Weights, s: &mut State, 
         }
     }
     k::add_inplace(out, &s.moe_out[..dim]);
+}
+
+/// With an expert cache, reads ahead layer `l + 1`'s likely experts while
+/// layer `l`'s FFN computes (`s.xb` holds its normed input): from the
+/// trained predictor if one is loaded ([`Router::pred`]), else from layer
+/// `l + 1`'s router, under its own norm, on this layer's state after
+/// attention (what its input will be but for this FFN's output).
+fn read_ahead(pool: Option<&ThreadPool>, c: &Config, w: &Weights, s: &mut State, l: usize) {
+    let (Some(m), Some(store)) = (c.moe, w.experts.as_ref()) else { return };
+    let Some(nr) = w.layers.get(l + 1).and_then(|n| n.moe.as_ref()) else { return };
+    if !store.streaming() || !super::moe::prefetch_enabled() {
+        return;
+    }
+    let dim = c.dim;
+    match &nr.pred {
+        Some(p) => {
+            s.moe_pin[..dim].copy_from_slice(&s.xb[..dim]);
+            s.moe_pin[dim..].copy_from_slice(&s.moe_prev[(l + 1) * dim..(l + 2) * dim]);
+            k::linear_on(pool, &mut s.moe_pl, &s.moe_pin, p);
+        }
+        None => {
+            k::rmsnorm(&mut s.moe_xp, &s.x, &w.layers[l + 1].ffn_norm, c.norm_eps);
+            k::linear_on(pool, &mut s.moe_pl, &s.moe_xp, &nr.w);
+        }
+    }
+    route(&m, &mut s.moe_pl, nr.bias.as_deref(), &mut s.moe_pred, &mut s.moe_pred_w);
+    // The predicted ids are best first: read ahead a prefix of them.
+    let n = match super::moe::prefetch_margin() {
+        Some(t) => {
+            let sel = |e: usize| s.moe_pl[e] + nr.bias.as_ref().map_or(0.0, |b| b[e]);
+            let last = sel(s.moe_pred[m.used - 1]);
+            s.moe_pred.iter().take_while(|&&e| sel(e) >= last + t).count()
+        }
+        None => super::moe::prefetch_count(m.used),
+    };
+    store.prefetch(l + 1, &s.moe_pred[..n]);
 }
 
 /// The products of [`moe_token`] for the routed experts `which` (indices
@@ -1369,6 +1395,10 @@ struct State {
     moe_pl: AlignedBuf,
     moe_pred: Vec<usize>,
     moe_pred_w: Vec<f32>,
+    /// For a trained expert predictor: each layer's normed FFN input of the
+    /// last token `[layers, dim]`, and the predictor's input `[2·dim]`.
+    moe_prev: AlignedBuf,
+    moe_pin: AlignedBuf,
 }
 
 /// The mixture of experts' sizes for the buffers: (experts, used, ff), all
@@ -1612,6 +1642,8 @@ impl Transformer {
             moe_pl: AlignedBuf::zeros(moe_dims(c).0),
             moe_pred: vec![0; moe_dims(c).1],
             moe_pred_w: vec![0.0; moe_dims(c).1],
+            moe_prev: AlignedBuf::zeros(if c.moe.is_some() { c.n_layers * c.dim } else { 0 }),
+            moe_pin: AlignedBuf::zeros(if c.moe.is_some() { 2 * c.dim } else { 0 }),
         };
         let batch = Batch::new(&config, 0);
         Transformer { config, weights, state, batch, pool: None }
@@ -1629,6 +1661,53 @@ impl Transformer {
         let w = Arc::get_mut(&mut self.weights).ok_or_else(|| io::Error::other("the weights are shared; stream the experts before sharing them"))?;
         let io_cores = super::moe::io_cores(self.pool.as_ref().map_or(&[], |p| p.cores()));
         w.experts.as_mut().expect("a MoE config comes with experts").stream(budget, io_threads, used, &io_cores, pack)
+    }
+
+    /// Loads a trained predictor of each MoE layer's experts (OpenBMB's
+    /// `expert_prefetch_predictor.safetensors` for MiniCPM5, as llama.cpp-omni's
+    /// `docs/les/les-gguf-format.md` defines it): `blk.{l}.ffn_gate_inp_pred.weight`
+    /// and, optionally, `blk.{l}.ffn_gate_inp_pred_prev.weight`, `[experts, dim]`
+    /// each, for every MoE layer. Layer `l`'s read-ahead then ranks experts by
+    /// `sigmoid(W_pred · ffn_norm[l-1](t) + W_prev · ffn_norm[l](t-1)) + bias`
+    /// instead of by its router on the previous layer's state. It changes only
+    /// what the expert cache reads ahead, never the output. Kept as Q8_0
+    /// (19 MB for MiniCPM5).
+    pub fn load_expert_predictor(&mut self, path: &std::path::Path) -> io::Result<()> {
+        let bad = |m: String| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {m}", path.display()));
+        let (ne, dim) = match self.config.moe {
+            Some(m) => (m.experts, self.config.dim),
+            None => return Err(io::Error::new(io::ErrorKind::InvalidInput, "the model has no experts to predict")),
+        };
+        let st = crate::format::safetensors::SafeTensors::open(path).map_err(|e| bad(e.to_string()))?;
+        let w = Arc::get_mut(&mut self.weights).ok_or_else(|| io::Error::other("the weights are shared; load the predictor before sharing them"))?;
+        let mut preds = Vec::new();
+        let mut row = vec![0.0f32; ne * dim];
+        for (l, lw) in w.layers.iter().enumerate() {
+            if lw.moe.is_none() {
+                continue;
+            }
+            let mut cat = AlignedBuf::zeros(ne * 2 * dim);
+            for (k, name) in [(0, format!("blk.{l}.ffn_gate_inp_pred.weight")), (1, format!("blk.{l}.ffn_gate_inp_pred_prev.weight"))] {
+                let Some(v) = st.get(&name) else {
+                    if k == 0 {
+                        return Err(bad(format!("no {name}: not an expert predictor of this model")));
+                    }
+                    continue;
+                };
+                if v.shape != [ne, dim] {
+                    return Err(bad(format!("{name} is {:?}, not [{ne}, {dim}]", v.shape)));
+                }
+                v.to_f32(&mut row);
+                for e in 0..ne {
+                    cat[e * 2 * dim + k * dim..e * 2 * dim + (k + 1) * dim].copy_from_slice(&row[e * dim..(e + 1) * dim]);
+                }
+            }
+            preds.push((l, Weight::from(cat).convert(2 * dim, crate::weight::Format::Q8_0)));
+        }
+        for (l, p) in preds {
+            w.layers[l].moe.as_mut().expect("a MoE layer").pred = Some(p);
+        }
+        Ok(())
     }
 
     /// Makes the KV cache's elements `kv`, emptying it: call it before the
@@ -1963,6 +2042,10 @@ impl Transformer {
             if let Some(r) = &lw.moe {
                 moe_token(pool, c, w, s, l, lw, r);
             } else {
+                // Only a trained predictor reads ahead from a dense layer.
+                if w.layers.get(l + 1).and_then(|n| n.moe.as_ref()).is_some_and(|n| n.pred.is_some()) {
+                    read_ahead(pool, c, w, s, l);
+                }
                 k::linear_many_on(pool, &mut [&mut s.hb[..hidden], &mut s.hb2[..hidden]], &s.xb[..dim], &[&lw.w_gate, &lw.w_up]);
                 activate(c, &mut s.hb[..hidden], &s.hb2[..hidden]);
                 obs.tap("swiglu", Some(l), pos, &s.hb[..hidden]);
@@ -2355,6 +2438,9 @@ impl Transformer {
                 }
             }
             if let Some(r) = &lw.moe {
+                if r.pred.is_some() {
+                    s.moe_prev[l * dim..(l + 1) * dim].copy_from_slice(&b.xb[(t - 1) * dim..t * dim]);
+                }
                 moe_batch(pool, c, w, b, l, lw, r, t);
             } else {
                 k::linear_many_batch_on(pool, &mut [&mut b.hb[..t * hidden], &mut b.hb2[..t * hidden]], &b.xb[..t * dim], &[&lw.w_gate, &lw.w_up], t);

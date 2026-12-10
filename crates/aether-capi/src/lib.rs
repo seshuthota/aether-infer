@@ -503,10 +503,10 @@ unsafe fn open_with(
     kv_cache: KvCache,
 ) -> c_int {
     // SAFETY: caller's contract.
-    unsafe { open_experts(path, out, max_seq, backend, fallback, vision, kv_cache, None, None) }
+    unsafe { open_experts(path, out, max_seq, backend, fallback, vision, kv_cache, None, None, None) }
 }
 
-/// [`open_with`] with [`LoadOptions::expert_cache`] and `expert_pack`.
+/// [`open_with`] with [`LoadOptions::expert_cache`], `expert_pack` and `expert_predictor`.
 #[allow(clippy::too_many_arguments)]
 unsafe fn open_experts(
     path: *const c_char,
@@ -518,6 +518,7 @@ unsafe fn open_experts(
     kv_cache: KvCache,
     expert_cache: Option<usize>,
     expert_pack: Option<PathBuf>,
+    expert_predictor: Option<PathBuf>,
 ) -> c_int {
     if out.is_null() {
         set_error("out is null");
@@ -544,6 +545,7 @@ unsafe fn open_experts(
                 kv_cache,
                 expert_cache,
                 expert_pack: expert_pack.clone(),
+                expert_predictor: expert_predictor.clone(),
                 ..Default::default()
             },
         )
@@ -806,9 +808,14 @@ pub unsafe extern "C" fn aether_open_kv(path: *const c_char, cores: *const c_cha
 /// experts is `AETHER_ERR_ARGUMENT`. `expert_pack`: null, or the model's
 /// expert pack ([`aether_pack_experts`]) to read the experts from (one read
 /// an expert); a pack of another file is `AETHER_ERR_LOAD`.
+/// `expert_predictor`: null, or a trained predictor of the experts
+/// (`LoadOptions::expert_predictor`; MiniCPM5: OpenBMB's
+/// `expert_prefetch_predictor.safetensors`) to choose what the cache reads
+/// ahead, same output; one of another model is `AETHER_ERR_LOAD`, one without
+/// an expert cache `AETHER_ERR_ARGUMENT`.
 ///
 /// # Safety
-/// As [`aether_open`]; `expert_pack` null or a C string.
+/// As [`aether_open`]; `expert_pack` and `expert_predictor` null or C strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aether_open_experts(
     path: *const c_char,
@@ -817,6 +824,7 @@ pub unsafe extern "C" fn aether_open_experts(
     kv_cache: c_int,
     expert_cache_bytes: u64,
     expert_pack: *const c_char,
+    expert_predictor: *const c_char,
     out: *mut *mut AetherSession,
 ) -> c_int {
     guard(|| {
@@ -835,17 +843,19 @@ pub unsafe extern "C" fn aether_open_experts(
             Err(code) => return code,
         };
         let budget = (expert_cache_bytes > 0).then_some(expert_cache_bytes as usize);
-        let pack = if expert_pack.is_null() {
-            None
-        } else {
-            // SAFETY: caller's contract.
-            match unsafe { str_arg(expert_pack, "expert_pack") } {
-                Ok(p) => Some(PathBuf::from(p)),
-                Err(code) => return code,
+        let opt_path = |p: *const c_char, name: &str| -> Result<Option<PathBuf>, c_int> {
+            if p.is_null() {
+                return Ok(None);
             }
+            // SAFETY: caller's contract.
+            unsafe { str_arg(p, name) }.map(|s| Some(PathBuf::from(s)))
+        };
+        let (pack, predictor) = match (opt_path(expert_pack, "expert_pack"), opt_path(expert_predictor, "expert_predictor")) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(code), _) | (_, Err(code)) => return code,
         };
         // SAFETY: caller's contract.
-        unsafe { open_experts(path, out, max_seq, Backend::Cpu { cores }, None, None, kv, budget, pack) }
+        unsafe { open_experts(path, out, max_seq, Backend::Cpu { cores }, None, None, kv, budget, pack, predictor) }
     })
 }
 

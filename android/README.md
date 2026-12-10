@@ -105,3 +105,7 @@ one) is refused with an `AetherException`. Without a pack the experts are
 read from the model file itself; the output is the same. On the iQOO 13 at
 2 GB: ~12 tokens/s decode from the pack (~10 without), prompt ~60 tokens/s.
 The instrumented test `MoeExpertsTest` checks both routes on the phone.
+`openExperts(..., expertPredictor = path)` adds OpenBMB's trained expert
+predictor (`MiniCPM5-15B-A2_5B-expert_prefetch_predictor.safetensors`, 35 MB,
+from `openbmb/MiniCPM5-15B-A2.5B-Q4_K_M-LCO-GGUF`) to choose what is read
+ahead: same output, fewer reads and waits.

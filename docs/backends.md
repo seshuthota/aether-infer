@@ -57,6 +57,16 @@ In the C ABI that is `AETHER_ERR_UNSUPPORTED`, in the AAR an
   `AETHER_EXPERT_IO` sets the reading threads (default 4), pinned to the
   cores the products leave (`AETHER_EXPERT_IO_CORES` to choose them): on the
   phone, unpinned readers cost about 9 %.
+  A **trained expert predictor** (`LoadOptions::expert_predictor`,
+  `--expert-predictor FILE`, `aether_open_experts`' `expert_predictor`;
+  MiniCPM5: OpenBMB's `MiniCPM5-15B-A2_5B-expert_prefetch_predictor.safetensors`
+  from `openbmb/MiniCPM5-15B-A2.5B-Q4_K_M-LCO-GGUF`, 35 MB, kept as 19 MB of
+  Q8_0) chooses the read-ahead instead of the next layer's router: it sees
+  this layer's normed input and the next layer's of the token before, and
+  also reads ahead layer 1 from the dense layer 0. Same output. On the
+  routing traces it finds 85 % of a layer's experts in its top 16 (the
+  router's guess 75 %), for 13 % fewer reads at 2 GB with the top 12; on
+  the PC, 24 tokens at about 1 GB: 15 % fewer misses, 5 % fewer bytes.
   An opt-in approximation, off by default, changes the output for speed: a
   token's lowest-weighted experts that are not in the cache are left out
   instead of read, at most `AETHER_EXPERT_SKIP=K` of them, or only those

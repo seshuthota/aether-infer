@@ -429,10 +429,20 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
          * [expertPack]: the model's expert pack ([packExperts]) to read them from, one read an
          * expert (about 20 % faster decode on the iQOO 13), or null for the model file. On the
          * iQOO 13 (cores "2-7", from the pack): 12.3 tok/s at 2000 MB, 16.0 at 3000. A budget
-         * below one token's experts (~33 MB) or a pack of another file throws.
+         * below one token's experts (~33 MB) or a pack of another file throws. [expertPredictor]:
+         * a trained predictor of the experts (MiniCPM5: OpenBMB's
+         * `MiniCPM5-15B-A2_5B-expert_prefetch_predictor.safetensors`, 35 MB) to choose what the
+         * cache reads ahead, same output; one of another model throws.
          */
-        fun openExperts(path: String, cores: String, maxSeq: Int, expertCacheMb: Int, expertPack: String? = null, kvCache: KvCache = KvCache.F32) =
-            Aether(nativeOpenExperts(path.toByteArray(), cores.toByteArray(), maxSeq, kvCache.ordinal, expertCacheMb.toLong() shl 20, expertPack?.toByteArray()))
+        fun openExperts(
+            path: String, cores: String, maxSeq: Int, expertCacheMb: Int, expertPack: String? = null, kvCache: KvCache = KvCache.F32,
+            expertPredictor: String? = null,
+        ) = Aether(
+            nativeOpenExperts(
+                path.toByteArray(), cores.toByteArray(), maxSeq, kvCache.ordinal, expertCacheMb.toLong() shl 20, expertPack?.toByteArray(),
+                expertPredictor?.toByteArray(),
+            ),
+        )
 
         /**
          * Writes the expert pack of the mixture-of-experts model at [model] to [out], for
@@ -505,6 +515,7 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
 
         @JvmStatic private external fun nativeOpenExperts(
             path: ByteArray, cores: ByteArray, maxSeq: Int, kvCache: Int, expertCacheBytes: Long, expertPack: ByteArray?,
+            expertPredictor: ByteArray?,
         ): Long
 
         @JvmStatic private external fun nativePackExperts(model: ByteArray, out: ByteArray)

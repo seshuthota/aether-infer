@@ -43,6 +43,7 @@ Aether's own:
   --expert-cache MB         a mixture-of-experts model (MiniCPM5): its experts read from the file into a
                             cache of MB (default: all mapped); the cache's hits and reads per test on stderr
   --expert-pack FILE        with --expert-cache: read them from FILE (`aether pack-experts`), one read an expert
+  --expert-predictor FILE   with --expert-cache: a trained predictor of the experts to read ahead (same output)
 
 Accepted and ignored (with a warning): -fa, -b, -ub, --mlock, --no-mmap, --prio, --poll, --delay";
 
@@ -117,6 +118,7 @@ pub fn main(items: Vec<String>) {
     let mut cache = CacheType::default();
     let mut experts = None::<usize>;
     let mut pack = None::<PathBuf>;
+    let mut predictor = None::<PathBuf>;
     let extend = |v: &mut Option<Vec<usize>>, more: Vec<usize>| v.get_or_insert_with(Vec::new).extend(more);
     while let Some(flag) = args.next() {
         // -t and -ngl take lists here, so they are read before Device's.
@@ -165,6 +167,7 @@ pub fn main(items: Vec<String>) {
             "--progress" => progress = true,
             "--expert-cache" => experts = Some(args.parse::<usize>(&flag) << 20),
             "--expert-pack" => pack = Some(args.value(&flag).into()),
+            "--expert-predictor" => predictor = Some(args.value(&flag).into()),
             _ => args.unknown(&flag),
         }
     }
@@ -197,7 +200,15 @@ pub fn main(items: Vec<String>) {
         for &kind in &kinds {
             for (&t, &kv) in threads.iter().flat_map(|t| caches.iter().map(move |c| (t, c))) {
                 let d = Device { kind, threads: t, ..dev.clone() };
-                let load = LoadOptions { backend: d.backend(), context, kv_cache: kv, expert_cache: experts, expert_pack: pack.clone(), ..Default::default() };
+                let load = LoadOptions {
+                    backend: d.backend(),
+                    context,
+                    kv_cache: kv,
+                    expert_cache: experts,
+                    expert_pack: pack.clone(),
+                    expert_predictor: predictor.clone(),
+                    ..Default::default()
+                };
                 let model = Model::load(path, &load).unwrap_or_else(|e| crate::die(e));
                 let gpu_info = if kind == Kind::Cpu { String::new() } else { model.summary() };
                 let mut s = model.session().unwrap_or_else(|e| crate::die(e));

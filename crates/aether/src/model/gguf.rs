@@ -430,6 +430,7 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
                             _ => return Err(bad(format!("{p}.ffn_gate_inp.weight: the router must be F32, F16 or BF16"))),
                         },
                         bias: vector(&format!("{p}.exp_probs_b.bias"), m.experts)?,
+                        pred: None,
                     }),
                     _ => None,
                 },

@@ -59,6 +59,7 @@ Aether's own:
   --expert-cache MB         a mixture-of-experts model (MiniCPM5): its experts read from the
                             file through a cache of MB megabytes (default: all mapped)
   --expert-pack FILE        with --expert-cache: read them from FILE (`aether pack-experts`), one read an expert
+  --expert-predictor FILE   with --expert-cache: a trained predictor of the experts to read ahead (same output)
 
 Accepted and ignored (with a warning): --mlock, --no-mmap, -fa, -b, -ub, --jinja, --log-disable";
 
@@ -75,6 +76,7 @@ pub fn main(items: Vec<String>) {
     let mut cache = CacheType::default();
     let mut experts = None::<usize>;
     let mut pack = None::<PathBuf>;
+    let mut predictor = None::<PathBuf>;
     while let Some(flag) = args.next() {
         if dev.take(&flag, &mut args) || cache.take(&flag, &mut args) || args.ignored(&flag) || sampling(&flag, &mut args, &mut opts, &mut last_n) {
             continue;
@@ -115,6 +117,7 @@ pub fn main(items: Vec<String>) {
             "--lookup" => opts.lookup = args.parse(&flag),
             "--expert-cache" => experts = Some(args.parse::<usize>(&flag) << 20),
             "--expert-pack" => pack = Some(args.value(&flag).into()),
+            "--expert-predictor" => predictor = Some(args.value(&flag).into()),
             "--mmproj" => mmproj = Some(args.value(&flag).into()),
             "--image" => image_files.push(args.value(&flag).into()),
             "--image-max-tokens" => image_max_tokens = args.parse(&flag),
@@ -169,6 +172,7 @@ pub fn main(items: Vec<String>) {
         kv_cache: cache.get(&args, LoadOptions::default().kv_cache),
         expert_cache: experts,
         expert_pack: pack,
+        expert_predictor: predictor,
         ..Default::default()
     };
     let model = Model::load(&model_path, &load).unwrap_or_else(|e| crate::die(e));

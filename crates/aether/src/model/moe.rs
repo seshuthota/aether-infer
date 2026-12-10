@@ -1219,6 +1219,48 @@ mod tests {
         }
     }
 
+    /// OpenBMB's trained expert predictor (hostdata/minicpm5/predictor/,
+    /// from openbmb/MiniCPM5-15B-A2.5B-Q4_K_M-LCO-GGUF) only changes what is
+    /// read ahead: the logits stay the same bits, and fewer of the experts a
+    /// token needs are missing when it asks (the traces: 70 against 62
+    /// stalls a token at 2 GB). A file that is not a predictor is refused.
+    #[test]
+    fn minicpm5_predictor_reads_ahead_and_changes_nothing() {
+        let Some(model) = crate::testutil::host_golden(MINICPM5) else { return };
+        let pred = model.parent().unwrap().parent().unwrap().join("predictor/MiniCPM5-15B-A2_5B-expert_prefetch_predictor.safetensors");
+        if !pred.exists() {
+            eprintln!("skipping: {} not found", pred.display());
+            return;
+        }
+        let prompt: Vec<usize> = (0..21).map(|i| 1000 + 997 * i).collect();
+        let run = |with: bool| {
+            let mut m = minicpm5().unwrap();
+            let budget = m.weights.experts.as_ref().unwrap().min_budget(200, false);
+            m.stream_experts(budget, 3, None).unwrap();
+            if with {
+                m.load_expert_predictor(&pred).unwrap();
+            }
+            let mut logits = vec![m.forward_batch(&prompt, 0).to_vec()];
+            let mut tok = argmax(logits.last().unwrap());
+            for pos in prompt.len()..prompt.len() + 24 {
+                logits.push(m.forward(tok, pos).to_vec());
+                tok = argmax(logits.last().unwrap());
+            }
+            (logits, m.weights.experts.as_ref().unwrap().stats().unwrap())
+        };
+        let (want, plain) = run(false);
+        let (got, trained) = run(true);
+        for (step, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert!(g.iter().zip(w).all(|(a, b)| a.to_bits() == b.to_bits()), "the logits of step {step} differ with the predictor");
+        }
+        eprintln!("router's guess: {plain:?}\ntrained:        {trained:?}");
+        assert!(trained.misses < plain.misses, "the predictor should leave fewer misses: {} against {}", trained.misses, plain.misses);
+        let mut m = minicpm5().unwrap();
+        m.stream_experts(m.weights.experts.as_ref().unwrap().min_budget(16, false), 1, None).unwrap();
+        let e = m.load_expert_predictor(&model).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
+    }
+
     /// The budget is cut so every layer gets as many slots as any other,
     /// within it; [`min_budget`] is the least that gives each class enough.
     #[test]

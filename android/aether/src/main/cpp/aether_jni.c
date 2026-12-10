@@ -53,14 +53,15 @@ Java_dev_aether_Aether_nativeOpen(JNIEnv *env, jclass cls, jbyteArray path, jbyt
 
 JNIEXPORT jlong JNICALL
 Java_dev_aether_Aether_nativeOpenExperts(JNIEnv *env, jclass cls, jbyteArray path, jbyteArray cores, jint max_seq, jint kv_cache,
-                                         jlong expert_cache_bytes, jbyteArray expert_pack) {
+                                         jlong expert_cache_bytes, jbyteArray expert_pack, jbyteArray expert_predictor) {
     (void)cls;
-    char *p = cstr(env, path), *c = cstr(env, cores), *k = cstr(env, expert_pack);
+    char *p = cstr(env, path), *c = cstr(env, cores), *k = cstr(env, expert_pack), *r = cstr(env, expert_predictor);
     AetherSession *s = NULL;
-    int code = aether_open_experts(p, c, (uint32_t)max_seq, kv_cache, (uint64_t)expert_cache_bytes, k, &s);
+    int code = aether_open_experts(p, c, (uint32_t)max_seq, kv_cache, (uint64_t)expert_cache_bytes, k, r, &s);
     free(p);
     free(c);
     free(k);
+    free(r);
     if (code != AETHER_OK) {
         throw_error(env);
         return 0;

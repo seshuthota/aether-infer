@@ -36,6 +36,7 @@ Aether's own:
   --expert-cache MB             a mixture-of-experts model's experts read from
                                 the file through a cache of MB megabytes
   --expert-pack FILE            with --expert-cache: read them from FILE
+  --expert-predictor FILE       with --expert-cache: a trained predictor of the experts to read ahead
                                 (`aether pack-experts`)
   --decode                      with --kl-divergence-base: score through
                                 decode, one token at a time (as generation
@@ -75,6 +76,9 @@ pub fn main(items: Vec<String>) {
             "--expert-cache" => experts = Some(args.parse::<usize>(&flag) << 20),
             "--expert-pack" => {
                 let _ = PACK.set(args.value(&flag).into());
+            }
+            "--expert-predictor" => {
+                let _ = PREDICTOR.set(args.value(&flag).into());
             }
             "--decode" => DECODE.store(true, std::sync::atomic::Ordering::Relaxed),
             _ => args.unknown(&flag),
@@ -128,13 +132,17 @@ fn rows(model: &mut Transformer, c: &[usize], first: usize) -> Vec<f32> {
     out
 }
 
-/// `--expert-pack`, read where `--expert-cache` is applied.
+/// `--expert-pack` and `--expert-predictor`, read where `--expert-cache` is applied.
 static PACK: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static PREDICTOR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// `--expert-cache`: the model's experts through a cache of `budget` bytes.
 fn stream(model: &mut Transformer, path: &Path, budget: Option<usize>) {
     if let Some(b) = budget {
         model.stream_experts(b, aether::model::moe::io_threads(), PACK.get().map(PathBuf::as_path)).unwrap_or_else(|e| crate::fail(path, e));
+        if let Some(p) = PREDICTOR.get() {
+            model.load_expert_predictor(p).unwrap_or_else(|e| crate::fail(p, e));
+        }
     }
 }
 
