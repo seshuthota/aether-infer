@@ -651,6 +651,15 @@ pub fn dequantize_q6_k(blocks: &[BlockQ6_K], out: &mut [f32]) {
 /// gets `d = 0` and zero quants; its `bsums` are written as zero (ggml's
 /// reference leaves them untouched).
 pub fn quantize_q8_k(x: &[f32], out: &mut [BlockQ8_K]) {
+    #[cfg(target_arch = "aarch64")]
+    crate::kernels::neon_quant::quantize_q8_k(x, out);
+    #[cfg(not(target_arch = "aarch64"))]
+    quantize_q8_k_scalar(x, out);
+}
+
+/// [`quantize_q8_k`] on any CPU.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn quantize_q8_k_scalar(x: &[f32], out: &mut [BlockQ8_K]) {
     assert_eq!(x.len(), out.len() * QK_K, "length must be blocks × 256");
     for (blk, v) in out.iter_mut().zip(x.as_chunks::<QK_K>().0) {
         let (mut amax, mut max) = (0.0f32, 0.0f32);
@@ -1873,6 +1882,25 @@ mod tests {
         let mut v: Vec<_> = std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path()).collect();
         v.sort();
         v
+    }
+
+    /// The Q8_K activation quantizer on edge cases (both signs of the
+    /// largest magnitude, an all-zero block, values halfway between levels,
+    /// tiny and huge magnitudes): byte-identical to llama.cpp's
+    /// `quantize_row_q8_K_ref` (`tools/gen_q8k_edges.py`). On aarch64 this
+    /// checks the NEON quantizer.
+    #[test]
+    fn q8_k_edges_match_llama() {
+        let Some(dir) = golden("q8k_edges") else { return };
+        let (_, x) = read_npy(&dir.join("x.npy"));
+        let want = std::fs::read(dir.join("x_q8_k.bin")).unwrap();
+        let mut got = vec![BlockQ8_K { d: 0.0, qs: [0; QK_K], bsums: [0; QK_K / 16] }; x.len() / QK_K];
+        quantize_q8_k(&x, &mut got);
+        // SAFETY: BlockQ8_K is plain #[repr(C)] data with no padding.
+        let got_bytes = unsafe { std::slice::from_raw_parts(got.as_ptr() as *const u8, got.len() * std::mem::size_of::<BlockQ8_K>()) };
+        for (b, (g, w)) in got_bytes.chunks(292).zip(want.chunks(292)).enumerate() {
+            assert_eq!(g, w, "block {b}");
+        }
     }
 
     /// Q4_K / Q6_K: random blocks decode to exactly gguf's values, the

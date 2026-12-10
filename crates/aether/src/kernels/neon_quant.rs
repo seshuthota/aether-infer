@@ -142,6 +142,46 @@ pub fn quantize_q8_0(x: &[f32], out: &mut [BlockQ8_0]) {
     }
 }
 
+/// Activations to Q8_K (decode's input to every K-quant product), as
+/// [`crate::quant::quantize_q8_k`] computes them, with NEON: per 256-value
+/// block the largest magnitude (the first value that has it, with its sign,
+/// sets the scale), each value times −127 / that value rounded to nearest
+/// with ties to even (`fcvtns`, as the scalar float-add rounding), and the
+/// sums of each 16. The same bytes as llama.cpp's `quantize_row_q8_K_ref`
+/// (`k_quants_match_gguf`, `q8_k_edges_match_llama`).
+pub fn quantize_q8_k(x: &[f32], out: &mut [BlockQ8_K]) {
+    const QK_K: usize = crate::quant::QK_K;
+    assert_eq!(x.len(), out.len() * QK_K, "length must be blocks × 256");
+    for (blk, v) in out.iter_mut().zip(x.as_chunks::<QK_K>().0) {
+        // SAFETY: each chunk holds 256 floats (64 loads of 4); `qs` 256
+        // int8s (16 stores of 16).
+        unsafe {
+            let p = v.as_ptr();
+            let a: [float32x4_t; 64] = std::array::from_fn(|k| vld1q_f32(p.add(4 * k)));
+            let amax = vmaxvq_f32(a.iter().fold(vdupq_n_f32(0.0), |m, &a| vmaxq_f32(m, vabsq_f32(a))));
+            if amax == 0.0 {
+                blk.d = 0.0;
+                blk.qs = [0; QK_K];
+                blk.bsums = [0; QK_K / 16];
+                continue;
+            }
+            // The first value whose magnitude is the largest.
+            let at = vdupq_n_f32(amax);
+            let k = a.iter().position(|&a| vmaxvq_u32(vceqq_f32(vabsq_f32(a), at)) != 0).expect("amax is one of them");
+            let max = v[4 * k..4 * k + 4].iter().copied().find(|a| a.abs() == amax).expect("in this vector");
+            let iscale = -127.0 / max;
+            let top = vdupq_n_s32(127);
+            for g in 0..16 {
+                let q: [int32x4_t; 4] = std::array::from_fn(|j| vminq_s32(vcvtnq_s32_f32(vmulq_n_f32(a[4 * g + j], iscale)), top));
+                let h = [vcombine_s16(vmovn_s32(q[0]), vmovn_s32(q[1])), vcombine_s16(vmovn_s32(q[2]), vmovn_s32(q[3]))];
+                vst1q_s8(blk.qs.as_mut_ptr().add(16 * g), vcombine_s8(vmovn_s16(h[0]), vmovn_s16(h[1])));
+                blk.bsums[g] = vaddvq_s16(vaddq_s16(h[0], h[1]));
+            }
+            blk.d = 1.0 / iscale;
+        }
+    }
+}
+
 /// True when this CPU has the `sdot` instruction (checked once by std).
 pub fn has_dotprod() -> bool {
     std::arch::is_aarch64_feature_detected!("dotprod")

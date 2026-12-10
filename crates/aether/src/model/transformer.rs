@@ -1068,7 +1068,9 @@ fn moe_token(pool: Option<&ThreadPool>, c: &Config, w: &Weights, s: &mut State, 
     let dim = c.dim;
     let store = w.experts.as_ref().expect("a MoE model has its experts");
     k::linear_on(pool, &mut s.moe_logits, &s.xb[..dim], &r.w);
+    let sp_ = crate::pool::profile::span("route");
     route(&m, &mut s.moe_logits, r.bias.as_deref(), &mut s.moe_ids, &mut s.moe_w);
+    drop(sp_);
     // Opt-in approximation: the lowest-weighted experts that missed are
     // left out (moved past `n`).
     let mut n = m.used;
@@ -1094,7 +1096,9 @@ fn moe_token(pool: Option<&ThreadPool>, c: &Config, w: &Weights, s: &mut State, 
             store.note_skipped(drop.len());
         }
     }
+    let sp_ = crate::pool::profile::span("request");
     let mut ex = store.request(l, &s.moe_ids[..n]);
+    drop(sp_);
     read_ahead(pool, c, w, s, l);
     // The next token's prediction of this layer reads this input.
     if r.pred.is_some() {
@@ -1109,12 +1113,16 @@ fn moe_token(pool: Option<&ThreadPool>, c: &Config, w: &Weights, s: &mut State, 
     let mut done = vec![false; n];
     let mut first = true;
     loop {
+        let sp_ = crate::pool::profile::span("ready scan");
         let ready: Vec<usize> = (0..n).filter(|&i| !done[i] && ex.ready(i)).collect();
+        drop(sp_);
         if first || !ready.is_empty() {
+            let sp_ = crate::pool::profile::span("views");
             for &i in &ready {
                 ex.wait(i);
                 done[i] = true;
             }
+            drop(sp_);
             moe_experts(pool, c, s, l, lw, &ex, &[], false, &ready, first);
             moe_experts(pool, c, s, l, lw, &ex, &ready, first, &[], false);
             first = false;
@@ -1131,6 +1139,7 @@ fn moe_token(pool: Option<&ThreadPool>, c: &Config, w: &Weights, s: &mut State, 
             ex.wait_any(&pending);
         }
     }
+    let sp_ = crate::pool::profile::span("release+combine");
     drop(ex);
     let out = &mut s.xb[..dim];
     out.fill(0.0);
@@ -1140,6 +1149,7 @@ fn moe_token(pool: Option<&ThreadPool>, c: &Config, w: &Weights, s: &mut State, 
         }
     }
     k::add_inplace(out, &s.moe_out[..dim]);
+    drop(sp_);
 }
 
 /// With an expert cache, reads ahead layer `l + 1`'s likely experts while
@@ -1165,6 +1175,7 @@ fn read_ahead(pool: Option<&ThreadPool>, c: &Config, w: &Weights, s: &mut State,
             k::linear_on(pool, &mut s.moe_pl, &s.moe_xp, &nr.w);
         }
     }
+    let _sp = crate::pool::profile::span("read-ahead route+prefetch");
     route(&m, &mut s.moe_pl, nr.bias.as_deref(), &mut s.moe_pred, &mut s.moe_pred_w);
     // The predicted ids are best first: read ahead a prefix of them.
     let n = match super::moe::prefetch_margin() {
@@ -1238,6 +1249,7 @@ fn moe_experts(
             k::linear_each_on(pool, &mut outs, &xs, &ws);
         }
     }
+    let _sp = crate::pool::profile::span("activate");
     if shared_up {
         activate(c, &mut s.hb[..hidden], &s.hb2[..hidden]);
     }

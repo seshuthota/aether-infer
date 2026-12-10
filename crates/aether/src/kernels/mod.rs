@@ -1079,6 +1079,10 @@ pub fn linear_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w: &Weig
     linear_batch_on(pool, out, x, w, 1)
 }
 
+/// One input of [`linear_each_on`]: its quantized activations, their Q8_0
+/// sums (1-bit and ternary rows), and whether its matrices read Q8_K.
+type EachInput = (Acts, Option<Vec<i32>>, bool);
+
 /// `outs[k] = ws[k] · xs[k]` for one token: several matrices, each with an
 /// input of its own (the chosen experts' down projections in a
 /// mixture-of-experts layer), as one job for the pool, as
@@ -1098,42 +1102,54 @@ pub fn linear_each_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], xs: &[
     // `smmla`), on the calling thread: they are short. An input given to
     // several matrices (the same slice) that want the same quantization is
     // quantized once.
-    let mut acts: Vec<(Acts, Option<Vec<i32>>, bool)> = Vec::with_capacity(xs.len());
-    let mut of: Vec<usize> = Vec::with_capacity(xs.len());
-    for (k, (x, w)) in xs.iter().zip(ws).enumerate() {
-        let q8_k = wants_q8_k(w, x.len());
-        let sums = !q8_k && matches!(w, Weight::Q1_0t(_) | Weight::Q2_0(_) | Weight::Q2_0t(_));
-        let broadcast = !q8_k && matches!(w, Weight::Q4_0x4(_) | Weight::Q5_0x4(_));
-        let same = (0..k).find(|&j| {
-            std::ptr::eq(xs[j], *x)
-                && wants_q8_k(ws[j], x.len()) == q8_k
-                && (q8_k
-                    || (sums, broadcast)
-                        == (matches!(ws[j], Weight::Q1_0t(_) | Weight::Q2_0(_) | Weight::Q2_0t(_)), matches!(ws[j], Weight::Q4_0x4(_) | Weight::Q5_0x4(_))))
-        });
-        match same {
-            Some(j) => of.push(of[j]),
-            None => {
-                let mut a = Acts::default();
-                a.fill(None, x, 1, !q8_k, q8_k, &[w]);
-                let xsum = sums.then(|| q8_0_sums(&a.xq));
-                of.push(acts.len());
-                acts.push((a, xsum, q8_k));
+    // The calling thread's buffers, kept between calls (decode runs this
+    // twice a batch of experts, every layer): no allocation per input.
+    thread_local!(static EACH: std::cell::RefCell<Vec<EachInput>> = const { std::cell::RefCell::new(Vec::new()) });
+    EACH.with_borrow_mut(|acts| {
+        let sp_ = crate::pool::profile::span("each: quantize inputs");
+        let mut used = 0;
+        let mut of: Vec<usize> = Vec::with_capacity(xs.len());
+        for (k, (x, w)) in xs.iter().zip(ws).enumerate() {
+            let q8_k = wants_q8_k(w, x.len());
+            let sums = !q8_k && matches!(w, Weight::Q1_0t(_) | Weight::Q2_0(_) | Weight::Q2_0t(_));
+            let broadcast = !q8_k && matches!(w, Weight::Q4_0x4(_) | Weight::Q5_0x4(_));
+            let same = (0..k).find(|&j| {
+                std::ptr::eq(xs[j], *x)
+                    && wants_q8_k(ws[j], x.len()) == q8_k
+                    && (q8_k
+                        || (sums, broadcast)
+                            == (matches!(ws[j], Weight::Q1_0t(_) | Weight::Q2_0(_) | Weight::Q2_0t(_)), matches!(ws[j], Weight::Q4_0x4(_) | Weight::Q5_0x4(_))))
+            });
+            match same {
+                Some(j) => of.push(of[j]),
+                None => {
+                    if acts.len() == used {
+                        acts.push((Acts::default(), None, false));
+                    }
+                    let (a, xsum, k8) = &mut acts[used];
+                    a.fill(None, x, 1, !q8_k, q8_k, &[w]);
+                    *xsum = sums.then(|| q8_0_sums(&a.xq));
+                    *k8 = q8_k;
+                    of.push(used);
+                    used += 1;
+                }
             }
         }
-    }
-    let mats: Vec<(usize, usize)> = outs.iter().zip(ws).map(|(o, w)| (o.len(), w.bytes())).collect();
-    let pieces = pieces(&mats, p.threads(), 1);
-    let os: Vec<(SharedOut, usize)> = outs.iter_mut().map(|o| (SharedOut(o.as_mut_ptr()), o.len())).collect();
-    p.for_blocks(pieces.len(), 1, &|r| {
-        for (k, rows) in pieces[r].iter().cloned() {
-            let (o, d) = os[k];
-            let (a, xsum, q8_k) = &acts[of[k]];
-            let xk = q8_k.then_some(&a.xk[..]);
-            // SAFETY: each piece's rows belong to one output and every piece
-            // is handed to exactly one thread.
-            unsafe { quant_rows(o, d, rows, ws[k], xs[k].len(), &a.xq, &a.xd, xk, xsum.as_deref(), &a.xb, 1) }
-        }
+        let mats: Vec<(usize, usize)> = outs.iter().zip(ws).map(|(o, w)| (o.len(), w.bytes())).collect();
+        let pieces = pieces(&mats, p.threads(), 1);
+        drop(sp_);
+        let acts = &acts[..used];
+        let os: Vec<(SharedOut, usize)> = outs.iter_mut().map(|o| (SharedOut(o.as_mut_ptr()), o.len())).collect();
+        p.for_blocks(pieces.len(), 1, &|r| {
+            for (k, rows) in pieces[r].iter().cloned() {
+                let (o, d) = os[k];
+                let (a, xsum, q8_k) = &acts[of[k]];
+                let xk = q8_k.then_some(&a.xk[..]);
+                // SAFETY: each piece's rows belong to one output and every piece
+                // is handed to exactly one thread.
+                unsafe { quant_rows(o, d, rows, ws[k], xs[k].len(), &a.xq, &a.xd, xk, xsum.as_deref(), &a.xb, 1) }
+            }
+        });
     });
 }
 

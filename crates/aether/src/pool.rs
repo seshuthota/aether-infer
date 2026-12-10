@@ -91,6 +91,7 @@ pub mod profile {
         }
         all().for_each(|c| c.store(0, Relaxed));
         SITES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        SPANS.lock().unwrap_or_else(|e| e.into_inner()).clear();
         LAST_FLASH.store(0, Relaxed);
         let t = now();
         LAST_END.store(t, Relaxed);
@@ -187,6 +188,32 @@ pub mod profile {
         PARKS[share.min(SHARES - 1)].fetch_add(1, Relaxed);
     }
 
+    static SPANS: Mutex<Vec<(&'static str, u64, u64)>> = Mutex::new(Vec::new());
+
+    /// Adds the time until the guard drops to the span `name` (the calling
+    /// thread's serial steps, for the report).
+    pub struct Span(&'static str, u64);
+
+    impl Drop for Span {
+        fn drop(&mut self) {
+            let ns = now() - self.1;
+            let mut v = SPANS.lock().unwrap_or_else(|e| e.into_inner());
+            match v.iter_mut().find(|e| e.0 == self.0) {
+                Some(e) => {
+                    e.1 += ns;
+                    e.2 += 1;
+                }
+                None => v.push((self.0, ns, 1)),
+            }
+        }
+    }
+
+    /// A [`Span`] if the pool is being timed.
+    #[inline]
+    pub fn span(name: &'static str) -> Option<Span> {
+        on().then(|| Span(name, now()))
+    }
+
     /// The calling thread was blocked `ns` waiting for something other than
     /// the pool (an expert read from flash).
     pub fn blocked(ns: u64) {
@@ -231,6 +258,11 @@ pub mod profile {
         let line: Vec<String> =
             (0..5).map(|b| format!("{} {:.0} jobs {:.2} ms", names[b], BUCKET_N[b].load(Relaxed) as f64 / n, ms(BUCKET_T[b].load(Relaxed)))).collect();
         eprintln!("  jobs a token by length: {}", line.join(", "));
+        let spans = SPANS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if !spans.is_empty() {
+            let line: Vec<String> = spans.iter().map(|(name, ns, k)| format!("{name} {:.3} ms ({:.0}x)", ms(*ns), *k as f64 / n)).collect();
+            eprintln!("  caller's serial spans, a token: {}", line.join(", "));
+        }
         let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner()).clone();
         sites.sort_by_key(|(_, s)| std::cmp::Reverse(s.wait + s.gap));
         eprintln!("  by call site, a token: jobs, caller's share ms, waiting for workers ms, caller's own work before the job ms");
