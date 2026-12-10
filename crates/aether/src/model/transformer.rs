@@ -1103,6 +1103,8 @@ fn moe_token(pool: Option<&ThreadPool>, c: &Config, w: &Weights, s: &mut State, 
     // The shared expert and every routed one already in memory first, then
     // the rest as they arrive: the reads hide behind the products. Each
     // expert's output has its own place, so the order does not change it.
+    // Each batch's down projections run before the next wait: run after it
+    // (in the next batch's job), they would add to the time waited for.
     let n = ex.len();
     let mut done = vec![false; n];
     let mut first = true;
@@ -1113,7 +1115,8 @@ fn moe_token(pool: Option<&ThreadPool>, c: &Config, w: &Weights, s: &mut State, 
                 ex.wait(i);
                 done[i] = true;
             }
-            moe_experts(pool, c, s, l, lw, &ex, &ready, first);
+            moe_experts(pool, c, s, l, lw, &ex, &[], false, &ready, first);
+            moe_experts(pool, c, s, l, lw, &ex, &ready, first, &[], false);
             first = false;
         }
         let pending: Vec<usize> = (0..n).filter(|&i| !done[i]).collect();
@@ -1175,52 +1178,73 @@ fn read_ahead(pool: Option<&ThreadPool>, c: &Config, w: &Weights, s: &mut State,
     store.prefetch(l + 1, &s.moe_pred[..n]);
 }
 
-/// The products of [`moe_token`] for the routed experts `which` (indices
-/// into `ex`, all in memory) and, if `shared`, the shared expert: their gate
-/// and up as one job for the pool, then their down projections (each from
-/// its own input) as another, into `s.moe_out` (the shared expert's first,
-/// routed expert `i`'s at `i + 1`).
+/// Products of [`moe_token`], as one job for the pool: the down
+/// projections of the experts `down` (indices into `ex`, whose gate and up
+/// were computed and activated before) and, if `shared_down`, the shared
+/// expert's, into `s.moe_out` (the shared expert's first, routed expert
+/// `i`'s at `i + 1`); and beside them the gate and up of the experts `up`
+/// (all in memory) and, if `shared_up`, the shared expert's, which are then
+/// activated. [`moe_token`] runs a batch's gate and up, then its down, each
+/// before the next wait: the down of one batch beside the gate and up of the
+/// next would save a job, but run after the wait for that batch (measured:
+/// 3 % slower at 2 GB, plans/minicpm5-moe.md).
 #[allow(clippy::too_many_arguments)]
-fn moe_experts(pool: Option<&ThreadPool>, c: &Config, s: &mut State, l: usize, lw: &LayerWeights, ex: &Experts, which: &[usize], shared: bool) {
+fn moe_experts(
+    pool: Option<&ThreadPool>,
+    c: &Config,
+    s: &mut State,
+    l: usize,
+    lw: &LayerWeights,
+    ex: &Experts,
+    down: &[usize],
+    shared_down: bool,
+    up: &[usize],
+    shared_up: bool,
+) {
     let (dim, hidden, ff) = (c.dim, c.hidden_of(l), c.moe.map_or(0, |m| m.ff));
     {
-        let mut outs: Vec<&mut [f32]> = Vec::with_capacity(2 * which.len() + 2);
-        let mut ws: Vec<&Weight> = Vec::with_capacity(2 * which.len() + 2);
-        if shared {
-            outs.extend([&mut s.hb[..hidden], &mut s.hb2[..hidden]]);
+        let n = down.len() + usize::from(shared_down) + 2 * (up.len() + usize::from(shared_up));
+        let mut outs: Vec<&mut [f32]> = Vec::with_capacity(n);
+        let mut xs: Vec<&[f32]> = Vec::with_capacity(n);
+        let mut ws: Vec<&Weight> = Vec::with_capacity(n);
+        let mut os: Vec<Option<&mut [f32]>> = s.moe_out.chunks_exact_mut(dim).map(Some).collect();
+        let mut hs: Vec<Option<&mut [f32]>> = s.moe_h.chunks_exact_mut(ff).map(Some).collect();
+        let x = &s.xb[..dim];
+        let (hb, hb2) = (&mut s.hb[..hidden], &mut s.hb2[..hidden]);
+        // The shared expert's down follows its gate and up, a step later.
+        assert!(!(shared_down && shared_up), "the shared expert's down after its gate and up");
+        if shared_down {
+            outs.push(os[0].take().expect("once"));
+            xs.push(hb);
+            ws.push(&lw.w_down);
+        } else if shared_up {
+            outs.extend([hb, hb2]);
+            xs.extend([x, x]);
             ws.extend([&lw.w_gate, &lw.w_up]);
         }
-        let mut hs: Vec<Option<&mut [f32]>> = s.moe_h.chunks_exact_mut(ff).map(Some).collect();
-        for &i in which {
-            let [g, up, _] = ex.get(i);
+        for &i in down {
+            outs.push(os[i + 1].take().expect("each expert once"));
+            xs.push(&*hs[2 * i].take().expect("each expert once"));
+            ws.push(&ex.get(i)[2]);
+        }
+        for &i in up {
+            let [g, u, _] = ex.get(i);
             outs.push(hs[2 * i].take().expect("each expert once"));
             outs.push(hs[2 * i + 1].take().expect("each expert once"));
-            ws.extend([g, up]);
+            xs.extend([x, x]);
+            ws.extend([g, u]);
         }
-        k::linear_many_on(pool, &mut outs, &s.xb[..dim], &ws);
+        if !outs.is_empty() {
+            k::linear_each_on(pool, &mut outs, &xs, &ws);
+        }
     }
-    if shared {
+    if shared_up {
         activate(c, &mut s.hb[..hidden], &s.hb2[..hidden]);
     }
-    for &i in which {
-        let (g, up) = s.moe_h[2 * i * ff..(2 * i + 2) * ff].split_at_mut(ff);
-        activate(c, g, up);
+    for &i in up {
+        let (g, u) = s.moe_h[2 * i * ff..(2 * i + 2) * ff].split_at_mut(ff);
+        activate(c, g, u);
     }
-    let mut os: Vec<Option<&mut [f32]>> = s.moe_out.chunks_exact_mut(dim).map(Some).collect();
-    let mut outs: Vec<&mut [f32]> = Vec::with_capacity(which.len() + 1);
-    let mut xs: Vec<&[f32]> = Vec::with_capacity(which.len() + 1);
-    let mut ws: Vec<&Weight> = Vec::with_capacity(which.len() + 1);
-    if shared {
-        outs.push(os[0].take().expect("once"));
-        xs.push(&s.hb[..hidden]);
-        ws.push(&lw.w_down);
-    }
-    for &i in which {
-        outs.push(os[i + 1].take().expect("each expert once"));
-        xs.push(&s.moe_h[2 * i * ff..(2 * i + 1) * ff]);
-        ws.push(&ex.get(i)[2]);
-    }
-    k::linear_each_on(pool, &mut outs, &xs, &ws);
 }
 
 /// A prompt's mixture-of-experts FFN: `b.xb` (`[t, dim]`, normed) in and
@@ -1938,9 +1962,6 @@ impl Transformer {
                         att_pos = pos;
                         at = pos * kv_dim;
                     }
-                    if let Some(g) = &a.gate {
-                        k::linear_on(pool, &mut s.gate[..gate_rows(c, l)], &s.xb[..dim], g);
-                    }
                     // This token's key and value are made in f32 (`k_row`,
                     // `v_row`), then stored in the cache's format, which
                     // attention then reads; a layer sharing KV reads its
@@ -1952,12 +1973,24 @@ impl Transformer {
                     let (k, v) = (&mut s.k_row[..kv_dim], &mut s.v_row[..kv_dim]);
                     let qr = if c.q_gate { 2 * qd } else { qd };
                     let q = &mut s.q[..qr];
-                    match (&a.wk, &a.wv) {
-                        (Some(wk), Some(wv)) if own => {
+                    // The output gate (MiniCPM5) reads the same input: in
+                    // the same job as q, k and v.
+                    let gate = &mut s.gate[..gate_rows(c, l)];
+                    match (&a.wk, &a.wv, &a.gate) {
+                        (Some(wk), Some(wv), Some(g)) if own => {
+                            let qkvg: &mut [&mut [f32]] = &mut [&mut *q, &mut *k, &mut *v, gate];
+                            k::linear_many_on(pool, qkvg, &s.xb[..dim], &[&a.wq, wk, wv, g]);
+                        }
+                        (Some(wk), Some(wv), None) if own => {
                             let qkv: &mut [&mut [f32]] = &mut [&mut *q, &mut *k, &mut *v];
                             k::linear_many_on(pool, qkv, &s.xb[..dim], &[&a.wq, wk, wv]);
                         }
-                        _ => k::linear_on(pool, q, &s.xb[..dim], &a.wq),
+                        (_, _, g) => {
+                            if let Some(g) = g {
+                                k::linear_on(pool, gate, &s.xb[..dim], g);
+                            }
+                            k::linear_on(pool, q, &s.xb[..dim], &a.wq);
+                        }
                     }
                     if c.q_gate {
                         split_q_gate(q, &mut s.gate[..qd], 1, c.n_heads, hs);

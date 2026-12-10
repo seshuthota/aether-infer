@@ -302,7 +302,9 @@ const ROW_BLOCK: usize = 16;
 /// [`matmul`] split by output rows across `pool` (or on this thread when
 /// `pool` is `None` or has one thread). Each row's sum is computed exactly
 /// as in the single-threaded kernel, so the result is bit-identical.
+#[track_caller]
 pub fn matmul_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w: &[f32]) {
+    let _site = crate::pool::profile::scope();
     let Some(pool) = pool.filter(|p| p.threads() > 1) else { return matmul(out, x, w) };
     let n = x.len();
     assert_eq!(w.len(), out.len() * n, "W must be out.len() x x.len()");
@@ -903,10 +905,65 @@ fn decode_broadcast(ws: &[&Weight], xq: &[BlockQ8_0], t: usize, out: &mut Vec<i8
     let _ = (ws, xq, t);
 }
 
+/// Whether decode splits its products into shrinking pieces
+/// ([`pieces`]): `AETHER_DECODE_GUIDED=1`. An experiment (fix 1 of
+/// plans/minicpm5-moe.md): off, the even blocks of [`rows_block`].
+fn guided() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("AETHER_DECODE_GUIDED").is_ok_and(|v| v == "1"))
+}
+
+/// The smallest guided piece, in bytes of weights: `AETHER_DECODE_TAIL_KB`,
+/// default 16.
+fn tail_bytes() -> usize {
+    static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *B.get_or_init(|| std::env::var("AETHER_DECODE_TAIL_KB").ok().and_then(|v| v.parse().ok()).unwrap_or(16) * 1024)
+}
+
+/// A product's work for [`ThreadPool::for_blocks`] (handed out in order):
+/// `(matrix, rows)` pieces, each within one matrix of `mats` (`(rows,
+/// bytes)` each), starting on a multiple of four rows. Even blocks of
+/// [`rows_block`] rows, or for decode with [`guided`] pieces sized by bytes
+/// that shrink as the work runs out (each about the remaining work over
+/// twice the threads, at most a quarter of the threads' even share, at
+/// least [`tail_bytes`]): the first ones long enough for the hardware
+/// prefetcher, the last ones short, so the threads finish together instead
+/// of all waiting for the one that took the last big block.
+fn pieces(mats: &[(usize, usize)], threads: usize, t: usize) -> Vec<(usize, std::ops::Range<usize>)> {
+    pieces_with(mats, threads, t, guided().then(tail_bytes))
+}
+
+/// [`pieces`], guided with that smallest piece if `tail` is given.
+fn pieces_with(mats: &[(usize, usize)], threads: usize, t: usize, tail: Option<usize>) -> Vec<(usize, std::ops::Range<usize>)> {
+    let total: usize = mats.iter().map(|m| m.0).sum();
+    let bytes: usize = mats.iter().map(|m| m.1).sum();
+    let Some(tail) = tail.filter(|_| t == 1) else {
+        let block = rows_block(total, bytes, threads, t);
+        return mats.iter().enumerate().flat_map(|(k, &(d, _))| (0..d).step_by(block).map(move |s| (k, s..(s + block).min(d)))).collect();
+    };
+    let most = (bytes / (4 * threads)).max(DECODE_BLOCK_BYTES);
+    let mut left = bytes;
+    let mut v = Vec::new();
+    for (k, &(d, b)) in mats.iter().enumerate() {
+        let row = b.div_ceil(d.max(1)).max(1);
+        let mut s = 0;
+        while s < d {
+            let want = (left / (2 * threads)).clamp(tail, most);
+            let rows = (want / row / 4 * 4).max(4).min(d - s);
+            v.push((k, s..s + rows));
+            s += rows;
+            left = left.saturating_sub(rows * row);
+        }
+    }
+    v
+}
+
 /// `out[t] = W · x[t]` for `t` tokens and any storage format of W, split by
 /// rows across `pool`. Quantized formats quantize the activations to Q8_0
 /// once, then use integer dot products (llama.cpp's approach).
+#[track_caller]
 pub fn linear_batch_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w: &Weight, t: usize) {
+    let _site = crate::pool::profile::scope();
     let (n, d) = (x.len() / t.max(1), out.len() / t.max(1));
     let Weight::F32(f) = w else {
         assert_eq!((x.len(), out.len()), (t * n, t * d), "shapes");
@@ -940,7 +997,12 @@ pub fn linear_batch_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w:
             match pool.filter(|p| p.threads() > 1) {
                 // SAFETY: each thread writes only its own rows of `out`.
                 Some(p) => {
-                    p.for_blocks(d, rows_block(d, w.bytes(), p.threads(), t), &|r| unsafe { quant_rows(o, d, r, w, n, xq, xd, xk, xsum.as_deref(), xb, t) })
+                    let ps = pieces(&[(d, w.bytes())], p.threads(), t);
+                    p.for_blocks(ps.len(), 1, &|r| {
+                        for (_, rows) in ps[r].iter().cloned() {
+                            unsafe { quant_rows(o, d, rows, w, n, xq, xd, xk, xsum.as_deref(), xb, t) }
+                        }
+                    })
                 }
                 // SAFETY: single thread, all rows.
                 None => unsafe { quant_rows(o, d, 0..d, w, n, xq, xd, xk, xsum.as_deref(), xb, t) },
@@ -956,7 +1018,9 @@ pub fn linear_batch_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w:
 /// from all the matrices, so the small ones (k and v have a few hundred
 /// rows) cost no hand-off of their own and leave no thread idle at their
 /// end. Each row is computed exactly as [`linear_batch_on`] computes it.
+#[track_caller]
 pub fn linear_many_batch_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], x: &[f32], ws: &[&Weight], t: usize) {
+    let _site = crate::pool::profile::scope();
     assert_eq!(outs.len(), ws.len(), "one output per matrix");
     let p = pool.filter(|p| p.threads() > 1);
     if p.is_none() || ws.iter().any(|w| matches!(w, Weight::F32(_))) {
@@ -983,19 +1047,8 @@ pub fn linear_many_batch_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], 
         let xp = mmla.then(|| neon_quant::interleave_pairs(pool, xq, xd, t));
         let xk = need_q8_k.then_some(&a.xk[..]);
         let xb = &a.xb[..];
-        let total: usize = outs.iter().map(|o| o.len() / t).sum();
-        let bytes: usize = ws.iter().map(|w| w.bytes()).sum();
-        let block = rows_block(total, bytes, p.threads(), t);
-        // (matrix, rows) pieces, each at most `block` rows, aligned within its
-        // own matrix.
-        let pieces: Vec<(usize, std::ops::Range<usize>)> = outs
-            .iter()
-            .enumerate()
-            .flat_map(|(k, o)| {
-                let d = o.len() / t;
-                (0..d).step_by(block).map(move |s| (k, s..(s + block).min(d)))
-            })
-            .collect();
+        let mats: Vec<(usize, usize)> = outs.iter().zip(ws).map(|(o, w)| (o.len() / t, w.bytes())).collect();
+        let pieces = pieces(&mats, p.threads(), t);
         let os: Vec<(SharedOut, usize)> = outs.iter_mut().map(|o| (SharedOut(o.as_mut_ptr()), o.len() / t)).collect();
         p.for_blocks(pieces.len(), 1, &|r| {
             for (k, rows) in pieces[r].iter().cloned() {
@@ -1015,11 +1068,13 @@ pub fn linear_many_batch_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], 
 }
 
 /// [`linear_many_batch_on`] for one token (decode).
+#[track_caller]
 pub fn linear_many_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], x: &[f32], ws: &[&Weight]) {
     linear_many_batch_on(pool, outs, x, ws, 1)
 }
 
 /// `out = W · x` for any storage format of W.
+#[track_caller]
 pub fn linear_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w: &Weight) {
     linear_batch_on(pool, out, x, w, 1)
 }
@@ -1029,7 +1084,9 @@ pub fn linear_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w: &Weig
 /// mixture-of-experts layer), as one job for the pool, as
 /// [`linear_many_batch_on`] does for one shared input. Each row is computed
 /// exactly as [`linear_on`] computes it.
+#[track_caller]
 pub fn linear_each_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], xs: &[&[f32]], ws: &[&Weight]) {
+    let _site = crate::pool::profile::scope();
     assert!(outs.len() == ws.len() && xs.len() == ws.len(), "one input and one output per matrix");
     let Some(p) = pool.filter(|p| p.threads() > 1 && !ws.iter().any(|w| matches!(w, Weight::F32(_)))) else {
         for ((o, x), w) in outs.iter_mut().zip(xs).zip(ws) {
@@ -1038,28 +1095,40 @@ pub fn linear_each_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], xs: &[
         return;
     };
     // Each input quantized as `linear_on` would quantize it (one token: no
-    // `smmla`), on the calling thread: they are short.
-    let acts: Vec<(Acts, Option<Vec<i32>>, bool)> = xs
-        .iter()
-        .zip(ws)
-        .map(|(x, w)| {
-            let q8_k = wants_q8_k(w, x.len());
-            let mut a = Acts::default();
-            a.fill(None, x, 1, !q8_k, q8_k, &[w]);
-            let xsum = (!q8_k && matches!(w, Weight::Q1_0t(_) | Weight::Q2_0(_) | Weight::Q2_0t(_))).then(|| q8_0_sums(&a.xq));
-            (a, xsum, q8_k)
-        })
-        .collect();
-    let total: usize = outs.iter().map(|o| o.len()).sum();
-    let bytes: usize = ws.iter().map(|w| w.bytes()).sum();
-    let block = rows_block(total, bytes, p.threads(), 1);
-    let pieces: Vec<(usize, std::ops::Range<usize>)> =
-        outs.iter().enumerate().flat_map(|(k, o)| (0..o.len()).step_by(block).map(move |s| (k, s..(s + block).min(o.len())))).collect();
+    // `smmla`), on the calling thread: they are short. An input given to
+    // several matrices (the same slice) that want the same quantization is
+    // quantized once.
+    let mut acts: Vec<(Acts, Option<Vec<i32>>, bool)> = Vec::with_capacity(xs.len());
+    let mut of: Vec<usize> = Vec::with_capacity(xs.len());
+    for (k, (x, w)) in xs.iter().zip(ws).enumerate() {
+        let q8_k = wants_q8_k(w, x.len());
+        let sums = !q8_k && matches!(w, Weight::Q1_0t(_) | Weight::Q2_0(_) | Weight::Q2_0t(_));
+        let broadcast = !q8_k && matches!(w, Weight::Q4_0x4(_) | Weight::Q5_0x4(_));
+        let same = (0..k).find(|&j| {
+            std::ptr::eq(xs[j], *x)
+                && wants_q8_k(ws[j], x.len()) == q8_k
+                && (q8_k
+                    || (sums, broadcast)
+                        == (matches!(ws[j], Weight::Q1_0t(_) | Weight::Q2_0(_) | Weight::Q2_0t(_)), matches!(ws[j], Weight::Q4_0x4(_) | Weight::Q5_0x4(_))))
+        });
+        match same {
+            Some(j) => of.push(of[j]),
+            None => {
+                let mut a = Acts::default();
+                a.fill(None, x, 1, !q8_k, q8_k, &[w]);
+                let xsum = sums.then(|| q8_0_sums(&a.xq));
+                of.push(acts.len());
+                acts.push((a, xsum, q8_k));
+            }
+        }
+    }
+    let mats: Vec<(usize, usize)> = outs.iter().zip(ws).map(|(o, w)| (o.len(), w.bytes())).collect();
+    let pieces = pieces(&mats, p.threads(), 1);
     let os: Vec<(SharedOut, usize)> = outs.iter_mut().map(|o| (SharedOut(o.as_mut_ptr()), o.len())).collect();
     p.for_blocks(pieces.len(), 1, &|r| {
         for (k, rows) in pieces[r].iter().cloned() {
             let (o, d) = os[k];
-            let (a, xsum, q8_k) = &acts[k];
+            let (a, xsum, q8_k) = &acts[of[k]];
             let xk = q8_k.then_some(&a.xk[..]);
             // SAFETY: each piece's rows belong to one output and every piece
             // is handed to exactly one thread.
@@ -1224,9 +1293,39 @@ mod tests {
         .unwrap();
     }
 
+    /// Guided pieces cover every row of every matrix once, start on a
+    /// multiple of four rows, and do not grow: the last ones are the
+    /// shortest.
+    #[test]
+    fn guided_pieces_cover_everything_once() {
+        // MiniCPM5 decode: two experts' down (Q6_K, 2048 rows of 768) then
+        // gate and up (Q4_K, 768 rows of 2048), and an odd small matrix.
+        let mats = [(2048, 2048 * 630), (2048, 2048 * 630), (768, 768 * 1152), (13, 13 * 1152), (768, 768 * 1152)];
+        for tail in [16 * 1024, 4 * 1024] {
+            let ps = pieces_with(&mats, 6, 1, Some(tail));
+            let mut seen: Vec<Vec<u8>> = mats.iter().map(|m| vec![0; m.0]).collect();
+            for (k, r) in &ps {
+                assert_eq!(r.start % 4, 0, "{k} {r:?}");
+                r.clone().for_each(|i| seen[*k][i] += 1);
+            }
+            assert!(seen.iter().all(|s| s.iter().all(|&c| c == 1)), "every row once");
+            let bytes = |(k, r): &(usize, std::ops::Range<usize>)| r.len() * mats[*k].1 / mats[*k].0;
+            // Shrinking: the first piece is the largest, the last ones are
+            // near the smallest (a matrix's remainder may be shorter still).
+            let (first, end) = (bytes(&ps[0]), bytes(ps.last().unwrap()));
+            assert!(ps.iter().all(|p| bytes(p) <= first), "{ps:?}");
+            assert!(end <= tail + 4 * 1152 && first > 4 * end, "first {first}, last {end}");
+        }
+        // Prefill keeps the even blocks.
+        assert_eq!(pieces_with(&mats, 6, 2, Some(16 * 1024)), pieces_with(&mats, 6, 2, None));
+    }
+
     /// Several matrices, each with its own input, in one job for the pool
     /// (a MoE layer's experts' down projections): the same bits as
-    /// `linear_on` on each, which the test above checks against numpy.
+    /// `linear_on` on each, which the test above checks against numpy. Also
+    /// with one input slice given to several matrices of different formats
+    /// (the experts' gate and up beside the downs), quantized once where
+    /// they want the same quantization.
     #[test]
     fn linear_each_matches_linear_on() {
         let Some(root) = golden("quant") else { return };
@@ -1255,6 +1354,14 @@ mod tests {
                 linear_each_on(p, &mut outs, &xr, &wr);
                 for (g, w) in got.iter().zip(&want) {
                     assert!(g.iter().zip(w).all(|(a, b)| a.to_bits() == b.to_bits()), "pool {}", p.is_some());
+                }
+                // Each case's three formats from the first one's slice.
+                let mut got: Vec<Vec<f32>> = ws.iter().map(|(rows, _)| vec![f32::NAN; *rows]).collect();
+                let mut outs: Vec<&mut [f32]> = got.iter_mut().map(|o| o.as_mut_slice()).collect();
+                let xr: Vec<&[f32]> = (0..xs.len()).map(|i| xs[i - i % 3].as_slice()).collect();
+                linear_each_on(p, &mut outs, &xr, &wr);
+                for (g, w) in got.iter().zip(&want) {
+                    assert!(g.iter().zip(w).all(|(a, b)| a.to_bits() == b.to_bits()), "shared inputs, pool {}", p.is_some());
                 }
             }
         })

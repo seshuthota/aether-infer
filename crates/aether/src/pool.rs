@@ -42,8 +42,9 @@ const SPIN: u32 = 200_000;
 /// (computing, getting to a job, idle). A measurement aid: off, it costs one
 /// relaxed load a job.
 pub mod profile {
-    use std::sync::OnceLock;
+    use std::panic::Location;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
     use std::time::Instant;
 
     pub(super) const SHARES: usize = 16;
@@ -89,11 +90,85 @@ pub mod profile {
             return;
         }
         all().for_each(|c| c.store(0, Relaxed));
-        START.store(now(), Relaxed);
+        SITES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        LAST_FLASH.store(0, Relaxed);
+        let t = now();
+        LAST_END.store(t, Relaxed);
+        START.store(t, Relaxed);
         ON.store(true, Relaxed);
     }
 
-    pub(super) fn job(threads: usize, own: u64, wait: u64, wall: u64) {
+    /// Per call site (the source line that issued the job): jobs, the
+    /// caller's share, its wait for the workers, and the caller's own time
+    /// since the previous job ended (flash waits taken out).
+    #[derive(Default, Clone, Copy)]
+    struct Site {
+        jobs: u64,
+        own: u64,
+        wait: u64,
+        gap: u64,
+    }
+    thread_local! {
+        static HINT: std::cell::Cell<Option<&'static Location<'static>>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Clears the call site set by [`scope`] when dropped.
+    pub struct Scope(bool);
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            if self.0 {
+                HINT.with(|h| h.set(None));
+            }
+        }
+    }
+
+    /// Makes the jobs issued until the guard drops count for the caller's
+    /// call site (outermost scope wins): for kernels that issue their jobs
+    /// from closures, where `#[track_caller]` does not reach.
+    #[track_caller]
+    #[inline]
+    pub fn scope() -> Scope {
+        if !on() {
+            return Scope(false);
+        }
+        let at = Location::caller();
+        Scope(HINT.with(|h| {
+            h.get().is_none() && {
+                h.set(Some(at));
+                true
+            }
+        }))
+    }
+
+    pub(super) fn site(own: &'static Location<'static>) -> &'static Location<'static> {
+        HINT.with(|h| h.get()).unwrap_or(own)
+    }
+
+    static SITES: Mutex<Vec<(&'static Location<'static>, Site)>> = Mutex::new(Vec::new());
+    static LAST_END: AtomicU64 = AtomicU64::new(0);
+    static LAST_FLASH: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn job(at: &'static Location<'static>, threads: usize, t0: u64, own: u64, wait: u64, wall: u64) {
+        let flash = FLASH.load(Relaxed);
+        let gap = t0.saturating_sub(LAST_END.load(Relaxed)).saturating_sub(flash - LAST_FLASH.load(Relaxed));
+        LAST_END.store(t0 + wall, Relaxed);
+        LAST_FLASH.store(flash, Relaxed);
+        {
+            let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+            let i = match sites.iter().position(|(l, _)| *l == at) {
+                Some(i) => i,
+                None => {
+                    sites.push((at, Site::default()));
+                    sites.len() - 1
+                }
+            };
+            let s = &mut sites[i].1;
+            s.jobs += 1;
+            s.own += own;
+            s.wait += wait;
+            s.gap += gap;
+        }
         THREADS.store(threads as u64, Relaxed);
         JOBS.fetch_add(1, Relaxed);
         OWN.fetch_add(own, Relaxed);
@@ -156,6 +231,12 @@ pub mod profile {
         let line: Vec<String> =
             (0..5).map(|b| format!("{} {:.0} jobs {:.2} ms", names[b], BUCKET_N[b].load(Relaxed) as f64 / n, ms(BUCKET_T[b].load(Relaxed)))).collect();
         eprintln!("  jobs a token by length: {}", line.join(", "));
+        let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        sites.sort_by_key(|(_, s)| std::cmp::Reverse(s.wait + s.gap));
+        eprintln!("  by call site, a token: jobs, caller's share ms, waiting for workers ms, caller's own work before the job ms");
+        for (at, s) in sites.iter().take(24) {
+            eprintln!("    {:>6.1} {:>7.3} {:>7.3} {:>7.3}  {}:{}", s.jobs as f64 / n, ms(s.own), ms(s.wait), ms(s.gap), at.file(), at.line());
+        }
     }
 }
 
@@ -250,6 +331,7 @@ impl ThreadPool {
 
     /// Runs `f(share, n)` once for every `share` in `0..n`, in parallel, and
     /// returns when all have finished. Share 0 runs on the calling thread.
+    #[track_caller]
     pub fn run<'a>(&self, f: &'a (dyn Fn(usize, usize) + Sync + 'a)) {
         let n = self.threads();
         if n == 1 {
@@ -288,7 +370,7 @@ impl ThreadPool {
         }
         if prof {
             let t2 = profile::now();
-            profile::job(n, t1 - t0, t2 - t1, t2 - t0);
+            profile::job(profile::site(std::panic::Location::caller()), n, t0, t1 - t0, t2 - t1, t2 - t0);
         }
         s.busy.store(false, Ordering::Release);
     }
@@ -296,6 +378,7 @@ impl ThreadPool {
     /// Splits `0..len` into one contiguous range per thread, each a multiple
     /// of `align` long (except the last), and runs `f(range)` on them in
     /// parallel. Ranges may be empty when `len` is small.
+    #[track_caller]
     pub fn for_ranges(&self, len: usize, align: usize, f: &(dyn Fn(std::ops::Range<usize>) + Sync)) {
         self.run(&|share, n| {
             let r = split(len, align, share, n);
@@ -314,6 +397,7 @@ impl ThreadPool {
     /// one at the end of every op, while dynamic blocks let the fast cores
     /// simply do more of them. Which thread computes a block does not change
     /// the block's result.
+    #[track_caller]
     pub fn for_blocks(&self, len: usize, block: usize, f: &(dyn Fn(std::ops::Range<usize>) + Sync)) {
         let next = AtomicUsize::new(0);
         self.run(&|_, _| {
@@ -342,6 +426,7 @@ pub fn block_size(len: usize, threads: usize, align: usize) -> usize {
 /// (norms, RoPE, SwiGLU, quantizing activations) that would otherwise run
 /// on the calling thread while the workers wait. Each piece is computed as
 /// it would be alone, so the result does not depend on the split.
+#[track_caller]
 pub fn par_chunks_mut<T: Send>(pool: Option<&ThreadPool>, data: &mut [T], chunk: usize, f: &(dyn Fn(usize, &mut [T]) + Sync)) {
     assert!(chunk > 0 && data.len().is_multiple_of(chunk), "data must be whole pieces");
     let n = data.len() / chunk;
