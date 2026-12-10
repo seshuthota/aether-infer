@@ -1221,7 +1221,7 @@ fn moe_batch(pool: Option<&ThreadPool>, c: &Config, w: &Weights, b: &mut Batch, 
     let used: Vec<usize> = (0..ne).filter(|&e| !by[e].is_empty()).collect();
     b.moe_acc[..t * dim].fill(0.0);
     // Two groups are pinned at a time (one computing, the next reading).
-    let group = if store.streaming() { (store.slots() / 2).clamp(1, used.len().max(1)) } else { used.len().max(1) };
+    let group = if store.streaming() { (store.layer_slots(l) / 2).clamp(1, used.len().max(1)) } else { used.len().max(1) };
     let groups: Vec<&[usize]> = used.chunks(group).collect();
     let mut next = groups.first().map(|g| store.request(l, g));
     for gi in 0..groups.len() {

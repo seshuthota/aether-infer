@@ -18,7 +18,8 @@
 //!   model's memory map, as every other matrix does; the kernel pages them
 //!   in when they are touched (and may drop them under memory pressure);
 //! - **an expert cache** ([`ExpertStore::stream`]): a fixed budget of
-//!   anonymous memory cut into slots of one expert each, filled from the
+//!   anonymous memory cut into slots of one expert each (sized per layer
+//!   class: [`SlotClass`]), filled from the
 //!   file by I/O threads with `pread` (`O_DIRECT`, so the page cache, which
 //!   Android trims on its own terms and counts against the app, is not
 //!   involved), the least recently used unpinned slot evicted for a miss.
@@ -399,14 +400,14 @@ impl ExpertStore {
             }
         };
         let cache = ExpertCache::new(&self.path, &self.layers, self.experts, budget, io_threads.max(1), io_cores, pack)?;
-        if cache.inner.slots < min_slots {
+        let fewest = cache.inner.classes.iter().map(|c| c.len).min().unwrap_or(0);
+        if fewest < min_slots {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "an expert cache of {} MB holds {} experts; this model needs at least {min_slots} ({} MB)",
+                    "an expert cache of {} MB holds {fewest} experts for some layers; this model needs at least {min_slots} a layer ({} MB)",
                     budget >> 20,
-                    cache.inner.slots,
-                    (min_slots * cache.inner.slot_bytes) >> 20
+                    min_budget(&cache.inner.classes, min_slots).div_ceil(1 << 20)
                 ),
             ));
         }
@@ -424,9 +425,21 @@ impl ExpertStore {
         self.cache.as_ref().map_or(0, |c| c.inner.slots)
     }
 
+    /// Slots `layer`'s experts can use (its class's; 0 when resident).
+    pub fn layer_slots(&self, layer: usize) -> usize {
+        self.cache.as_ref().map_or(0, |c| c.inner.classes[c.inner.layer_class[layer]].len)
+    }
+
     /// The cache's bytes (0 when resident).
     pub fn cache_bytes(&self) -> usize {
-        self.cache.as_ref().map_or(0, |c| c.inner.slots * c.inner.slot_bytes)
+        self.cache.as_ref().map_or(0, |c| c.inner.classes.iter().map(|k| k.len * k.bytes).sum())
+    }
+
+    /// The smallest budget that gives every MoE layer `per_layer` slots,
+    /// from the model file or (`pack`) from an expert pack.
+    pub fn min_budget(&self, per_layer: usize, pack: bool) -> usize {
+        let layout = pack.then(|| PackLayout::new(&self.layers, self.experts, self.map.len() as u64));
+        min_budget(&slot_classes(&self.layers, layout.as_ref(), slot_classes_enabled()).0, per_layer)
     }
 
     /// What the cache did since it was made or last reset (`None` when
@@ -522,12 +535,13 @@ impl Experts<'_> {
             Some(c) => {
                 let slot = self.slots[i];
                 c.inner.wait_any(&[slot]);
-                let base = slot * c.inner.slot_bytes;
+                let base = c.inner.slot_off(slot);
+                let region = c.inner.class_of(slot).region;
                 let mut k = 0;
                 self.le.parts.map(|t| {
                     let off = match &c.inner.pack {
                         Some(p) => base + p.layout.part[self.layer][k],
-                        None => base + c.inner.region[k] + t.at(e) % ALIGN,
+                        None => base + region[k] + t.at(e) % ALIGN,
                     };
                     k += 1;
                     view(&c.inner.arena, off, &t).expect("the cache's slots fit every expert")
@@ -589,6 +603,92 @@ enum Status {
     Ready,
 }
 
+/// Slots of one size: the cache cuts its budget into one run of slots per
+/// class, and a layer's experts go only to its class's slots (each class
+/// its own LRU), so a layer of smaller experts does not take slots sized
+/// for the largest (MiniCPM5 Q4_K_M: 13 layers of 2.04 MB experts, their
+/// down matrix in Q6_K, and 14 of 1.77 MB).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SlotClass {
+    /// Bytes of a slot, and where each matrix's region starts in it (from
+    /// the model file; from a pack a slot holds one record whole).
+    bytes: usize,
+    region: [usize; 3],
+    /// MoE layers of this class.
+    layers: usize,
+    /// The class's slots: `start..start + len`, at byte `off` of the arena.
+    start: usize,
+    len: usize,
+    off: usize,
+}
+
+/// Whether slots are sized per class of layer (default) or all for the
+/// largest expert, as before: `AETHER_EXPERT_SLOT_CLASSES=0`.
+fn slot_classes_enabled() -> bool {
+    std::env::var("AETHER_EXPERT_SLOT_CLASSES").map_or(true, |v| v != "0")
+}
+
+/// The slot classes of `layers` (slots not yet counted) and each layer's
+/// class (0 for a dense layer). From the model file, a slot has a region
+/// per matrix: the matrix plus room to read from the 4 KiB boundary before
+/// it to the one after; from a pack, a slot is one record. With `classes`
+/// off, one class sized for the largest of each.
+fn slot_classes(layers: &[Option<LayerExperts>], pack: Option<&PackLayout>, classes: bool) -> (Vec<SlotClass>, Vec<usize>) {
+    let widest = |k: usize| layers.iter().flatten().map(|l| l.parts[k].bytes).max().unwrap_or(0);
+    let shape = |l: usize, le: &LayerExperts| -> (usize, [usize; 3]) {
+        if let Some(p) = pack {
+            let largest = p.record.iter().copied().max().unwrap_or(0);
+            return (if classes { p.record[l] } else { largest }, [0; 3]);
+        }
+        let mut region = [0; 3];
+        let mut at = 0;
+        for (k, r) in region.iter_mut().enumerate() {
+            *r = at;
+            let bytes = if classes { le.parts[k].bytes } else { widest(k) };
+            at += (bytes + 2 * ALIGN).next_multiple_of(ALIGN);
+        }
+        (at, region)
+    };
+    let mut out: Vec<SlotClass> = Vec::new();
+    let mut of = vec![0; layers.len()];
+    for (l, le) in layers.iter().enumerate() {
+        let Some(le) = le else { continue };
+        let (bytes, region) = shape(l, le);
+        let c = match out.iter().position(|c| c.bytes == bytes && c.region == region) {
+            Some(c) => c,
+            None => {
+                out.push(SlotClass { bytes, region, layers: 0, start: 0, len: 0, off: 0 });
+                out.len() - 1
+            }
+        };
+        out[c].layers += 1;
+        of[l] = c;
+    }
+    (out, of)
+}
+
+/// Cuts `budget` bytes among `classes` so that every MoE layer gets as many
+/// slots as any other: a class gets `budget · layers / Σ slot bytes over
+/// all layers` slots (rounded down).
+fn split(classes: &mut [SlotClass], budget: usize) {
+    let per_layer: usize = classes.iter().map(|c| c.bytes * c.layers).sum();
+    let (mut start, mut off) = (0, 0);
+    for c in classes.iter_mut() {
+        c.len = (budget as u128 * c.layers as u128 / per_layer.max(1) as u128) as usize;
+        c.start = start;
+        c.off = off;
+        start += c.len;
+        off += c.len * c.bytes;
+    }
+}
+
+/// The smallest budget [`split`] gives at least `per_class` slots in every
+/// class.
+fn min_budget(classes: &[SlotClass], per_class: usize) -> usize {
+    let per_layer: usize = classes.iter().map(|c| c.bytes * c.layers).sum();
+    classes.iter().map(|c| (per_class * per_layer).div_ceil(c.layers)).max().unwrap_or(0)
+}
+
 /// The cache's bookkeeping, under one lock.
 struct State {
     /// The expert (global key: layer · experts + e) in each slot.
@@ -612,11 +712,9 @@ struct Queue {
 
 struct Inner {
     arena: Arc<Mmap>,
-    /// Bytes of one slot, and where each of the three matrices' regions
-    /// starts in it. A region is the largest matrix of its kind plus room to
-    /// read from the 4 KiB boundary before it to the one after.
-    slot_bytes: usize,
-    region: [usize; 3],
+    /// The slots' sizes ([`SlotClass`]) and each layer's class.
+    classes: Vec<SlotClass>,
+    layer_class: Vec<usize>,
     slots: usize,
     layers: Vec<Option<LayerExperts>>,
     experts: usize,
@@ -657,26 +755,17 @@ impl ExpertCache {
         io_cores: &[usize],
         pack: Option<Pack>,
     ) -> io::Result<ExpertCache> {
-        let widest = |k: usize| layers.iter().flatten().map(|l| l.parts[k].bytes).max().unwrap_or(0);
-        let mut region = [0; 3];
-        let mut at = 0;
-        for (k, r) in region.iter_mut().enumerate() {
-            *r = at;
-            at += (widest(k) + 2 * ALIGN).next_multiple_of(ALIGN);
-        }
-        // From a pack, a slot holds one record, read whole.
-        let slot_bytes = match &pack {
-            Some(p) => p.layout.record.iter().copied().max().unwrap_or(0),
-            None => at,
-        };
-        let slots = budget / slot_bytes;
-        let arena = Arc::new(Mmap::anonymous(slots * slot_bytes)?);
+        let (mut classes, layer_class) = slot_classes(layers, pack.as_ref().map(|p| &p.layout), slot_classes_enabled());
+        split(&mut classes, budget);
+        let slots = classes.iter().map(|c| c.len).sum();
+        let bytes = classes.iter().map(|c| c.len * c.bytes).sum::<usize>();
+        let arena = Arc::new(Mmap::anonymous(bytes.max(ALIGN))?);
         let direct = open_direct(path);
         let n_keys = layers.len() * experts;
         let inner = Arc::new(Inner {
             arena,
-            slot_bytes,
-            region,
+            classes,
+            layer_class,
             slots,
             layers: layers.to_vec(),
             experts,
@@ -731,6 +820,23 @@ impl Drop for ExpertCache {
 }
 
 impl Inner {
+    /// The class of `slot`.
+    fn class_of(&self, slot: usize) -> &SlotClass {
+        self.classes.iter().find(|c| (c.start..c.start + c.len).contains(&slot)).expect("a slot belongs to a class")
+    }
+
+    /// Where `slot` starts in the arena.
+    fn slot_off(&self, slot: usize) -> usize {
+        let c = self.class_of(slot);
+        c.off + (slot - c.start) * c.bytes
+    }
+
+    /// The slots experts of the layer whose keys start at `base` go to.
+    fn range(&self, base: usize) -> std::ops::Range<usize> {
+        let c = &self.classes[self.layer_class[base / self.experts]];
+        c.start..c.start + c.len
+    }
+
     fn stats(&self) -> CacheStats {
         CacheStats {
             hits: self.hits.load(Ordering::Relaxed),
@@ -750,10 +856,11 @@ impl Inner {
     }
 
     /// The slot for `key`, pinned if `pin`: the one it is in, or the least
-    /// recently used unpinned slot that is not loading (a free one first),
-    /// which then starts loading `key` (pushed onto `jobs`). `None` if every
-    /// slot is pinned or loading. The bool says whether it was a hit.
-    fn claim(st: &mut State, key: u32, pin: bool, jobs: &mut Vec<(usize, u32)>) -> Option<(usize, bool)> {
+    /// recently used unpinned slot of `range` (its layer's class) that is
+    /// not loading (a free one first), which then starts loading `key`
+    /// (pushed onto `jobs`). `None` if every slot of `range` is pinned or
+    /// loading. The bool says whether it was a hit.
+    fn claim(st: &mut State, key: u32, pin: bool, range: std::ops::Range<usize>, jobs: &mut Vec<(usize, u32)>) -> Option<(usize, bool)> {
         st.tick += 1;
         let s = st.key_slot[key as usize];
         if s != NONE {
@@ -762,9 +869,9 @@ impl Inner {
             st.pins[s] += u32::from(pin);
             return Some((s, true));
         }
-        let victim = match st.status.iter().position(|&x| x == Status::Free) {
+        let victim = match range.clone().find(|&s| st.status[s] == Status::Free) {
             Some(f) => f,
-            None => (0..st.status.len()).filter(|&s| st.status[s] == Status::Ready && st.pins[s] == 0).min_by_key(|&s| st.used[s])?,
+            None => range.filter(|&s| st.status[s] == Status::Ready && st.pins[s] == 0).min_by_key(|&s| st.used[s])?,
         };
         let old = st.slot_key[victim];
         if old != NONE {
@@ -849,7 +956,7 @@ impl Inner {
         for &e in ids {
             let key = (base + e) as u32;
             loop {
-                if let Some((s, hit)) = Self::claim(&mut st, key, true, &mut jobs) {
+                if let Some((s, hit)) = Self::claim(&mut st, key, true, self.range(base), &mut jobs) {
                     (if hit { &self.hits } else { &self.misses }).fetch_add(1, Ordering::Relaxed);
                     slots.push(s);
                     break;
@@ -873,7 +980,7 @@ impl Inner {
             if st.key_slot[key as usize] != NONE {
                 continue;
             }
-            if Self::claim(&mut st, key, false, &mut jobs).is_none() {
+            if Self::claim(&mut st, key, false, self.range(base), &mut jobs).is_none() {
                 break;
             }
         }
@@ -952,9 +1059,10 @@ impl Inner {
         if let Some(p) = &self.pack {
             let len = p.layout.record[layer];
             let start = p.layout.base[layer] + e * len;
-            // SAFETY: as below; a record fits a slot (slots are the largest
-            // record) and is whole 4 KiB blocks at a 4 KiB offset.
-            let buf = unsafe { std::slice::from_raw_parts_mut(self.arena.as_mut_ptr().add(slot * self.slot_bytes), len) };
+            // SAFETY: as below; a record fits a slot of its layer's class
+            // (sized for the record) and is whole 4 KiB blocks at a 4 KiB
+            // offset.
+            let buf = unsafe { std::slice::from_raw_parts_mut(self.arena.as_mut_ptr().add(self.slot_off(slot)), len) };
             Self::read_span(&p.direct, &p.plain, buf, start, len)?;
             self.bytes_read.fetch_add(len as u64, Ordering::Relaxed);
             return Ok(());
@@ -963,10 +1071,10 @@ impl Inner {
         for (k, t) in le.parts.iter().enumerate() {
             let at = t.at(e);
             let (start, end) = (at / ALIGN * ALIGN, (at + t.bytes).next_multiple_of(ALIGN));
-            let dst = slot * self.slot_bytes + self.region[k];
+            let dst = self.slot_off(slot) + self.class_of(slot).region[k];
             // SAFETY: the slot is loading, so no view of it exists and no
             // other thread writes it (one job per slot); the span fits its
-            // region (sized for the widest matrix plus two alignments), and
+            // region (sized for its class's matrix plus two alignments), and
             // the arena is a private read-write mapping.
             let buf = unsafe { std::slice::from_raw_parts_mut(self.arena.as_mut_ptr().add(dst), end - start) };
             Self::read_span(&self.direct, &self.plain, buf, start, at + t.bytes - start)?;
@@ -1069,7 +1177,7 @@ mod tests {
 
     /// Experts read through a cache give the resident model's logits bit
     /// for bit, for a prompt and for decode steps after it, whatever the
-    /// budget: the smallest (one token's experts, so every layer evicts and
+    /// budget: the smallest (one token's experts a layer, so every layer evicts and
     /// nothing is read ahead), a small one, and one that holds a few layers;
     /// from the model file and from its expert pack.
     #[test]
@@ -1095,10 +1203,12 @@ mod tests {
         for (slots, from) in [(16, None), (40, None), (400, None), (16, Some(&pack)), (400, Some(&pack))] {
             let from = from.map(PathBuf::as_path);
             let mut m = minicpm5().unwrap();
-            m.stream_experts(64 << 20, 3, from).unwrap();
-            let slot = m.weights.experts.as_ref().unwrap().cache_bytes() / m.weights.experts.as_ref().unwrap().slots();
-            m.stream_experts(slots * slot + slot / 2, 3, from).unwrap();
-            assert_eq!(m.weights.experts.as_ref().unwrap().slots(), slots);
+            // `slots` for the layers of the class with the fewest.
+            let budget = m.weights.experts.as_ref().unwrap().min_budget(slots, from.is_some());
+            m.stream_experts(budget, 3, from).unwrap();
+            let x = m.weights.experts.as_ref().unwrap();
+            assert_eq!((1..28).map(|l| x.layer_slots(l)).min(), Some(slots));
+            assert!(x.cache_bytes() <= budget);
             let got = run(&mut m);
             for (step, (g, w)) in got.iter().zip(&resident).enumerate() {
                 assert!(g.iter().zip(w).all(|(a, b)| a.to_bits() == b.to_bits()), "{slots} slots, {from:?}: the logits of step {step} differ");
@@ -1106,6 +1216,30 @@ mod tests {
             let st = m.weights.experts.as_ref().unwrap().stats().unwrap();
             assert!(st.misses > 0 && st.bytes_read > 0, "{st:?}");
             eprintln!("{slots} slots, {from:?}: {st:?}");
+        }
+    }
+
+    /// The budget is cut so every layer gets as many slots as any other,
+    /// within it; [`min_budget`] is the least that gives each class enough.
+    #[test]
+    fn split_gives_every_layer_the_same_slots() {
+        let class = |bytes, layers| SlotClass { bytes, region: [0; 3], layers, start: 0, len: 0, off: 0 };
+        // MiniCPM5 Q4_K_M from its pack: 13 layers of 2039808-byte records, 14 of 1769472.
+        let mut c = vec![class(2039808, 13), class(1769472, 14)];
+        split(&mut c, 2000 << 20);
+        assert_eq!((c[0].len / 13, c[1].len / 14), (40, 40));
+        assert_eq!((c[1].start, c[1].off), (c[0].len, c[0].len * c[0].bytes));
+        assert!(c.iter().map(|k| k.len * k.bytes).sum::<usize>() <= 2000 << 20);
+        // One size for all (AETHER_EXPERT_SLOT_CLASSES=0): 1028 slots.
+        let mut one = vec![class(2039808, 27)];
+        split(&mut one, 2000 << 20);
+        assert_eq!(one[0].len, 1028);
+        for n in [16, 17, 1000] {
+            let b = min_budget(&c, n);
+            split(&mut c, b);
+            assert!(c.iter().all(|k| k.len >= n));
+            split(&mut c, b - 1);
+            assert!(c.iter().any(|k| k.len < n));
         }
     }
 

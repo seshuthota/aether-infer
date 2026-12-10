@@ -50,6 +50,10 @@ In the C ABI that is `AETHER_ERR_UNSUPPORTED`, in the AAR an
   side: with `LoadOptions::expert_pack` (`--expert-pack FILE`) a miss is one
   read of about 2 MB instead of three, about 20 % faster decode on the
   phone's flash; same output.
+  The cache's slots are sized per class of layer (MiniCPM5 Q4_K_M: 13
+  layers of 2.04 MB experts, 14 of 1.77 MB), every layer getting the same
+  number of slots: 1103 experts in 2 GB instead of 1028
+  (`AETHER_EXPERT_SLOT_CLASSES=0` sizes them all for the largest).
   `AETHER_EXPERT_IO` sets the reading threads (default 4), pinned to the
   cores the products leave (`AETHER_EXPERT_IO_CORES` to choose them): on the
   phone, unpinned readers cost about 9 %.
