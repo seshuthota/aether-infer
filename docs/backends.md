@@ -24,6 +24,12 @@ In the C ABI that is `AETHER_ERR_UNSUPPORTED`, in the AAR an
   is the first); `None` is one unpinned thread. On the Snapdragon 8 Elite
   (cores 0–5 at 3.53 GHz, 6–7 the 4.32 GHz prime cores) `2-7` was the
   fastest set measured for Qwen2.5-0.5B Q4_0 decode.
+- **Decode's work split.** Each product's rows go to the threads in pieces
+  that shrink toward its end (sized by bytes of weights), so the threads
+  finish together: decode 3-5 % faster on LFM3-1.7B and Gemma 4 E2B,
+  same results. `AETHER_DECODE_GUIDED=0` returns to even blocks.
+  `AETHER_POOL_PROFILE=1` prints where a decode token's time goes (each
+  thread's work, waits and idle time, by call site) to stderr.
 - **Formats.** f32, f16, bf16, Q8_0, Q4_0, Q5_0, and the K-quants Q4_K /
   Q6_K from GGUF. `LoadOptions::format` quantizes f32 / f16 checkpoints at
   load time (with an importance matrix if given).

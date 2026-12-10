@@ -905,12 +905,16 @@ fn decode_broadcast(ws: &[&Weight], xq: &[BlockQ8_0], t: usize, out: &mut Vec<i8
     let _ = (ws, xq, t);
 }
 
-/// Whether decode splits its products into shrinking pieces
-/// ([`pieces`]): `AETHER_DECODE_GUIDED=1`. An experiment (fix 1 of
-/// plans/minicpm5-moe.md): off, the even blocks of [`rows_block`].
+/// Whether decode splits its products into shrinking pieces ([`pieces`]):
+/// yes unless `AETHER_DECODE_GUIDED=0` (then the even blocks of
+/// [`rows_block`]). iQOO 13, cores 2-7, tg128 at the same caps, three
+/// alternated rounds: LFM3-1.7B Q4_K_M 47.3 -> 49.0 tok/s, Gemma 4 E2B
+/// Q4_K_M 32.9 -> 34.6, MiniCPM5 from a 3 GB expert cache 15.8 -> 16.1;
+/// the caller's wait for the last worker halved (plans/minicpm5-moe.md,
+/// fix 1).
 fn guided() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("AETHER_DECODE_GUIDED").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("AETHER_DECODE_GUIDED").map_or(true, |v| v != "0"))
 }
 
 /// The smallest guided piece, in bytes of weights: `AETHER_DECODE_TAIL_KB`,
