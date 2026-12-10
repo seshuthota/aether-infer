@@ -3321,6 +3321,7 @@ impl Session {
         let suppress = self.shared.suppress.clone();
         let device_argmax = sampler.temperature == 0.0 && !sampler.shapes_logits() && suppress.is_empty() && self.engine.has_device_argmax();
         let t1 = Instant::now();
+        crate::pool::profile::start();
         let (mut token, mut pos, mut replied, mut next_known) = (prompt[n - 1], n, 0, None);
         loop {
             let next = match next_known.take() {
@@ -3348,6 +3349,7 @@ impl Session {
         }
         stats.decode = t1.elapsed();
         stats.decode_tokens = pos - n;
+        crate::pool::profile::report("decode", pos - n);
         Ok(stats)
     }
 

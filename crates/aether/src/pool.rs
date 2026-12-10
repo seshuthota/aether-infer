@@ -36,6 +36,129 @@ use std::thread::{self, JoinHandle};
 /// workers falling asleep").
 const SPIN: u32 = 200_000;
 
+/// Opt-in timing of the pool (`AETHER_POOL_PROFILE`): where a decode's wall
+/// time goes on the calling thread (its share of each job, waiting for the
+/// workers, its own work between jobs, blocked on flash) and on the workers
+/// (computing, getting to a job, idle). A measurement aid: off, it costs one
+/// relaxed load a job.
+pub mod profile {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    pub(super) const SHARES: usize = 16;
+    /// Job wall time buckets (publish to the last share done): below 10, 30,
+    /// 100, 300 µs, and the rest.
+    const EDGES_US: [u64; 4] = [10, 30, 100, 300];
+
+    static ON: AtomicBool = AtomicBool::new(false);
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    static START: AtomicU64 = AtomicU64::new(0);
+    pub(super) static PUBLISHED: AtomicU64 = AtomicU64::new(0);
+    static THREADS: AtomicU64 = AtomicU64::new(1);
+    static JOBS: AtomicU64 = AtomicU64::new(0);
+    static OWN: AtomicU64 = AtomicU64::new(0);
+    static WAIT: AtomicU64 = AtomicU64::new(0);
+    static FLASH: AtomicU64 = AtomicU64::new(0);
+    static BUSY: [AtomicU64; SHARES] = [const { AtomicU64::new(0) }; SHARES];
+    static LATE: [AtomicU64; SHARES] = [const { AtomicU64::new(0) }; SHARES];
+    static PARKS: [AtomicU64; SHARES] = [const { AtomicU64::new(0) }; SHARES];
+    static BUCKET_N: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    static BUCKET_T: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+    /// Whether the pool is being timed: `AETHER_POOL_PROFILE` set, and a
+    /// window opened by [`start`].
+    #[inline]
+    pub fn on() -> bool {
+        ON.load(Relaxed)
+    }
+
+    /// Nanoseconds since the first call in this process.
+    #[inline]
+    pub fn now() -> u64 {
+        BASE.get_or_init(Instant::now).elapsed().as_nanos() as u64
+    }
+
+    fn all() -> impl Iterator<Item = &'static AtomicU64> {
+        [&JOBS, &OWN, &WAIT, &FLASH].into_iter().chain(BUSY.iter()).chain(LATE.iter()).chain(PARKS.iter()).chain(BUCKET_N.iter()).chain(BUCKET_T.iter())
+    }
+
+    /// Opens a window (zeroing the counters) if `AETHER_POOL_PROFILE` is set.
+    pub fn start() {
+        if std::env::var_os("AETHER_POOL_PROFILE").is_none() {
+            return;
+        }
+        all().for_each(|c| c.store(0, Relaxed));
+        START.store(now(), Relaxed);
+        ON.store(true, Relaxed);
+    }
+
+    pub(super) fn job(threads: usize, own: u64, wait: u64, wall: u64) {
+        THREADS.store(threads as u64, Relaxed);
+        JOBS.fetch_add(1, Relaxed);
+        OWN.fetch_add(own, Relaxed);
+        WAIT.fetch_add(wait, Relaxed);
+        let b = EDGES_US.iter().position(|&e| wall < e * 1000).unwrap_or(EDGES_US.len());
+        BUCKET_N[b].fetch_add(1, Relaxed);
+        BUCKET_T[b].fetch_add(wall, Relaxed);
+    }
+
+    pub(super) fn worker(share: usize, late: u64, busy: u64) {
+        LATE[share.min(SHARES - 1)].fetch_add(late, Relaxed);
+        BUSY[share.min(SHARES - 1)].fetch_add(busy, Relaxed);
+    }
+
+    pub(super) fn parked(share: usize) {
+        PARKS[share.min(SHARES - 1)].fetch_add(1, Relaxed);
+    }
+
+    /// The calling thread was blocked `ns` waiting for something other than
+    /// the pool (an expert read from flash).
+    pub fn blocked(ns: u64) {
+        FLASH.fetch_add(ns, Relaxed);
+    }
+
+    /// Closes the window and prints its breakdown to stderr, per `tokens`.
+    pub fn report(what: &str, tokens: usize) {
+        if !ON.swap(false, Relaxed) {
+            return;
+        }
+        let wall = now() - START.load(Relaxed);
+        let n = tokens.max(1) as f64;
+        let ms = |ns: u64| ns as f64 / 1e6 / n;
+        let (jobs, own, wait, flash) = (JOBS.load(Relaxed), OWN.load(Relaxed), WAIT.load(Relaxed), FLASH.load(Relaxed));
+        let serial = wall.saturating_sub(own + wait + flash);
+        eprintln!(
+            "pool profile, {what}: {tokens} tokens, {:.2} ms a token, {:.0} jobs a token ({:.1} µs a job on average)",
+            ms(wall),
+            jobs as f64 / n,
+            (own + wait) as f64 / 1e3 / jobs.max(1) as f64
+        );
+        eprintln!(
+            "  calling thread a token: its share of jobs {:.2} ms, waiting for workers {:.2} ms, between jobs {:.2} ms, blocked on flash {:.2} ms",
+            ms(own),
+            ms(wait),
+            ms(serial),
+            ms(flash)
+        );
+        for w in 1..(THREADS.load(Relaxed) as usize).min(SHARES) {
+            let (busy, late) = (BUSY[w].load(Relaxed), LATE[w].load(Relaxed));
+            eprintln!(
+                "  worker {w} a token: computing {:.2} ms, getting to its jobs {:.2} ms ({:.2} µs a job), idle {:.2} ms, parked {} times",
+                ms(busy),
+                ms(late),
+                late as f64 / 1e3 / jobs.max(1) as f64,
+                ms(wall.saturating_sub(busy + late)),
+                PARKS[w].load(Relaxed)
+            );
+        }
+        let names = ["< 10 µs", "10-30 µs", "30-100 µs", "100-300 µs", ">= 300 µs"];
+        let line: Vec<String> =
+            (0..5).map(|b| format!("{} {:.0} jobs {:.2} ms", names[b], BUCKET_N[b].load(Relaxed) as f64 / n, ms(BUCKET_T[b].load(Relaxed)))).collect();
+        eprintln!("  jobs a token by length: {}", line.join(", "));
+    }
+}
+
 /// A raw pointer that may be shared between the pool's threads, for jobs in
 /// which each thread writes its own disjoint part of one buffer (rows of a
 /// matmul output, heads of an attention output). Whoever turns it back into
@@ -141,6 +264,11 @@ impl ThreadPool {
         let job = unsafe { std::mem::transmute::<&'a (dyn Fn(usize, usize) + Sync + 'a), &'static Job>(f) };
         s.job.0.store(&job as *const &Job as *mut &Job, Ordering::Relaxed);
         s.done.0.store(0, Ordering::Relaxed);
+        let prof = profile::on();
+        let t0 = if prof { profile::now() } else { 0 };
+        if prof {
+            profile::PUBLISHED.store(t0, Ordering::Relaxed);
+        }
         // Release: the job pointer and the reset counter become visible to
         // any worker that observes the new epoch with Acquire.
         s.epoch.0.fetch_add(1, Ordering::Release);
@@ -148,6 +276,7 @@ impl ThreadPool {
             w.thread().unpark(); // no system call unless that worker is asleep
         }
         f(0, n);
+        let t1 = if prof { profile::now() } else { 0 };
         let mut spins = 0u32;
         while s.done.0.load(Ordering::Acquire) != n - 1 {
             spins += 1;
@@ -156,6 +285,10 @@ impl ThreadPool {
             } else {
                 thread::yield_now();
             }
+        }
+        if prof {
+            let t2 = profile::now();
+            profile::job(n, t1 - t0, t2 - t1, t2 - t0);
         }
         s.busy.store(false, Ordering::Release);
     }
@@ -266,6 +399,9 @@ fn worker(s: Arc<Shared>, share: usize, n: usize, core: usize) {
             } else {
                 // `unpark` before `park` is remembered, so a job published
                 // between the check above and this call is not missed.
+                if profile::on() {
+                    profile::parked(share);
+                }
                 thread::park();
             }
         };
@@ -276,7 +412,14 @@ fn worker(s: Arc<Shared>, share: usize, n: usize, core: usize) {
         // SAFETY: the epoch moved, so `job` points at the caller's `&Job`,
         // which stays alive until this worker increments `done` below.
         let f: &Job = unsafe { *s.job.0.load(Ordering::Relaxed) };
-        f(share, n);
+        if profile::on() {
+            let t0 = profile::now();
+            f(share, n);
+            let late = t0.saturating_sub(profile::PUBLISHED.load(Ordering::Relaxed));
+            profile::worker(share, late, profile::now() - t0);
+        } else {
+            f(share, n);
+        }
         s.done.0.fetch_add(1, Ordering::Release);
     }
 }

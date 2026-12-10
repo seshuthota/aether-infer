@@ -1120,7 +1120,13 @@ fn moe_token(pool: Option<&ThreadPool>, c: &Config, w: &Weights, s: &mut State, 
         if pending.is_empty() {
             break;
         }
-        ex.wait_any(&pending);
+        if crate::pool::profile::on() {
+            let t = crate::pool::profile::now();
+            ex.wait_any(&pending);
+            crate::pool::profile::blocked(crate::pool::profile::now() - t);
+        } else {
+            ex.wait_any(&pending);
+        }
     }
     drop(ex);
     let out = &mut s.xb[..dim];
