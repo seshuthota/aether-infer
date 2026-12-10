@@ -272,6 +272,18 @@ pub mod profile {
     }
 }
 
+/// Whether callers that block on something other than the pool tell its
+/// workers to [`ThreadPool::rest`]: `AETHER_POOL_REST=1`, off by default.
+/// The workers otherwise spin through a MiniCPM5 token's flash waits (33 ms
+/// of 79 at a 2 GB expert cache). Measured on the phone (855 tokens at 2 GB):
+/// 7-14 % less CPU time and 2-4 C cooler, but decode ~5 % slower, since
+/// waking the parked workers after each wait costs more than the cooler
+/// clocks give back (plans/minicpm5-moe.md, fix 3). For battery over speed.
+pub fn rest_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("AETHER_POOL_REST").is_ok_and(|v| v == "1"))
+}
+
 /// A raw pointer that may be shared between the pool's threads, for jobs in
 /// which each thread writes its own disjoint part of one buffer (rows of a
 /// matmul output, heads of an attention output). Whoever turns it back into
@@ -304,6 +316,9 @@ struct Shared {
     epoch: Line<AtomicU64>,
     done: Line<AtomicUsize>,
     stop: Line<AtomicBool>,
+    /// Set by [`ThreadPool::rest`]: waiting workers park now instead of
+    /// spinning; cleared by the next job.
+    rest: Line<AtomicBool>,
     /// Set while a job runs: the pool has one job slot, so a second caller
     /// at the same time is a bug, caught here instead of racing.
     busy: AtomicBool,
@@ -337,6 +352,7 @@ impl ThreadPool {
             epoch: Line(AtomicU64::new(0)),
             done: Line(AtomicUsize::new(0)),
             stop: Line(AtomicBool::new(false)),
+            rest: Line(AtomicBool::new(false)),
             busy: AtomicBool::new(false),
             job: Line(AtomicPtr::new(std::ptr::null_mut())),
         });
@@ -378,6 +394,7 @@ impl ThreadPool {
         let job = unsafe { std::mem::transmute::<&'a (dyn Fn(usize, usize) + Sync + 'a), &'static Job>(f) };
         s.job.0.store(&job as *const &Job as *mut &Job, Ordering::Relaxed);
         s.done.0.store(0, Ordering::Relaxed);
+        s.rest.0.store(false, Ordering::Relaxed);
         let prof = profile::on();
         let t0 = if prof { profile::now() } else { 0 };
         if prof {
@@ -405,6 +422,15 @@ impl ThreadPool {
             profile::job(profile::site(std::panic::Location::caller()), n, t0, t1 - t0, t2 - t1, t2 - t0);
         }
         s.busy.store(false, Ordering::Release);
+    }
+
+    /// Tells the waiting workers to park now rather than spin until
+    /// [`SPIN`] runs out: for a caller about to block for long (an expert
+    /// read from flash) with no job to give them. The next job wakes them
+    /// (a parked worker takes longer to start). Only with
+    /// `AETHER_POOL_REST=1` (see [`rest_enabled`]).
+    pub fn rest(&self) {
+        self.shared.rest.0.store(true, Ordering::Relaxed);
     }
 
     /// Splits `0..len` into one contiguous range per thread, each a multiple
@@ -511,7 +537,7 @@ fn worker(s: Arc<Shared>, share: usize, n: usize, core: usize) {
                 break e;
             }
             spins += 1;
-            if spins < SPIN {
+            if spins < SPIN && !s.rest.0.load(Ordering::Relaxed) {
                 std::hint::spin_loop();
             } else {
                 // `unpark` before `park` is remembered, so a job published
@@ -648,6 +674,29 @@ mod tests {
                 hits.fetch_add(1, Ordering::Relaxed);
             });
             assert_eq!(hits.load(Ordering::Relaxed), 2 * pool.threads());
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Workers told to rest park at once, and every job after still runs
+    /// each share once, whether it comes before or after they parked.
+    #[test]
+    fn rested_workers_wake_up() {
+        thread::spawn(|| {
+            let pool = ThreadPool::new(&cores(3)).unwrap();
+            let hits = AtomicUsize::new(0);
+            for pause in [0, 1, 20] {
+                pool.run(&|_, _| {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                });
+                pool.rest();
+                thread::sleep(std::time::Duration::from_millis(pause));
+            }
+            pool.run(&|_, _| {
+                hits.fetch_add(1, Ordering::Relaxed);
+            });
+            assert_eq!(hits.load(Ordering::Relaxed), 4 * pool.threads());
         })
         .join()
         .unwrap();

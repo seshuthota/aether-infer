@@ -1131,6 +1131,12 @@ fn moe_token(pool: Option<&ThreadPool>, c: &Config, w: &Weights, s: &mut State, 
         if pending.is_empty() {
             break;
         }
+        // Nothing for the workers until an expert arrives.
+        if let Some(p) = pool
+            && crate::pool::rest_enabled()
+        {
+            p.rest();
+        }
         if crate::pool::profile::on() {
             let t = crate::pool::profile::now();
             ex.wait_any(&pending);
