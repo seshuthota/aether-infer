@@ -308,9 +308,23 @@ const T_FEW: usize = 8;
 /// `T_FEW`, or a lower limit for an A/B run: `AETHER_FEW=0` sends every pass
 /// to the `smmla` path, `AETHER_FEW=2` only 2-token passes to the few-row one.
 /// Read once; a measurement aid, like `AETHER_DECODE_GUIDED`.
-fn few_limit() -> usize {
+fn few_cap() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("AETHER_FEW").ok().and_then(|v| v.parse().ok()).unwrap_or(T_FEW).min(T_FEW))
+}
+
+/// [`few_cap`] for `w`: Q4_0x4/Q5_0x4 stop at 3, where the `smmla` path is
+/// faster (F3: at t = 4, 50.9 ms against 61.9 on Q4_0 at one rung); the
+/// K-quants and Q8_0x4 stay with few rows to 8 (Q4_K_M 77.8 against 188.9).
+fn few_limit(w: &Weight) -> usize {
+    let n = few_cap();
+    if matches!(w, Weight::Q4_0x4(_) | Weight::Q5_0x4(_)) { n.min(3) } else { n }
+}
+
+/// The smallest [`few_limit`] of a shared-input group: a mixed group takes
+/// the stricter one, so it never runs a format past its measured limit.
+fn few_limit_many(ws: &[&Weight]) -> usize {
+    ws.iter().map(|w| few_limit(w)).min().unwrap_or(T_FEW)
 }
 
 /// Runs `body` with `T` bound to the few-row count (`2..=T_FEW`), so the
@@ -900,7 +914,7 @@ unsafe fn quant_rows(
     // A few rows: one weight group feeds every token before the next group
     // is read, with decode's arithmetic per token (see `T_FEW`).
     #[cfg(target_arch = "aarch64")]
-    if (2..=few_limit()).contains(&t) && has_dot4() && r.start.is_multiple_of(4) && r.end.is_multiple_of(4) {
+    if (2..=few_limit(w)).contains(&t) && has_dot4() && r.start.is_multiple_of(4) && r.end.is_multiple_of(4) {
         let groups = r.start / 4..r.end / 4;
         match w {
             Weight::Q4_0x4(b) if !xb.is_empty() => {
@@ -1056,7 +1070,7 @@ fn rows_block(len: usize, bytes: usize, threads: usize, t: usize) -> usize {
 fn decode_broadcast(ws: &[&Weight], xq: &[BlockQ8_0], t: usize, out: &mut Vec<i8>) {
     out.clear();
     #[cfg(target_arch = "aarch64")]
-    if (t == 1 || t <= few_limit()) && has_dot4() && ws.iter().any(|w| matches!(w, Weight::Q4_0x4(_) | Weight::Q5_0x4(_))) {
+    if (t == 1 || t <= few_limit_many(ws)) && has_dot4() && ws.iter().any(|w| matches!(w, Weight::Q4_0x4(_) | Weight::Q5_0x4(_))) {
         neon_quant::broadcast_q8_0_into(xq, out);
     }
     let _ = (ws, xq, t);
@@ -1129,7 +1143,7 @@ pub fn linear_batch_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w:
     let Weight::F32(f) = w else {
         assert_eq!((x.len(), out.len()), (t * n, t * d), "shapes");
         #[cfg(target_arch = "aarch64")]
-        let mmla = t > few_limit() && has_mmla() && !matches!(w, Weight::IQ1_S(_));
+        let mmla = t > 1 && t > few_limit(w) && has_mmla() && !matches!(w, Weight::IQ1_S(_));
         #[cfg(not(target_arch = "aarch64"))]
         let mmla = false;
         // A K-quant-only product needs Q8_K, not Q8_0; the `smmla` prefill
@@ -1164,7 +1178,7 @@ pub fn linear_batch_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w:
                 Some(p) => {
                     // A few rows split like decode (few, long pieces), not
                     // like a prefill (eight blocks a thread).
-                    let ps = pieces(&[(d, w.bytes())], p.threads(), if t == 1 || t <= few_limit() { 1 } else { t });
+                    let ps = pieces(&[(d, w.bytes())], p.threads(), if t == 1 || t <= few_limit(w) { 1 } else { t });
                     p.for_blocks(ps.len(), 1, &|r| {
                         for (_, rows) in ps[r].iter().cloned() {
                             unsafe { quant_rows(o, d, rows, w, n, xq, xd, xk, xsum.as_deref(), xb, t) }
@@ -1199,7 +1213,7 @@ pub fn linear_many_batch_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], 
     let p = p.unwrap();
     let n = x.len() / t;
     #[cfg(target_arch = "aarch64")]
-    let mmla = t > few_limit() && has_mmla() && !ws.iter().any(|w| matches!(w, Weight::IQ1_S(_)));
+    let mmla = t > 1 && t > few_limit_many(ws) && has_mmla() && !ws.iter().any(|w| matches!(w, Weight::IQ1_S(_)));
     #[cfg(not(target_arch = "aarch64"))]
     let mmla = false;
     // Q8_0 is needed only for a non-K-quant matrix or the `smmla` prefill
@@ -1222,7 +1236,7 @@ pub fn linear_many_batch_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], 
         let xk = need_q8_k.then_some(&a.xk[..]);
         let xb = &a.xb[..];
         let mats: Vec<(usize, usize)> = outs.iter().zip(ws).map(|(o, w)| (o.len() / t, w.bytes())).collect();
-        let pieces = pieces(&mats, p.threads(), if t == 1 || t <= few_limit() { 1 } else { t });
+        let pieces = pieces(&mats, p.threads(), if t == 1 || t <= few_limit_many(ws) { 1 } else { t });
         let os: Vec<(SharedOut, usize)> = outs.iter_mut().map(|o| (SharedOut(o.as_mut_ptr()), o.len() / t)).collect();
         p.for_blocks(pieces.len(), 1, &|r| {
             for (k, rows) in pieces[r].iter().cloned() {
@@ -1609,15 +1623,20 @@ mod tests {
                                 assert_eq!(one, out, "{} {name} {:?}: repacking changed the result", dir.display(), r.layout());
                             }
                         }
-                        // A few rows must give each token exactly what decode gives it.
+                        // A few rows match the external reference, and inside
+                        // the few-row limit each token is exactly decode's.
                         let (d, n) = (ws[0], ws[1]);
                         for k in 2..=t.min(T_FEW) {
-                            let mut few = vec![f32::NAN; k * d];
-                            linear_batch_on(Some(&pool), &mut few, &x[..k * n], &r, k);
-                            for tt in 0..k {
-                                let mut dec = vec![f32::NAN; d];
-                                linear_on(Some(&pool), &mut dec, &x[tt * n..(tt + 1) * n], &r);
-                                assert_eq!(&few[tt * d..(tt + 1) * d], &dec[..], "{} {name} t={k} token {tt}: few rows differ from decode", dir.display());
+                            let mut got = vec![f32::NAN; k * d];
+                            linear_batch_on(Some(&pool), &mut got, &x[..k * n], &r, k);
+                            let (_, rel) = max_errors(&got, &want[..k * d]);
+                            assert!(rel < 1e-6 * (n as f32).sqrt().max(4.0), "{} {name} t={k}: rel {rel:.2e}", dir.display());
+                            if k <= few_limit(&r) {
+                                for tt in 0..k {
+                                    let mut dec = vec![f32::NAN; d];
+                                    linear_on(Some(&pool), &mut dec, &x[tt * n..(tt + 1) * n], &r);
+                                    assert_eq!(&got[tt * d..(tt + 1) * d], &dec[..], "{} {name} t={k} token {tt}: few rows differ from decode", dir.display());
+                                }
                             }
                         }
                     }

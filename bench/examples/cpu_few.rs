@@ -4,10 +4,12 @@
 //! ratio to one `forward` (`C(n)` in plans/gemma4-mtp.md, M0).
 //!
 //!   cargo run --release --target aarch64-linux-android --example cpu_few -- \
-//!       testdata/gguf/gemma-4-E2B-it-Q4_K_M.gguf [CORES] [profile]
+//!       testdata/gguf/gemma-4-E2B-it-Q4_K_M.gguf [CORES] [profile] [mmla]
 //!
-//! `CORES` is a cpu list (default 2-7). Sizes 1 (one `forward`), 2, 3, 4, 5
-//! and 8, alternated over three rounds; the median of the three is printed.
+//! `CORES` is a cpu list (default 2-7). Sizes 1 (one `forward`), 2, 3, 4, 5,
+//! 8, 9, 12 and 16, alternated over three rounds; the median of the three is
+//! printed. `mmla` forces the `smmla` path (`AETHER_FEW=0`), for the switch
+//! point of plans/few-row-decode.md F3.
 //! The cache is filled to the position once with single steps; every pass
 //! then rewrites the same rows, so each is measured at the same position.
 //! `profile` runs the last round with the pool profiler on and prints its
@@ -28,12 +30,20 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     let path = &a[1];
     let profile = a.iter().any(|s| s == "profile");
-    if profile {
+    let mmla = a.iter().any(|s| s == "mmla");
+    if profile || mmla {
         // SAFETY: set before any thread reads the environment (the pool is
         // made below), and this process is single-threaded here.
-        unsafe { std::env::set_var("AETHER_POOL_PROFILE", "1") };
+        unsafe {
+            if profile {
+                std::env::set_var("AETHER_POOL_PROFILE", "1");
+            }
+            if mmla {
+                std::env::set_var("AETHER_FEW", "0");
+            }
+        }
     }
-    let cores: Vec<usize> = a.get(2).filter(|c| *c != "profile").map_or_else(|| (2..8).collect(), |c| affinity::parse_cpu_list(c).unwrap());
+    let cores: Vec<usize> = a.get(2).filter(|c| *c != "profile" && *c != "mmla").map_or_else(|| (2..8).collect(), |c| affinity::parse_cpu_list(c).unwrap());
     let seq = 2048;
     let (config, weights, _) = gguf::load(path, seq).unwrap_or_else(|e| panic!("{path}: {e}"));
     let mut m = Transformer::new(config, weights);
@@ -47,7 +57,7 @@ fn main() {
         for p in 0..pos {
             std::hint::black_box(m.forward(tokens[p], p));
         }
-        let sizes = [1usize, 2, 3, 4, 5, 8];
+        let sizes = [1usize, 2, 3, 4, 5, 8, 9, 12, 16];
         // Warm up every size once, then three rounds, sizes alternating.
         for &n in &sizes {
             pass(&mut m, &tokens, pos, n);
