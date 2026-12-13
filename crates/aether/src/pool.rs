@@ -214,6 +214,23 @@ pub mod profile {
         on().then(|| Span(name, now()))
     }
 
+    /// Adds `ns` to the named span, for time measured somewhere other than
+    /// a guard's scope (a kernel's worker-side loop): reported beside the
+    /// spans as `name`, once per call. Does nothing when not timing.
+    pub fn record(name: &'static str, ns: u64) {
+        if !on() || ns == 0 {
+            return;
+        }
+        let mut v = SPANS.lock().unwrap_or_else(|e| e.into_inner());
+        match v.iter_mut().find(|e| e.0 == name) {
+            Some(e) => {
+                e.1 += ns;
+                e.2 += 1;
+            }
+            None => v.push((name, ns, 1)),
+        }
+    }
+
     /// The calling thread was blocked `ns` waiting for something other than
     /// the pool (an expert read from flash).
     pub fn blocked(ns: u64) {

@@ -656,9 +656,12 @@ fn attention_batch<S: KvRows>(
 ) {
     #[cfg(target_arch = "aarch64")]
     {
-        // A few rows deep in a full layer: chunked, as decode is there.
-        let hs = c.head_dim_of(layer);
-        if c.window(layer).is_none() && (hs == 64 || hs == 48 || hs == 128) && t <= ATTN_FEW_ROWS && start + 1 > ATTN_CHUNK {
+        // A few rows deep in a full layer, or in a sliding one whose whole
+        // context is still inside the window: chunked, as decode is there.
+        // Past the window the rows see different starts, and the general
+        // path below handles them.
+        let whole = c.window(layer).is_none_or(|w| start + t <= w);
+        if whole && t <= ATTN_FEW_ROWS && start + 1 > ATTN_CHUNK {
             return attention_rows_chunked(pool, c, layer, out, q, kc, vc, start, t);
         }
     }
@@ -2430,7 +2433,9 @@ impl Transformer {
                         k::scale_inplace(q, sc * (hs as f32).sqrt());
                     }
 
+                    let sp = crate::pool::profile::span("attention");
                     with_kv!(kb.view(off), vb.view(off), |kc, vc| attention_batch(pool, c, l, &mut b.xb[..t * qd], q, kc, vc, &mut s.att, att_start, t));
+                    drop(sp);
                     for i in 0..t {
                         obs.tap("attn", Some(l), start + i, &b.xb[i * qd..(i + 1) * qd]);
                         if a.gate.is_some() {
@@ -2666,8 +2671,8 @@ mod tests {
     /// itself checked against numpy through its parts): every row, every
     /// head, bit for bit. Starts on and around chunk edges (64: the first row
     /// has one whole chunk; 127: its last chunk is whole, so it has no tail),
-    /// 1 to 4 rows, both cache formats, head sizes 128 (LFM3) and 64, with
-    /// and without a pool.
+    /// 1 to 4 rows, both cache formats, head sizes 128 (LFM3), 64, and
+    /// Gemma 4's 256 and 512, with and without a pool.
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn few_rows_equal_decode_bit_for_bit() {
@@ -2684,7 +2689,7 @@ mod tests {
             (seed >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
         };
         let mut cases = 0;
-        for hs in [128usize, 64] {
+        for hs in [128usize, 64, 256, 512] {
             let (nh, nkv) = (16usize, 4usize);
             let mut c = Config {
                 dim: nh * hs,

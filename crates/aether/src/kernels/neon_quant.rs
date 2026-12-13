@@ -1129,6 +1129,59 @@ unsafe fn i8x4_to_s32(p: &[i8]) -> int32x4_t {
     unsafe { vmovl_s16(vget_low_s16(vmovl_s8(vld1_s8(p.as_ptr())))) }
 }
 
+/// One repacked Q4_K group · one Q8_K activation, added into `acc`: the
+/// body of [`dot4_q4_k_q8_k_x4`] for one block.
+///
+/// # Safety
+/// The CPU must have `dotprod`; register-only ops.
+#[target_feature(enable = "dotprod")]
+unsafe fn q4_k_x4_block(g: &BlockQ4_Kx4, xb: &BlockQ8_K, acc: &mut float32x4_t) {
+    // SAFETY: register-only ops.
+    unsafe {
+        let (m4, z) = (vdupq_n_u8(0x0F), vdupq_n_s32(0));
+        let mut sumi = z;
+        for c in 0..4 {
+            let (j0, j1) = (2 * c, 2 * c + 1);
+            let (sc0, sc1) = (u8x4_to_s32(&g.scales[j0 * 4..]), u8x4_to_s32(&g.scales[j1 * 4..]));
+            let (mut s0, mut s1) = (z, z);
+            // 16 activation bytes hold four 4-value chunks; lane v of
+            // `vdotq_laneq_s32` is chunk v, so one load serves four
+            // `sdot`s.
+            macro_rules! dot {
+                ($lane:literal, $q:expr, $x:expr, $y:expr) => {{
+                    let q = $q;
+                    s0 = vdotq_laneq_s32::<$lane>(s0, vreinterpretq_s8_u8(vandq_u8(q, m4)), $x);
+                    s1 = vdotq_laneq_s32::<$lane>(s1, vreinterpretq_s8_u8(vshrq_n_u8(q, 4)), $y);
+                }};
+            }
+            let x0 = vld1q_s8(xb.qs.as_ptr().add(32 * j0));
+            let x1 = vld1q_s8(xb.qs.as_ptr().add(32 * j0 + 16));
+            let y0 = vld1q_s8(xb.qs.as_ptr().add(32 * j1));
+            let y1 = vld1q_s8(xb.qs.as_ptr().add(32 * j1 + 16));
+            let qp = g.qs.as_ptr().add(128 * c);
+            dot!(0, vld1q_u8(qp), x0, y0);
+            dot!(1, vld1q_u8(qp.add(16)), x0, y0);
+            dot!(2, vld1q_u8(qp.add(32)), x0, y0);
+            dot!(3, vld1q_u8(qp.add(48)), x0, y0);
+            dot!(0, vld1q_u8(qp.add(64)), x1, y1);
+            dot!(1, vld1q_u8(qp.add(80)), x1, y1);
+            dot!(2, vld1q_u8(qp.add(96)), x1, y1);
+            dot!(3, vld1q_u8(qp.add(112)), x1, y1);
+            sumi = vmlaq_s32(sumi, s0, sc0);
+            sumi = vmlaq_s32(sumi, s1, sc1);
+        }
+        let mut minsum = z;
+        for j in 0..8 {
+            let b = xb.bsums[2 * j] as i32 + xb.bsums[2 * j + 1] as i32;
+            minsum = vmlaq_n_s32(minsum, u8x4_to_s32(&g.mins[j * 4..]), b);
+        }
+        let d = vmulq_n_f32(f16x4_to_f32(g.d), xb.d);
+        let dmin = vmulq_n_f32(f16x4_to_f32(g.dmin), xb.d);
+        *acc = vfmaq_f32(*acc, vcvtq_f32_s32(sumi), d);
+        *acc = vfmsq_f32(*acc, vcvtq_f32_s32(minsum), dmin);
+    }
+}
+
 /// Four repacked Q4_K rows · one Q8_K activation. Each `sdot` lane is one
 /// row, so the result needs no horizontal reduction: the four lanes of `acc`
 /// are the four rows.
@@ -1140,55 +1193,191 @@ pub unsafe fn dot4_q4_k_q8_k_x4(group: &[BlockQ4_Kx4], x: &[BlockQ8_K]) -> [f32;
     assert_eq!(group.len(), x.len());
     let mut acc = vdupq_n_f32(0.0);
     for (g, xb) in group.iter().zip(x) {
-        // SAFETY: group and x have the same length; register-only ops.
-        unsafe {
-            let (m4, z) = (vdupq_n_u8(0x0F), vdupq_n_s32(0));
-            let mut sumi = z;
-            for c in 0..4 {
-                let (j0, j1) = (2 * c, 2 * c + 1);
-                let (sc0, sc1) = (u8x4_to_s32(&g.scales[j0 * 4..]), u8x4_to_s32(&g.scales[j1 * 4..]));
-                let (mut s0, mut s1) = (z, z);
-                // 16 activation bytes hold four 4-value chunks; lane v of
-                // `vdotq_laneq_s32` is chunk v, so one load serves four
-                // `sdot`s.
-                macro_rules! dot {
-                    ($lane:literal, $q:expr, $x:expr, $y:expr) => {{
-                        let q = $q;
-                        s0 = vdotq_laneq_s32::<$lane>(s0, vreinterpretq_s8_u8(vandq_u8(q, m4)), $x);
-                        s1 = vdotq_laneq_s32::<$lane>(s1, vreinterpretq_s8_u8(vshrq_n_u8(q, 4)), $y);
-                    }};
-                }
-                let x0 = vld1q_s8(xb.qs.as_ptr().add(32 * j0));
-                let x1 = vld1q_s8(xb.qs.as_ptr().add(32 * j0 + 16));
-                let y0 = vld1q_s8(xb.qs.as_ptr().add(32 * j1));
-                let y1 = vld1q_s8(xb.qs.as_ptr().add(32 * j1 + 16));
-                let qp = g.qs.as_ptr().add(128 * c);
-                dot!(0, vld1q_u8(qp), x0, y0);
-                dot!(1, vld1q_u8(qp.add(16)), x0, y0);
-                dot!(2, vld1q_u8(qp.add(32)), x0, y0);
-                dot!(3, vld1q_u8(qp.add(48)), x0, y0);
-                dot!(0, vld1q_u8(qp.add(64)), x1, y1);
-                dot!(1, vld1q_u8(qp.add(80)), x1, y1);
-                dot!(2, vld1q_u8(qp.add(96)), x1, y1);
-                dot!(3, vld1q_u8(qp.add(112)), x1, y1);
-                sumi = vmlaq_s32(sumi, s0, sc0);
-                sumi = vmlaq_s32(sumi, s1, sc1);
-            }
-            let mut minsum = z;
-            for j in 0..8 {
-                let b = xb.bsums[2 * j] as i32 + xb.bsums[2 * j + 1] as i32;
-                minsum = vmlaq_n_s32(minsum, u8x4_to_s32(&g.mins[j * 4..]), b);
-            }
-            let d = vmulq_n_f32(f16x4_to_f32(g.d), xb.d);
-            let dmin = vmulq_n_f32(f16x4_to_f32(g.dmin), xb.d);
-            acc = vfmaq_f32(acc, vcvtq_f32_s32(sumi), d);
-            acc = vfmsq_f32(acc, vcvtq_f32_s32(minsum), dmin);
-        }
+        // SAFETY: CPU has dotprod (target feature); register-only ops.
+        unsafe { q4_k_x4_block(g, xb, &mut acc) };
     }
     let mut out = [0.0; 4];
     // SAFETY: out holds four floats.
     unsafe { vst1q_f32(out.as_mut_ptr(), acc) };
     out
+}
+
+/// [`dot4_q4_k_q8_k_x4`] for `T` tokens: each weight block is used for
+/// every token before the next is read. Each token's arithmetic is the
+/// one-token kernel's, in the same order, so the results match bit for bit.
+///
+/// # Safety
+/// The CPU must have `dotprod`; `group` and every slice of `xs` must have
+/// the same length.
+#[target_feature(enable = "dotprod")]
+pub unsafe fn dot4_q4_k_q8_k_x4_t<const T: usize>(group: &[BlockQ4_Kx4], xs: [&[BlockQ8_K]; T]) -> [[f32; 4]; T] {
+    assert!(xs.iter().all(|x| x.len() == group.len()));
+    let mut acc = [vdupq_n_f32(0.0); T];
+    for (bi, g) in group.iter().enumerate() {
+        for (tt, acc) in acc.iter_mut().enumerate() {
+            // SAFETY: every xs slice has group.len() blocks; dotprod present.
+            unsafe { q4_k_x4_block(g, xs[tt].get_unchecked(bi), acc) };
+        }
+    }
+    acc.map(|a| {
+        let mut o = [0.0; 4];
+        // SAFETY: o holds four floats.
+        unsafe { vst1q_f32(o.as_mut_ptr(), a) };
+        o
+    })
+}
+
+/// [`dot4_q4_k_q8_k_x4_t`] with `smmla`: two rows and two tokens an
+/// instruction, from the repacked layout read in place (two 16-byte loads of
+/// four 4-value row chunks are zipped into 8-value row pairs), no unpacked
+/// copy. Each token's integer sums and f32 scale applications are in the
+/// one-token kernel's order, so its four values match decode bit for bit.
+///
+/// # Safety
+/// The CPU must have `i8mm`; `group` and every slice of `xs` must have the
+/// same length.
+#[target_feature(enable = "i8mm")]
+pub unsafe fn mmla4_q4_k_x4_t<const T: usize>(group: &[BlockQ4_Kx4], xs: [&[BlockQ8_K]; T]) -> [[f32; 4]; T] {
+    assert!(T >= 2 && xs.iter().all(|x| x.len() == group.len()));
+    let pairs = T.div_ceil(2);
+    // SAFETY: register-only NEON and in-bounds loads of the blocks and rows
+    // checked above; the CPU has i8mm (target feature).
+    unsafe {
+        let mut acc01 = [vdupq_n_f32(0.0); 4];
+        let mut acc23 = [vdupq_n_f32(0.0); 4];
+        for (bi, g) in group.iter().enumerate() {
+            for p in 0..pairs {
+                let (t0, t1) = (2 * p, (2 * p + 1).min(T - 1));
+                let (x0, x1) = (&xs[t0][bi], &xs[t1][bi]);
+                let (mut sum01, mut sum23) = (vdupq_n_s32(0), vdupq_n_s32(0));
+                let (mut min01, mut min23) = (vdupq_n_s32(0), vdupq_n_s32(0));
+                for c in 0..4 {
+                    let (mut a01, mut a23) = (vdupq_n_s32(0), vdupq_n_s32(0));
+                    let (mut b01, mut b23) = (vdupq_n_s32(0), vdupq_n_s32(0));
+                    for vp in 0..4 {
+                        // Two 16-byte weight loads hold four values of each
+                        // row; zipping 32-bit lanes makes 8-value row pairs.
+                        let qp = g.qs.as_ptr().add(128 * c + 32 * vp);
+                        let (q0, q1) = (vld1q_u8(qp), vld1q_u8(qp.add(16)));
+                        let m4 = vdupq_n_u8(0x0F);
+                        let zipped = |v0: uint8x16_t, v1: uint8x16_t| {
+                            let (a, b) = (vreinterpretq_s32_s8(vreinterpretq_s8_u8(v0)), vreinterpretq_s32_s8(vreinterpretq_s8_u8(v1)));
+                            (vreinterpretq_s8_s32(vzip1q_s32(a, b)), vreinterpretq_s8_s32(vzip2q_s32(a, b)))
+                        };
+                        let xa = |off: usize| vcombine_s8(vld1_s8(x0.qs.as_ptr().add(off)), vld1_s8(x1.qs.as_ptr().add(off)));
+                        let (lo0, hi0) = (vandq_u8(q0, m4), vshrq_n_u8::<4>(q0));
+                        let (lo1, hi1) = (vandq_u8(q1, m4), vshrq_n_u8::<4>(q1));
+                        let (w01, w23) = zipped(lo0, lo1);
+                        let x = xa(64 * c + 8 * vp);
+                        a01 = smmla(a01, w01, x);
+                        a23 = smmla(a23, w23, x);
+                        let (w01, w23) = zipped(hi0, hi1);
+                        let x = xa(64 * c + 32 + 8 * vp);
+                        b01 = smmla(b01, w01, x);
+                        b23 = smmla(b23, w23, x);
+                    }
+                    let sc = u8x4_to_s32(&g.scales[2 * c * 4..]);
+                    sum01 = vmlaq_s32(sum01, a01, vzip1q_s32(sc, sc));
+                    sum23 = vmlaq_s32(sum23, a23, vzip2q_s32(sc, sc));
+                    let sc = u8x4_to_s32(&g.scales[(2 * c + 1) * 4..]);
+                    sum01 = vmlaq_s32(sum01, b01, vzip1q_s32(sc, sc));
+                    sum23 = vmlaq_s32(sum23, b23, vzip2q_s32(sc, sc));
+                }
+                for j in 0..8 {
+                    let b0 = (x0.bsums[2 * j] as i32) + (x0.bsums[2 * j + 1] as i32);
+                    let b1 = (x1.bsums[2 * j] as i32) + (x1.bsums[2 * j + 1] as i32);
+                    let bv = vzip1q_s32(vdupq_n_s32(b0), vdupq_n_s32(b1));
+                    let mv = u8x4_to_s32(&g.mins[j * 4..]);
+                    min01 = vmlaq_s32(min01, vzip1q_s32(mv, mv), bv);
+                    min23 = vmlaq_s32(min23, vzip2q_s32(mv, mv), bv);
+                }
+                let d = f16x4_to_f32(g.d);
+                let xd = vzip1q_f32(vdupq_n_f32(x0.d), vdupq_n_f32(x1.d));
+                let d01 = vmulq_f32(vzip1q_f32(d, d), xd);
+                let d23 = vmulq_f32(vzip2q_f32(d, d), xd);
+                let dm = f16x4_to_f32(g.dmin);
+                let dm01 = vmulq_f32(vzip1q_f32(dm, dm), xd);
+                let dm23 = vmulq_f32(vzip2q_f32(dm, dm), xd);
+                acc01[p] = vfmaq_f32(acc01[p], vcvtq_f32_s32(sum01), d01);
+                acc01[p] = vfmsq_f32(acc01[p], vcvtq_f32_s32(min01), dm01);
+                acc23[p] = vfmaq_f32(acc23[p], vcvtq_f32_s32(sum23), d23);
+                acc23[p] = vfmsq_f32(acc23[p], vcvtq_f32_s32(min23), dm23);
+            }
+        }
+        let mut out = [[0.0f32; 4]; T];
+        for p in 0..pairs {
+            let (t0, t1) = (2 * p, (2 * p + 1).min(T - 1));
+            let (a, b) = (acc01[p], acc23[p]);
+            out[t0][0] = vgetq_lane_f32::<0>(a);
+            out[t1][0] = vgetq_lane_f32::<1>(a);
+            out[t0][1] = vgetq_lane_f32::<2>(a);
+            out[t1][1] = vgetq_lane_f32::<3>(a);
+            out[t0][2] = vgetq_lane_f32::<0>(b);
+            out[t1][2] = vgetq_lane_f32::<1>(b);
+            out[t0][3] = vgetq_lane_f32::<2>(b);
+            out[t1][3] = vgetq_lane_f32::<3>(b);
+        }
+        out
+    }
+}
+
+/// One repacked Q6_K group · one Q8_K activation, added into `acc`: the
+/// body of [`dot4_q6_k_q8_k_x4`] for one block.
+///
+/// # Safety
+/// The CPU must have `dotprod`; register-only ops.
+#[target_feature(enable = "dotprod")]
+unsafe fn q6_k_x4_block(g: &BlockQ6_Kx4, xb: &BlockQ8_K, acc: &mut float32x4_t) {
+    // SAFETY: register-only ops.
+    unsafe {
+        let (flip, hi4) = (vdupq_n_u8(0xAA), vdupq_n_u8(0xF0));
+        let mut sumi = vdupq_n_s32(0);
+        for n in 0..2 {
+            // One 16-byte activation load holds a sub-block's four
+            // 4-value chunks; lane j of `vdotq_laneq_s32` is chunk j.
+            macro_rules! sub {
+                ($t:expr, $j:ident => $q:expr) => {{
+                    let s = 8 * n + $t;
+                    let xa = vld1q_s8(xb.qs.as_ptr().add(16 * s));
+                    let mut s16 = vdupq_n_s32(0);
+                    {
+                        let $j = 0;
+                        s16 = vdotq_laneq_s32::<0>(s16, vreinterpretq_s8_u8($q), xa);
+                    }
+                    {
+                        let $j = 1;
+                        s16 = vdotq_laneq_s32::<1>(s16, vreinterpretq_s8_u8($q), xa);
+                    }
+                    {
+                        let $j = 2;
+                        s16 = vdotq_laneq_s32::<2>(s16, vreinterpretq_s8_u8($q), xa);
+                    }
+                    {
+                        let $j = 3;
+                        s16 = vdotq_laneq_s32::<3>(s16, vreinterpretq_s8_u8($q), xa);
+                    }
+                    sumi = vmlaq_s32(sumi, s16, i8x4_to_s32(&g.scales[s * 4..]));
+                }};
+            }
+            for h in [0, 4] {
+                let z = vdupq_n_u8(0);
+                let (mut qh, mut a, mut b) = ([z; 4], [z; 4], [z; 4]);
+                for j in 0..4 {
+                    qh[j] = veorq_u8(vld1q_u8(g.qh.as_ptr().add(n * 128 + 16 * (h + j))), flip);
+                    a[j] = vld1q_u8(g.ql.as_ptr().add(n * 256 + 16 * (h + j)));
+                    b[j] = vld1q_u8(g.ql.as_ptr().add(n * 256 + 16 * (h + 8 + j)));
+                }
+                let t = h / 4;
+                sub!(t, j => sri2(vshlq_n_u8::<6>(qh[j]), vshlq_n_u8::<4>(a[j])));
+                sub!(t + 2, j => sri2(vshlq_n_u8::<4>(qh[j]), vshlq_n_u8::<4>(b[j])));
+                sub!(t + 4, j => sri2(vshlq_n_u8::<2>(qh[j]), vandq_u8(a[j], hi4)));
+                sub!(t + 6, j => sri2(qh[j], vandq_u8(b[j], hi4)));
+            }
+        }
+        let d = vmulq_n_f32(f16x4_to_f32(g.d), 0.25);
+        let d = vmulq_n_f32(d, xb.d);
+        *acc = vfmaq_f32(*acc, vcvtq_f32_s32(sumi), d);
+    }
 }
 
 /// Four repacked Q6_K rows · one Q8_K activation. As the Q4_K version, each
@@ -1208,61 +1397,37 @@ pub unsafe fn dot4_q6_k_q8_k_x4(group: &[BlockQ6_Kx4], x: &[BlockQ8_K]) -> [f32;
     assert_eq!(group.len(), x.len());
     let mut acc = vdupq_n_f32(0.0);
     for (g, xb) in group.iter().zip(x) {
-        // SAFETY: group and x have the same length; register-only ops.
-        unsafe {
-            let (flip, hi4) = (vdupq_n_u8(0xAA), vdupq_n_u8(0xF0));
-            let mut sumi = vdupq_n_s32(0);
-            for n in 0..2 {
-                // One 16-byte activation load holds a sub-block's four
-                // 4-value chunks; lane j of `vdotq_laneq_s32` is chunk j.
-                macro_rules! sub {
-                    ($t:expr, $j:ident => $q:expr) => {{
-                        let s = 8 * n + $t;
-                        let xa = vld1q_s8(xb.qs.as_ptr().add(16 * s));
-                        let mut s16 = vdupq_n_s32(0);
-                        {
-                            let $j = 0;
-                            s16 = vdotq_laneq_s32::<0>(s16, vreinterpretq_s8_u8($q), xa);
-                        }
-                        {
-                            let $j = 1;
-                            s16 = vdotq_laneq_s32::<1>(s16, vreinterpretq_s8_u8($q), xa);
-                        }
-                        {
-                            let $j = 2;
-                            s16 = vdotq_laneq_s32::<2>(s16, vreinterpretq_s8_u8($q), xa);
-                        }
-                        {
-                            let $j = 3;
-                            s16 = vdotq_laneq_s32::<3>(s16, vreinterpretq_s8_u8($q), xa);
-                        }
-                        sumi = vmlaq_s32(sumi, s16, i8x4_to_s32(&g.scales[s * 4..]));
-                    }};
-                }
-                for h in [0, 4] {
-                    let z = vdupq_n_u8(0);
-                    let (mut qh, mut a, mut b) = ([z; 4], [z; 4], [z; 4]);
-                    for j in 0..4 {
-                        qh[j] = veorq_u8(vld1q_u8(g.qh.as_ptr().add(n * 128 + 16 * (h + j))), flip);
-                        a[j] = vld1q_u8(g.ql.as_ptr().add(n * 256 + 16 * (h + j)));
-                        b[j] = vld1q_u8(g.ql.as_ptr().add(n * 256 + 16 * (h + 8 + j)));
-                    }
-                    let t = h / 4;
-                    sub!(t, j => sri2(vshlq_n_u8::<6>(qh[j]), vshlq_n_u8::<4>(a[j])));
-                    sub!(t + 2, j => sri2(vshlq_n_u8::<4>(qh[j]), vshlq_n_u8::<4>(b[j])));
-                    sub!(t + 4, j => sri2(vshlq_n_u8::<2>(qh[j]), vandq_u8(a[j], hi4)));
-                    sub!(t + 6, j => sri2(qh[j], vandq_u8(b[j], hi4)));
-                }
-            }
-            let d = vmulq_n_f32(f16x4_to_f32(g.d), 0.25);
-            let d = vmulq_n_f32(d, xb.d);
-            acc = vfmaq_f32(acc, vcvtq_f32_s32(sumi), d);
-        }
+        // SAFETY: CPU has dotprod (target feature); register-only ops.
+        unsafe { q6_k_x4_block(g, xb, &mut acc) };
     }
     let mut out = [0.0; 4];
     // SAFETY: out holds four floats.
     unsafe { vst1q_f32(out.as_mut_ptr(), acc) };
     out
+}
+
+/// [`dot4_q6_k_q8_k_x4`] for `T` tokens; each token's arithmetic is the
+/// one-token kernel's, in the same order.
+///
+/// # Safety
+/// The CPU must have `dotprod`; `group` and every slice of `xs` must have
+/// the same length.
+#[target_feature(enable = "dotprod")]
+pub unsafe fn dot4_q6_k_q8_k_x4_t<const T: usize>(group: &[BlockQ6_Kx4], xs: [&[BlockQ8_K]; T]) -> [[f32; 4]; T] {
+    assert!(xs.iter().all(|x| x.len() == group.len()));
+    let mut acc = [vdupq_n_f32(0.0); T];
+    for (bi, g) in group.iter().enumerate() {
+        for (tt, acc) in acc.iter_mut().enumerate() {
+            // SAFETY: every xs slice has group.len() blocks; dotprod present.
+            unsafe { q6_k_x4_block(g, xs[tt].get_unchecked(bi), acc) };
+        }
+    }
+    acc.map(|a| {
+        let mut o = [0.0; 4];
+        // SAFETY: o holds four floats.
+        unsafe { vst1q_f32(o.as_mut_ptr(), a) };
+        o
+    })
 }
 
 // --- i8mm: `smmla`, two rows × two tokens per instruction ---------------
@@ -1772,6 +1937,82 @@ unsafe fn gemv4_pre<const F: i32>(a: &[i8], xd: &[f32], load: impl Fn(usize) -> 
     out
 }
 
+/// [`gemv4_pre`] for `T` tokens: each weight block is loaded once and used
+/// for every token, whose activations are one after another in `a` and
+/// `xd` (64 bytes a block and one scale each). Each token's arithmetic is
+/// [`gemv4_pre`]'s, in the same order, so every result matches decode bit
+/// for bit.
+///
+/// # Safety
+/// The CPU must have `dotprod`; `load` must be valid for `0..nb`, `a` must
+/// hold `64 · nb · T` bytes and `xd` `nb · T` scales.
+#[target_feature(enable = "dotprod")]
+unsafe fn gemv4_pre_t<const F: i32, const T: usize>(a: &[i8], xd: &[f32], nb: usize, load: impl Fn(usize) -> Rows4) -> [[f32; 4]; T] {
+    let mut acc = [[vdupq_n_f32(0.0); 2]; T];
+    let ap = a.as_ptr();
+    for b in 0..nb {
+        let (w, d) = load(b);
+        let dw = f16x4_to_f32(d);
+        for (tt, acc) in acc.iter_mut().enumerate() {
+            // SAFETY: b < nb, a holds 64 bytes a block for every token and
+            // xd one scale.
+            unsafe {
+                let p = ap.add(64 * (tt * nb + b));
+                let av = [vld1q_s8(p), vld1q_s8(p.add(16)), vld1q_s8(p.add(32)), vld1q_s8(p.add(48))];
+                let r = w.map(|w| vdotq_s32(vdotq_s32(vdotq_s32(vdotq_s32(vdupq_n_s32(0), w[0], av[0]), w[1], av[1]), w[2], av[2]), w[3], av[3]));
+                let s = vpaddq_s32(r[0], r[1]);
+                let scales = vmulq_n_f32(dw, *xd.get_unchecked(tt * nb + b));
+                acc[b & 1] = vfmaq_f32(acc[b & 1], to_f32::<F>(s), scales);
+            }
+        }
+    }
+    std::array::from_fn(|tt| {
+        let mut o = [0.0; 4];
+        // SAFETY: o holds four floats.
+        unsafe { vst1q_f32(o.as_mut_ptr(), vaddq_f32(acc[tt][0], acc[tt][1])) };
+        o
+    })
+}
+
+/// [`gemv4`] for `T` tokens: each weight block is loaded once and used for
+/// every token (`x` is `T · nb` Q8_0 blocks, `xd` their scales). Each
+/// token's arithmetic is [`gemv4`]'s, in the same order.
+///
+/// # Safety
+/// The CPU must have `dotprod`; `load` must be valid for `0..nb`, `x` must
+/// hold `nb · T` blocks and `xd` `nb · T` scales.
+#[target_feature(enable = "dotprod")]
+unsafe fn gemv4_t<const F: i32, const T: usize>(x: &[BlockQ8_0], xd: &[f32], nb: usize, load: impl Fn(usize) -> Rows4) -> [[f32; 4]; T] {
+    let mut acc = [[vdupq_n_f32(0.0); 2]; T];
+    for b in 0..nb {
+        let (w, d) = load(b);
+        let dw = f16x4_to_f32(d);
+        for (tt, acc) in acc.iter_mut().enumerate() {
+            // SAFETY: b < nb, x and xd hold nb entries for every token.
+            unsafe {
+                let xb = x.get_unchecked(tt * nb + b);
+                let (x01, x23) = (vreinterpretq_s64_s8(vld1q_s8(xb.qs.as_ptr())), vreinterpretq_s64_s8(vld1q_s8(xb.qs.as_ptr().add(16))));
+                let av = [
+                    vreinterpretq_s8_s64(vdupq_laneq_s64::<0>(x01)),
+                    vreinterpretq_s8_s64(vdupq_laneq_s64::<1>(x01)),
+                    vreinterpretq_s8_s64(vdupq_laneq_s64::<0>(x23)),
+                    vreinterpretq_s8_s64(vdupq_laneq_s64::<1>(x23)),
+                ];
+                let r = w.map(|w| vdotq_s32(vdotq_s32(vdotq_s32(vdotq_s32(vdupq_n_s32(0), w[0], av[0]), w[1], av[1]), w[2], av[2]), w[3], av[3]));
+                let s = vpaddq_s32(r[0], r[1]);
+                let scales = vmulq_n_f32(dw, *xd.get_unchecked(tt * nb + b));
+                acc[b & 1] = vfmaq_f32(acc[b & 1], to_f32::<F>(s), scales);
+            }
+        }
+    }
+    std::array::from_fn(|tt| {
+        let mut o = [0.0; 4];
+        // SAFETY: o holds four floats.
+        unsafe { vst1q_f32(o.as_mut_ptr(), vaddq_f32(acc[tt][0], acc[tt][1])) };
+        o
+    })
+}
+
 /// The broadcast [`gemv4`] makes of each block of a Q8_0 token, for
 /// [`gemv_rows_q4_0x4`] / [`gemv_rows_q5_0x4`]: per block 64 bytes, its four
 /// 8-byte chunks each written twice.
@@ -1865,4 +2106,36 @@ pub unsafe fn gemv_rows_q5_0x4(groups: &[BlockQ5_0x4], nb: usize, a: &[i8], xd: 
 pub unsafe fn gemv4_q5_0x4(group: &[BlockQ5_0x4], x: &[BlockQ8_0], xd: &[f32]) -> [f32; 4] {
     // SAFETY: forwarded from the caller (b < x.len() = group.len()).
     unsafe { gemv4::<3>(x, xd, |b| load_q5_0x4(group.get_unchecked(b))) }
+}
+
+/// [`gemv4_q4_0x4`] for `T` tokens; see [`gemv4_pre_t`].
+///
+/// # Safety
+/// The CPU must have `dotprod`; `group` has `nb` blocks, `a` `64 · nb · T`
+/// bytes and `xd` `nb · T` scales.
+#[target_feature(enable = "dotprod")]
+pub unsafe fn gemv4_q4_0x4_t<const T: usize>(group: &[BlockQ4_0x4], nb: usize, a: &[i8], xd: &[f32]) -> [[f32; 4]; T] {
+    // SAFETY: forwarded from the caller.
+    unsafe { gemv4_pre_t::<4, T>(a, xd, nb, |b| load_q4_0x4(group.get_unchecked(b))) }
+}
+
+/// [`gemv4_q5_0x4`] for `T` tokens; see [`gemv4_pre_t`].
+///
+/// # Safety
+/// As for [`gemv4_q4_0x4_t`].
+#[target_feature(enable = "dotprod")]
+pub unsafe fn gemv4_q5_0x4_t<const T: usize>(group: &[BlockQ5_0x4], nb: usize, a: &[i8], xd: &[f32]) -> [[f32; 4]; T] {
+    // SAFETY: forwarded from the caller.
+    unsafe { gemv4_pre_t::<3, T>(a, xd, nb, |b| load_q5_0x4(group.get_unchecked(b))) }
+}
+
+/// [`gemv4_q8_0x4`] for `T` tokens; see [`gemv4_t`].
+///
+/// # Safety
+/// The CPU must have `dotprod`; `group` has `nb` blocks, `x` `nb · T`
+/// blocks and `xd` `nb · T` scales.
+#[target_feature(enable = "dotprod")]
+pub unsafe fn gemv4_q8_0x4_t<const T: usize>(group: &[BlockQ8_0x4], nb: usize, x: &[BlockQ8_0], xd: &[f32]) -> [[f32; 4]; T] {
+    // SAFETY: forwarded from the caller.
+    unsafe { gemv4_t::<0, T>(x, xd, nb, |b| load_q8_0x4(group.get_unchecked(b))) }
 }

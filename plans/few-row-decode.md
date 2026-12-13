@@ -1,13 +1,13 @@
 # Few-row decode: a 2-8 token pass that costs about one token
 
-Status: **not started** (written 2026-12-13 against `main` a08aad9). Follows from `plans/gemma4-mtp.md`, whose M0 and M4
+Status: **F0 done; F1 and F2 stopped at section 5** (2026-12-13). Follows from `plans/gemma4-mtp.md`, whose M0 and M4
 found that the check pass, not the draft head, is what keeps speculative decoding from paying on the phone.
 
 | step | what | status |
 | --- | --- | --- |
-| F0 | Profile a 1/2/3/4/5/8-token pass on the phone, by matrix and by op | |
-| F1 | The few-row matmul: weights read once for all rows, decode's arithmetic | |
-| F2 | The rest of the pass: attention at Gemma's head sizes, norms, PLE, the output layer | |
+| F0 | Profile a 1/2/3/4/5/8-token pass on the phone, by matrix and by op | done 2026-12-13 (`../Aether/results/few-row-decode/f0-summary.md`): Q4_K_M C(4) 5.72 at position 256, 5.90 at 1024; Q4_0 2.05 / 2.22 (a hot leg; M0 held 1.44 at a fixed rung). On Q4_K_M `unpack_k4` is 846.7 ms of worker CPU a 4-token pass, half the pass over six threads. Q4_0's extra cost is gate/up 27 %, attention 20 %, activation quantize + interleave 13 %. |
+| F1 | The few-row matmul: weights read once for all rows, decode's arithmetic | stopped at section 5 (`../Aether/results/few-row-decode/f1-summary.md`): the multi-token x4 kernels and an in-place Q4_K `smmla` bring C(4) from 5.72 to 2.46 on Q4_K_M and 2.05 to 1.96 on Q4_0 (pos 256). The per-matrix micro at `t` = 4, one stable rung: only the Q8_0 output layer meets 1.15 (1.005); Q4_K output 1.84, Q4_0 gate 2.55, Q4_K gate 2.78, Q6_K 2.84-3.60. `t` = 8 at 5-6x shows each extra token still costs 0.6-0.7 of a decode step (compute-bound at these shapes). |
+| F2 | The rest of the pass: attention at Gemma's head sizes, norms, PLE, the output layer | stopped at section 5: the general head-size part (256/512) is in and checked against numpy (54 case/chunk pairs); few-row attention is bit-for-bit (864 cases), and sliding layers use it while the context is inside the window. C(4) after it: Q4_K_M 2.44 at 256, 2.72 at 1024 (one leg; the screen slept at its end and its caps fell); Q4_0's leg did not run (the cool gate). Still above 1.3 on both files. |
 | F3 | The switch point between the few-row path and the `smmla` prefill path | |
 | F4 | Re-measure: `C(n)`, prompt lookup, and M4 of the MTP plan | |
 

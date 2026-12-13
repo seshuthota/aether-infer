@@ -575,7 +575,46 @@ pub fn attention_group_part<R: KvRow>(
     let g = q.len() / hs;
     assert!(g * hs == q.len() && part.len() == q.len() + 2 * g && scores.len() >= g * n);
     let (acc, ms) = part.split_at_mut(q.len());
-    assert!(hs == 64 || hs == 48 || hs == 128, "attention_group_part: head size {hs}");
+    if hs != 64 && hs != 48 && hs != 128 {
+        // The general head size (Gemma 4's 256 and 512): the same scores,
+        // shifted exponentials and mergeable part as the fast paths.
+        let scale = 1.0 / (hs as f32).sqrt();
+        let scores = &mut scores[..g * n];
+        for t in 0..n {
+            let k = keys(t);
+            assert_eq!(k.len(), hs);
+            for h in 0..g {
+                // SAFETY: k holds hs floats and q holds g·hs.
+                scores[h * n + t] = unsafe { dot_kv(k, q.as_ptr().add(h * hs), hs) } * scale;
+            }
+        }
+        let hs4 = hs / 4 * 4;
+        acc.fill(0.0);
+        for h in 0..g {
+            let s = &mut scores[h * n..(h + 1) * n];
+            let (m, sum) = exp_shift(s);
+            ms[2 * h] = m;
+            ms[2 * h + 1] = sum;
+            let oh = &mut acc[h * hs..(h + 1) * hs];
+            for t in 0..n {
+                let v = values(t);
+                assert_eq!(v.len(), hs);
+                let a = s[t];
+                let op = oh.as_mut_ptr();
+                // SAFETY: oh and v hold hs floats; hs4 <= hs.
+                unsafe {
+                    let av = vdupq_n_f32(a);
+                    for j in (0..hs4).step_by(4) {
+                        vst1q_f32(op.add(j), vfmaq_f32(vld1q_f32(op.add(j)), av, v.load4(j)));
+                    }
+                }
+                for j in hs4..hs {
+                    oh[j] += a * v.at(j);
+                }
+            }
+        }
+        return;
+    }
     let (k, v) = (|t: usize| checked(keys(t), hs), |t: usize| checked(values(t), hs));
     // SAFETY: lengths checked above and in `checked`.
     unsafe {
