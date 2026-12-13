@@ -1,6 +1,6 @@
 # Few-row decode: a 2-8 token pass that costs about one token
 
-Status: **F0 and F3 done; F1 and F2 stopped at section 5; F4 in progress** (2026-12-13). Follows from `plans/gemma4-mtp.md`, whose M0 and M4
+Status: **F0, F3 and F4 done; F1 and F2 stopped at section 5** (2026-12-13). Follows from `plans/gemma4-mtp.md`, whose M0 and M4
 found that the check pass, not the draft head, is what keeps speculative decoding from paying on the phone.
 
 | step | what | status |
@@ -9,7 +9,7 @@ found that the check pass, not the draft head, is what keeps speculative decodin
 | F1 | The few-row matmul: weights read once for all rows, decode's arithmetic | stopped at section 5 (`../Aether/results/few-row-decode/f1-summary.md`): the multi-token x4 kernels and an in-place Q4_K `smmla` bring C(4) from 5.72 to 2.46 on Q4_K_M and 2.05 to 1.96 on Q4_0 (pos 256). The per-matrix micro at `t` = 4, one stable rung: only the Q8_0 output layer meets 1.15 (1.005); Q4_K output 1.84, Q4_0 gate 2.55, Q4_K gate 2.78, Q6_K 2.84-3.60. `t` = 8 at 5-6x shows each extra token still costs 0.6-0.7 of a decode step (compute-bound at these shapes). |
 | F2 | The rest of the pass: attention at Gemma's head sizes, norms, PLE, the output layer | stopped at section 5: the general head-size part (256/512) is in and checked against numpy (54 case/chunk pairs); few-row attention is bit-for-bit (864 cases), and sliding layers use it while the context is inside the window. C(4) after it: Q4_K_M 2.44 at 256, 2.72 at 1024 (one leg; the screen slept at its end and its caps fell); Q4_0's leg did not run (the cool gate). Still above 1.3 on both files. |
 | F3 | The switch point between the few-row path and the `smmla` prefill path | done: at one rung (pos 256), Q4_K_M t=4 is 77.8 ms with few rows against 188.9 with `smmla`, and few wins every t<=8; Q4_0 is a tie at t=2-3 and `smmla` wins from t=4 (50.9 against 61.9). So Q4_0x4/Q5_0x4 switch at 3 and K-quants/Q8_0x4 stay at 8 (per-format `T_FEW`). With it Q4_0 C(4) is 1.635 at 256 and 1.729 at 1024; Q4_K_M stays 2.4-2.7 (a thermally noisy leg). No t is slower than F0. |
-| F4 | Re-measure: `C(n)`, prompt lookup, and M4 of the MTP plan | |
+| F4 | Re-measure: `C(n)`, prompt lookup, and M4 of the MTP plan | done (`../Aether/results/few-row-decode/f4-summary.md`): Q4_0 C(4) 1.635/1.729 (F0 2.05/2.22), Q4_K_M 2.7 (clean legs 2.44-2.46; F0 5.72/5.90). Prompt lookup on Q4_K_M against forced smmla: story 0.941 vs 0.808, explain 0.955 vs 0.826, math 0.903 vs 0.575, code 1.039 vs 1.035 (it stops after 2 tokens); still below plain on three prompts. MTP M4 rebased and rerun, k=3: p_min 0.8 story 0.894 (Q4_K_M) / 1.059 (Q4_0), math 1.252 / 1.629; p_min 0 story 0.665 / 0.864. The 1.3x prose target is still missed. Phone tests kernels:: 26/26 and transformer:: 2/2; MTP gemma_mtp 7/7 on the PC. |
 
 ## 1. Why
 
