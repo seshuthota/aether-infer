@@ -299,6 +299,59 @@ pub fn short_conv_rows(u: &[f32], weight: &[f32], state: &mut [f32], dim: usize,
 /// and 16 floats = one 64-byte line, so threads never write the same line.
 const ROW_BLOCK: usize = 16;
 
+/// Rows per pass up to which the few-row path runs instead of `smmla`: each
+/// group of four weight rows is read once and used for all tokens (the
+/// non-`smmla` row loop keeps it in L1 across them), with decode's
+/// activation format and arithmetic per row. Set by F3's measurement.
+const T_FEW: usize = 8;
+
+/// `T_FEW`, or a lower limit for an A/B run: `AETHER_FEW=0` sends every pass
+/// to the `smmla` path, `AETHER_FEW=2` only 2-token passes to the few-row one.
+/// Read once; a measurement aid, like `AETHER_DECODE_GUIDED`.
+fn few_limit() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("AETHER_FEW").ok().and_then(|v| v.parse().ok()).unwrap_or(T_FEW).min(T_FEW))
+}
+
+/// Runs `body` with `T` bound to the few-row count (`2..=T_FEW`), so the
+/// per-format kernels are monomorphized for one token count each.
+#[cfg(target_arch = "aarch64")]
+macro_rules! with_t {
+    ($t:expr, $body:block) => {
+        match $t {
+            2 => {
+                const T: usize = 2;
+                $body
+            }
+            3 => {
+                const T: usize = 3;
+                $body
+            }
+            4 => {
+                const T: usize = 4;
+                $body
+            }
+            5 => {
+                const T: usize = 5;
+                $body
+            }
+            6 => {
+                const T: usize = 6;
+                $body
+            }
+            7 => {
+                const T: usize = 7;
+                $body
+            }
+            8 => {
+                const T: usize = 8;
+                $body
+            }
+            _ => unreachable!("few rows: t in 2..=T_FEW"),
+        }
+    };
+}
+
 /// [`matmul`] split by output rows across `pool` (or on this thread when
 /// `pool` is `None` or has one thread). Each row's sum is computed exactly
 /// as in the single-threaded kernel, so the result is bit-identical.
@@ -746,9 +799,20 @@ fn group4(rows: [usize; 4], nb: usize) -> std::ops::Range<usize> {
 unsafe fn quant_rows_mmla(out: SharedOut, d: usize, r: std::ops::Range<usize>, w: &Weight, xp: &[neon_quant::PairQ8], t: usize) {
     let pairs = t.div_ceil(2);
     let nb = xp.len() / pairs;
+    let prof = crate::pool::profile::on();
+    let mut unpacked = 0u64;
     for i in r.clone().step_by(4) {
         let rows = [0, 1, 2, 3].map(|k| (i + k).min(r.end - 1));
-        let kb = is_k_quant(w).then(|| unpack_k4(w, rows, nb));
+        let kb = if is_k_quant(w) {
+            let t0 = prof.then(crate::pool::profile::now);
+            let kb = unpack_k4(w, rows, nb);
+            if let Some(t0) = t0 {
+                unpacked += crate::pool::profile::now() - t0;
+            }
+            Some(kb)
+        } else {
+            None
+        };
         let kb = kb.as_deref();
         // Full tiles of NP pairs, then one tile as wide as what is left.
         let mut p = 0;
@@ -766,6 +830,7 @@ unsafe fn quant_rows_mmla(out: SharedOut, d: usize, r: std::ops::Range<usize>, w
             }
         }
     }
+    crate::pool::profile::record("unpack_k4", unpacked);
 }
 
 /// One tile of [`quant_rows_mmla`]: rows `rows` × token pairs `p..p + P`
@@ -832,6 +897,98 @@ unsafe fn quant_rows(
     // Only the AArch64 decode kernels read the broadcast.
     #[cfg(not(target_arch = "aarch64"))]
     let _ = xb;
+    // A few rows: one weight group feeds every token before the next group
+    // is read, with decode's arithmetic per token (see `T_FEW`).
+    #[cfg(target_arch = "aarch64")]
+    if (2..=few_limit()).contains(&t) && has_dot4() && r.start.is_multiple_of(4) && r.end.is_multiple_of(4) {
+        let groups = r.start / 4..r.end / 4;
+        match w {
+            Weight::Q4_0x4(b) if !xb.is_empty() => {
+                for gr in groups {
+                    let g = &b[gr * nb..(gr + 1) * nb];
+                    with_t!(t, {
+                        let v = unsafe { neon_quant::gemv4_q4_0x4_t::<T>(g, nb, xb, xd) };
+                        for tt in 0..T {
+                            for k in 0..4 {
+                                // SAFETY: element (tt, 4·gr + k) is in this call's rows.
+                                unsafe { *out.ptr().add(tt * d + 4 * gr + k) = v[tt][k] };
+                            }
+                        }
+                    });
+                }
+                return;
+            }
+            Weight::Q5_0x4(b) if !xb.is_empty() => {
+                for gr in groups {
+                    let g = &b[gr * nb..(gr + 1) * nb];
+                    with_t!(t, {
+                        let v = unsafe { neon_quant::gemv4_q5_0x4_t::<T>(g, nb, xb, xd) };
+                        for tt in 0..T {
+                            for k in 0..4 {
+                                // SAFETY: element (tt, 4·gr + k) is in this call's rows.
+                                unsafe { *out.ptr().add(tt * d + 4 * gr + k) = v[tt][k] };
+                            }
+                        }
+                    });
+                }
+                return;
+            }
+            Weight::Q8_0x4(b) => {
+                for gr in groups {
+                    let g = &b[gr * nb..(gr + 1) * nb];
+                    with_t!(t, {
+                        let v = unsafe { neon_quant::gemv4_q8_0x4_t::<T>(g, nb, xq, xd) };
+                        for tt in 0..T {
+                            for k in 0..4 {
+                                // SAFETY: element (tt, 4·gr + k) is in this call's rows.
+                                unsafe { *out.ptr().add(tt * d + 4 * gr + k) = v[tt][k] };
+                            }
+                        }
+                    });
+                }
+                return;
+            }
+            Weight::Q4_Kx4(b) => {
+                if let Some(xk) = xk.filter(|xk| xk.len() >= t * nbk) {
+                    let wide = t >= 4 && neon_quant::has_i8mm();
+                    for gr in groups {
+                        let g = &b[gr * nbk..(gr + 1) * nbk];
+                        with_t!(t, {
+                            let xs: [&[BlockQ8_K]; T] = std::array::from_fn(|tt| &xk[tt * nbk..(tt + 1) * nbk]);
+                            let v =
+                                if wide { unsafe { neon_quant::mmla4_q4_k_x4_t::<T>(g, xs) } } else { unsafe { neon_quant::dot4_q4_k_q8_k_x4_t::<T>(g, xs) } };
+                            for tt in 0..T {
+                                for k in 0..4 {
+                                    // SAFETY: element (tt, 4·gr + k) is in this call's rows.
+                                    unsafe { *out.ptr().add(tt * d + 4 * gr + k) = v[tt][k] };
+                                }
+                            }
+                        });
+                    }
+                    return;
+                }
+            }
+            Weight::Q6_Kx4(b) => {
+                if let Some(xk) = xk.filter(|xk| xk.len() >= t * nbk) {
+                    for gr in groups {
+                        let g = &b[gr * nbk..(gr + 1) * nbk];
+                        with_t!(t, {
+                            let xs: [&[BlockQ8_K]; T] = std::array::from_fn(|tt| &xk[tt * nbk..(tt + 1) * nbk]);
+                            let v = unsafe { neon_quant::dot4_q6_k_q8_k_x4_t::<T>(g, xs) };
+                            for tt in 0..T {
+                                for k in 0..4 {
+                                    // SAFETY: element (tt, 4·gr + k) is in this call's rows.
+                                    unsafe { *out.ptr().add(tt * d + 4 * gr + k) = v[tt][k] };
+                                }
+                            }
+                        });
+                    }
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
     // Decode over the four-row repacked formats: the whole range in one
     // kernel call (`gemv_rows_*`), the same arithmetic as `dot4` per group.
     #[cfg(target_arch = "aarch64")]
@@ -899,7 +1056,7 @@ fn rows_block(len: usize, bytes: usize, threads: usize, t: usize) -> usize {
 fn decode_broadcast(ws: &[&Weight], xq: &[BlockQ8_0], t: usize, out: &mut Vec<i8>) {
     out.clear();
     #[cfg(target_arch = "aarch64")]
-    if t == 1 && has_dot4() && ws.iter().any(|w| matches!(w, Weight::Q4_0x4(_) | Weight::Q5_0x4(_))) {
+    if (t == 1 || t <= few_limit()) && has_dot4() && ws.iter().any(|w| matches!(w, Weight::Q4_0x4(_) | Weight::Q5_0x4(_))) {
         neon_quant::broadcast_q8_0_into(xq, out);
     }
     let _ = (ws, xq, t);
@@ -972,7 +1129,7 @@ pub fn linear_batch_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w:
     let Weight::F32(f) = w else {
         assert_eq!((x.len(), out.len()), (t * n, t * d), "shapes");
         #[cfg(target_arch = "aarch64")]
-        let mmla = t > 1 && has_mmla() && !matches!(w, Weight::IQ1_S(_));
+        let mmla = t > few_limit() && has_mmla() && !matches!(w, Weight::IQ1_S(_));
         #[cfg(not(target_arch = "aarch64"))]
         let mmla = false;
         // A K-quant-only product needs Q8_K, not Q8_0; the `smmla` prefill
@@ -981,13 +1138,17 @@ pub fn linear_batch_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w:
         let need_q8_k = !mmla && wants_q8_k(w, n);
         return with_acts(t, |a| {
             let one = [w];
+            let sp = crate::pool::profile::span("acts: quantize");
             a.fill(pool, x, t, need_q8_0, need_q8_k, if mmla { &[] } else { &one });
+            drop(sp);
             let (xq, xd) = (&a.xq, &a.xd);
             let xsum = (need_q8_0 && !mmla && matches!(w, Weight::Q1_0t(_) | Weight::Q2_0(_) | Weight::Q2_0t(_))).then(|| q8_0_sums(xq));
             let o = SharedOut(out.as_mut_ptr());
             #[cfg(target_arch = "aarch64")]
             if mmla {
+                let sp = crate::pool::profile::span("acts: interleave");
                 let xp = neon_quant::interleave_pairs(pool, xq, xd, t);
+                drop(sp);
                 match pool.filter(|p| p.threads() > 1) {
                     // SAFETY: each thread writes only its own rows of `out`.
                     Some(p) => p.for_blocks(d, crate::pool::block_size(d, p.threads(), ROW_BLOCK), &|r| unsafe { quant_rows_mmla(o, d, r, w, &xp, t) }),
@@ -1001,7 +1162,9 @@ pub fn linear_batch_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w:
             match pool.filter(|p| p.threads() > 1) {
                 // SAFETY: each thread writes only its own rows of `out`.
                 Some(p) => {
-                    let ps = pieces(&[(d, w.bytes())], p.threads(), t);
+                    // A few rows split like decode (few, long pieces), not
+                    // like a prefill (eight blocks a thread).
+                    let ps = pieces(&[(d, w.bytes())], p.threads(), if t == 1 || t <= few_limit() { 1 } else { t });
                     p.for_blocks(ps.len(), 1, &|r| {
                         for (_, rows) in ps[r].iter().cloned() {
                             unsafe { quant_rows(o, d, rows, w, n, xq, xd, xk, xsum.as_deref(), xb, t) }
@@ -1036,7 +1199,7 @@ pub fn linear_many_batch_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], 
     let p = p.unwrap();
     let n = x.len() / t;
     #[cfg(target_arch = "aarch64")]
-    let mmla = t > 1 && has_mmla() && !ws.iter().any(|w| matches!(w, Weight::IQ1_S(_)));
+    let mmla = t > few_limit() && has_mmla() && !ws.iter().any(|w| matches!(w, Weight::IQ1_S(_)));
     #[cfg(not(target_arch = "aarch64"))]
     let mmla = false;
     // Q8_0 is needed only for a non-K-quant matrix or the `smmla` prefill
@@ -1044,15 +1207,22 @@ pub fn linear_many_batch_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], 
     let need_q8_0 = mmla || ws.iter().any(|w| !wants_q8_k(w, n));
     let need_q8_k = !mmla && ws.iter().any(|w| wants_q8_k(w, n));
     with_acts(t, |a| {
+        let sp = crate::pool::profile::span("acts: quantize");
         a.fill(pool, x, t, need_q8_0, need_q8_k, if mmla { &[] } else { ws });
+        drop(sp);
         let (xq, xd) = (&a.xq[..], &a.xd[..]);
         let xsum = (!mmla && ws.iter().any(|w| matches!(w, Weight::Q1_0t(_) | Weight::Q2_0(_) | Weight::Q2_0t(_)) && !wants_q8_k(w, n))).then(|| q8_0_sums(xq));
         #[cfg(target_arch = "aarch64")]
-        let xp = mmla.then(|| neon_quant::interleave_pairs(pool, xq, xd, t));
+        let xp = mmla.then(|| {
+            let sp = crate::pool::profile::span("acts: interleave");
+            let xp = neon_quant::interleave_pairs(pool, xq, xd, t);
+            drop(sp);
+            xp
+        });
         let xk = need_q8_k.then_some(&a.xk[..]);
         let xb = &a.xb[..];
         let mats: Vec<(usize, usize)> = outs.iter().zip(ws).map(|(o, w)| (o.len() / t, w.bytes())).collect();
-        let pieces = pieces(&mats, p.threads(), t);
+        let pieces = pieces(&mats, p.threads(), if t == 1 || t <= few_limit() { 1 } else { t });
         let os: Vec<(SharedOut, usize)> = outs.iter_mut().map(|o| (SharedOut(o.as_mut_ptr()), o.len() / t)).collect();
         p.for_blocks(pieces.len(), 1, &|r| {
             for (k, rows) in pieces[r].iter().cloned() {
@@ -1415,6 +1585,15 @@ mod tests {
                     let mut many = vec![f32::NAN; t * ws[0]];
                     linear_batch_on(Some(&pool), &mut many, &x, &q, t);
                     assert_eq!(one, many, "{} {name}: threads changed the result", dir.display());
+                    // Several matrices on one input are each the one-matrix product.
+                    let mut o = [vec![f32::NAN; t * ws[0]], vec![f32::NAN; t * ws[0]], vec![f32::NAN; t * ws[0]]];
+                    {
+                        let mut outs: Vec<&mut [f32]> = o.iter_mut().map(|v| v.as_mut_slice()).collect();
+                        linear_many_batch_on(Some(&pool), &mut outs, &x, &[&q, &q, &q], t);
+                    }
+                    for (j, got) in o.iter().enumerate() {
+                        assert_eq!(got, &one, "{} {name}: matrix {j} of a many differs", dir.display());
+                    }
                     // Repacked four rows at a time (where the CPU uses it):
                     // the same `smmla` sums, so the same bits.
                     if repack_weights() {
@@ -1422,7 +1601,24 @@ mod tests {
                         for p in [None, Some(&pool)] {
                             let mut out = vec![f32::NAN; t * ws[0]];
                             linear_batch_on(p, &mut out, &x, &r, t);
-                            assert_eq!(one, out, "{} {name} {:?}: repacking changed the result", dir.display(), r.layout());
+                            let (_, rel) = max_errors(&out, &want);
+                            assert!(rel < 1e-6 * (ws[1] as f32).sqrt().max(4.0), "{} {name} {:?}: rel {rel:.2e}", dir.display(), r.layout());
+                            // The few-row path has its own arithmetic per layout (decode's);
+                            // above T_FEW both layouts still run the same `smmla` path.
+                            if t > T_FEW {
+                                assert_eq!(one, out, "{} {name} {:?}: repacking changed the result", dir.display(), r.layout());
+                            }
+                        }
+                        // A few rows must give each token exactly what decode gives it.
+                        let (d, n) = (ws[0], ws[1]);
+                        for k in 2..=t.min(T_FEW) {
+                            let mut few = vec![f32::NAN; k * d];
+                            linear_batch_on(Some(&pool), &mut few, &x[..k * n], &r, k);
+                            for tt in 0..k {
+                                let mut dec = vec![f32::NAN; d];
+                                linear_on(Some(&pool), &mut dec, &x[tt * n..(tt + 1) * n], &r);
+                                assert_eq!(&few[tt * d..(tt + 1) * d], &dec[..], "{} {name} t={k} token {tt}: few rows differ from decode", dir.display());
+                            }
                         }
                     }
                 }
@@ -1450,7 +1646,7 @@ mod tests {
                 let (xs, x) = read_npy(&dir.join("x.npy"));
                 let (t, n) = (xs[0], xs[1]);
                 #[cfg(target_arch = "aarch64")]
-                let prefill_q8_0 = t > 1 && has_mmla();
+                let prefill_q8_0 = t > T_FEW && has_mmla();
                 #[cfg(not(target_arch = "aarch64"))]
                 let prefill_q8_0 = false;
                 let bytes = |name: &str| std::fs::read(dir.join(format!("w_{name}.bin"))).unwrap();
@@ -1476,6 +1672,9 @@ mod tests {
                             linear_on(p, &mut one, &x[tt * n..(tt + 1) * n], &w);
                             let (_, rel) = max_errors(&one, &want_one[tt * d..(tt + 1) * d]);
                             assert!(rel < bound, "{} {name} token {tt}: rel {rel:.2e}", dir.display());
+                            if t <= T_FEW {
+                                assert_eq!(one, all[tt * d..(tt + 1) * d], "{} {name} t={t} token {tt}: few rows differ from decode", dir.display());
+                            }
                         }
                     }
                     #[cfg(target_arch = "aarch64")]
@@ -1824,7 +2023,7 @@ mod tests {
         for dir in &attention_cases() {
             let (q, k, v, want) = (arr(dir, "q"), arr(dir, "k"), arr(dir, "v"), arr(dir, "out"));
             let hs = q.len();
-            if hs != 64 && hs != 48 {
+            if hs != 64 && hs != 48 && hs != 256 && hs != 512 {
                 continue;
             }
             let n = k.len() / hs;
