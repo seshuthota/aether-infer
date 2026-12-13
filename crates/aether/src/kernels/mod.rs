@@ -318,7 +318,16 @@ fn few_cap() -> usize {
 /// K-quants and Q8_0x4 stay with few rows to 8 (Q4_K_M 77.8 against 188.9).
 fn few_limit(w: &Weight) -> usize {
     let n = few_cap();
-    if matches!(w, Weight::Q4_0x4(_) | Weight::Q5_0x4(_)) { n.min(3) } else { n }
+    match w {
+        Weight::Q4_0x4(_) | Weight::Q5_0x4(_) => n.min(3),
+        // The formats F1's kernels cover (the four-row layouts and their
+        // plain sources).
+        Weight::Q4_0(_) | Weight::Q5_0(_) | Weight::Q8_0(_) | Weight::Q8_0x4(_) | Weight::Q4_K(_) | Weight::Q6_K(_) | Weight::Q4_Kx4(_) | Weight::Q6_Kx4(_) => {
+            n
+        }
+        // Q1_0/Q2_0/IQ1_S keep their own path (their batched tests check it).
+        _ => 0,
+    }
 }
 
 /// The smallest [`few_limit`] of a shared-input group: a mixed group takes
