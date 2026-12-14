@@ -1,5 +1,4 @@
-# Disabled on the repository (gh workflow disable, 2026-11-14): GitHub's
-# runners cost money. scripts/ci-local.sh runs the same checks locally.
+# scripts/ci-local.sh runs the same checks locally.
 #
 # The host's checks on a fresh clone: the small models end to end, clippy,
 # and the Android cross-compile. The phone suite and the big-model checks

@@ -1,58 +1,139 @@
 # Aether
 
-An LLM inference engine written from scratch in Rust, for Snapdragon
-phones: the CPU (NEON / i8mm), the Adreno GPU (Vulkan compute) and the
-Hexagon NPU/DSP (HVX / HMX), in one library. There is no ggml underneath;
-every kernel is hand-written per architecture, and every model is checked
-against an external reference (PyTorch, Hugging Face `transformers` /
-`tokenizers`, llama.cpp) before its numbers are published.
+**An LLM inference engine written from scratch in Rust, built for phones.**
+One library drives all three compute units of a Snapdragon SoC: the CPU
+(NEON / i8mm), the Adreno GPU (Vulkan compute) and the Hexagon NPU
+(HVX / HMX). There is no ggml underneath. Every kernel is hand-written for
+its architecture, and every model is checked against an external reference
+(PyTorch, Hugging Face `transformers` / `tokenizers`, llama.cpp) before any
+of its numbers are published.
 
-**Status: 0.1.0, pre-release.** The engine runs and is verified end to end
-on the PC and on an iQOO 13 (Snapdragon 8 Elite); the public Rust API is
-still 0.x and will move around until 1.0. The C ABI
-(`crates/aether-capi/include/aether.h`) is the surface meant to stay
-stable.
+- **Text, vision and speech on the device:** chat and tool calls, image
+  chat, speech to text, text to speech, and full-duplex voice conversation.
+- **Faster than llama.cpp on most rows** measured on the same phone: Gemma 4
+  E2B decodes at 27.7 tok/s on the CPU against llama.cpp's 12.9 (tables
+  below, including the rows where llama.cpp wins).
+- **A 15B mixture-of-experts model in 3 GB of RAM:** MiniCPM5-15B-A2.5B with
+  its experts streamed from flash storage, 16 tok/s decode on the phone.
+- **Verified, not assumed:** ~450 tests; kernels against numpy/PyTorch
+  goldens, models against Hugging Face logits layer by layer, quantization
+  and perplexity against llama.cpp.
+- **Usable from any app:** a Rust API, a stable C ABI (`libaether.so`), an
+  Android library (AAR), and `aether serve`, an OpenAI-compatible server.
 
-## Install
+**Status: 0.1.0, pre-release.** Verified end to end on a PC and on an iQOO 13
+(Snapdragon 8 Elite). The Rust API is 0.x and will change before 1.0; the C
+ABI (`crates/aether-capi/include/aether.h`) is the surface meant to stay
+stable. Not on crates.io yet, and there are no prebuilt binaries: build from
+source.
 
-The library is the crate `aether-infer`; the code imports it as `aether`:
+How the engine was built, concept by concept and with every measurement, is
+written up on the companion site: <https://seshuthota.github.io/Aether/>
+(source: [seshuthota/Aether](https://github.com/seshuthota/Aether)).
 
-```toml
-[dependencies]
-aether-infer = "0.1"                                     # CPU
-# aether-infer = { version = "0.1", features = ["vulkan"] }   # + Adreno / Vulkan GPU, needs glslc to build
-```
+## What it runs
 
-Rust 1.98 or newer. Each release on GitHub also carries the CLI with
-`libaether.so` and `aether.h` for Android arm64, Linux arm64 and Linux
-x86-64 (built with `vulkan`), the Android library as an `.aar`, and
-`SHA256SUMS`. The Hexagon DSP backend is built from source with your own
-Hexagon SDK (`docs/backends.md`). On x86 the kernels are scalar: correct,
-and slow.
+| Capability | Models | Backends |
+| --- | --- | --- |
+| Text chat, tool calls | Gemma 4 E2B, Gemma 3 (270M, 1B), LFM3-1.7B, Qwen3.5, Qwen3 (0.6B, 1.7B), Qwen2.5, Llama 3.2 (1B, 3B), SmolLM2, llama2.c | CPU for all; GPU and DSP for Gemma 4, LFM3, Qwen2.5, SmolLM2 |
+| Mixture of experts | MiniCPM5-15B-A2.5B, experts streamed from flash with a learned read-ahead predictor | CPU |
+| 1-bit and ternary weights | PrismML Bonsai (ggml `Q1_0`, `Q2_0`) | CPU |
+| Image chat | LFM3-VL (Qwen3.5's vision encoder for typed decisions) | CPU, GPU, DSP |
+| Speech to text | Whisper (tiny, base, small; timestamps, long audio), Moonshine Streaming (tiny, small) | CPU; Whisper also on the GPU and DSP |
+| Text to speech | Qwen3-TTS 0.6B (nine voices, streamed audio) | CPU |
+| Full-duplex voice | LFM3-Audio-2B: listens and speaks at the same time | CPU, GPU, DSP |
+| Typed decisions | choice / score / yes-no with calibrated probabilities from one forward pass | CPU |
+
+Formats: f32, f16, bf16, Q8_0, Q4_0, Q5_0, the K-quants Q4_K and Q6_K
+(Q4_K_M), and Q1_0 / Q2_0. Read from GGUF files (including Hugging Face's
+`convert_hf_to_gguf.py` output), Hugging Face checkpoint directories
+(`config.json` + `tokenizer.json` + safetensors, quantized at load time with
+`-q`) and llama2.c `.bin` files. Chat templates are read from the model and
+match `apply_chat_template` in text and token ids.
+
+## Measured against llama.cpp
+
+iQOO 13 (Snapdragon 8 Elite), both engines on the same phone with the same
+flags (`-p 64,256,512 -n 128 -d 0,512 -r 5`), rounds in alternating engine
+order, the SoC cooled below 45 °C before every run. Median tok/s, measured
+2026-11-06/07 (llama.cpp `d02b4c0d6` on the CPU, `d00685831` OpenCL on the
+GPU). Method: [`docs/benchmarks.md`](docs/benchmarks.md); full tables with
+min–max:
+[`Aether/results/release/`](https://github.com/seshuthota/Aether/blob/main/results/release/README.md).
+
+**CPU** (6 threads, cores 2–7):
+
+| model | prompt 512 (aether / llama.cpp) | decode 128 (aether / llama.cpp) |
+| --- | --- | --- |
+| Qwen2.5-0.5B Q4_0 | 674 / **730** | 180.5 / 182.9 |
+| Qwen2.5-0.5B Q4_K_M | **482** / 168 | **113.4** / 94.7 |
+| LFM3-1.7B Q4_K_M | 132.6 / **139.1** | **45.7** / 41.6 |
+| Gemma 4 E2B Q4_K_M | **75.6** / 36.3 | **27.7** / 12.9 |
+
+**Adreno 830 GPU** (aether's Vulkan, llama.cpp's OpenCL with `-ngl 99`):
+
+| model | prompt 512 (aether / llama.cpp) | decode 128 (aether / llama.cpp) |
+| --- | --- | --- |
+| Qwen2.5-0.5B Q4_0 | **1315** / 1199 | **91.0** / 59.4 |
+| Qwen2.5-0.5B Q4_K_M | **959** / 124 | **72.1** / 9.8 |
+
+Where llama.cpp is faster, the table says so: its CPU prompt on Qwen Q4_0
+(by about 8 % at 512 tokens) and on LFM3 (5–29 %, most at short prompts).
+The GPU Q4_K_M rows compare against an OpenCL build without a fast Q4_K
+path.
+
+**Hexagon NPU** (aether only: llama.cpp's Hexagon build aborts on this phone
+and cannot load Gemma 4):
+
+- Qwen2.5-0.5B Q4_0: prompt 755 tok/s (241 tokens, HMX), decode 123 tok/s
+  ([phase-l5](https://github.com/seshuthota/Aether/blob/main/results/phase-l5.md)).
+- Gemma 4 E2B Q4_0: prompt 193 tok/s at 128 tokens, decode 24.5 tok/s
+  ([phase-gemma4](https://github.com/seshuthota/Aether/blob/main/results/phase-gemma4.md)).
+- LFM3-1.7B Q4_K_M: prompt 370 tok/s at 192 tokens (HMX), decode 26 tok/s;
+  perplexity 24.8266 against llama.cpp's 24.8278
+  ([phase-lfm3-devices](https://github.com/seshuthota/Aether/blob/main/results/phase-lfm3-devices.md)).
+
+**MiniCPM5-15B-A2.5B** (MoE, 2026-12-10): with a 3 GB memory budget and the
+experts read from flash on demand, decode runs at 16.0 tok/s (12.3 tok/s at
+2 GB); memory-mapped, aether decodes at 20.2 tok/s against llama.cpp's 12.3.
+Decode is now bound by flash bandwidth (2.9 of 3.5 GB/s)
+([`plans/minicpm5-moe.md`](plans/minicpm5-moe.md)).
+
+## What is verified
+
+- Every kernel against numpy / PyTorch goldens; every model against Hugging
+  Face's logits layer by layer; quantization formats, perplexity and KL
+  divergence against llama.cpp.
+- CPU: all models above, all formats, NEON + i8mm fast paths, threading.
+- GPU (Vulkan, Adreno 830): Qwen2.5 / SmolLM2, Llama-style models, Gemma 4
+  E2B and LFM3-1.7B; Q4_0 and Q4_K_M.
+- NPU (Hexagon v79): Qwen2.5, SmolLM2, Gemma 4 E2B and LFM3-1.7B on the phone,
+  checked for perplexity and KL against the GPU and llama.cpp's CPU; the
+  attention and element-wise kernels also on the SDK simulator.
+- Whisper: features, every encoder and decoder block, logits, greedy tokens,
+  timestamps and long-form segments against `transformers`.
+- Engine code is original: other engines are used only as references to
+  check numbers against, never as code to copy.
 
 ## Quick start
 
-Built and run on the phone or the PC. Model files are not shipped:
-`tools/fetch_models.sh qwen2.5` fetches Qwen2.5-0.5B-Instruct from
-Hugging Face (`Qwen/Qwen2.5-0.5B-Instruct`) and makes the GGUF with
-llama.cpp's converter; `tools/fetch_models.sh stories15m` fetches
-stories15M and its `tokenizer.bin` from llama2.c's repository.
+```sh
+git clone https://github.com/seshuthota/aether-infer && cd aether-infer
+cargo build --release                    # CPU only; add --features vulkan for the Adreno GPU
 
-```
-cargo build --release
+tools/fetch_models.sh qwen2.5            # fetches Qwen2.5-0.5B-Instruct and makes a GGUF
 ./target/release/aether run -m qwen2.5-0.5b-q4_0.gguf -cnv -p "Why is the sky blue?" --temp 0 -n 128 -t 6
 ./target/release/aether bench -m qwen2.5-0.5b-q4_0.gguf -p 256 -n 128 -t 6
-./target/release/aether perplexity -m qwen2.5-0.5b-q4_0.gguf -f wiki.test.raw -c 512
-./target/release/aether stories15M.bin -i "Once upon a time" -n 256
+./target/release/aether serve -m qwen2.5-0.5b-q4_0.gguf          # OpenAI-compatible server
 ```
 
-The subcommands take llama.cpp's flags (`aether run` as
-`llama-completion`, `bench` as `llama-bench`, `perplexity`, `quantize`,
-`imatrix`), so a llama.cpp command line carries over by its name:
-[docs/llama-cpp-migration.md](docs/llama-cpp-migration.md) has the pairs
-and the differences. The bare `aether MODEL` form keeps llama2.c's flags.
+Rust 1.98 or newer. On x86 the kernels are scalar: correct, but slow. The
+engine is built for ARM64. The subcommands (`run`, `bench`, `perplexity`,
+`quantize`, `imatrix`, `serve`, `transcribe`) take llama.cpp's and
+whisper.cpp's flags, so existing command lines carry over:
+[`docs/llama-cpp-migration.md`](docs/llama-cpp-migration.md).
 
-From Rust:
+From Rust (add `aether-infer = { git = "https://github.com/seshuthota/aether-infer" }`):
 
 ```rust
 use aether::{Backend, GenerateOptions, LoadOptions, Model};
@@ -72,167 +153,61 @@ fn main() -> Result<(), aether::Error> {
 }
 ```
 
-`Backend::Gpu`, `Backend::GpuWithCpuPrompt { cores }` and `Backend::Dsp`
-select the other backends; a build without their feature returns an
-`ErrorKind::Unsupported` error. `emit` receives bytes, not text, because a
-character can be split across tokens.
+`Backend::Gpu`, `Backend::Dsp` and `Backend::GpuWithCpuDecode` (prompt on the
+GPU, decode on the CPU) select the other backends. A build without their
+feature returns `ErrorKind::Unsupported`.
 
-## Examples
+## Building for a phone
 
-Runnable examples, and the experiments and benchmarks the numbers in this
-repository came from:
+- `vulkan`: needs `glslc` at build time (on PATH or from the NDK) and a
+  Vulkan loader at run time.
+- `hexagon`: needs your own Hexagon SDK and `qaic` (see
+  [`docs/backends.md`](docs/backends.md)). Unsigned DSP modules load on some
+  devices only, so the CPU and GPU are the portable paths.
+- Copy `.cargo/config.toml.example` to `.cargo/config.toml` and set your NDK
+  path: it sets the Android linker and runs tests on the phone through
+  `scripts/adb-run.sh`. Always benchmark with `--release`.
 
-```
-cargo run --release -p aether-infer --example generate -- testdata/models/stories15M/stories15M.bin "Once upon a time"
-cargo run --release -p aether-infer --example chat -- testdata/models/Qwen2.5-0.5B-Instruct "Why is the sky blue?" [--gpu | --dsp] [--cores 2-7]
-cargo run --release -p aether-infer --example logits -- testdata/models/Qwen2.5-0.5B-Instruct "The capital of France is"
-cc -O2 -Icrates/aether-capi/include crates/aether-capi/examples/c/smoke.c -Ltarget/release -laether -o smoke
-LD_LIBRARY_PATH=target/release ./smoke testdata/models/stories15M/stories15M.bin "Once upon a time"
-```
+## Documentation
 
-`generate` is greedy decoding with the reply streamed out; `chat` sets the
-family's chat template and a system message, and takes the backend as an
-option; `logits` is the low-level loop (`Session::eval`, then a sampler of
-your own) with the five likeliest tokens at each step;
-`crates/aether-capi/examples/c/smoke.c` and `logits.c` are the same engine
-through `crates/aether-capi/include/aether.h`.
-`--gpu` and `--dsp` want a GGUF (`tools/fetch_models.sh gguf` makes the
-Q4_0 and Q8_0 files with llama.cpp's tools); the CPU path loads the
-Hugging Face checkpoint above as it is.
+| Topic | Doc |
+| --- | --- |
+| Build, fetch a model, first run | [Getting started](docs/getting-started.md) |
+| Coming from llama.cpp | [Migration](docs/llama-cpp-migration.md) |
+| OpenAI-compatible server | [`aether serve`](docs/serve.md) |
+| Tool calls | [Tools](docs/tools.md) |
+| Images in chat | [Vision](docs/vision.md) |
+| Speech to text / text to speech | [Speech](docs/speech.md), [TTS](docs/text-to-speech.md) |
+| Full-duplex voice | [Duplex](docs/duplex.md) |
+| Typed decisions | [Decision models](docs/decision.md) |
+| CPU, GPU and NPU backends | [Backends](docs/backends.md) |
+| Internals | [Architecture](docs/architecture.md) |
+| C ABI for apps and bindings | [C API](docs/c-api.md) |
+| Numbers and how to rerun them | [Benchmarks](docs/benchmarks.md) |
 
-## Models
+## Repository layout
 
-| Family | Tested with | Notes |
-| --- | --- | --- |
-| llama2.c | stories15M | llama2.c `.bin` weights + `tokenizer.bin`; BOS ends the story |
-| Llama 3.2 | 1B, 3B Instruct | `llama` files with `llama3` RoPE frequency scaling; byte-level BPE with a BOS |
-| SmolLM2 | 135M, 360M | byte-level BPE, ChatML |
-| Qwen2.5 | 0.5B | byte-level BPE, ChatML; also the base (non-chat) models |
-| Qwen3 | 0.6B, 1.7B | `qwen3`: Qwen2 without q/k/v biases, an RMSNorm per head on Q and K; thinking-mode template |
-| Supra2.5 | 65M Pro Instruct | `qwen3` with a 16k vocabulary and a 512-token context; plain ChatML. The published GGUFs mislabel their pre-tokenizer: use the re-labelled copies from `tools/supra_gguf.py` ([`plans/supra.md`](plans/supra.md)) |
-| LFM3 | 1.7B | hybrid conv / attention layers; ChatML with a reasoning turn |
-| Gemma 4 | E2B (text) | SentencePiece-style BPE, per-layer head sizes and a sliding window |
-| Gemma 3 | 270M, 1B Instruct | `gemma3`: 5 local layers to 1 global, two RoPE bases (10^4 local, 10^6 global), no KV sharing or per-layer table, no logit softcap |
-| Whisper | tiny, base (small loads) | speech to text: log-mel front end, encoder-decoder, timestamps and long audio; HF checkpoint directories, CPU ([`docs/speech.md`](docs/speech.md)) |
-
-Formats: f32, f16, bf16, Q8_0, Q4_0 and Q5_0, plus the K-quants Q4_K and
-Q6_K (Q4_K_M), read from GGUF files or made at load time (`-q`) from a
-Hugging Face checkpoint. GGUF (including Hugging Face's
-`convert_hf_to_gguf.py` output), Hugging Face checkpoint directories
-(`config.json` + `tokenizer.json` + safetensors) and llama2.c `.bin`.
-
-## Backends, measured
-
-iQOO 13 (Snapdragon 8 Elite), against llama.cpp on the same phone, by the
-method in [`docs/benchmarks.md`](docs/benchmarks.md): `aether bench` and
-`llama-bench` with the same flags (`-p 64,256,512 -n 128 -d 0,512 -r 5`),
-rounds in opposite engine order, cooled below 45 °C before every run.
-Median tok/s over every repetition (2026-11-06/07; llama.cpp `d02b4c0d6` on
-the CPU, `d00685831` OpenCL on the GPU; full tables with min–max in
-[`results/release/`](https://github.com/seshuthota/Aether/blob/main/results/release/README.md)).
-
-**CPU** (6 threads, cores 2–7):
-
-| model | prompt 512 (aether / llama.cpp) | decode 128 (aether / llama.cpp) |
-| --- | --- | --- |
-| Qwen2.5-0.5B Q4_0 | 674 / **730** | 180.5 / 182.9 |
-| Qwen2.5-0.5B Q4_K_M | **482** / 168 | **113.4** / 94.7 |
-| LFM3-1.7B Q4_K_M | 132.6 / **139.1** | **45.7** / 41.6 |
-| Gemma 4 E2B Q4_K_M | **75.6** / 36.3 | **27.7** / 12.9 |
-
-**Adreno 830 GPU** (aether's Vulkan, llama.cpp's OpenCL with `-ngl 99`):
-
-| model | prompt 512 (aether / llama.cpp) | decode 128 (aether / llama.cpp) |
-| --- | --- | --- |
-| Qwen2.5-0.5B Q4_0 | **1315** / 1199 | **91.0** / 59.4 |
-| Qwen2.5-0.5B Q4_K_M | **959** / 124 | **72.1** / 9.8 |
-
-**Hexagon DSP** (aether only: llama.cpp's Hexagon build aborts on this phone
-and cannot load Gemma 4). Qwen2.5-0.5B Q4_0: prompt 755 tok/s (241
-tokens, HMX), decode 123 tok/s
-([phase-l5](https://github.com/seshuthota/Aether/blob/main/results/phase-l5.md)). Gemma 4 E2B Q4_0: prompt 193 tok/s at 128
-tokens, decode 24.5 tok/s ([phase-gemma4](https://github.com/seshuthota/Aether/blob/main/results/phase-gemma4.md)).
-LFM3-1.7B Q4_K_M: prompt 370 tok/s at 192 tokens (HMX), decode 26 tok/s,
-PPL 24.8266 (decode) / 24.8928 (HMX prompt) against llama.cpp's 24.8278
-([phase-lfm3-devices](https://github.com/seshuthota/Aether/blob/main/results/phase-lfm3-devices.md)).
-
-LFM3 on the Adreno 830 GPU: decode 24.7 tok/s (Q4_K_M, 1.1 GB a token)
-and a prompt pass of 52 tok/s, slower than the phone's CPU for the same
-reason; its 8-chunk PPL 18.3443 / KL 0.09268 and Q8_0 17.2892 / 0.000704
-are in `phase-lfm3-devices.md`.
-
-Where llama.cpp is faster, it says so above: its CPU prompt on Qwen Q4_0
-(by about 8 % at 512 tokens) and on LFM3 (5–29 %, most at short
-prompts). Decode is level on Qwen Q4_0 and ours elsewhere. Gemma 4 on the
-Adreno (19.2 tok/s decode) is slower than on the CPU, so the CPU or the
-DSP is the backend to use for it. The Q4_K_M rows on the GPU compare
-against an OpenCL build without a fast Q4_K path.
-
-## What is verified
-
-- Every kernel against numpy / PyTorch goldens; models against Hugging
-  Face's own logits at each step; quantization formats, perplexity and KL
-  against llama.cpp.
-- CPU: all models above, all formats, NEON + i8mm fast paths, threads.
-- GPU (Vulkan): Qwen2.5/SmolLM2, Llama-style, Gemma 4 E2B and LFM3-1.7B,
-  on an Adreno 830; Q4_0 and Q4_K_M (LFM3 also Q8_0/QAD-Q4_0).
-- DSP (Hexagon v79): Qwen2.5, SmolLM2, Gemma 4 E2B and LFM3-1.7B on the
-  phone (Gemma 4 Q4_0 and LFM3: perplexity and KL against the GPU and
-  llama.cpp's CPU, `plans/gemma4-close.md`, `plans/lfm3-devices.md`); its
-  attention and element-wise kernels also on the SDK simulator.
-- Whisper: features, every encoder and decoder block, logits, greedy
-  tokens, timestamps and long-form segments against transformers.
-- A C ABI (`crates/aether-capi/include/aether.h`, `libaether.so`) and an
-  Android sample app.
-
-## Repository
-
-A small Cargo workspace:
-
-- `crates/aether/` — the library (`src/`, with `shaders/` and `dsp/` built by
-  its `build.rs`): `format`, `tokenizer`, `model`, `session` and `kernels`;
-  `src/api.rs` is the public `Model` / `Backend` / `Session` API (the rest
-  is internal), and `examples/` holds the `generate`, `chat` and `logits`
-  examples above.
-- `crates/aether-capi/` — the C ABI (`src/lib.rs`, `include/aether.h`), built
-  as `libaether.so`.
-- `crates/aether-cli/` — the `aether` binary (`run`, `bench`, `perplexity`,
-  `quantize`, `imatrix` with llama.cpp's flags, and the llama2.c-style bare
-  form), and the older `aether-quantize` and `aether-imatrix`.
-- `bench/` — the micro-benchmarks and llama.cpp comparisons behind the
-  published numbers (`bench_suite` among them), as examples of the
-  `aether-bench` package.
-- `android/` — the sample chat app (Kotlin + a JNI shim) on top of
-  `libaether.so`.
-- `tools/` — the Python reference generators that produce the goldens.
-- `scripts/` — the phone runner and the session scripts.
-- `docs/` — getting started, moving from llama.cpp, backends, architecture,
-  the C API, benchmarks.
-- `plans/` — the engine's own plans.
-
-This is the engine half of a two-part project: how it was built, step by
-step with the measurements, is at
-<https://seshuthota.github.io/Aether/>.
-
-## Building
-
-Default is CPU only and builds on any Rust target. Optional features:
-
-- `vulkan` — needs `glslc` at build time (PATH or the NDK's) and a Vulkan
-  loader at run time;
-- `hexagon` — needs the Hexagon SDK and `qaic` (`build.rs`); unsigned
-  modules load on some devices only, so CPU and GPU are the portable paths.
-
-On the phone, `.cargo/config.toml` sets the NDK linker and
-`scripts/adb-run.sh` as the test runner (copy
-`.cargo/config.toml.example`). Always benchmark with `--release`.
+- `crates/aether/`: the library. `src/api.rs` is the public `Model` /
+  `Backend` / `Session` API; formats, tokenizers, models and kernels are
+  internal. `shaders/` (Vulkan) and `dsp/` (Hexagon) are built by `build.rs`.
+- `crates/aether-capi/`: the C ABI, built as `libaether.so` with
+  `include/aether.h`.
+- `crates/aether-cli/`: the `aether` binary.
+- `android/`: the Android library (AAR) and a sample chat app. The full app
+  built on the engine is [aether-chat](https://github.com/seshuthota/aether-chat).
+- `bench/`: the micro-benchmarks and the llama.cpp comparisons behind every
+  published number.
+- `tools/`: Python generators for the reference outputs the tests check
+  against.
+- `plans/`: the design notes and measurements for each feature, written as
+  the work was done.
 
 ## License
 
-MIT OR Apache-2.0, at your option — see `LICENSE-MIT` and
-`LICENSE-APACHE`. The Unicode tables generated into
-`crates/aether/src/tokenizer/unicode_tables.rs` come from the Unicode Character
-Database and are covered by `LICENSE-UNICODE` (Unicode License V3).
+MIT OR Apache-2.0, at your option: see `LICENSE-MIT` and `LICENSE-APACHE`.
+The Unicode tables in `crates/aether/src/tokenizer/unicode_tables.rs` come
+from the Unicode Character Database (`LICENSE-UNICODE`).
 
-Model files are never shipped; each model keeps its own license (Gemma has
-its own terms of use).
+Model weights are never shipped; each model keeps its own license (Gemma has
+its own terms of use, and LFM3-Audio's full-duplex weights are licensed for
+non-commercial use only).
