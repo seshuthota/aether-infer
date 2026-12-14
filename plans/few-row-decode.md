@@ -1,7 +1,8 @@
 # Few-row decode: a 2-8 token pass that costs about one token
 
 Status: **F0, F3 and F4 done; F1 and F2 stopped at section 5** (2026-12-13). Follows from `plans/gemma4-mtp.md`, whose M0 and M4
-found that the check pass, not the draft head, is what keeps speculative decoding from paying on the phone.
+found that the check pass, not the draft head, is what keeps speculative decoding from paying on the phone. G1/G3
+follow-ups measured 2026-12-14 (section 3).
 
 | step | what | status |
 | --- | --- | --- |
@@ -125,6 +126,21 @@ than before on either file (table in the results).
    `model::transformer::`.
 
 **Stop and report** with the table. The MTP plan's M6 waits for the user's call on those numbers.
+
+### Follow-ups (2026-12-14): end to end, and llama.cpp's own C(n)
+
+Two measurements the F4 numbers raised, with no code change:
+
+- **G1, main against this branch, phone** (`../Aether/results/few-row-decode/g1-summary.md`): `aether bench`
+  512-token prefill and 128-token decode, both files, alternating legs at one clock rung, repeats for noise.
+  Prefill: Q4_K_M +1.8 % / +2.5 % (main repeat spread 1.17 %), Q4_0 +2.1 % with one 9 %-low main repeat and
+  otherwise -1.2 % / +2.6 %. Decode: 0.935-1.069 across rungs, inside the 4.8-8.6 % same-build repeat spread,
+  no consistent change. Plain decode and prefill are not slower beyond noise.
+- **G3, llama.cpp's C(2) and C(4)** (`../Aether/results/few-row-decode/g3-summary.md`): `llama-bench`
+  `e5cd6e34b`, same Q4_K_M/Q4_0 files, cores 2-7, f32 K/V, no flash attention, position 256. At the fixed
+  1.5552/1.6896 rung: Q4_0 1.37 / 1.48, Q4_K_M 1.31 / 1.69; higher fixed rungs 1.23 / 1.46 and 1.20 / 1.53.
+  llama.cpp is 10-45 % below our C(4) but still above the 1.3 target, and its `pp` batch computes logits for
+  the last row only, so it is a lower bound.
 
 ### Side task (any time, PC): the MTP acceptance gap
 
