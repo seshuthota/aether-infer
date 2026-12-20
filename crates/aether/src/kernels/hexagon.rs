@@ -251,14 +251,14 @@ impl Dsp {
     /// shared memory, in the DSP kernel's layout: groups of 32 rows (the
     /// last padded with zeros); per group and block, four 128-byte vectors
     /// whose 32-bit lane j holds 4 quant bytes of row j (vector k: bytes
-    /// 4k..4k+3 of the block), then a vector of the 32 rows' f32 scales.
+    /// 4k..4k+3 of the block), and after every two blocks a vector of their
+    /// fp16 scales (dsp/qx_hvx.h).
     pub fn q4_0_matrix(&self, blocks: &[BlockQ4_0], rows: usize) -> Result<DspMatQ4_0> {
         assert!(rows > 0 && blocks.len().is_multiple_of(rows));
         let nb = blocks.len() / rows;
-        let groups = rows.div_ceil(32);
-        let mut buf = self.shared(groups * nb * 640)?;
+        let mut buf = self.shared(q4_0_bytes(rows, nb))?;
         repack_q4_0(blocks, rows, buf.as_mut_slice::<u8>());
-        self.call(REFRESH, &[&words(&[buf.fd as u32, (groups * nb * 640) as u32])], &mut [])?;
+        self.call(REFRESH, &[&words(&[buf.fd as u32, q4_0_bytes(rows, nb) as u32])], &mut [])?;
         Ok(DspMatQ4_0 { buf, rows, nb })
     }
 
@@ -436,11 +436,9 @@ impl Dsp {
 /// Writes `rows` rows of Q4_0 `blocks` in the DSP kernel's layout
 /// ([`Dsp::q4_0_matrix`]) into `out` (at least [`q4_0_bytes`] long).
 pub fn repack_q4_0(blocks: &[BlockQ4_0], rows: usize, out: &mut [u8]) {
-    let nb = blocks.len() / rows;
-    repack_pieces::<5>(rows, nb, out, |r, b| {
-        let blk = &blocks[r * nb + b];
-        let w = |k: usize| -> [u8; 4] { blk.qs[4 * k..4 * k + 4].try_into().unwrap() };
-        [w(0), w(1), w(2), w(3), f16_to_f32(blk.d).to_le_bytes()]
+    repack_pairs(DspFormat::Q4_0, blocks, rows, out, |blk, q| {
+        q.iter_mut().enumerate().for_each(|(k, q)| *q = word(&blk.qs, k));
+        blk.d
     });
 }
 
@@ -461,7 +459,7 @@ pub fn q8_0_layout(x: &[BlockQ8_0], out: &mut [u8]) {
 
 /// Bytes of a Q4_0 matrix in the DSP kernel's layout.
 pub fn q4_0_bytes(rows: usize, nb: usize) -> usize {
-    rows.div_ceil(32) * nb * 640
+    DspFormat::Q4_0.bytes(rows, nb)
 }
 
 /// The weight formats of the DSP's products (dsp/qx_hvx.h's `F_` enum).
@@ -488,15 +486,22 @@ impl DspFormat {
         }
     }
 
-    /// Vectors of 128 bytes per 32-value piece of a 32-row group
-    /// (dsp/qx_hvx.h's `piece_vectors`).
-    pub fn piece_vectors(self) -> usize {
-        [5, 6, 9, 6, 10][self as usize]
+    /// Whether it is a K-quant, whose scales are per GGUF block of 8
+    /// pieces (dsp/qx_hvx.h's `is_k`).
+    fn is_k(self) -> bool {
+        matches!(self, DspFormat::Q4_K | DspFormat::Q6_K)
+    }
+
+    /// Vectors of 128 bytes per 32-row group of `nb` 32-value pieces
+    /// (dsp/qx_hvx.h's `group_vectors`): each piece's quants, and the
+    /// scales, one vector per two pieces or five per block.
+    pub fn group_vectors(self, nb: usize) -> usize {
+        nb * [4, 5, 8, 4, 8][self as usize] + if self.is_k() { nb.div_ceil(8) * 5 } else { nb.div_ceil(2) }
     }
 
     /// Bytes of a matrix of `rows` rows of `nb` pieces in its DSP layout.
     pub fn bytes(self, rows: usize, nb: usize) -> usize {
-        rows.div_ceil(32) * nb * self.piece_vectors() * 128
+        rows.div_ceil(32) * self.group_vectors(nb) * 128
     }
 
     /// Whether a descriptor format has an HMX tile dequantizer. The five
@@ -506,31 +511,44 @@ impl DspFormat {
     }
 }
 
-/// Writes the pieces of a matrix of `rows` rows of `nb` pieces in the
-/// DSP's layout of 32-row groups (dsp/qx_hvx.h): `piece(row, b)` gives
-/// row's 4-byte word in each of the V vectors of piece b. Rows past the
-/// last of a group are zeros.
-fn repack_pieces<const V: usize>(rows: usize, nb: usize, out: &mut [u8], piece: impl Fn(usize, usize) -> [[u8; 4]; V] + Sync) {
-    // Each group of 32 rows is one contiguous run of `nb` tiles: the
-    // groups go to the cores in turn (a 1.4 GB model took 20 s on one
-    // phone core), each tile built in a local buffer and written once.
-    let group = nb * V * 128;
+/// Bytes 4k .. 4k + 4: slot k's word.
+fn word(b: &[u8], k: usize) -> [u8; 4] {
+    b[4 * k..4 * k + 4].try_into().unwrap()
+}
+
+/// Writes a matrix of `rows` rows of `nb` pieces in the DSP's layout of
+/// 32-row groups (dsp/qx_hvx.h), a chunk of up to `span` pieces at a time:
+/// `chunk(row, b, words)` gives row's 4-byte word in each vector of the
+/// chunk that starts at piece b. Rows past the last of a group are zeros.
+fn repack_chunks(fmt: DspFormat, rows: usize, nb: usize, span: usize, out: &mut [u8], chunk: impl Fn(usize, usize, &mut [[u8; 4]]) + Sync) {
+    // Each group of 32 rows is one contiguous run of chunks: the groups go
+    // to the cores in turn (a 1.4 GB model took 20 s on one phone core),
+    // each chunk built in a local buffer and written once.
+    let group = fmt.group_vectors(nb) * 128;
     let groups = rows.div_ceil(32);
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(groups).max(1);
     let chunks = std::sync::Mutex::new(out[..groups * group].chunks_mut(group).enumerate());
     let work = || {
-        let mut tile = vec![0u8; V * 128];
+        let most = fmt.group_vectors(span);
+        let (mut tile, mut words) = (vec![0u8; most * 128], vec![[0u8; 4]; most]);
         loop {
             let next = chunks.lock().unwrap().next();
-            let Some((g, out)) = next else { break };
-            for b in 0..nb {
+            let Some((g, mut out)) = next else { break };
+            for b in (0..nb).step_by(span) {
+                let v = fmt.group_vectors(span.min(nb - b));
+                let (words, tile) = (&mut words[..v], &mut tile[..v * 128]);
                 for j in 0..32 {
-                    let words = if 32 * g + j < rows { piece(32 * g + j, b) } else { [[0; 4]; V] };
+                    words.fill([0; 4]);
+                    if 32 * g + j < rows {
+                        chunk(32 * g + j, b, words);
+                    }
                     for (v, w) in words.iter().enumerate() {
                         tile[128 * v + 4 * j..][..4].copy_from_slice(w);
                     }
                 }
-                out[b * V * 128..][..V * 128].copy_from_slice(&tile);
+                let (to, rest) = out.split_at_mut(tile.len());
+                to.copy_from_slice(tile);
+                out = rest;
             }
         }
     };
@@ -542,73 +560,86 @@ fn repack_pieces<const V: usize>(rows: usize, nb: usize, out: &mut [u8], piece: 
     });
 }
 
+/// [`repack_chunks`] for the formats whose blocks are one piece with one
+/// fp16 scale: `piece(block, words)` writes a row's words of its quant
+/// vectors and returns the scale's bits. Two pieces' quants, then their
+/// scales in one vector.
+fn repack_pairs<B: Sync>(fmt: DspFormat, blocks: &[B], rows: usize, out: &mut [u8], piece: impl Fn(&B, &mut [[u8; 4]]) -> u16 + Sync) {
+    let nb = blocks.len() / rows;
+    repack_chunks(fmt, rows, nb, 2, out, |r, b, words| {
+        let (scales, quants) = words.split_last_mut().unwrap();
+        let m = 2.min(nb - b);
+        let v = quants.len() / m;
+        for (i, q) in quants.chunks_exact_mut(v).enumerate() {
+            scales[2 * i..][..2].copy_from_slice(&piece(&blocks[r * nb + b + i], q).to_le_bytes());
+        }
+    });
+}
+
 /// Writes `rows` rows of weight `w` (Q4_0, Q5_0, Q8_0, Q4_K or Q6_K) in
 /// the DSP's layout of its format (dsp/qx_hvx.h) into `out` (at least
-/// [`DspFormat::bytes`] long). Scales are stored as f32: f16 ones as they
-/// are, the K-quants' as d·scale (and dmin·min), the products llama.cpp's
-/// dequantization computes, exact in f32.
+/// [`DspFormat::bytes`] long). The scales keep the file's precision: fp16
+/// ones as they are, the K-quants' d and dmin beside their integer scales.
 pub fn repack_qx(w: &Weight, rows: usize, out: &mut [u8]) {
-    let f32w = |v: f32| v.to_le_bytes();
-    let word = |b: &[u8], k: usize| -> [u8; 4] { b[4 * k..4 * k + 4].try_into().unwrap() };
     match w {
         Weight::Q4_0(b) => repack_q4_0(b, rows, out),
-        Weight::Q5_0(blocks) => {
-            let nb = blocks.len() / rows;
-            repack_pieces::<6>(rows, nb, out, |r, b| {
-                let blk = &blocks[r * nb + b];
-                let qh = u32::from_le_bytes(blk.qh);
-                // Bit 8i + k: the fifth bit of slot k's byte i, value 4k + i.
-                let mut hb = 0u32;
-                for k in 0..8 {
-                    for i in 0..4 {
-                        hb |= (qh >> (4 * k + i) & 1) << (8 * i + k);
-                    }
+        Weight::Q5_0(blocks) => repack_pairs(DspFormat::Q5_0, blocks, rows, out, |blk, words| {
+            let qh = u32::from_le_bytes(blk.qh);
+            // Bit 8i + k: the fifth bit of slot k's byte i, value 4k + i.
+            let mut hb = 0u32;
+            for k in 0..8 {
+                for i in 0..4 {
+                    hb |= (qh >> (4 * k + i) & 1) << (8 * i + k);
                 }
-                [word(&blk.qs, 0), word(&blk.qs, 1), word(&blk.qs, 2), word(&blk.qs, 3), hb.to_le_bytes(), f32w(f16_to_f32(blk.d))]
-            });
-        }
-        Weight::Q8_0(blocks) => {
-            let nb = blocks.len() / rows;
-            repack_pieces::<9>(rows, nb, out, |r, b| {
-                let blk = &blocks[r * nb + b];
-                // Values + 128 as unsigned bytes (dsp/qx_hvx.h).
-                let q: [u8; 32] = blk.qs.map(|v| (v as u8) ^ 0x80);
-                std::array::from_fn(|v| if v < 8 { word(&q, v) } else { f32w(f16_to_f32(blk.d)) })
-            });
-        }
+            }
+            for (k, o) in words[..4].iter_mut().enumerate() {
+                *o = word(&blk.qs, k);
+            }
+            words[4] = hb.to_le_bytes();
+            blk.d
+        }),
+        Weight::Q8_0(blocks) => repack_pairs(DspFormat::Q8_0, blocks, rows, out, |blk, words| {
+            // Values + 128 as unsigned bytes (dsp/qx_hvx.h).
+            let q: [u8; 32] = blk.qs.map(|v| (v as u8) ^ 0x80);
+            words.iter_mut().enumerate().for_each(|(k, o)| *o = word(&q, k));
+            blk.d
+        }),
         Weight::Q4_K(blocks) => {
             let nb = blocks.len() * 8 / rows;
-            repack_pieces::<6>(rows, nb, out, |r, b| {
+            repack_chunks(DspFormat::Q4_K, rows, nb, 8, out, |r, b, words| {
                 let blk = &blocks[(r * nb + b) / 8];
-                let j = b % 8;
-                // Values 32j .. 32j + 32 (crate::quant::q4_k_values's
-                // order), without decoding the rest of the block.
-                let q = |i: usize| (blk.qs[32 * (j / 2) + i] >> (4 * (j % 2))) & 0x0F;
-                // Byte i: value i in the low nibble, value i + 16 in the high.
-                let nib: [u8; 16] = std::array::from_fn(|i| q(i) | q(i + 16) << 4);
-                let (sc, m) = crate::quant::q4_k_scale_min(&blk.scales, j);
-                [word(&nib, 0), word(&nib, 1), word(&nib, 2), word(&nib, 3), f32w(f16_to_f32(blk.d) * sc as f32), f32w(f16_to_f32(blk.dmin) * m as f32)]
+                let (d, m) = (blk.d.to_le_bytes(), blk.dmin.to_le_bytes());
+                words[0] = [d[0], d[1], m[0], m[1]];
+                for j in 0..8 {
+                    let (sc, m) = crate::quant::q4_k_scale_min(&blk.scales, j);
+                    words[1 + j / 2][2 * (j % 2)..][..2].copy_from_slice(&[sc, m]);
+                    // Values 32j .. 32j + 32 (crate::quant::q4_k_values's
+                    // order), without decoding the rest of the block.
+                    let q = |i: usize| (blk.qs[32 * (j / 2) + i] >> (4 * (j % 2))) & 0x0F;
+                    // Byte i: value i in the low nibble, value i + 16 in the high.
+                    let nib: [u8; 16] = std::array::from_fn(|i| q(i) | q(i + 16) << 4);
+                    words[5 + 4 * j..][..4].iter_mut().enumerate().for_each(|(k, o)| *o = word(&nib, k));
+                }
             });
         }
         Weight::Q6_K(blocks) => {
             let nb = blocks.len() * 8 / rows;
-            repack_pieces::<10>(rows, nb, out, |r, b| {
+            repack_chunks(DspFormat::Q6_K, rows, nb, 8, out, |r, b, words| {
                 let blk = &blocks[(r * nb + b) / 8];
-                let j = b % 8;
-                // Values 32j .. 32j + 32 (crate::quant::q6_k_values's
-                // order), without decoding the rest of the block.
-                let (n, k) = (j / 4, j % 4);
-                let q: [u8; 32] = std::array::from_fn(|l| {
-                    let lo = (blk.ql[64 * n + l + 32 * (k % 2)] >> (4 * (k / 2))) & 0x0F;
-                    let hi = (blk.qh[32 * n + l] >> (2 * k)) & 3;
-                    ((lo | (hi << 4)) as i8 - 32) as u8
-                });
-                let d = f16_to_f32(blk.d);
-                std::array::from_fn(|v| match v {
-                    0..8 => word(&q, v),
-                    8 => f32w(d * blk.scales[2 * j] as f32),
-                    _ => f32w(d * blk.scales[2 * j + 1] as f32),
-                })
+                words[0][..2].copy_from_slice(&blk.d.to_le_bytes());
+                for j in 0..8 {
+                    let s = [blk.scales[2 * j] as u8, blk.scales[2 * j + 1] as u8];
+                    words[1 + j / 2][2 * (j % 2)..][..2].copy_from_slice(&s);
+                    // Values 32j .. 32j + 32 (crate::quant::q6_k_values's
+                    // order), without decoding the rest of the block.
+                    let (n, k) = (j / 4, j % 4);
+                    let q: [u8; 32] = std::array::from_fn(|l| {
+                        let lo = (blk.ql[64 * n + l + 32 * (k % 2)] >> (4 * (k / 2))) & 0x0F;
+                        let hi = (blk.qh[32 * n + l] >> (2 * k)) & 3;
+                        ((lo | (hi << 4)) as i8 - 32) as u8
+                    });
+                    words[5 + 8 * j..][..8].iter_mut().enumerate().for_each(|(k, o)| *o = word(&q, k));
+                }
             });
         }
         _ => panic!("{} has no DSP layout", w.format_name()),
@@ -630,7 +661,7 @@ pub struct DspMatQ4_0 {
 impl DspMatQ4_0 {
     /// Bytes the kernel reads per product.
     pub fn bytes(&self) -> usize {
-        self.rows.div_ceil(32) * self.nb * 640
+        q4_0_bytes(self.rows, self.nb)
     }
 }
 

@@ -29,10 +29,10 @@ int main(int argc, char **argv) {
     }
     uint32 groups = atoi(argv[3]), nb = atoi(argv[4]), fmt = atoi(argv[5]);
     if (!groups || !nb || fmt >= N_FORMATS) return 1;
-    const HVX_Vector *w = load(argv[1], (size_t) groups * nb * piece_vectors(fmt) * 128);
+    const HVX_Vector *w = load(argv[1], (size_t) groups * group_vectors(fmt, nb) * 128);
     HVX_Vector *out = memalign(128, (size_t) groups * nb * 16 * 128);
     for (uint32 g = 0; g < groups; g++)
-        hmx_weight_tiles(out + (size_t) g * nb * 16, w + (size_t) g * nb * piece_vectors(fmt), nb, fmt);
+        hmx_weight_tiles(out + (size_t) g * nb * 16, w + (size_t) g * group_vectors(fmt, nb), nb, fmt);
     FILE *f = fopen(argv[2], "wb");
     if (!f || fwrite(out, 2, (size_t) groups * nb * 16 * 64, f) != (size_t) groups * nb * 16 * 64) return 1;
     fclose(f);

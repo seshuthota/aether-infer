@@ -139,10 +139,10 @@ int hmx_rows(const struct hmx_product *p, uint32 t, uint32 T, qurt_barrier_t *ba
         uint32 c0 = (s) * chunk, n = groups - c0 < chunk ? groups - c0 : chunk;     \
         from = c0 + n * wk / workers, to = c0 + n * (wk + 1) / workers;       \
     } while (0)
-    const uint32 pv = piece_vectors(p->fmt);
+    const uint32 gv = group_vectors(p->fmt, nb);
     if (deq) {
         SHARE(0);
-        prefetch_l2(p->w + (size_t) from * nb * pv, (to - from) * nb * pv * 128);
+        prefetch_l2(p->w + (size_t) from * gv, (to - from) * gv * 128);
     }
     for (uint32 s = 0; s <= chunks; s++) {
         if (deq && s < chunks) {
@@ -151,12 +151,12 @@ int hmx_rows(const struct hmx_product *p, uint32 t, uint32 T, qurt_barrier_t *ba
             // for most of the time (~0.8 GB/s).
             if (s + 1 < chunks) {
                 SHARE(s + 1);
-                prefetch_l2(p->w + (size_t) from * nb * pv, (to - from) * nb * pv * 128);
+                prefetch_l2(p->w + (size_t) from * gv, (to - from) * gv * 128);
             }
             SHARE(s);
             HVX_Vector *wt = (HVX_Vector *) (v + W_AT + (s % 2) * W_BUF);
             for (uint32 g = from; g < to; g++)
-                hmx_weight_tiles(wt + (size_t) (g - s * chunk) * nb * 16, p->w + (size_t) g * nb * pv, nb, p->fmt);
+                hmx_weight_tiles(wt + (size_t) (g - s * chunk) * nb * 16, p->w + (size_t) g * gv, nb, p->fmt);
         }
         if (drive && locked && s > 0) {
             uint32 g0 = (s - 1) * chunk, g1 = g0 + chunk < groups ? g0 + chunk : groups;

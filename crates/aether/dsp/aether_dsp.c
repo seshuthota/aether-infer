@@ -411,7 +411,7 @@ void dsp_busy(void) { qurt_mutex_lock(&busy_lock); }
 void dsp_free(void) { qurt_mutex_unlock(&busy_lock); }
 
 void qx_rows(uint32 fmt, const HVX_Vector *wall, const char *x, uint32 nb, HVX_Vector *out, uint32 g0, uint32 g1, int fetch, int accumulate, uint32 t) {
-    const uint32 gv = piece_vectors(fmt) * nb, pair = 2 * gv * 128;
+    const uint32 gv = group_vectors(fmt, nb), pair = 2 * gv * 128;
     uint32 g = g0;
     char *v = fetch == FETCH_DMA ? vtcm : NULL;
     if (v && 2 * pair <= VTCM_SHARE && g + 2 <= g1) {
@@ -440,7 +440,7 @@ void q4_0_rows(const HVX_Vector *wall, const char *xqb, uint32 nb, HVX_Vector *o
 
 void qx_rows_n(uint32 fmt, const HVX_Vector *wall, const char *const *xs, uint32 n, uint32 nb, HVX_Vector *out, uint32 ostride, uint32 g0, uint32 g1, int fetch, int accumulate, uint32 t) {
     // As qx_rows, a group at a time by qx_hvx.h's product for n tokens.
-    const uint32 gv = piece_vectors(fmt) * nb, pair = 2 * gv * 128;
+    const uint32 gv = group_vectors(fmt, nb), pair = 2 * gv * 128;
     uint32 g = g0;
     char *v = fetch == FETCH_DMA ? vtcm : NULL;
     if (v && 2 * pair <= VTCM_SHARE && g + 2 <= g1) {
@@ -459,16 +459,11 @@ void qx_rows_n(uint32 fmt, const HVX_Vector *wall, const char *const *xs, uint32
     if (g < g1) qx_rows_n_on(fmt, wall + (size_t) g * gv, xs, n, nb, out + g, ostride, 0, g1 - g, accumulate);
 }
 
-// Q4_0 x Q8_0 matrix-vector product. The weights come in groups of 32
-// rows; per group and block of 32 columns there are five vectors (640
-// bytes): four of quants, then the 32 rows' f32 scales. Quant vector k
-// holds, for row j of the group, bytes 4k..4k+3 of its block (byte i: the
-// element i in the low nibble, i + 16 in the high one, as in Q4_0), so a
-// 32-bit lane is one row.
+// Q4_0 x Q8_0 matrix-vector product (qx_hvx.h has the weights' layout).
 //
 // vrmpy multiplies each lane's 4 unsigned bytes by 4 signed bytes held in
 // a scalar register (4 elements of x) and adds the sum to the lane: eight
-// of them give each row's integer dot product over the block. Q4_0 stores
+// of them give each row's integer dot product over a block. Q4_0 stores
 // q + 8 with q in -8..7, so the lane starts at -8 * (sum of the block's x
 // values), and the unsigned nibbles go in as they are.
 struct gemv_job {
