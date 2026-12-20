@@ -63,7 +63,7 @@ impl KvCache {
     }
 }
 
-/// Keys or values of a cache, or a staging copy of some rows of one.
+/// Keys or values of a cache.
 pub enum KvBuf {
     F32(AlignedBuf),
     F16(Vec<u16>),
@@ -115,17 +115,6 @@ impl KvBuf {
             KvBuf::F32(b) => b[at..at + x.len()].copy_from_slice(x),
             KvBuf::F16(b) => f32_to_f16(&mut b[at..at + x.len()], x),
             KvBuf::Q8_0(b) => quantize_q8_0(x, &mut b[block(at)..block(at + x.len())]),
-        }
-    }
-
-    /// Copies `len` elements from `src` at `from` to `at` (both buffers in
-    /// the same format: no rounding).
-    pub fn copy_from(&mut self, at: usize, src: &KvBuf, from: usize, len: usize) {
-        match (self, src) {
-            (KvBuf::F32(d), KvBuf::F32(s)) => d[at..at + len].copy_from_slice(&s[from..from + len]),
-            (KvBuf::F16(d), KvBuf::F16(s)) => d[at..at + len].copy_from_slice(&s[from..from + len]),
-            (KvBuf::Q8_0(d), KvBuf::Q8_0(s)) => d[block(at)..block(at + len)].copy_from_slice(&s[block(from)..block(from + len)]),
-            _ => panic!("KV buffers of different formats"),
         }
     }
 
@@ -267,11 +256,6 @@ mod q8_tests {
                     assert!(got.iter().zip(&want[i..i + 8]).all(|(a, b)| a.to_bits() == b.to_bits()), "row {r} load8({i})");
                 }
             }
-        }
-        let mut c = KvBuf::zeros(KvCache::Q8_0, 2 * width);
-        c.copy_from(width, &b, 3 * width, width);
-        for i in 0..width {
-            assert_eq!(c.at(width + i).to_bits(), want[2 * width + i].to_bits(), "copied at {i}");
         }
         let off = std::panic::catch_unwind(|| {
             let b = KvBuf::zeros(KvCache::Q8_0, 64);

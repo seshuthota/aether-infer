@@ -414,12 +414,46 @@ impl Weights {
     }
 }
 
+/// Where a layer's cache holds each position: a sliding layer's is a ring
+/// of `cap` rows, position p at row `p % cap` (a full layer's never wraps).
+/// Attention reads it in place; the kernels take a row per position, so
+/// the wrap costs them nothing.
+#[derive(Clone, Copy)]
+struct Ring {
+    cap: usize,
+    /// The position at row 0 of the lap that holds the newest one.
+    lap: usize,
+}
+
+impl Ring {
+    /// For reading the last `cap` positions up to `last`.
+    fn new(cap: usize, last: usize) -> Ring {
+        Ring { cap, lap: last - last % cap }
+    }
+
+    #[inline(always)]
+    fn row(&self, p: usize) -> usize {
+        if p >= self.lap { p - self.lap } else { p + self.cap - self.lap }
+    }
+}
+
 /// All query heads of one token (decode): `out[h] = attention(q[h], cache,
 /// pos)`. Past [`ATTN_CHUNK`] positions with head size 64 or 48 it is
 /// computed in chunks ([`attention_chunked`]), otherwise whole
 /// ([`attention_whole`]).
 #[allow(clippy::too_many_arguments)]
-fn attention<S: KvRows>(pool: Option<&ThreadPool>, c: &Config, layer: usize, out: &mut [f32], q: &[f32], kc: S, vc: S, scores: &mut [f32], pos: usize) {
+fn attention<S: KvRows>(
+    pool: Option<&ThreadPool>,
+    c: &Config,
+    layer: usize,
+    out: &mut [f32],
+    q: &[f32],
+    kc: S,
+    vc: S,
+    scores: &mut [f32],
+    pos: usize,
+    ring: Ring,
+) {
     #[cfg(target_arch = "aarch64")]
     {
         let hs = c.head_dim_of(layer);
@@ -427,7 +461,7 @@ fn attention<S: KvRows>(pool: Option<&ThreadPool>, c: &Config, layer: usize, out
             return attention_chunked(pool, c, layer, out, q, kc, vc, pos);
         }
     }
-    attention_whole(pool, c, layer, out, q, kc, vc, scores, pos)
+    attention_whole(pool, c, layer, out, q, kc, vc, scores, pos, ring)
 }
 
 /// [`attention`] with every head over the whole context in one piece (no
@@ -437,13 +471,24 @@ fn attention<S: KvRows>(pool: Option<&ThreadPool>, c: &Config, layer: usize, out
 /// `scores`), so with a pool they run in parallel, one thread per head at a
 /// time.
 #[allow(clippy::too_many_arguments)]
-fn attention_whole<S: KvRows>(pool: Option<&ThreadPool>, c: &Config, layer: usize, out: &mut [f32], q: &[f32], kc: S, vc: S, scores: &mut [f32], pos: usize) {
+fn attention_whole<S: KvRows>(
+    pool: Option<&ThreadPool>,
+    c: &Config,
+    layer: usize,
+    out: &mut [f32],
+    q: &[f32],
+    kc: S,
+    vc: S,
+    scores: &mut [f32],
+    pos: usize,
+    ring: Ring,
+) {
     let (hs, kv_dim, group, seq) = (c.head_dim_of(layer), c.kv_dim_of(layer), c.kv_group(), c.seq_len);
     let window = c.window(layer).unwrap_or(usize::MAX);
     let head = |h: usize, out_h: &mut [f32], scores_h: &mut [f32]| {
         let kv_off = (h / group) * hs; // which K/V head this query head reads
-        let keys = |t: usize| kc.row(t * kv_dim + kv_off, hs);
-        let values = |t: usize| vc.row(t * kv_dim + kv_off, hs);
+        let keys = |t: usize| kc.row(ring.row(t) * kv_dim + kv_off, hs);
+        let values = |t: usize| vc.row(ring.row(t) * kv_dim + kv_off, hs);
         k::attention_head_window(out_h, &q[h * hs..(h + 1) * hs], keys, values, pos, window, scores_h);
     };
     match pool.filter(|p| p.threads() > 1) {
@@ -653,6 +698,7 @@ fn attention_batch<S: KvRows>(
     scores: &mut [f32],
     start: usize,
     t: usize,
+    ring: Ring,
 ) {
     #[cfg(target_arch = "aarch64")]
     {
@@ -669,7 +715,7 @@ fn attention_batch<S: KvRows>(
     let Some(p) = pool.filter(|p| p.threads() > 1 && t > 1) else {
         for i in 0..t {
             let dim = c.q_dim(layer);
-            attention_whole(pool, c, layer, &mut out[i * dim..(i + 1) * dim], &q[i * dim..(i + 1) * dim], kc, vc, scores, start + i);
+            attention_whole(pool, c, layer, &mut out[i * dim..(i + 1) * dim], &q[i * dim..(i + 1) * dim], kc, vc, scores, start + i, ring);
         }
         return;
     };
@@ -679,14 +725,14 @@ fn attention_batch<S: KvRows>(
     let o = SharedOut(out.as_mut_ptr());
     let items = t * nkv;
     p.for_blocks(items, crate::pool::block_size(items, p.threads(), 1), &|r| {
-        let mut sc = vec![0.0; group * (start + t)];
+        let mut sc = vec![0.0; group * window.min(start + t)];
         for j in r {
             // Item j: token t-1-j/nkv (longest first), K/V head j%nkv and
             // the `group` query heads that read it (consecutive in q).
             let (i, kvh) = (t - 1 - j / nkv, j % nkv);
             let kv_off = kvh * hs;
-            let keys = |p: usize| kc.row(p * kv_dim + kv_off, hs);
-            let values = |p: usize| vc.row(p * kv_dim + kv_off, hs);
+            let keys = |p: usize| kc.row(ring.row(p) * kv_dim + kv_off, hs);
+            let values = |p: usize| vc.row(ring.row(p) * kv_dim + kv_off, hs);
             let h0 = (i * nh + kvh * group) * hs;
             let qg = &q[h0..h0 + group * hs];
             // SAFETY: item (i, kvh) is handed to exactly one thread, and its
@@ -1408,10 +1454,6 @@ struct State {
     conv_off: Vec<usize>,
     /// The last `MAX_DRAFT + 1` states of every conv layer, for rollback.
     conv_snap: AlignedBuf,
-    /// A linear copy of the sliding window for the current layer/token
-    /// (or chunk): `window + PREFILL_CHUNK` K/V rows.
-    slide_k: KvBuf,
-    slide_v: KvBuf,
     /// One token's key and value in f32, before they are stored.
     k_row: AlignedBuf,
     v_row: AlignedBuf,
@@ -1631,7 +1673,6 @@ impl Transformer {
             cache_rows.push(rows);
             total += rows * c.kv_dim_of(l);
         }
-        let max_window = (0..c.n_layers).filter_map(|l| c.window(l)).max().unwrap_or(0);
         let mut conv_off = Vec::with_capacity(c.n_layers);
         let mut conv_total = 0;
         let (mut delta_off, mut dconv_off) = (Vec::with_capacity(c.n_layers), Vec::with_capacity(c.n_layers));
@@ -1668,8 +1709,6 @@ impl Transformer {
             conv_state: AlignedBuf::zeros(conv_total),
             conv_off,
             conv_snap: AlignedBuf::zeros(conv_total * (MAX_DRAFT + 1)),
-            slide_k: KvBuf::zeros(kv, if max_window > 0 { (max_window + PREFILL_CHUNK) * c.max_kv_dim() } else { 0 }),
-            slide_v: KvBuf::zeros(kv, if max_window > 0 { (max_window + PREFILL_CHUNK) * c.max_kv_dim() } else { 0 }),
             k_row: AlignedBuf::zeros(c.max_kv_dim()),
             v_row: AlignedBuf::zeros(c.max_kv_dim()),
             ple_in: AlignedBuf::zeros(c.n_layers * c.ple_dim),
@@ -1772,11 +1811,10 @@ impl Transformer {
             return;
         }
         let s = &mut self.state;
-        let (n, slide) = (s.key_cache.len(), s.slide_k.len());
+        let n = s.key_cache.len();
         // Free the old cache before allocating the new one.
         (s.key_cache, s.value_cache) = (KvBuf::zeros(kv, 0), KvBuf::zeros(kv, 0));
         (s.key_cache, s.value_cache) = (KvBuf::zeros(kv, n), KvBuf::zeros(kv, n));
-        (s.slide_k, s.slide_v) = (KvBuf::zeros(kv, slide), KvBuf::zeros(kv, slide));
     }
 
     /// The threads the matrix products run on, if any (the vision encoder
@@ -1962,35 +2000,17 @@ impl Transformer {
                     if let Some(h) = &c.hadamard {
                         h.transform(&mut s.xb[..dim]);
                     }
-                    let window = c.window(l);
                     // A layer that shares KV reads its source's cache, which
                     // already holds this position (the source runs first).
                     let (src, own) = (c.kv_source_of(l), c.owns_kv(l));
                     let layer_off = s.cache_off[src];
-                    let (att_pos, at);
-                    if let Some(w) = window {
-                        let ring = s.cache_rows[src];
-                        let pre = (w - 1).min(pos);
-                        let rows = if own { pre } else { pre + 1 };
-                        for j in 0..rows {
-                            let from = layer_off + ((pos - pre + j) % ring) * kv_dim;
-                            s.slide_k.copy_from(j * kv_dim, &s.key_cache, from, kv_dim);
-                            s.slide_v.copy_from(j * kv_dim, &s.value_cache, from, kv_dim);
-                        }
-                        att_pos = pre;
-                        at = pre * kv_dim;
-                    } else {
-                        att_pos = pos;
-                        at = pos * kv_dim;
-                    }
+                    let ring = Ring::new(s.cache_rows[src], pos);
+                    let at = layer_off + ring.row(pos) * kv_dim;
                     // This token's key and value are made in f32 (`k_row`,
                     // `v_row`), then stored in the cache's format, which
                     // attention then reads; a layer sharing KV reads its
                     // source's rows back (for the taps).
-                    let (kb, vb, off) = match window {
-                        Some(_) => (&mut s.slide_k, &mut s.slide_v, 0),
-                        None => (&mut s.key_cache, &mut s.value_cache, layer_off),
-                    };
+                    let (kb, vb) = (&mut s.key_cache, &mut s.value_cache);
                     let (k, v) = (&mut s.k_row[..kv_dim], &mut s.v_row[..kv_dim]);
                     let qr = if c.q_gate { 2 * qd } else { qd };
                     let q = &mut s.q[..qr];
@@ -2032,11 +2052,11 @@ impl Transformer {
                             k::rmsnorm_heads_plain(v, hs, c.norm_eps);
                         }
                         bias_rope(c, l, k, None, pos);
-                        kb.store(off + at, k);
-                        vb.store(off + at, v);
+                        kb.store(at, k);
+                        vb.store(at, v);
                     } else {
                         for i in 0..kv_dim {
-                            (k[i], v[i]) = (kb.at(off + at + i), vb.at(off + at + i));
+                            (k[i], v[i]) = (kb.at(at + i), vb.at(at + i));
                         }
                     }
                     obs.tap("q", Some(l), pos, q);
@@ -2048,7 +2068,7 @@ impl Transformer {
                         k::scale_inplace(q, sc * (hs as f32).sqrt());
                     }
 
-                    with_kv!(kb.view(off), vb.view(off), |kc, vc| attention(pool, c, l, &mut s.xb[..qd], q, kc, vc, &mut s.att, att_pos));
+                    with_kv!(kb.view(layer_off), vb.view(layer_off), |kc, vc| attention(pool, c, l, &mut s.xb[..qd], q, kc, vc, &mut s.att, pos, ring));
                     obs.tap("attn", Some(l), pos, &s.xb[..qd]);
                     if a.gate.is_some() {
                         if c.gate_elems {
@@ -2059,13 +2079,6 @@ impl Transformer {
                     }
                     if c.q_gate {
                         k::gate_elems(&mut s.xb[..qd], &s.gate[..qd]);
-                    }
-
-                    if window.is_some() && own {
-                        let ring = s.cache_rows[l];
-                        let slot = layer_off + (pos % ring) * kv_dim;
-                        s.key_cache.copy_from(slot, &s.slide_k, at, kv_dim);
-                        s.value_cache.copy_from(slot, &s.slide_v, at, kv_dim);
                     }
 
                     if let Some(h) = &c.hadamard {
@@ -2358,30 +2371,21 @@ impl Transformer {
                             h.transform(&mut b.xb[i * dim..(i + 1) * dim]);
                         }
                     }
-                    let window = c.window(l);
                     // A layer that shares KV reads its source's cache, which
                     // already holds these positions (the source runs first).
                     let (src, own) = (c.kv_source_of(l), c.owns_kv(l));
                     let layer_off = s.cache_off[src];
-                    let (att_start, c0) = if let Some(w) = window {
-                        let ring = s.cache_rows[src];
-                        let pre = (w - 1).min(start);
-                        let rows = if own { pre } else { pre + t };
-                        for j in 0..rows {
-                            let from = layer_off + ((start - pre + j) % ring) * kv_dim;
-                            s.slide_k.copy_from(j * kv_dim, &s.key_cache, from, kv_dim);
-                            s.slide_v.copy_from(j * kv_dim, &s.value_cache, from, kv_dim);
-                        }
-                        (pre, pre * kv_dim)
-                    } else {
-                        (start, start * kv_dim)
-                    };
+                    // The rows of these tokens may wrap in a sliding layer's
+                    // ring: the first `t0` go from `start`'s slot on, the
+                    // rest to its beginning.
+                    let cap = s.cache_rows[src];
+                    let ring = Ring::new(cap, start + t - 1);
+                    let first = start % cap;
+                    let t0 = t.min(cap - first);
                     // As in the decode step: keys and values made in f32 in
                     // `b.k` / `b.v`, then stored in the cache's format.
-                    let (kb, vb, off) = match window {
-                        Some(_) => (&mut s.slide_k, &mut s.slide_v, 0),
-                        None => (&mut s.key_cache, &mut s.value_cache, layer_off),
-                    };
+                    let (kb, vb) = (&mut s.key_cache, &mut s.value_cache);
+                    let at = layer_off + first * kv_dim;
                     let (k, v) = (&mut b.k[..t * kv_dim], &mut b.v[..t * kv_dim]);
                     let qr = if c.q_gate { 2 * qd } else { qd };
                     let q = &mut b.q[..t * qr];
@@ -2411,11 +2415,14 @@ impl Transformer {
                             par_chunks_mut(pool, v, kv_dim, &|_, vv| k::rmsnorm_heads_plain(vv, hs, c.norm_eps));
                         }
                         par_chunks_mut(pool, k, kv_dim, &|i, kr| rope_at(c, l, kr, start + i, mm));
-                        kb.store(off + c0, k);
-                        vb.store(off + c0, v);
+                        for (b, rows) in [(&mut *kb, &*k), (&mut *vb, &*v)] {
+                            b.store(at, &rows[..t0 * kv_dim]);
+                            b.store(layer_off, &rows[t0 * kv_dim..]);
+                        }
                     } else {
                         for i in 0..t * kv_dim {
-                            (k[i], v[i]) = (kb.at(off + c0 + i), vb.at(off + c0 + i));
+                            let from = if i < t0 * kv_dim { at + i } else { layer_off + i - t0 * kv_dim };
+                            (k[i], v[i]) = (kb.at(from), vb.at(from));
                         }
                     }
                     if let Some(g) = &a.gate {
@@ -2434,7 +2441,19 @@ impl Transformer {
                     }
 
                     let sp = crate::pool::profile::span("attention");
-                    with_kv!(kb.view(off), vb.view(off), |kc, vc| attention_batch(pool, c, l, &mut b.xb[..t * qd], q, kc, vc, &mut s.att, att_start, t));
+                    with_kv!(kb.view(layer_off), vb.view(layer_off), |kc, vc| attention_batch(
+                        pool,
+                        c,
+                        l,
+                        &mut b.xb[..t * qd],
+                        q,
+                        kc,
+                        vc,
+                        &mut s.att,
+                        start,
+                        t,
+                        ring
+                    ));
                     drop(sp);
                     for i in 0..t {
                         obs.tap("attn", Some(l), start + i, &b.xb[i * qd..(i + 1) * qd]);
@@ -2447,14 +2466,6 @@ impl Transformer {
                         }
                         if c.q_gate {
                             k::gate_elems(&mut b.xb[i * qd..(i + 1) * qd], &b.gate[i * qd..(i + 1) * qd]);
-                        }
-                    }
-                    if window.is_some() && own {
-                        let ring = s.cache_rows[l];
-                        for i in 0..t {
-                            let slot = layer_off + ((start + i) % ring) * kv_dim;
-                            s.key_cache.copy_from(slot, &s.slide_k, c0 + i * kv_dim, kv_dim);
-                            s.value_cache.copy_from(slot, &s.slide_v, c0 + i * kv_dim, kv_dim);
                         }
                     }
                     if let Some(h) = &c.hadamard {
