@@ -1732,6 +1732,39 @@ impl Gpu {
         Kernel::with_spec(self, crate::spirv!("qx_gemm_q8"), 4, 20, &[accum.into(), ty])
     }
 
+    /// `qx_gemv_t_q8.comp`: the decode product of a [`MatQT::new_paired`] of
+    /// ggml type `ty` with x quantized by [`Gpu::quant_xp_kernel`], a thread
+    /// 4 rows, `wg` × `ks` threads a workgroup (each row's pieces split `ks`
+    /// ways). [`Gpu::qx_gemm_q8_kernel`]'s bindings and push range, so it
+    /// runs on that kernel's bound sets ([`Recorder::dispatch_as`]). Needs
+    /// [`Info::int_dot`].
+    pub fn qx_gemv_t_q8_kernel(&self, ty: u32, (wg, ks): (u32, u32)) -> Result<Kernel> {
+        if !self.info.int_dot {
+            return Err("qx_gemv_t_q8 needs int8 dot products (VK_KHR_shader_integer_dot_product)".into());
+        }
+        assert!(wg > 0 && ks > 0 && wg * ks <= 1024, "at most 1024 threads a workgroup");
+        MatQT::words(ty);
+        Kernel::with_spec(self, crate::spirv!("qx_gemv_t_q8"), 4, 20, &[ty, ks, wg])
+    }
+
+    /// The `(wg, ks)` [`Gpu::qx_gemv_t_q8_kernel`] takes for a matrix of
+    /// `rows`: the threads a matrix gets stay near
+    /// [`Gpu::q4_0_gemv_t_split`]'s, with 4 rows a thread.
+    pub fn qx_gemv_t_split(rows: usize) -> (u32, u32) {
+        match rows {
+            0..1024 => (8, 16),
+            1024..4096 => (16, 16),
+            4096..8192 => (32, 4),
+            _ => (64, 1),
+        }
+    }
+
+    /// The push constants and workgroups of [`Gpu::qx_gemv_t_q8_kernel`] for
+    /// `w`, `wg` as the kernel was made with.
+    pub fn qx_gemv_t_dispatch(rows: usize, nb: usize, wg: u32) -> (Vec<u8>, [u32; 3]) {
+        (push_u32(&[rows as u32, nb as u32, 1, 1, 0]), [rows.div_ceil(4 * wg as usize) as u32, 1, 1])
+    }
+
     /// The f16 prefill shader for matrices of ggml type `ty`
     /// (`shaders/qx_gemm_h.comp`, a [`MatQT`]); with `accum` it adds to
     /// `out`. Its input is transposed by [`Gpu::to_f16t_kernel`]. Needs
@@ -2074,6 +2107,28 @@ mod tests {
                     // off by several percent.
                     let bound = if mp.ty >= 12 { 1e-2 } else { tol };
                     assert!(rel < bound, "{} {name} qx gemm (accum {accum}): rel {rel:.2e}", dir.display());
+                }
+            }
+            // qx_gemv_t_q8.comp on every format, a token at a time, at the
+            // splits the models use and one with more splits than pieces.
+            {
+                let mp = MatQT::new_paired(&gpu, &w, rows).unwrap();
+                let xp = pieces(dir, tokens, nb, true);
+                for (wg, ks) in [(64, 1), (32, 4), (16, 16), (8, 16), (4, 64)] {
+                    let k = gpu.qx_gemv_t_q8_kernel(mp.ty, (wg, ks)).unwrap();
+                    for t in 0..tokens {
+                        let mut part = gpu.buffer(nb * 48).unwrap();
+                        part.as_mut_slice::<u8>().copy_from_slice(&xp.as_slice::<u8>()[t * nb * 48..(t + 1) * nb * 48]);
+                        let mut out = gpu.buffer(rows * 4).unwrap();
+                        out.as_mut_slice::<f32>().fill(f32::NAN);
+                        let (push, groups) = Gpu::qx_gemv_t_dispatch(rows, nb, wg);
+                        gpu.run(&k, &[&mp.q, &mp.s, &part, &out], &push, groups, 1).unwrap();
+                        let (_, rel) = crate::testutil::max_errors(&out.as_slice::<f32>()[..rows], &want[t * rows..(t + 1) * rows]);
+                        // The K-quants' f16 scales, as for the GEMM above.
+                        // One token's largest output can be smaller than the batch's.
+                        let bound = if mp.ty >= 12 { 2.5e-2 } else { tol };
+                        assert!(rel < bound, "{} {name} gemv_t {wg}x{ks}, token {t}: rel {rel:.2e}", dir.display());
+                    }
                 }
             }
             // q4_0_gemm_q8.comp, set and accumulating.

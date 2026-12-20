@@ -38,12 +38,12 @@
 //!
 //! The CPU does per token what it can do cheaply and the GPU cannot hold:
 //! the embedding row (× √dim), written into the shared buffers with the
-//! RoPE tables, as the uniform path writes its embedding. Decode also
-//! computes the per-layer inputs there, per token
-//! ([`crate::model::transformer::ple_inputs`]). A prompt batch's per-layer
-//! inputs are the GPU's: the table's projection as one Q8_0 product of the
-//! batch, then the per-layer norm, table row add and 1/√2
-//! (`ple_finish.comp`), with the 1.3 GB table's rows dequantized on the CPU.
+//! RoPE tables, as the uniform path writes its embedding. The per-layer
+//! inputs are the GPU's, for a prompt's batch and decode's token alike: the
+//! table's projection as one Q8_0 product, then the per-layer norm, table
+//! row add and 1/√2 (`ple_finish.comp`), with the 1.3 GB table's rows
+//! dequantized on the CPU. (`Options::ple_cpu`, and the f32 paths, keep
+//! decode's on the CPU, [`crate::model::transformer::ple_inputs`].)
 //!
 //! The classifier (Q8_0, shared with the token embedding) is on
 //! `qx_gemv`'s layout: one copy for the prompt's f32 product and decode's
@@ -153,19 +153,23 @@ struct Layer {
     add_ple: Option<Bound>,
 }
 
-/// Gemma 4's per-layer inputs for a prompt batch, on the GPU (P3): the
-/// table's projection as one product over the batch, then the per-layer
-/// norm, table add and 1/√2 (`ple_finish.comp`). Decode still computes
-/// them on the CPU ([`crate::model::transformer::ple_inputs`], one token).
+/// Gemma 4's per-layer inputs on the GPU: the table's projection as one
+/// product over the batch (or decode's one token), then the per-layer norm,
+/// table add and 1/√2 (`ple_finish.comp`).
 struct PleGpu {
     /// `[n_layers · ple_dim, dim]` (Q8_0 for the shipping files; a
     /// re-quantized file keeps its format). With int8 products, in
     /// `qx_gemm_q8`'s layout (`MatQT::new_paired`, x quantized by `qx_x`),
-    /// else `qx_gemv`'s for the f32 `qx_gemm`. Only the prompt reads it
-    /// (decode's per-layer inputs are the CPU's), so it is one copy either way.
+    /// else `qx_gemv`'s for the f32 `qx_gemm`. One copy either way: decode's
+    /// `qx_gemv_t_q8` reads the same layout.
     proj: PleProj,
     /// `proj · x` over the batch, into the projection's output.
     gemm: Bound,
+    /// Decode's one-token `proj · x` (`qx_gemv_t_q8`, with its workgroup
+    /// width), on `gemm`'s buffers; none where the projection is in f32 or
+    /// with `Options::ple_cpu` / `decode_f32`, and the CPU computes decode's
+    /// per-layer inputs ([`crate::model::transformer::ple_inputs`]).
+    gemv: Option<(Kernel, u32)>,
     finish: Bound,
     /// The batch's dequantized table rows (CPU-written), `[batch_row]`.
     table: Buffer,
@@ -386,10 +390,17 @@ impl GemmaGpu {
                         (PleProj::F32(m), k, b)
                     }
                 };
+                let gemv = match &proj {
+                    PleProj::Q8(m) if dec_i8 && !opt.ple_cpu => {
+                        let split = Gpu::qx_gemv_t_split(row);
+                        Some((gpu.qx_gemv_t_q8_kernel(m.ty, split)?, split.0))
+                    }
+                    _ => None,
+                };
                 let finish_k = gpu.ple_finish_kernel()?;
                 let finish = finish_k.bind(gpu, &[&out, &table, &gain, &ple_in])?;
                 ple_kernels.extend([gemm_k, finish_k]);
-                (Some(PleGpu { proj, gemm, finish, table, _out: out, row }), Some(gain))
+                (Some(PleGpu { proj, gemm, gemv, finish, table, _out: out, row }), Some(gain))
             }
             _ => (None, None),
         };
@@ -908,11 +919,6 @@ impl GemmaGpu {
         let eps = c.norm_eps;
         let nt = n as u32;
         let chunks = if n == 1 || few { c.seq_len.div_ceil(64) } else { (pos0 + n).div_ceil(64) } as u32;
-        let mut end = |r: &mut Recorder, name: &'static str| {
-            r.barrier();
-            r.stamp();
-            stages.push(name);
-        };
         // A product: GEMV for one token, GEMM for several (`stride`: the
         // length of a token's output row when the matrix is one part of it).
         // With int8, the input is quantized once (`q`, bound to that input)
@@ -1002,6 +1008,14 @@ impl GemmaGpu {
         fn mats(p: &[(Mat, usize)]) -> Vec<&Mat> {
             p.iter().map(|(m, _)| m).collect()
         }
+        if n == 1 && !few && layers.start == 0 && self.ple_decodes() {
+            self.record_ple(r, 1, stages);
+        }
+        let mut end = |r: &mut Recorder, name: &'static str| {
+            r.barrier();
+            r.stamp();
+            stages.push(name);
+        };
         for ly in &self.layers[layers.clone()] {
             norm(r, &ly.norm1);
             end(r, "rmsnorm");
@@ -1194,9 +1208,10 @@ impl GemmaGpu {
     }
 
     /// Writes token `token`'s scaled embedding into row `row` of x and its
-    /// position's RoPE tables into `params`; with `ple`, also its per-layer
-    /// inputs into row `row` of `ple_in` on the CPU (decode: a prompt's
-    /// batch computes them on the GPU, see [`GemmaGpu::record_ple`]).
+    /// position's RoPE tables into `params`; with `ple` (decode), also what
+    /// its per-layer inputs need: the table row where the recorded step
+    /// computes them ([`GemmaGpu::record_ple`]), else the inputs themselves,
+    /// computed here into row `row` of `ple_in`.
     fn set_token(&mut self, row: usize, token: usize, pos: usize, ple: bool) {
         let c = &self.config;
         assert!(pos < c.seq_len && token < c.vocab_size);
@@ -1208,7 +1223,9 @@ impl GemmaGpu {
         }
         self.x.as_mut_slice::<f32>()[row * dim..(row + 1) * dim].copy_from_slice(&e);
         let n = c.n_layers * c.ple_dim;
-        if ple && n > 0 {
+        if ple && self.ple_decodes() {
+            self.set_ple_row(row, token);
+        } else if ple && n > 0 {
             let p = self.weights.ple.as_ref().expect("a model with `ple_dim` has the per-layer table");
             crate::model::transformer::ple_inputs(None, c, p, token, &e, &mut self.ple_in.as_mut_slice::<f32>()[row * n..(row + 1) * n]);
         }
@@ -1289,21 +1306,11 @@ impl GemmaGpu {
         &self.xb.as_slice::<f32>()[..self.config.dim]
     }
 
-    /// Debug: writes one token's embedding/RoPE and sets the position.
+    /// Debug: [`GemmaGpu::forward`]'s CPU part alone (the decode profile times it).
     #[doc(hidden)]
     pub fn debug_token(&mut self, token: usize, pos: usize) {
         self.set_token(0, token, pos, true);
         self.params.as_mut_slice::<u32>()[0] = pos as u32;
-    }
-
-    /// Debug: records and runs layers `l .. l + 1` for the token set by
-    /// [`GemmaGpu::debug_token`], leaving the residual in `x`.
-    #[doc(hidden)]
-    pub fn debug_layer(&mut self, gpu: &Gpu, l: usize, pos: usize) -> Result<&[f32]> {
-        let mut stages = Vec::new();
-        let cmds = gpu.record(|r| self.record_pass(r, 1, pos, false, l..l + 1, false, false, &mut stages))?;
-        gpu.submit(&cmds, false)?;
-        Ok(&self.x.as_slice::<f32>()[..self.config.dim])
     }
 
     /// The most likely next token after the last pass that wrote only the
@@ -1312,9 +1319,24 @@ impl GemmaGpu {
         self.best.as_slice::<u32>()[0] as usize
     }
 
-    /// Fills the batch's table rows (the CPU's share, one dequantized row a
-    /// token) and records the two stages that turn them into `ple_in`:
-    /// `proj · x` for the whole batch, then `ple_finish.comp`.
+    /// Whether the decode step computes its per-layer inputs on the GPU.
+    fn ple_decodes(&self) -> bool {
+        self.ple.as_ref().is_some_and(|p| p.gemv.is_some())
+    }
+
+    /// Writes token `token`'s row of the per-layer table, dequantized, as row
+    /// `row` of the batch's: the CPU's share of the per-layer inputs (the
+    /// table is 1.3 GB and stays in the file's mapping).
+    fn set_ple_row(&mut self, row: usize, token: usize) {
+        if let (Some(g), Some(t)) = (self.ple.as_mut(), self.weights.ple.as_ref()) {
+            let n = g.row;
+            t.table.row_f32(token, &mut g.table.as_mut_slice::<f32>()[row * n..(row + 1) * n]);
+        }
+    }
+
+    /// Records the two stages that turn the table rows of `n` tokens
+    /// ([`GemmaGpu::set_ple_row`]) into `ple_in`: `proj · x`, then
+    /// `ple_finish.comp`.
     fn record_ple(&self, r: &mut Recorder, n: usize, stages: &mut Vec<&'static str>) {
         let Some(ple) = &self.ple else { return };
         let row = ple.row;
@@ -1322,7 +1344,13 @@ impl GemmaGpu {
             PleProj::Q8(m) => {
                 Gpu::record_quant_x(r, &self.qx_x.pairs, 32 * m.nb, n);
                 r.barrier();
-                Gpu::record_qx_gemm_h(r, &ple.gemm, m, n, 0);
+                match &ple.gemv {
+                    Some((k, wg)) if n == 1 => {
+                        let (p, groups) = Gpu::qx_gemv_t_dispatch(m.rows, m.nb, *wg);
+                        r.dispatch_as(&ple.gemm, k, &p, groups);
+                    }
+                    _ => Gpu::record_qx_gemm_h(r, &ple.gemm, m, n, 0),
+                }
             }
             PleProj::F32(m) => {
                 r.dispatch(&ple.gemm, &push(&[row as u32, m.nb() as u32, n as u32, 0]), [row.div_ceil(64) as u32, n.div_ceil(64) as u32, 1]);
@@ -1330,7 +1358,7 @@ impl GemmaGpu {
         }
         r.barrier();
         r.stamp();
-        stages.push("per-layer proj (batch)");
+        stages.push("per-layer inputs' proj");
         let pd = self.config.ple_dim;
         let mut p = push(&[pd as u32]);
         p.extend(self.config.norm_eps.to_le_bytes());
@@ -1344,9 +1372,7 @@ impl GemmaGpu {
 
     /// Runs `tokens` (at most [`GemmaGpu::batch`]) at positions `pos ..` in
     /// one pass and returns the last token's logits, or with
-    /// `Options::all_logits` every token's. A one-token call computes the
-    /// per-layer inputs on the GPU; [`GemmaGpu::forward`] does the same
-    /// token on the CPU (the same Q8_0 projection).
+    /// `Options::all_logits` every token's.
     pub fn forward_batch(&mut self, gpu: &Gpu, tokens: &[usize], pos: usize) -> Result<&[f32]> {
         self.forward_batch_with(gpu, tokens, pos, &[])
     }
@@ -1398,15 +1424,9 @@ impl GemmaGpu {
             queued.push((cmds, stages));
             Ok(())
         };
-        if let Some(ple) = &self.ple {
-            // The table is 1.3 GB and stays on the CPU; the batch's rows go
-            // to the finish shader dequantized.
-            if let Some(t) = self.weights.ple.as_ref() {
-                let row = ple.row;
-                let table = &mut self.ple.as_mut().unwrap().table;
-                for (i, &tok) in tokens.iter().enumerate() {
-                    t.table.row_f32(tok, &mut table.as_mut_slice::<f32>()[i * row..(i + 1) * row]);
-                }
+        if self.ple.is_some() {
+            for (i, &tok) in tokens.iter().enumerate() {
+                self.set_ple_row(i, tok);
             }
             let mut stages = Vec::new();
             let rec = |r: &mut Recorder| self.record_ple(r, n, &mut stages);
@@ -1832,6 +1852,7 @@ mod tests {
         let (nl, pd) = (c.n_layers, c.ple_dim);
         let got = m.ple_in.as_slice::<f32>()[..ids.len() * nl * pd].to_vec();
         let table = m.weights.ple.as_ref().unwrap();
+        let mut want_rows = Vec::new();
         for (row, &tok) in ids.iter().enumerate() {
             let mut e = vec![0.0f32; c.dim];
             m.weights.token_embedding.row_f32(tok, &mut e);
@@ -1840,6 +1861,15 @@ mod tests {
             crate::model::transformer::ple_inputs(None, &c, table, tok, &e, &mut want);
             let (_, rel) = crate::testutil::max_errors(&got[row * nl * pd..(row + 1) * nl * pd], &want);
             assert!(rel < 1e-4, "token {tok}: rel {rel:.2e}");
+            want_rows.push(want);
+        }
+        // Decode's one token, in the recorded step (`qx_gemv_t_q8`).
+        if m.ple_decodes() {
+            for (pos, (&tok, want)) in ids.iter().zip(&want_rows).enumerate() {
+                m.forward(&gpu, tok, pos).unwrap();
+                let (_, rel) = crate::testutil::max_errors(&m.ple_in.as_slice::<f32>()[..nl * pd], want);
+                assert!(rel < 1e-4, "decode, token {tok}: rel {rel:.2e}");
+            }
         }
     }
 

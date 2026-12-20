@@ -367,6 +367,27 @@ pub struct Options {
     /// thread a row, without [`Gpu::q4_0_gemv_t_split`]'s split along the
     /// blocks. A/B only.
     pub gemv_unsplit: bool,
+    /// [`GemmaGpu`]'s decode computes Gemma 4's per-layer inputs on one CPU
+    /// thread before the submit, not in the decode step. A/B only.
+    pub ple_cpu: bool,
+}
+
+impl Options {
+    /// Sets the A/B switch called `name` (the bench examples' flags), each
+    /// of which puts one part of [`GemmaGpu`] back as it was before
+    /// plans/gemma4-perf-unlock.md; `old` sets them all. False if there is
+    /// no such switch.
+    pub fn set_ab(&mut self, name: &str) -> bool {
+        let all = name == "old";
+        let mut hit = all;
+        for (n, f) in [("ple-cpu", &mut self.ple_cpu)] {
+            if all || n == name {
+                *f = true;
+                hit = true;
+            }
+        }
+        hit
+    }
 }
 
 /// The few-token pass with x quantized to 8 bits per 32 values and int8
