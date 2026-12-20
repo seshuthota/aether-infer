@@ -83,10 +83,6 @@ name = "vk_prefill"
 required-features = ["vulkan"]
 
 [[example]]
-name = "vk_gemma_tune"
-required-features = ["vulkan"]
-
-[[example]]
 name = "vk_gemma"
 required-features = ["vulkan"]
 
