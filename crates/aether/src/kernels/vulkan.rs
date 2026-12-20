@@ -1524,25 +1524,6 @@ impl Gpu {
         Kernel::with_spec(self, crate::spirv!("q4_0_gemm_q8"), 4, 16, &[accum.into()])
     }
 
-    /// `q4_0_gemm_q8_t.comp`: [`Gpu::q4_0_gemm_q8_kernel`]'s product (its
-    /// buffers and pushes, no accumulation) with the weights unpacked a
-    /// word at a time (`stream`) and/or 16 tokens a thread (`nt`, else 8);
-    /// dispatch [`Gpu::gemm_q8_groups`].
-    pub fn q4_0_gemm_q8_t_kernel(&self, stream: bool, nt: u32) -> Result<Kernel> {
-        assert!(nt == 8 || nt == 16, "{nt} tokens a thread");
-        if !self.info.int_dot {
-            return Err("q4_0_gemm_q8_t needs int8 dot products (VK_KHR_shader_integer_dot_product)".into());
-        }
-        Kernel::with_spec(self, crate::spirv!("q4_0_gemm_q8_t"), 4, 16, &[stream.into(), nt])
-    }
-
-    /// The workgroups of `q4_0_gemm_q8.comp` (`nt` 8) or
-    /// `q4_0_gemm_q8_t.comp` at `nt` tokens a thread: 64 threads of
-    /// 32 / nt rows.
-    pub fn gemm_q8_groups(rows: usize, tokens: usize, nt: usize) -> [u32; 3] {
-        [rows.div_ceil(64 * (32 / nt)) as u32, tokens.div_ceil(nt) as u32, 1]
-    }
-
     /// The few-row product in int8 (`shaders/q4_0_gemv_t_q8.comp`): `nt`
     /// tokens of x quantized with PAIRS against a [`MatQT`] Q4_0 matrix, a
     /// thread a row split `ks` ways; [`Gpu::q4_0_gemm_q8_kernel`]'s bindings
@@ -2227,14 +2208,6 @@ mod tests {
                     let wanted: Vec<f32> = want.iter().map(|v| v + if accum { 1.0 } else { 0.0 }).collect();
                     let (_, rel) = crate::testutil::max_errors(&out.as_slice::<f32>()[..tokens * rows], &wanted[..tokens * rows]);
                     assert!(rel < tol, "{} {name} gemm (accum {accum}): rel {rel:.2e}", dir.display());
-                }
-                for (stream, nt) in [(true, 8), (false, 16), (true, 16)] {
-                    let k = kernel((5, 2, stream.into(), nt), &|| gpu.q4_0_gemm_q8_t_kernel(stream, nt));
-                    let mut out = gpu.buffer(tokens * rows * 4).unwrap();
-                    out.as_mut_slice::<f32>().fill(f32::NAN);
-                    gpu.run(&k, &[&mt.q, &mt.d, &xp, &out], &push, Gpu::gemm_q8_groups(rows, tokens, nt as usize), 1).unwrap();
-                    let (_, rel) = crate::testutil::max_errors(&out.as_slice::<f32>()[..tokens * rows], &want[..tokens * rows]);
-                    assert!(rel < tol, "{} {name} gemm (stream {stream}, {nt} tokens a thread): rel {rel:.2e}", dir.display());
                 }
             }
         };
