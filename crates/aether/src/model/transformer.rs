@@ -438,9 +438,10 @@ impl Ring {
 }
 
 /// All query heads of one token (decode): `out[h] = attention(q[h], cache,
-/// pos)`. Past [`ATTN_CHUNK`] positions with head size 64 or 48 it is
-/// computed in chunks ([`attention_chunked`]), otherwise whole
-/// ([`attention_whole`]).
+/// pos)`. Past [`ATTN_CHUNK`] positions it is computed in chunks
+/// ([`attention_chunked`]) for the head sizes with a kernel of their own
+/// (48, 64, 128) in a full layer, and for the wide heads (256 and up:
+/// Gemma) in any layer; otherwise whole ([`attention_whole`]).
 #[allow(clippy::too_many_arguments)]
 fn attention<S: KvRows>(
     pool: Option<&ThreadPool>,
@@ -457,8 +458,9 @@ fn attention<S: KvRows>(
     #[cfg(target_arch = "aarch64")]
     {
         let hs = c.head_dim_of(layer);
-        if c.window(layer).is_none() && (hs == 64 || hs == 48 || hs == 128) && pos + 1 > ATTN_CHUNK {
-            return attention_chunked(pool, c, layer, out, q, kc, vc, pos);
+        let chunked = if hs >= 256 { !k::decode_off("wide-heads") } else { c.window(layer).is_none() && (hs == 64 || hs == 48 || hs == 128) };
+        if chunked && pos + 1 > ATTN_CHUNK {
+            return attention_chunked(pool, c, layer, out, q, kc, vc, pos, ring);
         }
     }
     attention_whole(pool, c, layer, out, q, kc, vc, scores, pos, ring)
@@ -525,14 +527,30 @@ const ATTN_CHUNK: usize = 64;
 /// K/V head over its chunk ([`k::neon::attention_group_part`]: each key and
 /// value row is loaded once for all of them). The parts of each head are
 /// then merged in context order ([`k::neon::merge_parts`]); the chunks
-/// depend only on `pos`, so the result does not depend on the threads.
+/// depend only on `pos` (in a sliding layer they start at the window's
+/// first position), so the result does not depend on the threads.
+///
+/// With few K/V heads the chunks alone are too few to share evenly (Gemma
+/// has one K/V head: 8 items at 512 positions, on 6 threads), so an item of
+/// wide heads takes only some of its K/V head's queries. A head's part does
+/// not depend on the others in its item, so this changes no result either.
 #[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments)]
-fn attention_chunked<S: KvRows>(pool: Option<&ThreadPool>, c: &Config, layer: usize, out: &mut [f32], q: &[f32], kc: S, vc: S, pos: usize) {
-    let (hs, kv_dim, g) = (c.head_dim_of(layer), c.kv_dim_of(layer), c.kv_group());
-    let (n, gh) = (pos + 1, g * hs);
+fn attention_chunked<S: KvRows>(pool: Option<&ThreadPool>, c: &Config, layer: usize, out: &mut [f32], q: &[f32], kc: S, vc: S, pos: usize, ring: Ring) {
+    let (hs, kv_dim) = (c.head_dim_of(layer), c.kv_dim_of(layer));
+    let first = (pos + 1).saturating_sub(c.window(layer).unwrap_or(usize::MAX));
+    let n = pos + 1 - first;
     let nc = n.div_ceil(ATTN_CHUNK);
-    let items = c.n_kv_heads * nc;
+    // Query groups: each K/V head's queries, halved until there are four
+    // items a thread (wide heads only; the others' kernels want the group).
+    let (mut g, mut per_kv) = (c.kv_group(), 1);
+    let threads = pool.map_or(1, |p| p.threads());
+    while hs >= 256 && threads > 1 && g.is_multiple_of(2) && c.n_kv_heads * per_kv * nc < 4 * threads {
+        (g, per_kv) = (g / 2, per_kv * 2);
+    }
+    let gh = g * hs;
+    let groups = c.n_kv_heads * per_kv;
+    let items = groups * nc;
     // Per item: g·hs of unnormalised output, then 2g of (max, sum).
     let per = gh + 2 * g;
     // The parts buffer is the calling thread's, kept between calls: decode
@@ -542,11 +560,11 @@ fn attention_chunked<S: KvRows>(pool: Option<&ThreadPool>, c: &Config, layer: us
         parts.clear();
         parts.resize(items * per, 0.0);
         let item = |i: usize, part: &mut [f32]| {
-            let (kvh, ch) = (i / nc, i % nc);
-            let (t0, len) = (ch * ATTN_CHUNK, ATTN_CHUNK.min(n - ch * ATTN_CHUNK));
-            let off = kvh * hs;
-            let keys = |t: usize| kc.row((t0 + t) * kv_dim + off, hs);
-            let values = |t: usize| vc.row((t0 + t) * kv_dim + off, hs);
+            let (grp, ch) = (i / nc, i % nc);
+            let (t0, len) = (first + ch * ATTN_CHUNK, ATTN_CHUNK.min(n - ch * ATTN_CHUNK));
+            let off = grp / per_kv * hs;
+            let keys = |t: usize| kc.row(ring.row(t0 + t) * kv_dim + off, hs);
+            let values = |t: usize| vc.row(ring.row(t0 + t) * kv_dim + off, hs);
             let mut scores = [0.0f32; 8 * ATTN_CHUNK];
             let mut big;
             let scores: &mut [f32] = if g * ATTN_CHUNK <= scores.len() {
@@ -555,15 +573,15 @@ fn attention_chunked<S: KvRows>(pool: Option<&ThreadPool>, c: &Config, layer: us
                 big = vec![0.0f32; g * ATTN_CHUNK];
                 &mut big[..]
             };
-            k::neon::attention_group_part(part, &q[kvh * gh..(kvh + 1) * gh], hs, keys, values, len, scores);
+            k::neon::attention_group_part(part, &q[grp * gh..(grp + 1) * gh], hs, keys, values, len, scores);
         };
         par_chunks_mut(pool, parts, per, &item);
         let parts = &parts[..];
-        for kvh in 0..c.n_kv_heads {
+        for grp in 0..groups {
             for h in 0..g {
-                let o = (kvh * g + h) * hs;
+                let o = (grp * g + h) * hs;
                 k::neon::merge_parts_with(&mut out[o..o + hs], nc, |ch| {
-                    let p = &parts[(kvh * nc + ch) * per..(kvh * nc + ch + 1) * per];
+                    let p = &parts[(grp * nc + ch) * per..(grp * nc + ch + 1) * per];
                     (&p[h * hs..(h + 1) * hs], p[gh + 2 * h], p[gh + 2 * h + 1])
                 });
             }
@@ -2120,7 +2138,13 @@ impl Transformer {
                     read_ahead(pool, c, w, s, l);
                 }
                 k::linear_many_on(pool, &mut [&mut s.hb[..hidden], &mut s.hb2[..hidden]], &s.xb[..dim], &[&lw.w_gate, &lw.w_up]);
-                activate(c, &mut s.hb[..hidden], &s.hb2[..hidden]);
+                let up = &s.hb2[..hidden];
+                if k::splits_row(hidden) {
+                    const P: usize = k::ROW_PIECE;
+                    par_chunks_mut(pool, &mut s.hb[..hidden], P, &|i, g| activate(c, g, &up[i * P..(i + 1) * P]));
+                } else {
+                    activate(c, &mut s.hb[..hidden], up);
+                }
                 obs.tap("swiglu", Some(l), pos, &s.hb[..hidden]);
                 if let Some(h) = &c.hadamard {
                     h.transform(&mut s.hb[..hidden]);
@@ -2677,6 +2701,94 @@ mod tests {
         }
     }
 
+    /// One attention layer of `nh` heads of `hs` on `nkv` K/V heads.
+    #[cfg(target_arch = "aarch64")]
+    fn one_attention_layer(nh: usize, nkv: usize, hs: usize) -> super::super::config::Config {
+        use super::super::config::{Activation, Config, RopeLayout};
+        let mut c = Config {
+            dim: nh * hs,
+            hidden_dim: 4 * nh * hs,
+            n_layers: 1,
+            n_heads: nh,
+            n_kv_heads: nkv,
+            head_dim: hs,
+            vocab_size: 1,
+            seq_len: 1024,
+            rope_theta: 10000.0,
+            rope_layout: RopeLayout::AdjacentPairs,
+            norm_eps: 1e-5,
+            layers: Vec::new(),
+            qk_norm: false,
+            output_gate: false,
+            q_gate: false,
+            gate_elems: false,
+            moe: None,
+            mrope: [0; 3],
+            delta: Default::default(),
+            sandwich_norm: false,
+            head_dims: Vec::new(),
+            hidden_dims: Vec::new(),
+            kv_source: Vec::new(),
+            attn_scale: None,
+            embed_scale: 1.0,
+            logit_softcap: None,
+            hadamard: None,
+            v_norm: false,
+            activation: Activation::SwiGlu,
+            ple_dim: 0,
+        };
+        c.all_attention(10000.0, RopeLayout::AdjacentPairs, Vec::new());
+        c
+    }
+
+    /// Decode's chunked attention in a sliding layer of wide heads, read
+    /// from a ring that has wrapped, against numpy (the
+    /// `window_attention_256_*` cases): eight heads on one K/V head, so the
+    /// items split the queries too, with and without a pool.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn chunked_window_matches_numpy() {
+        use super::super::config::LayerKind;
+        use super::{Ring, attention_chunked};
+        use crate::model::kvcache::with_kv;
+        use crate::pool::ThreadPool;
+        use crate::testutil::{golden, max_errors, read_npy};
+        let Some(root) = golden("kernels") else { return };
+        let pool = ThreadPool::new(&[0, 1, 2, 3]).unwrap();
+        let (hs, nh, mut cases) = (256usize, 8usize, 0);
+        for pos in [510usize, 511, 512, 599] {
+            let dir = root.join(format!("window_attention_{hs}_n600_p{pos}_w512"));
+            let arr = |name: &str| read_npy(&dir.join(format!("{name}.npy"))).1;
+            let (q, k, v, want) = (arr("q"), arr("k"), arr("v"), arr("out"));
+            let mut c = one_attention_layer(nh, 1, hs);
+            match &mut c.layers[0] {
+                LayerKind::Attention { window, .. } => *window = Some(512),
+                _ => unreachable!(),
+            }
+            // Head h's query is scaled by 1 for even h and 0 for odd: numpy's
+            // answer, and the plain mean of the window's values.
+            let qs: Vec<f32> = (0..nh).flat_map(|h| q.iter().map(move |x| if h % 2 == 0 { *x } else { 0.0 })).collect();
+            let first = (pos + 1).saturating_sub(512);
+            let mean: Vec<f32> = (0..hs).map(|j| ((first..=pos).map(|t| f64::from(v[t * hs + j])).sum::<f64>() / (pos + 1 - first) as f64) as f32).collect();
+            let cap = 520;
+            let (mut kb, mut vb) = (KvBuf::zeros(KvCache::F32, cap * hs), KvBuf::zeros(KvCache::F32, cap * hs));
+            for t in 0..=pos {
+                kb.store(t % cap * hs, &k[t * hs..(t + 1) * hs]);
+                vb.store(t % cap * hs, &v[t * hs..(t + 1) * hs]);
+            }
+            for pool in [None, Some(&pool)] {
+                let mut out = vec![f32::NAN; nh * hs];
+                with_kv!(kb.view(0), vb.view(0), |kc, vc| attention_chunked(pool, &c, 0, &mut out, &qs, kc, vc, pos, Ring::new(cap, pos)));
+                for (h, o) in out.chunks_exact(hs).enumerate() {
+                    let (_, rel) = max_errors(o, if h % 2 == 0 { &want } else { &mean });
+                    assert!(rel < 1e-5, "pos {pos} head {h} pool {}: rel {rel:.2e}", pool.is_some());
+                }
+                cases += 1;
+            }
+        }
+        println!("chunked window attention: {cases} cases match numpy");
+    }
+
     /// The few-row path ([`super::attention_rows_chunked`], a duplex step's
     /// two rows) against decode's chunked attention ([`super::attention_chunked`],
     /// itself checked against numpy through its parts): every row, every
@@ -2687,8 +2799,7 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn few_rows_equal_decode_bit_for_bit() {
-        use super::super::config::{Activation, Config, RopeLayout};
-        use super::{attention_chunked, attention_rows_chunked};
+        use super::{Ring, attention_chunked, attention_rows_chunked};
         use crate::model::kvcache::with_kv;
         use crate::pool::ThreadPool;
         let pool = ThreadPool::new(&[0, 1, 2, 3]).unwrap();
@@ -2702,39 +2813,7 @@ mod tests {
         let mut cases = 0;
         for hs in [128usize, 64, 256, 512] {
             let (nh, nkv) = (16usize, 4usize);
-            let mut c = Config {
-                dim: nh * hs,
-                hidden_dim: 4 * nh * hs,
-                n_layers: 1,
-                n_heads: nh,
-                n_kv_heads: nkv,
-                head_dim: hs,
-                vocab_size: 1,
-                seq_len: 1024,
-                rope_theta: 10000.0,
-                rope_layout: RopeLayout::AdjacentPairs,
-                norm_eps: 1e-5,
-                layers: Vec::new(),
-                qk_norm: false,
-                output_gate: false,
-                q_gate: false,
-                gate_elems: false,
-                moe: None,
-                mrope: [0; 3],
-                delta: Default::default(),
-                sandwich_norm: false,
-                head_dims: Vec::new(),
-                hidden_dims: Vec::new(),
-                kv_source: Vec::new(),
-                attn_scale: None,
-                embed_scale: 1.0,
-                logit_softcap: None,
-                hadamard: None,
-                v_norm: false,
-                activation: Activation::SwiGlu,
-                ple_dim: 0,
-            };
-            c.all_attention(10000.0, RopeLayout::AdjacentPairs, Vec::new());
+            let c = one_attention_layer(nh, nkv, hs);
             let (kv_dim, qd, n) = (nkv * hs, nh * hs, 700usize);
             // Keys scaled up so the softmax is peaked and the chunk maxima differ.
             let keys: Vec<f32> = (0..n * kv_dim).map(|_| 4.0 * rnd()).collect();
@@ -2753,7 +2832,7 @@ mod tests {
                                 attention_rows_chunked(pool, &c, 0, &mut got, &q, kc, vc, start, t);
                                 for i in 0..t {
                                     let r = i * qd..(i + 1) * qd;
-                                    attention_chunked(pool, &c, 0, &mut want[r.clone()], &q[r], kc, vc, start + i);
+                                    attention_chunked(pool, &c, 0, &mut want[r.clone()], &q[r], kc, vc, start + i, Ring::new(n, start + i));
                                 }
                             });
                             for (j, (g, w)) in got.iter().zip(&want).enumerate() {

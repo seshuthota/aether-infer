@@ -792,6 +792,29 @@ pub fn swiglu(gate: &mut [f32], up: &[f32]) {
     super::scalar::swiglu(&mut gate[n4..], &up[n4..]);
 }
 
+/// RMSNorm's factor, `1 / √(mean(x²) + eps)` (see [`super::rmsnorm`]),
+/// with the squares summed in four accumulators of four lanes.
+#[inline(never)] // keep a separate symbol so profiles attribute time per kernel
+pub fn rms_scale(x: &[f32], eps: f32) -> f32 {
+    let n16 = x.len() / 16 * 16;
+    // SAFETY: vector accesses stay below n16 <= x.len().
+    let mut ss = unsafe {
+        let p = x.as_ptr();
+        let mut s = [vdupq_n_f32(0.0); 4];
+        for i in (0..n16).step_by(16) {
+            for (j, s) in s.iter_mut().enumerate() {
+                let v = vld1q_f32(p.add(i + 4 * j));
+                *s = vfmaq_f32(*s, v, v);
+            }
+        }
+        vaddvq_f32(vaddq_f32(vaddq_f32(s[0], s[1]), vaddq_f32(s[2], s[3])))
+    };
+    for &v in &x[n16..] {
+        ss += v * v;
+    }
+    1.0 / (ss / x.len() as f32 + eps).sqrt()
+}
+
 /// GELU (tanh approximation) times `up`, four lanes at a time (see
 /// [`super::gelu_tanh`]). `0.5 (1 + tanh(z)) = sigmoid(2z)`, so this is
 /// `x · sigmoid(2z) · u` with `sigmoid` as in [`swiglu`]. The last 0–3

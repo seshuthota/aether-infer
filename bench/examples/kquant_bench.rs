@@ -61,6 +61,7 @@ fn cols(name: &str, c: &Config) -> Option<usize> {
 fn per_row_bytes(w: &Weight, cols: usize) -> usize {
     match w {
         Weight::F32(_) => cols * 4,
+        Weight::BF16(_) => cols * 2,
         Weight::Q8_0(_) | Weight::Q8_0x4(_) => cols / 32 * 34,
         Weight::Q4_0(_) | Weight::Q4_0x4(_) => cols / 32 * 18,
         Weight::Q5_0(_) | Weight::Q5_0x4(_) => cols / 32 * 22,

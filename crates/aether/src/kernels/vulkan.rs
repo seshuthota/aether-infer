@@ -2100,8 +2100,9 @@ mod tests {
         let mut cases = 0;
         // The decode kernels by (shader, format, spec constants): a pipeline
         // takes longer to make than a case to run.
-        let made: std::cell::RefCell<std::collections::HashMap<(u32, u32, u32, u32), std::rc::Rc<Kernel>>> = Default::default();
-        let kernel = |key: (u32, u32, u32, u32), make: &dyn Fn() -> Result<Kernel>| -> std::rc::Rc<Kernel> {
+        type Key = (u32, u32, u32, u32);
+        let made: std::cell::RefCell<std::collections::HashMap<Key, std::rc::Rc<Kernel>>> = Default::default();
+        let kernel = |key: Key, make: &dyn Fn() -> Result<Kernel>| -> std::rc::Rc<Kernel> {
             made.borrow_mut().entry(key).or_insert_with(|| std::rc::Rc::new(make().unwrap())).clone()
         };
         let check = |dir: &std::path::Path, name: &str, w: Weight, rows: usize| {

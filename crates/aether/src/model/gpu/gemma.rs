@@ -583,7 +583,9 @@ impl GemmaGpu {
         let mut gemv_ks: Vec<((u32, u32, bool), Kernel)> = Vec::new();
         let mut gemv8_ks: Vec<((u32, u32), Kernel)> = Vec::new();
         let mut gemvt_ks: Vec<((bool, u32), Kernel)> = Vec::new();
-        let mut gemvqt_ks: Vec<((u32, (u32, u32)), Kernel)> = Vec::new();
+        // Keyed by the format and its `Gpu::qx_gemv_t_split`.
+        type TKey = (u32, (u32, u32));
+        let mut gemvqt_ks: Vec<(TKey, Kernel)> = Vec::new();
         let mut gemv = |m: &Mat, x_in: &Buffer, out: (&Buffer, usize)| -> Result<Bound> {
             if let Mat::QT(q) = m {
                 let key = (q.ty, Gpu::qx_gemv_t_split(q.rows));
