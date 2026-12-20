@@ -1311,6 +1311,23 @@ impl Gpu {
         self.run(kernel, &[&w.qs, &w.sc, x, out, x], &push, groups_for(w.rows, 16), reps)
     }
 
+    /// `norm_add_quant.comp`: a post-norm and residual add, the next RMS norm
+    /// (`norm`) and the result's 8 bits for an int8 product, in one pass over
+    /// rows of `n` values. Bindings x, the product, its gain, the next gain
+    /// (bound but unread without `norm`) and xq; `n`, eps and the add's scale
+    /// pushed; one workgroup a token.
+    pub fn norm_add_quant_kernel(&self, n: usize, norm: bool) -> Result<Kernel> {
+        assert!(n.is_multiple_of(32) && n <= 8192, "rows of {n} values");
+        Kernel::with_spec(self, crate::spirv!("norm_add_quant"), 5, 12, &[n as u32, norm.into()])
+    }
+
+    /// `geglu_quant.comp`: gelu(a) · b (`silu`: silu(a) · b) in 8 bits.
+    /// Bindings a, b and xq; n, the strides of a and b, and the tokens
+    /// pushed; [`groups_for`] (tokens · n / 32, 64) workgroups.
+    pub fn geglu_quant_kernel(&self, silu: bool) -> Result<Kernel> {
+        Kernel::with_spec(self, crate::spirv!("geglu_quant"), 3, 16, &[silu.into()])
+    }
+
     /// `quant_x.comp`: each token's x (with `glu`, silu(gate) · up) to 8
     /// bits per 32 values, for [`Gpu::qx_gemv_q8_kernel`]. Pushes nb and
     /// tokens.
@@ -3048,6 +3065,57 @@ mod tests {
             run(&ple_finish.bind(&gpu, &[&pb, &tb, &gb, &ob]).unwrap(), &push, [(p.len() / pd) as u32, 1, 1]);
             let (_, rel) = crate::testutil::max_errors(ob.as_slice::<f32>(), &want);
             assert!(rel < 1e-5, "{}: rel {rel:.2e}", d.display());
+            n += 1;
+        }
+        // The fused steps that end in 8-bit codes, in the nibble-pair order.
+        let check_codes = |what: &str, xq: &Buffer, q: &[f32], d: &[f32]| {
+            let (raw, mut differ) = (xq.as_slice::<u8>(), 0);
+            for (p, &dr) in d.iter().enumerate() {
+                let piece = &raw[48 * p..48 * p + 48];
+                let got = f32::from_le_bytes(piece[32..36].try_into().unwrap());
+                assert!((got - dr).abs() <= dr * 1e-5, "{what} piece {p}: d {got}, numpy {dr}");
+                let mut sums = [0i32; 2];
+                for k in 0..32 {
+                    // Value k: word 2(k / 8) + k % 2, byte (k % 8) / 2.
+                    let c = piece[8 * (k / 8) + 4 * (k % 2) + (k % 8) / 2] as i8 as i32;
+                    let want = q[32 * p + k] as i32;
+                    assert!((c - want).abs() <= 1, "{what} piece {p} value {k}: code {c}, numpy {want}");
+                    differ += usize::from(c != want);
+                    sums[k / 16] += c;
+                }
+                for (h, s) in sums.iter().enumerate() {
+                    assert_eq!(i32::from_le_bytes(piece[36 + 4 * h..40 + 4 * h].try_into().unwrap()), *s, "{what} piece {p}: sum {h}");
+                }
+            }
+            assert!(differ * 500 <= q.len(), "{what}: {differ} of {} codes differ from numpy", q.len());
+        };
+        let fused = cases("normaddq_").len() + cases("gegluq_").len();
+        assert!(fused >= 7, "{fused} fused cases: regenerate with tools/gen_kernels.py");
+        for d in cases("normaddq_") {
+            let name = d.file_name().unwrap().to_str().unwrap().to_string();
+            let (x, t, w, g, sc, want) = (arr(&d, "x"), arr(&d, "t"), arr(&d, "w"), arr(&d, "g"), arr(&d, "scale")[0], arr(&d, "out"));
+            for (norm, q, dq) in [(true, arr(&d, "qn"), arr(&d, "dn")), (false, arr(&d, "qx"), arr(&d, "dx"))] {
+                let (xb, tb, wb, gb, xq) = (buf(&x), buf(&t), buf(&w), buf(&g), gpu.buffer(x.len() / 32 * 48).unwrap());
+                let k = gpu.norm_add_quant_kernel(w.len(), norm).unwrap();
+                let p: Vec<u8> = [(w.len() as u32).to_le_bytes(), 1e-6f32.to_le_bytes(), sc.to_le_bytes()].concat();
+                run(&k.bind(&gpu, &[&xb, &tb, &wb, &gb, &xq]).unwrap(), &p, [(x.len() / w.len()) as u32, 1, 1]);
+                let (_, rel) = crate::testutil::max_errors(xb.as_slice::<f32>(), &want);
+                assert!(rel < 1e-5, "{name}: x rel {rel:.2e}");
+                check_codes(&format!("{name} (norm {norm})"), &xq, &q, &dq);
+            }
+            n += 1;
+        }
+        for d in cases("gegluq_") {
+            let name = d.file_name().unwrap().to_str().unwrap().to_string();
+            let len: usize = name.rsplit('x').next().unwrap().parse().unwrap();
+            let (a, b) = (arr(&d, "a"), arr(&d, "b"));
+            for (silu, q, dq) in [(false, arr(&d, "qg"), arr(&d, "dg")), (true, arr(&d, "qs"), arr(&d, "ds"))] {
+                let (ab, bb, xq) = (buf(&a), buf(&b), gpu.buffer(a.len() / 32 * 48).unwrap());
+                let k = gpu.geglu_quant_kernel(silu).unwrap();
+                let l = len as u32;
+                run(&k.bind(&gpu, &[&ab, &bb, &xq]).unwrap(), &push_u32(&[l, l, l, (a.len() / len) as u32]), groups_for(a.len() / 32, 64));
+                check_codes(&format!("{name} (silu {silu})"), &xq, &q, &dq);
+            }
             n += 1;
         }
         println!("Gemma shaders: {n} cases vs numpy");

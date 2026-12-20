@@ -399,6 +399,10 @@ pub struct Options {
     /// [`GemmaGpu`]'s K-quant, Q5_0 and Q8_0 layer matrices on `qx_gemv`'s
     /// layout (the prompt in f32) instead of the int8 prompt GEMM's. A/B only.
     pub kquant_qx: bool,
+    /// [`GemmaGpu`]'s norms, adds and gates each in their own pass, with the
+    /// next product's quantization another, instead of `norm_add_quant.comp`
+    /// and `geglu_quant.comp`. A/B only.
+    pub no_fuse: bool,
     /// [`GemmaGpu`]'s classifier on the int8 prompt GEMM's layout
     /// (`qx_gemv_t_q8.comp`) instead of `qx_gemv`'s: the same bytes, read
     /// along the rows. Off until the phone has timed it.
@@ -421,9 +425,13 @@ impl Options {
             self.cls_t = true;
             return true;
         }
-        for (n, f) in
-            [("ple-cpu", &mut self.ple_cpu), ("q4-f32", &mut self.q4_decode_f32), ("lanes32", &mut self.gemv_lanes32), ("kquant-qx", &mut self.kquant_qx)]
-        {
+        for (n, f) in [
+            ("ple-cpu", &mut self.ple_cpu),
+            ("q4-f32", &mut self.q4_decode_f32),
+            ("lanes32", &mut self.gemv_lanes32),
+            ("kquant-qx", &mut self.kquant_qx),
+            ("no-fuse", &mut self.no_fuse),
+        ] {
             if all || n == name {
                 *f = true;
                 hit = true;

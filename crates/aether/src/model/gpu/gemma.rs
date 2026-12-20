@@ -36,7 +36,11 @@
 //!   head, where the shape does not fit or with `Options::attn_per_head`).
 //!   The sliding window is a start position on a full-length cache
 //!   (no ring), and layers 15–34 read the cache of their source layer;
-//! - Gemma's own steps through `qkv_norm.comp`, `geglu.comp`,
+//! - between the int8 products, the norms, adds and gates in one pass each
+//!   with the quantization of the next product's x (`norm_add_quant.comp`,
+//!   `geglu_quant.comp`), for both passes, where every layer matrix takes
+//!   8-bit activations;
+//! - otherwise Gemma's own steps through `qkv_norm.comp`, `geglu.comp`,
 //!   `norm_add.comp` and `softcap.comp`.
 //!
 //! The CPU does per token what it can do cheaply and the GPU cannot hold:
@@ -154,6 +158,26 @@ struct Layer {
     proj_m: Option<Bound>,
     proj_i8: Option<Bound>,
     add_ple: Option<Bound>,
+    /// The fused steps ([`GemmaGpu::fuse`]).
+    fused: Option<Fused>,
+}
+
+/// A layer's element-wise steps in one pass each with the quantization of
+/// what the next int8 product reads: `norm_add_quant.comp` for the norm, the
+/// add and the next norm, `geglu_quant.comp` for the gates.
+struct Fused {
+    /// The post-attention norm and add, then the FFN's norm.
+    attn: Bound,
+    /// gelu(gate) · up.
+    glu: Bound,
+    /// The post-FFN norm and add; then the per-layer gate's input (x), or
+    /// without PLE the next layer's norm (absent in the last layer).
+    ffn: Option<Bound>,
+    /// gelu(per-layer gate) · the per-layer input.
+    ple_glu: Option<Bound>,
+    /// The per-layer norm, add and scale, then the next layer's norm
+    /// (absent in the last layer).
+    ple: Option<Bound>,
 }
 
 /// Gemma 4's per-layer inputs on the GPU: the table's projection as one
@@ -279,6 +303,10 @@ pub struct GemmaGpu {
     /// The same with a thread 4 rows (`q4_0_gemv_t4_q8`), for matrices of
     /// at least [`GEMV4_ROWS`] rows.
     few_ks8_4: Vec<((u32, u32), Kernel)>,
+    /// The element-wise steps between the int8 products run fused
+    /// ([`Fused`]): every layer matrix takes the same 8-bit x (`MatQ4_0T` or
+    /// `MatQT`) in both passes, and not with `Options::no_fuse`.
+    fuse: bool,
     stages: Vec<&'static str>,
     profile: bool,
     pub batch_profile: Vec<(&'static str, f64)>,
@@ -633,12 +661,26 @@ impl GemmaGpu {
 
         let mut layers = Vec::new();
         let mut keep_norms = Vec::new();
+        // Ahead of the layers: a layer's last fused step reads the next one's.
+        let attn_norms: Vec<Buffer> = weights.layers.iter().map(|lw| f32buf(&lw.attn_norm)).collect::<Result<_>>()?;
+        let fuse_ks = if q4_dec_i8 && !opt.no_fuse {
+            Some((
+                gpu.norm_add_quant_kernel(dim, true)?,
+                gpu.norm_add_quant_kernel(dim, false)?,
+                gpu.geglu_quant_kernel(silu != 0)?,
+                gpu.geglu_quant_kernel(false)?,
+            ))
+        } else {
+            None
+        };
+        // Whether a matrix reads the shared 8-bit x in both passes.
+        let pairs_i8 = |m: &Mat| matches!(m, Mat::Q4_0T(_) | Mat::QT(_));
         for (l, lw) in weights.layers.iter().enumerate() {
             let what = |s: &str| format!("layer {l} {s}");
             let hid = c.hidden_of(l);
             let p = if has_ple { Some(lw.ple.as_ref().ok_or_else(|| what("has no per-layer block"))?) } else { None };
             let need = |n: &Option<crate::aligned::AlignedBuf>, s: &str| n.as_ref().ok_or_else(|| what(s)).and_then(|b| f32buf(b));
-            let (attn_norm, ffn_norm) = (f32buf(&lw.attn_norm)?, f32buf(&lw.ffn_norm)?);
+            let (attn_norm, ffn_norm) = (&attn_norms[l], f32buf(&lw.ffn_norm)?);
             let post_attn = need(&lw.post_attn_norm, "has no post-attention norm")?;
             let post_ffn = need(&lw.post_ffn_norm, "has no post-FFN norm")?;
             let post_ple = match p {
@@ -763,13 +805,43 @@ impl GemmaGpu {
                     Mixer::Conv(Conv { inp, out, _taps: taps, state_off: conv_off[l], width: *width, in_v, in_m, in_i8, out_v, out_m, out_i8, conv: conv_b })
                 }
             };
+            let mixer_i8 = match &mixer {
+                Mixer::Attn(a) => a.qkv.iter().all(|(m, _)| pairs_i8(m)) && pairs_i8(&a.wo),
+                Mixer::Conv(cv) => pairs_i8(&cv.inp) && pairs_i8(&cv.out),
+            };
+            let all_i8 =
+                mixer_i8 && gate_up.iter().all(|(m, _)| pairs_i8(m)) && [Some(&down), inp_gate.as_ref(), proj.as_ref()].into_iter().flatten().all(pairs_i8);
+            let fused = match &fuse_ks {
+                Some((nq, xq_only, glu_q, gelu_q)) if all_i8 => {
+                    let next = attn_norms.get(l + 1);
+                    Some(Fused {
+                        attn: nq.bind(gpu, &[&x, &tmp, &post_attn, &ffn_norm, &xq])?,
+                        glu: glu_q.bind_at(gpu, &[(&hb12, 0), (&hb12, 4 * hid), (&xq, 0)])?,
+                        ffn: match (p, next) {
+                            (Some(_), _) => Some(xq_only.bind(gpu, &[&x, &tmp, &post_ffn, &post_ffn, &xq])?),
+                            (None, Some(g)) => Some(nq.bind(gpu, &[&x, &tmp, &post_ffn, g, &xq])?),
+                            _ => None,
+                        },
+                        ple_glu: match p {
+                            Some(_) => Some(gelu_q.bind_at(gpu, &[(&pg, 0), (&ple_in, 4 * l * pd), (&xq, 0)])?),
+                            None => None,
+                        },
+                        ple: match (&post_ple, next) {
+                            (Some(w), Some(g)) => Some(nq.bind(gpu, &[&x, &tmp, w, g, &xq])?),
+                            _ => None,
+                        },
+                    })
+                }
+                _ => None,
+            };
             let ly = Layer {
+                fused,
                 mixer,
                 gate_up,
                 down,
                 hidden: hid,
                 out_scale: lw.out_scale.unwrap_or(1.0),
-                norm1: rms.bind(gpu, &[&x, &attn_norm, &xb])?,
+                norm1: rms.bind(gpu, &[&x, attn_norm, &xb])?,
                 add_attn: norm_add.bind(gpu, &[&x, &tmp, &post_attn])?,
                 norm2: rms.bind(gpu, &[&x, &ffn_norm, &xb])?,
                 gate_up_v,
@@ -818,12 +890,14 @@ impl GemmaGpu {
                 inp_gate,
                 proj,
             };
-            keep_norms.extend([attn_norm, ffn_norm, post_attn, post_ffn]);
+            keep_norms.extend([ffn_norm, post_attn, post_ffn]);
             if let Some(b) = post_ple {
                 keep_norms.push(b);
             }
             layers.push(ly);
         }
+        keep_norms.extend(attn_norms);
+        let fuse = layers.iter().all(|ly| ly.fused.is_some());
         let cls = mat(gpu, &[(weights.classifier.as_ref().unwrap_or(&weights.token_embedding), c.vocab_size)], "classifier", false, i8 && dec_i8 && opt.cls_t)?;
         let final_norm = f32buf(&weights.final_norm)?;
         let fnorm = rms.bind(gpu, &[&x, &final_norm, &xb])?;
@@ -867,6 +941,9 @@ impl GemmaGpu {
         kernels.extend(gemvt_ks.into_iter().map(|(_, k)| k));
         kernels.extend(gemvqt_ks.into_iter().map(|(_, k)| k));
         kernels.extend(gemmqt_ks.into_iter().map(|(_, k)| k));
+        if let Some((a, b, c, d)) = fuse_ks {
+            kernels.extend([a, b, c, d]);
+        }
         // The few-row pass: every layer's matrix on the transposed Q4_0
         // layout, so one shader reads each once for all rows.
         let t = |m: &Mat| matches!(m, Mat::Q4_0T(_));
@@ -936,6 +1013,7 @@ impl GemmaGpu {
             few_ok,
             few_ks8,
             few_ks8_4,
+            fuse,
             stages: Vec::new(),
             profile: opt.profile,
             batch_profile: Vec::new(),
@@ -990,7 +1068,8 @@ impl GemmaGpu {
         // With int8, the input is quantized once (`q`, bound to that input)
         // and the Q4_0 parts (`MatQ4_0T`) go through `q4_0_gemm_q8`; the
         // rest keep the f32 GEMM.
-        let product = |r: &mut Recorder, qi: &QIn, v: &[Bound], g: &[Bound], i8: &[Option<Bound>], ms: &[&Mat], stride: usize| {
+        // `ready`: a fused step already left x in 8 bits in `xq`.
+        let product = |r: &mut Recorder, qi: &QIn, ready: bool, v: &[Bound], g: &[Bound], i8: &[Option<Bound>], ms: &[&Mat], stride: usize| {
             let q = &qi.pairs;
             // Every matrix Q4_0 on the transposed layout with its int8 set,
             // and q4_0_gemv_t_q8 made for `nt` rows.
@@ -1035,7 +1114,7 @@ impl GemmaGpu {
                 if let Some(qd) = plain {
                     Gpu::record_quant_x(r, qd, 32 * ms[0].nb(), 1);
                 }
-                let pairs = ms.iter().any(|m| q4t8(m) || matches!(m, Mat::QT(_)));
+                let pairs = !ready && ms.iter().any(|m| q4t8(m) || matches!(m, Mat::QT(_)));
                 if pairs {
                     Gpu::record_quant_x(r, q, 32 * ms[0].nb(), 1);
                 }
@@ -1060,7 +1139,7 @@ impl GemmaGpu {
                 return;
             }
             let any_i8 = self.i8 && (i8.iter().any(Option::is_some) || ms.iter().any(|m| matches!(m, Mat::QT(_))));
-            if any_i8 {
+            if any_i8 && !ready {
                 Gpu::record_quant_x(r, q, 32 * ms[0].nb(), n);
                 r.barrier();
             }
@@ -1101,12 +1180,20 @@ impl GemmaGpu {
             r.stamp();
             stages.push(name);
         };
-        for ly in &self.layers[layers.clone()] {
-            norm(r, &ly.norm1);
-            end(r, "rmsnorm");
+        // Fused, a layer's last step leaves the next one's normed input in
+        // `xq` (so a range of layers must follow the one before it); only the
+        // first layer's norm stands alone.
+        let fuse = self.fuse && !few;
+        for (l, ly) in layers.clone().zip(&self.layers[layers.clone()]) {
+            let fused = ly.fused.as_ref().filter(|_| fuse);
+            let ready = fused.is_some() && l > 0;
+            if !ready {
+                norm(r, &ly.norm1);
+                end(r, "rmsnorm");
+            }
             match &ly.mixer {
                 Mixer::Attn(a) => {
-                    product(r, &self.qx_xb, &a.qkv_v, &a.qkv_m, &a.qkv_i8, &mats(&a.qkv), a.qkv_dim);
+                    product(r, &self.qx_xb, ready, &a.qkv_v, &a.qkv_m, &a.qkv_i8, &mats(&a.qkv), a.qkv_dim);
                     end(r, "q/k/v");
                     let qscale = c.attn_scale.map_or(1.0, |s| s * (a.hs as f32).sqrt());
                     let heads = c.n_heads + if a.own { 2 * c.n_kv_heads } else { 0 };
@@ -1172,13 +1259,23 @@ impl GemmaGpu {
                         r.dispatch(gb, &push(&[a.hs as u32, a.qkv_dim as u32, *goff as u32, max_q as u32]), [c.n_heads as u32, nt, 1]);
                         end(r, "output gate");
                     }
-                    product(r, &self.qx_att, std::slice::from_ref(&a.wo_v), std::slice::from_ref(&a.wo_m), std::slice::from_ref(&a.wo_i8), &[&a.wo], dim);
+                    product(
+                        r,
+                        &self.qx_att,
+                        false,
+                        std::slice::from_ref(&a.wo_v),
+                        std::slice::from_ref(&a.wo_m),
+                        std::slice::from_ref(&a.wo_i8),
+                        &[&a.wo],
+                        dim,
+                    );
                     end(r, "wo");
                 }
                 Mixer::Conv(cv) => {
                     product(
                         r,
                         &self.qx_xb,
+                        ready,
                         std::slice::from_ref(&cv.in_v),
                         std::slice::from_ref(&cv.in_m),
                         std::slice::from_ref(&cv.in_i8),
@@ -1191,6 +1288,7 @@ impl GemmaGpu {
                     product(
                         r,
                         &self.qx_att,
+                        false,
                         std::slice::from_ref(&cv.out_v),
                         std::slice::from_ref(&cv.out_m),
                         std::slice::from_ref(&cv.out_i8),
@@ -1200,23 +1298,41 @@ impl GemmaGpu {
                     end(r, "out_proj");
                 }
             }
-            add(r, &ly.add_attn, 1.0);
-            end(r, "post-attention norm + add");
-            norm(r, &ly.norm2);
-            end(r, "rmsnorm");
-            product(r, &self.qx_xb, &ly.gate_up_v, &ly.gate_up_m, &ly.gate_up_i8, &mats(&ly.gate_up), 2 * ly.hidden);
+            if let Some(f) = fused {
+                add(r, &f.attn, 1.0);
+                end(r, "post-attention norm + add + norm");
+            } else {
+                add(r, &ly.add_attn, 1.0);
+                end(r, "post-attention norm + add");
+                norm(r, &ly.norm2);
+                end(r, "rmsnorm");
+            }
+            product(r, &self.qx_xb, fused.is_some(), &ly.gate_up_v, &ly.gate_up_m, &ly.gate_up_i8, &mats(&ly.gate_up), 2 * ly.hidden);
             end(r, "gate/up");
             let h = ly.hidden as u32;
-            r.dispatch(&ly.glu, &push(&[h, 2 * h, 2 * h, h]), [h.div_ceil(256), nt, 1]);
+            match fused {
+                Some(f) => r.dispatch(&f.glu, &push(&[h, 2 * h, 2 * h, nt]), groups_for(n * ly.hidden / 32, 64)),
+                None => r.dispatch(&ly.glu, &push(&[h, 2 * h, 2 * h, h]), [h.div_ceil(256), nt, 1]),
+            }
             end(r, if c.activation == crate::model::config::Activation::SwiGlu { "silu" } else { "gelu" });
-            product(r, &self.qx_hg, std::slice::from_ref(&ly.down_v), std::slice::from_ref(&ly.down_m), std::slice::from_ref(&ly.down_i8), &[&ly.down], dim);
+            product(
+                r,
+                &self.qx_hg,
+                fused.is_some(),
+                std::slice::from_ref(&ly.down_v),
+                std::slice::from_ref(&ly.down_m),
+                std::slice::from_ref(&ly.down_i8),
+                &[&ly.down],
+                dim,
+            );
             end(r, "down");
-            add(r, &ly.add_ffn, 1.0);
+            add(r, fused.and_then(|f| f.ffn.as_ref()).unwrap_or(&ly.add_ffn), 1.0);
             end(r, "post-FFN norm + add");
             if ly.has_ple {
                 product(
                     r,
                     &self.qx_x,
+                    fused.is_some(),
                     std::slice::from_ref(ly.pg_v.as_ref().unwrap()),
                     std::slice::from_ref(ly.pg_m.as_ref().unwrap()),
                     std::slice::from_ref(&ly.pg_i8),
@@ -1225,11 +1341,16 @@ impl GemmaGpu {
                 );
                 end(r, "per-layer gate");
                 let p = pd as u32;
-                r.dispatch(ly.ple_glu.as_ref().unwrap(), &push(&[p, p, (c.n_layers * pd) as u32, p]), [p.div_ceil(256), nt, 1]);
+                let row = (c.n_layers * pd) as u32;
+                match fused.and_then(|f| f.ple_glu.as_ref()) {
+                    Some(b) => r.dispatch(b, &push(&[p, p, row, nt]), groups_for(n * pd / 32, 64)),
+                    None => r.dispatch(ly.ple_glu.as_ref().unwrap(), &push(&[p, p, row, p]), [p.div_ceil(256), nt, 1]),
+                }
                 end(r, "per-layer gelu");
                 product(
                     r,
                     &self.qx_pg2,
+                    fused.is_some(),
                     std::slice::from_ref(ly.proj_v.as_ref().unwrap()),
                     std::slice::from_ref(ly.proj_m.as_ref().unwrap()),
                     std::slice::from_ref(&ly.proj_i8),
@@ -1237,7 +1358,7 @@ impl GemmaGpu {
                     dim,
                 );
                 end(r, "per-layer proj");
-                add(r, ly.add_ple.as_ref().unwrap(), ly.out_scale);
+                add(r, fused.and_then(|f| f.ple.as_ref()).or(ly.add_ple.as_ref()).unwrap(), ly.out_scale);
                 end(r, "per-layer norm + add + scale");
             } else {
                 debug_assert_eq!(ly.out_scale, 1.0, "a layer scale without a per-layer block");

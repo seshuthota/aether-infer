@@ -1,0 +1,73 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// What lies between two int8 products of the residual stream, in one pass,
+// one workgroup per token:
+//
+//   x = (x + w ⊙ rmsnorm(t)) · scale          (norm_add.comp)
+//   y = g ⊙ rmsnorm(x)   with NORM, else x    (rmsnorm.comp)
+//   xq = y in 8 bits, nibble-pair order       (quant_x.comp with PAIRS)
+//
+// Gemma 4's post-attention norm and add before the FFN, its post-FFN add
+// before the per-layer gate (which reads x as it is: no NORM) and its
+// per-layer add before the next layer's q/k/v; LFM3's adds likewise. As
+// separate passes x goes to memory and back between each, with a barrier; here
+// the new x stays in shared memory (N values: the model's dim, a multiple of
+// 32, at most 8192) until it is quantized. y itself is not written: only the
+// int8 products read it.
+layout(constant_id = 0) const uint N = 1536;
+layout(constant_id = 1) const bool NORM = true;
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer T { float t[]; };
+layout(std430, binding = 2) readonly buffer W { float w[]; };
+layout(std430, binding = 3) readonly buffer G { vec4 g[]; };
+layout(std430, binding = 4) writeonly buffer Q { uvec4 xq[]; };
+layout(push_constant) uniform P { uint n; float eps; float scale; };
+
+shared float part[256];
+shared float sx[N];
+
+#include "quant_piece.glsl"
+
+// 1 / √(mean + eps) of the sums of squares the threads left in `part`.
+float inv_rms() {
+    uint id = gl_LocalInvocationID.x;
+    barrier();
+    for (uint m = 128; m > 0; m >>= 1) {
+        if (id < m) part[id] += part[id + m];
+        barrier();
+    }
+    return 1.0 / sqrt(part[0] / float(n) + eps);
+}
+
+void main() {
+    uint id = gl_LocalInvocationID.x, tok = gl_WorkGroupID.x, row = tok * n;
+    float s = 0.0;
+    for (uint i = id; i < n; i += 256) s += t[row + i] * t[row + i];
+    part[id] = s;
+    float inv = inv_rms();
+    // Every thread has read part[0] before it is written again.
+    barrier();
+    s = 0.0;
+    for (uint i = id; i < n; i += 256) {
+        float v = (x[row + i] + w[i] * (t[row + i] * inv)) * scale;
+        x[row + i] = v;
+        sx[i] = v;
+        s += v * v;
+    }
+    part[id] = s;
+    inv = 1.0;
+    if (NORM) inv = inv_rms();
+    else barrier();
+    // A thread a piece.
+    for (uint p = id; p < n / 32; p += 256) {
+        vec4 v[8];
+        for (uint k = 0; k < 8; k++) {
+            uint at = 32 * p + 4 * k;
+            v[k] = vec4(sx[at], sx[at + 1], sx[at + 2], sx[at + 3]);
+            if (NORM) v[k] = g[8 * p + k] * (v[k] * inv);
+        }
+        uint o = 3 * (tok * (n / 32) + p);
+        quant_piece(v, true, xq[o], xq[o + 1], xq[o + 2]);
+    }
+}
