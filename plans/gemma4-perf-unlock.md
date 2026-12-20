@@ -293,23 +293,25 @@ Execute in this order (highest impact per engineering hour, with independent ver
 
 | Step | Track | Status | Commit | Phone Result (old → new) | Accuracy Gate |
 | --- | --- | --- | --- | --- | --- |
-| G0 | GPU | todo | — | — | — |
-| G1 | GPU | todo | — | — | — |
-| G2 | GPU | todo | — | — | — |
-| G3 | GPU | todo | — | — | — |
-| G4 | GPU | todo | — | — | — |
-| G5 | GPU | todo | — | — | — |
-| G6 | GPU | todo | — | — | — |
-| G7 | GPU | todo | — | — | — |
-| D0 | NPU | todo | — | — | — |
-| D1 | NPU | todo | — | — | — |
-| D2 | NPU | todo | — | — | — |
-| D3 | NPU | todo | — | — | — |
-| D4 | NPU | todo | — | — | — |
-| D5 | NPU | todo | — | — | — |
-| D6 | NPU | todo | — | — | — |
-| C1 | CPU | todo | — | — | — |
-| C2 | CPU | todo | — | — | — |
-| C3 | CPU | todo | — | — | — |
-| C4 | CPU | todo | — | — | — |
-| C5 | CPU | todo | — | — | — |
+| G0 | GPU | done | — | baseline from `7e4e682`: Q4_0 decode 23.1 / 20.3 / 17.2 tok/s at depth 0 / 512 / 2048, Q4_K_M 19.3 / 18.2 / 16.1, Q4_K_M prompt 67 | — |
+| G1 | GPU | kept | `525a198` | off (`ple-cpu`): decode -12 % / -5 % (Q4_0, depth 0 / 512), -5 % / -2 % (Q4_K_M) | PC and phone: KL within +0.01 |
+| G2 | GPU | kept | `a148724` | off (`q4-f32`): Q4_0 decode -13 % / -4 % | PC and phone: KL within +0.01 |
+| G3 | GPU | taken out (flat) | `a148724`, out in `f21104f` | `lanes32`: within ±3 % at 512 and 2048, no consistent side | — |
+| G4 | GPU | kept | `dacef4b` | off (`no-fuse`): 3-7 % slower at 512, 1-2 % at 2048 | PC and phone: KL within +0.01 |
+| G5 | GPU | f16 KV kept; window-only chunks taken out (flat); `spin` stays off | `7e15de7`, chunks out in `f21104f` | `kv-f32` ~1 % slower (and twice the cache); `all-chunks` flat; `spin` +8-13 % speed for ~30 % more charge per token | PC: Q4_0 decode KL 0.3366 (was 0.3379); window check passes at 512 on the phone |
+| G6 | GPU | kept; the classifier's int8 layout (`cls-t`) taken out | `78694ad`, `cls-t` out in `beccb44` | Q4_K_M prompt 67 → 248 tok/s; off (`kquant-qx`) decode -15 % at depth 0; `cls-t` on: -31 % (Q4_0) | phone: Q4_K_M prompt KL 0.1655 → 0.1747 over 4 chunks (+0.0092) |
+| G7 | GPU | taken out (slower / flat) | `ee6fbd1`, `8db6773`, reverted in `beccb44`, `c6ee32f` | prompt variants 67 / 100 against 312 tok/s; 8 layers a submit 313 against 319 (Q4_0, 512) | — |
+| D0 | NPU | done | — | baseline from `7e4e682`: Q4_0 prompt 131, decode 25.6 / 24.1 / 22.8; Q4_K_M 122, 18.4 / 17.8 / 17.0 | — |
+| D1 | NPU | kept | `408cf6e` | off (`ple-cpu`): prompt -22 % / -19 %, decode -10 % / -9 % (Q4_0 / Q4_K_M) | phone: KL within +0.01 |
+| D2 | NPU | kept | `93dc8c9` | `no-stream` not timed on its own; with D4/D5 the rest of decode's gain (D1 + D6 explain ~18 of 29-55 %) | phone: KL within +0.01 |
+| D3 | NPU | kept | `52410a8` | off (`hvx-attn`): prompt -34 % / -29 % | simulator 71 cases; phone KL within +0.01 |
+| D4 | NPU | kept | `fe3e1a9` | not switchable; part of the decode gain | phone: KL within +0.01 |
+| D5 | NPU | kept | `a68472c` | not switchable; part of the decode gain | phone: KL within +0.01 |
+| D6 | NPU | kept | `a5e5bff` | off (`one-thread-rows`): decode -8 % / -6 % | phone: KL within +0.01 |
+| C1 | CPU | kept | `2cfe72f` | together with C2-C4: Q4_0 decode 35.7 → 37.6 / 29.4 → 32.2 / 24.2 → 28.5; Q4_K_M 34.4 → 36.6 / 28.2 → 31.5 / 23.2 → 27.6 | Gemma 3 logits identical past the wrap |
+| C2 | CPU | kept | `7119085` (with C3) | see C1 | phone: Q4_0 decode KL 0.3349 → 0.3370, Q4_K_M 0.1565 → 0.1485 |
+| C3 | CPU | kept | `7119085` (with C2) | see C1 | as C2 |
+| C4 | CPU | wide-head attention kept; row pieces taken out (flat) | `ff60abc`, pieces out in `f21104f` | `wide-heads` off: 8-10 % slower at 2048; `row-pieces` within 0.5 ms | numpy goldens; QEMU tests |
+| C5 | CPU | measured with `gemma4-mtp` merged in (`gemma4-perf-mtp`) | — | Q4_0, 3 drafts: 1.14-1.68x by prompt; Q4_K_M 0.94-1.26x | see plans/gemma4-mtp.md |
+
+Branch `gemma4-perf` (from `7e4e682`), not merged or pushed. Targets: CPU Q4_K_M decode ≥ 32 met (36.6); CPU Q4_0 ≥ 40 missed (37.6). Phone results and conditions: `../Aether/results/gemma4-perf/summary.md`.
