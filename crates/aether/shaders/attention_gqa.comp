@@ -69,14 +69,16 @@ shared float red[GQ * 64];
 shared float sp[GQ * 64];
 
 void main() {
-    uint j = gl_WorkGroupID.x, c = gl_WorkGroupID.y, tok0 = gl_WorkGroupID.z * NT, id = gl_LocalInvocationID.x;
+    uint j = gl_WorkGroupID.x, tok0 = gl_WorkGroupID.z * NT, id = gl_LocalInvocationID.x;
     // The chunk serves rows tok0 .. tok0 + NT − 1: it is needed if the last
-    // row reaches it and the first row's window has not passed it.
-    uint last = pos + tok0 + NT - 1, t0 = 64 * c;
-    if (t0 > last) return;
+    // row reaches it and the first row's window has not passed it. The
+    // dispatch counts from the first row's window on, so a windowed layer
+    // needs only the chunks its window can touch (Gpu::window_chunks).
     uint first = pos + tok0;
     uint lo0 = window > 0 && first + 1 > window ? first + 1 - window : 0;
-    if (t0 + 64 <= lo0) return;
+    uint c = lo0 / 64 + gl_WorkGroupID.y;
+    uint last = pos + tok0 + NT - 1, t0 = 64 * c;
+    if (t0 > last) return;
     uint n = min(64, last + 1 - t0);
     uint hs4 = hs / 4, kv4 = n_kv * hs4, kvo4 = layer_off / 4 + j * hs4;
     // Row tt's G queries, contiguous in q; staged as query row tt · G + g.

@@ -19,7 +19,12 @@
 // through shared memory, read along k and written along r, 4 values a
 // thread.
 layout(local_size_x = 256) in;
+#ifdef KV16
+// The input is a KV cache in f16 (built a second time as NAME_kv16.spv).
+layout(std430, binding = 0) readonly buffer X { float16_t x[]; };
+#else
 layout(std430, binding = 0) readonly buffer X { float x[]; };
+#endif
 layout(std430, binding = 1) writeonly buffer Y { float16_t y[]; };
 layout(push_constant) uniform P {
     uint R; uint K; uint ldo; uint ibase; uint rg; uint irs1; uint irs0; uint iks; float mul;
@@ -28,7 +33,7 @@ layout(constant_id = 0) const bool TILED = false;
 
 shared float tile[32][33];
 
-float at(uint r, uint k) { return r < R ? mul * x[ibase + (r / rg) * irs1 + (r % rg) * irs0 + k * iks] : 0.0; }
+float at(uint r, uint k) { return r < R ? mul * float(x[ibase + (r / rg) * irs1 + (r % rg) * irs0 + k * iks]) : 0.0; }
 
 void main() {
     if (!TILED) {

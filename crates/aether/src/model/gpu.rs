@@ -346,10 +346,10 @@ pub struct Options {
     /// format but its `MatQ4_0T` Q4_0, the classifier included).
     pub decode_f32: bool,
     /// [`GemmaGpu`]'s KV cache in f16 (half the bytes attention reads and
-    /// the cache's memory) instead of f32: the `_kv16` builds of the shaders
-    /// that write and read it; no prompt attention as products
-    /// (`attn_gemm`), no CPU-decode handover.
-    pub kv_f16: bool,
+    /// the cache's memory: the `_kv16` builds of the shaders that write and
+    /// read it) or f32; `None`: f16 where the GPU has 16-bit storage and
+    /// arithmetic.
+    pub kv_f16: Option<bool>,
     /// A prompt's attention with one workgroup per token
     /// (`attention.comp`, as decode) instead of the tiled shader
     /// (A/B timing only).
@@ -403,6 +403,10 @@ pub struct Options {
     /// next product's quantization another, instead of `norm_add_quant.comp`
     /// and `geglu_quant.comp`. A/B only.
     pub no_fuse: bool,
+    /// [`GemmaGpu`]'s decode attention dispatched for every chunk the cache
+    /// can hold in the sliding-window layers too, not only those the window
+    /// can touch. A/B only.
+    pub all_chunks: bool,
     /// [`GemmaGpu`]'s classifier on the int8 prompt GEMM's layout
     /// (`qx_gemv_t_q8.comp`) instead of `qx_gemv`'s: the same bytes, read
     /// along the rows. Off until the phone has timed it.
@@ -431,11 +435,16 @@ impl Options {
             ("lanes32", &mut self.gemv_lanes32),
             ("kquant-qx", &mut self.kquant_qx),
             ("no-fuse", &mut self.no_fuse),
+            ("all-chunks", &mut self.all_chunks),
         ] {
             if all || n == name {
                 *f = true;
                 hit = true;
             }
+        }
+        if all || name == "kv-f32" {
+            self.kv_f16 = Some(false);
+            hit = true;
         }
         hit
     }

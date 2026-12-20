@@ -1077,16 +1077,26 @@ impl Gpu {
         n_kv > 0 && n_heads.is_multiple_of(n_kv) && hs.is_multiple_of(32) && n_heads / n_kv <= 8 && n_heads / n_kv * hs <= 4096
     }
 
+    /// The 64-position chunks a decode attention dispatch needs out of the
+    /// `chunks` the cache holds: for a sliding `window`, those that `nt`
+    /// consecutive tokens' windows can touch wherever they start (the
+    /// shaders count from the first token's window).
+    pub fn window_chunks(window: usize, nt: usize, chunks: usize) -> usize {
+        if window == 0 { chunks } else { chunks.min((window + nt - 1).div_ceil(64) + 1) }
+    }
+
     /// The prompt's attention as plain products (a prototype beside
     /// [`Gpu::attention_flash_gemma_kernel`]): the f16 operands' gather
     /// (`shaders/attn_stage.comp`, two bindings, nine words pushed:
     /// R, K, ldo, ibase, rg, irs1, irs0, iks, mul); `tiled`: 32 × 32 tiles
-    /// through shared memory (the transposes), else 256 threads along r.
-    pub fn attn_stage_kernel(&self, tiled: bool) -> Result<Kernel> {
+    /// through shared memory (the transposes), else 256 threads along r;
+    /// `kv16`: from a cache in f16.
+    pub fn attn_stage_kernel(&self, tiled: bool, kv16: bool) -> Result<Kernel> {
         if !self.info.fp16 {
             return Err("the attention products need fp16 arithmetic and 16-bit storage buffers".into());
         }
-        Kernel::with_spec(self, crate::spirv!("attn_stage"), 2, 36, &[tiled.into()])
+        let spv: &[u8] = if kv16 { crate::spirv!("attn_stage_kv16") } else { crate::spirv!("attn_stage") };
+        Kernel::with_spec(self, spv, 2, 36, &[tiled.into()])
     }
 
     /// `shaders/attn_mm.comp`: the scores (`mode` 0) or the output (1) as
@@ -1193,30 +1203,32 @@ pub struct AttnGemmShape {
 }
 
 impl Gpu {
-    /// Binds [`Gpu::record_attn_gemm`]'s kernels (`[tiled stage, stage,
-    /// scores, softmax, out]`) to the q/k/v rows, the caches, the five
+    /// Binds [`Gpu::record_attn_gemm`]'s kernels (`[q stage, key stage,
+    /// value stage, scores, softmax, out]`) to the q/k/v rows, the caches, the five
     /// buffers of [`Gpu::attn_gemm_sizes`] and the output.
     #[allow(clippy::too_many_arguments)]
-    pub fn bind_attn_gemm(&self, k: &[Kernel; 5], qkv: &Buffer, kc: &Buffer, vc: &Buffer, bufs: &[Buffer; 5], att: &Buffer) -> Result<AttnGemmBinds> {
+    pub fn bind_attn_gemm(&self, k: &[Kernel; 6], qkv: &Buffer, kc: &Buffer, vc: &Buffer, bufs: &[Buffer; 5], att: &Buffer) -> Result<AttnGemmBinds> {
         let [qt, kt, vs, s, pt] = bufs;
         Ok(AttnGemmBinds {
             stage_q: k[0].bind(self, &[qkv, qt])?,
-            stage_k: k[0].bind(self, &[kc, kt])?,
-            stage_v: k[1].bind(self, &[vc, vs])?,
-            scores: k[2].bind(self, &[kt, qt, s])?,
-            softmax: k[3].bind(self, &[s, pt])?,
-            out: k[4].bind(self, &[vs, pt, att])?,
+            stage_k: k[1].bind(self, &[kc, kt])?,
+            stage_v: k[2].bind(self, &[vc, vs])?,
+            scores: k[3].bind(self, &[kt, qt, s])?,
+            softmax: k[4].bind(self, &[s, pt])?,
+            out: k[5].bind(self, &[vs, pt, att])?,
         })
     }
 
-    /// The five kernels of [`Gpu::bind_attn_gemm`]: the scores summed in
+    /// The six kernels of [`Gpu::bind_attn_gemm`] (`kv16`: the cache in
+    /// f16): the scores summed in
     /// f32 (f16 sums of 16 were no faster on the Adreno 830 at 2048 tokens,
     /// 1112 against 1100 ms, and less accurate), the output in f16 sums of
     /// 16 (P ≤ 1).
-    pub fn attn_gemm_kernels(&self) -> Result<[Kernel; 5]> {
+    pub fn attn_gemm_kernels(&self, kv16: bool) -> Result<[Kernel; 6]> {
         Ok([
-            self.attn_stage_kernel(true)?,
-            self.attn_stage_kernel(false)?,
+            self.attn_stage_kernel(true, false)?,
+            self.attn_stage_kernel(true, kv16)?,
+            self.attn_stage_kernel(false, kv16)?,
             self.attn_mm_kernel(0, true)?,
             self.attn_softmax_kernel()?,
             self.attn_mm_kernel(1, false)?,
@@ -2788,9 +2800,11 @@ mod tests {
             let mb = merge.bind(&gpu, &[&parts, &out, &params]).unwrap();
             let ap = push_u32(&[nh as u32, nkv as u32, hs as u32, chunks as u32, 0, (nh * hs) as u32, window as u32]);
             let mp = push_u32(&[hs as u32, chunks as u32, window as u32]);
+            // Only the chunks the window can touch, as the models dispatch.
+            let live = Gpu::window_chunks(window, 1, chunks) as u32;
             let cmds = gpu
                 .record(|r| {
-                    r.dispatch(&ab, &ap, [nh as u32, chunks as u32, nt as u32]);
+                    r.dispatch(&ab, &ap, [nh as u32, live, nt as u32]);
                     r.barrier();
                     r.dispatch(&mb, &mp, [nh as u32, nt as u32, 1]);
                 })
@@ -2812,7 +2826,7 @@ mod tests {
                 let mb = merge.bind(&gpu, &[&parts, &out, &params]).unwrap();
                 let cmds = gpu
                     .record(|r| {
-                        r.dispatch(&ab, &ap, [nkv as u32, chunks as u32, nt as u32]);
+                        r.dispatch(&ab, &ap, [nkv as u32, live, nt as u32]);
                         r.barrier();
                         r.dispatch(&mb, &mp, [nh as u32, nt as u32, 1]);
                     })
@@ -3288,7 +3302,7 @@ mod tests {
     fn attn_gemm_matches_reference() {
         let Ok(gpu) = Gpu::new() else { return };
         let Some(root) = crate::testutil::golden("kernels") else { return };
-        let Ok(ks) = gpu.attn_gemm_kernels() else { return };
+        let (Ok(ks), Ok(ks16)) = (gpu.attn_gemm_kernels(false), gpu.attn_gemm_kernels(true)) else { return };
         let mut dirs: Vec<_> = std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path()).collect();
         dirs.sort();
         let (mut worst, mut tested) = (0.0f32, 0);
@@ -3327,25 +3341,32 @@ mod tests {
                 b.as_mut_slice::<f32>().copy_from_slice(v);
                 b
             };
-            let (kc, vc) = (buf(&kb), buf(&vb));
-            let mut att = gpu.buffer(nt * nh * hs * 4).unwrap();
-            att.as_mut_slice::<f32>().fill(f32::NAN);
-            let sizes = Gpu::attn_gemm_sizes(nt, nh, hs, pos0 + nt);
-            let bufs: [Buffer; 5] = sizes.map(|n| {
-                let mut b = gpu.buffer(n).unwrap();
-                // NaN f32s / f16s: a read of something no step wrote shows.
-                b.as_mut_slice::<u32>().fill(0x7fc0_7e00);
+            let buf16 = |v: &[f32]| {
+                let mut b = gpu.buffer(v.len().next_multiple_of(2) * 2).unwrap();
+                crate::kernels::kv::f32_to_f16(&mut b.as_mut_slice::<u16>()[..v.len()], v);
                 b
-            });
-            let b = gpu.bind_attn_gemm(&ks, &qb, &kc, &vc, &bufs, &att).unwrap();
-            let shape = AttnGemmShape { hs, g: nh, qstride, kv_dim: hs, cache_off: 0, pos: pos0, ntok: nt, window, scale: 1.0 / (hs as f32).sqrt() };
-            let cmds = gpu.record(|r| Gpu::record_attn_gemm(r, &b, &shape, &mut |r, _| r.barrier())).unwrap();
-            gpu.submit(&cmds, false).unwrap();
-            let (abs, _) = crate::testutil::max_errors(att.as_slice::<f32>(), &want);
-            let vmax = vb.iter().fold(0.0f32, |m, x| m.max(x.abs()));
-            let bound = 4.0 * 2f32.powi(-11) * vmax;
-            assert!(abs <= bound, "{name}: abs {abs:.2e}, {:.2e} of max |v| (bound {bound:.2e})", abs / vmax);
-            worst = worst.max(abs / vmax);
+            };
+            // The cache in f32, then in f16 (the stages round to f16 anyway).
+            for (ks, kc, vc) in [(&ks, buf(&kb), buf(&vb)), (&ks16, buf16(&kb), buf16(&vb))] {
+                let mut att = gpu.buffer(nt * nh * hs * 4).unwrap();
+                att.as_mut_slice::<f32>().fill(f32::NAN);
+                let sizes = Gpu::attn_gemm_sizes(nt, nh, hs, pos0 + nt);
+                let bufs: [Buffer; 5] = sizes.map(|n| {
+                    let mut b = gpu.buffer(n).unwrap();
+                    // NaN f32s / f16s: a read of something no step wrote shows.
+                    b.as_mut_slice::<u32>().fill(0x7fc0_7e00);
+                    b
+                });
+                let b = gpu.bind_attn_gemm(ks, &qb, &kc, &vc, &bufs, &att).unwrap();
+                let shape = AttnGemmShape { hs, g: nh, qstride, kv_dim: hs, cache_off: 0, pos: pos0, ntok: nt, window, scale: 1.0 / (hs as f32).sqrt() };
+                let cmds = gpu.record(|r| Gpu::record_attn_gemm(r, &b, &shape, &mut |r, _| r.barrier())).unwrap();
+                gpu.submit(&cmds, false).unwrap();
+                let (abs, _) = crate::testutil::max_errors(att.as_slice::<f32>(), &want);
+                let vmax = vb.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+                let bound = 4.0 * 2f32.powi(-11) * vmax;
+                assert!(abs <= bound, "{name}: abs {abs:.2e}, {:.2e} of max |v| (bound {bound:.2e})", abs / vmax);
+                worst = worst.max(abs / vmax);
+            }
             tested += 1;
         }
         println!("Gemma attention as products: {tested} cases vs numpy, worst {worst:.2e} of max |v|");

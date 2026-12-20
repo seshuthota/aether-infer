@@ -21,7 +21,7 @@ fn main() {
     let seq_len: usize = args.next().map_or(256, |v| v.parse().unwrap());
     let pos0: usize = args.next().map_or(0, |v| v.parse().unwrap());
     let rows: usize = args.next().map_or(1, |v| v.parse().unwrap());
-    let kv_f16 = args.next().is_some_and(|v| v == "f16");
+    let kv_f16 = Some(args.next().is_some_and(|v| v == "f16"));
     let (config, weights, _) = aether::model::gguf::load(&path, seq_len).unwrap();
     let gpu = Gpu::new().unwrap();
     let mut m = GemmaGpu::with(&gpu, config, weights, Options { profile: true, kv_f16, ..Options::default() }).unwrap_or_else(|e| panic!("{e}"));

@@ -307,6 +307,8 @@ pub struct GemmaGpu {
     /// ([`Fused`]): every layer matrix takes the same 8-bit x (`MatQ4_0T` or
     /// `MatQT`) in both passes, and not with `Options::no_fuse`.
     fuse: bool,
+    /// `Options::all_chunks`.
+    all_chunks: bool,
     stages: Vec<&'static str>,
     profile: bool,
     pub batch_profile: Vec<(&'static str, f64)>,
@@ -499,8 +501,9 @@ impl GemmaGpu {
                 cache_off[l] = cache_off[c.kv_source_of(l)];
             }
         }
-        // f32, or f16 with `kv_f16` (zeroed as f32 words: zeros either way).
-        let kv_words = if opt.kv_f16 { total.div_ceil(2) } else { total };
+        // f16 or f32 (`kv_f16`; zeroed as f32 words: zeros either way).
+        let kv16 = opt.kv_f16.unwrap_or(gpu.info.fp16);
+        let kv_words = if kv16 { total.div_ceil(2) } else { total };
         let (kc, vc) = (zeros(kv_words)?, zeros(kv_words)?);
 
         // The conv state: six rows per channel per conv layer.
@@ -538,7 +541,6 @@ impl GemmaGpu {
         let params = zeros(4 + batch * 2 * rot_stride)?;
 
         let rms = Kernel::new(gpu, crate::spirv!("rmsnorm"), 3, 12)?;
-        let kv16 = opt.kv_f16;
         if kv16 && !gpu.info.fp16 {
             return Err("an f16 KV cache needs 16-bit storage buffers and fp16 arithmetic".into());
         }
@@ -916,8 +918,8 @@ impl GemmaGpu {
 
         // The prototype's buffers: one K/V head (every Gemma 4 layer's),
         // the batch's query rows by the longest head, every position.
-        let attn_gemm = if !opt.attn_flash && !kv16 && c.n_kv_heads == 1 && gpu.info.fp16 {
-            let ks = gpu.attn_gemm_kernels()?;
+        let attn_gemm = if !opt.attn_flash && c.n_kv_heads == 1 && gpu.info.fp16 {
+            let ks = gpu.attn_gemm_kernels(kv16)?;
             let sizes = Gpu::attn_gemm_sizes(batch, c.n_heads, max_hs, c.seq_len);
             let bufs: [Buffer; 5] = [gpu.buffer(sizes[0])?, gpu.buffer(sizes[1])?, gpu.buffer(sizes[2])?, gpu.buffer(sizes[3])?, gpu.buffer(sizes[4])?];
             let binds = gpu.bind_attn_gemm(&ks, &qkv, &kc, &vc, &bufs, &att)?;
@@ -1014,6 +1016,7 @@ impl GemmaGpu {
             few_ks8,
             few_ks8_4,
             fuse,
+            all_chunks: opt.all_chunks,
             stages: Vec::new(),
             profile: opt.profile,
             batch_profile: Vec::new(),
@@ -1219,10 +1222,12 @@ impl GemmaGpu {
                     end(r, "q/k/v norm + RoPE + cache");
                     if n == 1 || few {
                         let p = push(&[c.n_heads as u32, c.n_kv_heads as u32, a.hs as u32, chunks, a.cache_off as u32, a.qkv_dim as u32, a.window as u32]);
+                        // A sliding layer's window touches only a few of them.
+                        let live = if self.all_chunks { chunks } else { Gpu::window_chunks(a.window, n, chunks as usize) as u32 };
                         match self.few_attn.get(n.wrapping_sub(2)) {
                             // The rows together: each chunk read once.
-                            Some(k) if few && a.attn_kv => r.dispatch_as(&a.attn, k, &p, [c.n_kv_heads as u32, chunks, 1]),
-                            _ => r.dispatch(&a.attn, &p, [if a.attn_kv { c.n_kv_heads } else { c.n_heads } as u32, chunks, nt]),
+                            Some(k) if few && a.attn_kv => r.dispatch_as(&a.attn, k, &p, [c.n_kv_heads as u32, live, 1]),
+                            _ => r.dispatch(&a.attn, &p, [if a.attn_kv { c.n_kv_heads } else { c.n_heads } as u32, live, nt]),
                         }
                         end(r, "attention");
                         r.dispatch(&a.merge, &push(&[a.hs as u32, chunks, a.window as u32]), [c.n_heads as u32, nt, 1]);
@@ -1707,10 +1712,8 @@ impl GemmaGpu {
     pub fn download_cache(&self, cpu: &mut crate::model::transformer::Transformer, n: usize) -> Result<()> {
         let c = &self.config;
         assert!(n <= c.seq_len, "{n} positions, seq_len {}", c.seq_len);
-        if self.kv_f16 {
-            return Err("the CPU-decode handover reads an f32 KV cache (Options::kv_f16 is set)".into());
-        }
-        let (k, v) = (self.kc.as_slice::<f32>(), self.vc.as_slice::<f32>());
+        // Rows of an f16 cache go over in f32.
+        let mut wide = (Vec::new(), Vec::new());
         for (l, ly) in self.layers.iter().enumerate() {
             match &ly.mixer {
                 Mixer::Attn(a) if c.owns_kv(l) => {
@@ -1722,7 +1725,16 @@ impl GemmaGpu {
                     // the part the window can still read.
                     let rows = rows.min(n);
                     let src = a.cache_off + (n - rows) * c.kv_dim_of(l);
-                    cpu.put_kv_range(l, n, &k[src..src + rows * kv], &v[src..src + rows * kv]);
+                    let at = src..src + rows * kv;
+                    if self.kv_f16 {
+                        for (w, b) in [(&mut wide.0, &self.kc), (&mut wide.1, &self.vc)] {
+                            w.resize(rows * kv, 0.0);
+                            crate::kernels::kv::f16_to_f32_row(w, &b.as_slice::<u16>()[at.clone()]);
+                        }
+                        cpu.put_kv_range(l, n, &wide.0, &wide.1);
+                    } else {
+                        cpu.put_kv_range(l, n, &self.kc.as_slice::<f32>()[at.clone()], &self.vc.as_slice::<f32>()[at]);
+                    }
                 }
                 Mixer::Conv(cv) => {
                     let dim = c.dim;
@@ -1772,6 +1784,15 @@ impl GemmaGpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The GPU's whole KV cache as f32 values, whichever way it is stored.
+    fn kv_as_f32(m: &GemmaGpu) -> (Vec<f32>, Vec<f32>) {
+        let get = |b: &Buffer| match m.kv_f16 {
+            true => b.as_slice::<u16>().iter().map(|&h| crate::format::safetensors::f16_to_f32(h)).collect(),
+            false => b.as_slice::<f32>().to_vec(),
+        };
+        (get(&m.kc), get(&m.vc))
+    }
 
     /// LFM3's three official files build the per-layer layout: 13 conv
     /// layers with in_proj/out_proj/taps and state, 11 attention layers
@@ -1964,7 +1985,7 @@ mod tests {
             let (c, w, _) = crate::model::gguf::load(&path, 256).unwrap();
             // The products without int8: its rounding of x amplifies the
             // cache's difference (1.3–1.6e-2 seen on the Adreno and Intel).
-            let opt = crate::model::gpu::Options { kv_f16, few_f32: true, decode_f32: true, f16_gemm: true, ..Default::default() };
+            let opt = crate::model::gpu::Options { kv_f16: Some(kv_f16), few_f32: true, decode_f32: true, f16_gemm: true, ..Default::default() };
             GemmaGpu::with(&gpu, c, w, opt).unwrap()
         };
         let (mut a, mut b) = (open(false), open(true));
@@ -2166,7 +2187,7 @@ mod tests {
         // no arithmetic), so a wrong layer, offset or head order cannot
         // hide behind the models' different arithmetic.
         let (ck, cv) = cpu.kv_cache();
-        let (gk, gv) = (m.kc.as_slice::<f32>(), m.vc.as_slice::<f32>());
+        let (gk, gv) = kv_as_f32(&m);
         let mut worst_cache = 0.0f32;
         for l in 0..m.config.n_layers {
             let Some((off, rows, kv)) = cpu.cache_place(l) else { continue };
@@ -2221,7 +2242,7 @@ mod tests {
         // GPU's, exactly, at the CPU slot it is read from (the copy has no
         // arithmetic; a wrong ring slot or conv row would show here).
         let (ck, cv) = cpu.kv_cache();
-        let (gk, gv) = (m.kc.as_slice::<f32>(), m.vc.as_slice::<f32>());
+        let (gk, gv) = kv_as_f32(&m);
         let mut worst_cache = 0.0f32;
         for l in 0..m.config.n_layers {
             let Some((off, rows, kv)) = cpu.cache_place(l) else { continue };
@@ -2282,7 +2303,7 @@ mod tests {
         let mut cpu = crate::model::transformer::Transformer::new(c, w);
         m.download_cache(&mut cpu, n).unwrap();
         let (ck, cv) = cpu.kv_cache();
-        let (gk, gv) = (m.kc.as_slice::<f32>(), m.vc.as_slice::<f32>());
+        let (gk, gv) = kv_as_f32(&m);
         let mut copied = 0usize;
         for l in 0..m.config.n_layers {
             let Some((off, rows, kv)) = cpu.cache_place(l) else { continue };
