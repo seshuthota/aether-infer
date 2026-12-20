@@ -2138,13 +2138,7 @@ impl Transformer {
                     read_ahead(pool, c, w, s, l);
                 }
                 k::linear_many_on(pool, &mut [&mut s.hb[..hidden], &mut s.hb2[..hidden]], &s.xb[..dim], &[&lw.w_gate, &lw.w_up]);
-                let up = &s.hb2[..hidden];
-                if k::splits_row(hidden) {
-                    const P: usize = k::ROW_PIECE;
-                    par_chunks_mut(pool, &mut s.hb[..hidden], P, &|i, g| activate(c, g, &up[i * P..(i + 1) * P]));
-                } else {
-                    activate(c, &mut s.hb[..hidden], up);
-                }
+                activate(c, &mut s.hb[..hidden], &s.hb2[..hidden]);
                 obs.tap("swiglu", Some(l), pos, &s.hb[..hidden]);
                 if let Some(h) = &c.hadamard {
                     h.transform(&mut s.hb[..hidden]);

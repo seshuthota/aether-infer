@@ -393,9 +393,6 @@ pub struct Options {
     /// (`q4_0_gemv_t4_q8.comp`) instead of one; 0 keeps the default. For
     /// tuning.
     pub gemv4_rows: usize,
-    /// [`GemmaGpu`]'s `qx_gemv_q8` products (the classifier) with 32 lanes a
-    /// row even where 16 leave none idle. A/B only.
-    pub gemv_lanes32: bool,
     /// [`GemmaGpu`]'s K-quant, Q5_0 and Q8_0 layer matrices on `qx_gemv`'s
     /// layout (the prompt in f32) instead of the int8 prompt GEMM's. A/B only.
     pub kquant_qx: bool,
@@ -403,10 +400,6 @@ pub struct Options {
     /// next product's quantization another, instead of `norm_add_quant.comp`
     /// and `geglu_quant.comp`. A/B only.
     pub no_fuse: bool,
-    /// [`GemmaGpu`]'s decode attention dispatched for every chunk the cache
-    /// can hold in the sliding-window layers too, not only those the window
-    /// can touch. A/B only.
-    pub all_chunks: bool,
 }
 
 impl Options {
@@ -421,14 +414,8 @@ impl Options {
             self.gemv4_rows = n;
             return true;
         }
-        for (n, f) in [
-            ("ple-cpu", &mut self.ple_cpu),
-            ("q4-f32", &mut self.q4_decode_f32),
-            ("lanes32", &mut self.gemv_lanes32),
-            ("kquant-qx", &mut self.kquant_qx),
-            ("no-fuse", &mut self.no_fuse),
-            ("all-chunks", &mut self.all_chunks),
-        ] {
+        for (n, f) in [("ple-cpu", &mut self.ple_cpu), ("q4-f32", &mut self.q4_decode_f32), ("kquant-qx", &mut self.kquant_qx), ("no-fuse", &mut self.no_fuse)]
+        {
             if all || n == name {
                 *f = true;
                 hit = true;

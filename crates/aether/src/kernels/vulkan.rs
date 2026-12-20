@@ -1077,14 +1077,6 @@ impl Gpu {
         n_kv > 0 && n_heads.is_multiple_of(n_kv) && hs.is_multiple_of(32) && n_heads / n_kv <= 8 && n_heads / n_kv * hs <= 4096
     }
 
-    /// The 64-position chunks a decode attention dispatch needs out of the
-    /// `chunks` the cache holds: for a sliding `window`, those that `nt`
-    /// consecutive tokens' windows can touch wherever they start (the
-    /// shaders count from the first token's window).
-    pub fn window_chunks(window: usize, nt: usize, chunks: usize) -> usize {
-        if window == 0 { chunks } else { chunks.min((window + nt - 1).div_ceil(64) + 1) }
-    }
-
     /// The prompt's attention as plain products (a prototype beside
     /// [`Gpu::attention_flash_gemma_kernel`]): the f16 operands' gather
     /// (`shaders/attn_stage.comp`, two bindings, nine words pushed:
@@ -1368,19 +1360,6 @@ impl Gpu {
     /// [`Info::int_dot`]. Pushes rows, nb, tokens and the output row length
     /// (0: rows).
     pub fn qx_gemv_q8_kernel(&self, ty: u32, accum: bool, max_tokens: u32) -> Result<Kernel> {
-        self.qx_gemv_q8_lanes_kernel(ty, accum, max_tokens, 32)
-    }
-
-    /// The lanes [`Gpu::qx_gemv_q8_lanes_kernel`] should give a row of `nb`
-    /// pieces: 16 where 32 would leave half of them idle in the last round.
-    pub fn qx_gemv_q8_lanes(nb: usize) -> u32 {
-        if (1..=16).contains(&(nb % 32)) { 16 } else { 32 }
-    }
-
-    /// [`Gpu::qx_gemv_q8_kernel`] with `lanes` (16 or 32) lanes to 4 rows; a
-    /// workgroup is 512 / `lanes` rows.
-    pub fn qx_gemv_q8_lanes_kernel(&self, ty: u32, accum: bool, max_tokens: u32, lanes: u32) -> Result<Kernel> {
-        assert!(lanes == 16 || lanes == 32);
         assert!((1..=12).contains(&max_tokens), "1 to 12 tokens");
         assert!([2, 6, 8, 12, 14, 41].contains(&ty), "ggml type {ty} has no GPU kernel");
         if !self.info.int_dot {
@@ -1392,7 +1371,7 @@ impl Gpu {
                 self.info.subgroup_size, self.info.subgroup_ops
             ));
         }
-        Kernel::with_spec(self, crate::spirv!("qx_gemv_q8"), 4, 16, &[accum.into(), ty, max_tokens, lanes])
+        Kernel::with_spec(self, crate::spirv!("qx_gemv_q8"), 4, 16, &[accum.into(), ty, max_tokens])
     }
 
     /// `out[t][r] = W[r] · x[t]` for `tokens` quantized activations `xq`
@@ -1401,7 +1380,7 @@ impl Gpu {
         assert!(tokens >= 1 && tokens <= kernel.spec[2] as usize && xq.size >= tokens * w.nb * 48 && out.size >= tokens * w.rows * 4);
         assert_eq!(kernel.spec[1], w.ty, "a kernel for another format");
         let push: Vec<u8> = [w.rows as u32, w.nb as u32, tokens as u32, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
-        self.run(kernel, &[&w.qs, &w.sc, xq, out], &push, groups_for(w.rows, 512 / kernel.spec[3] as usize), reps)
+        self.run(kernel, &[&w.qs, &w.sc, xq, out], &push, groups_for(w.rows, 16), reps)
     }
 }
 
@@ -2119,8 +2098,8 @@ mod tests {
             // qx_gemv_q8.comp on gguf-py's codes.
             let m = MatQ::new(&gpu, &w, rows).unwrap();
             let plain = pieces(dir, tokens, nb, false);
-            for (nt, lanes) in [(1usize, 32), (1, 16), (3, 32), (8, 32), (8, 16)] {
-                let k = kernel((0, m.ty, nt as u32, lanes), &|| gpu.qx_gemv_q8_lanes_kernel(m.ty, false, nt as u32, lanes));
+            for nt in [1usize, 3, 8] {
+                let k = kernel((0, m.ty, nt as u32, 0), &|| gpu.qx_gemv_q8_kernel(m.ty, false, nt as u32));
                 for t0 in (0..tokens).step_by(nt) {
                     let n = (tokens - t0).min(nt);
                     let mut part = gpu.buffer(n * nb * 48).unwrap();
@@ -2801,11 +2780,9 @@ mod tests {
             let mb = merge.bind(&gpu, &[&parts, &out, &params]).unwrap();
             let ap = push_u32(&[nh as u32, nkv as u32, hs as u32, chunks as u32, 0, (nh * hs) as u32, window as u32]);
             let mp = push_u32(&[hs as u32, chunks as u32, window as u32]);
-            // Only the chunks the window can touch, as the models dispatch.
-            let live = Gpu::window_chunks(window, 1, chunks) as u32;
             let cmds = gpu
                 .record(|r| {
-                    r.dispatch(&ab, &ap, [nh as u32, live, nt as u32]);
+                    r.dispatch(&ab, &ap, [nh as u32, chunks as u32, nt as u32]);
                     r.barrier();
                     r.dispatch(&mb, &mp, [nh as u32, nt as u32, 1]);
                 })
@@ -2827,7 +2804,7 @@ mod tests {
                 let mb = merge.bind(&gpu, &[&parts, &out, &params]).unwrap();
                 let cmds = gpu
                     .record(|r| {
-                        r.dispatch(&ab, &ap, [nkv as u32, live, nt as u32]);
+                        r.dispatch(&ab, &ap, [nkv as u32, chunks as u32, nt as u32]);
                         r.barrier();
                         r.dispatch(&mb, &mp, [nh as u32, nt as u32, 1]);
                     })

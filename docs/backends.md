@@ -29,9 +29,8 @@ In the C ABI that is `AETHER_ERR_UNSUPPORTED`, in the AAR an
   finish together: decode 3-5 % faster on LFM3-1.7B and Gemma 4 E2B,
   same results. `AETHER_DECODE_GUIDED=0` returns to even blocks.
   The attention of wide heads (Gemma's 256 and 512) is shared by chunks of
-  the context rather than by head, and a long row's activation function and
-  quantizing by pieces; `AETHER_DECODE_OFF=wide-heads,row-pieces` turns
-  either off.
+  the context rather than by head; `AETHER_DECODE_OFF=wide-heads` turns
+  that off.
   `AETHER_POOL_PROFILE=1` prints where a decode token's time goes (each
   thread's work, waits and idle time, by call site) to stderr.
 - **Formats.** f32, f16, bf16, Q8_0, Q4_0, Q5_0, and the K-quants Q4_K /

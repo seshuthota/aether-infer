@@ -21,10 +21,9 @@
 // eight for Gemma 4's 256 / 512).
 //
 // With `window` > 0 (a sliding-window layer) a token at position p sees
-// only p − window + 1 .. p: workgroup (h, i) takes chunk i of those the
-// window touches (the merge skips the ones before too), so the dispatch
-// covers Gpu::window_chunks of them, and earlier positions in the first
-// chunk score −∞.
+// only p − window + 1 .. p: chunks wholly before that return at once (the
+// merge skips them too), and earlier positions in the first chunk score
+// −∞.
 //
 // For a batch (a prompt), workgroup (h, c, t) does token t, at position
 // pos + t, with its query `qstride` floats after token t − 1's and its
@@ -42,13 +41,12 @@ shared float red[64];
 shared float p[64];
 
 void main() {
-    uint h = gl_WorkGroupID.x, tok = gl_WorkGroupID.z, id = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x, c = gl_WorkGroupID.y, tok = gl_WorkGroupID.z, id = gl_LocalInvocationID.x;
     uint at = pos + tok, qo = tok * qstride + h * hs;
-    uint lo = window > 0 && at + 1 > window ? at + 1 - window : 0;
-    // Counted from the window's first chunk (chunk 0 without a window).
-    uint c = lo / 64 + gl_WorkGroupID.y;
     uint t0 = 64 * c;
     if (t0 > at) return;
+    uint lo = window > 0 && at + 1 > window ? at + 1 - window : 0;
+    if (t0 + 64 <= lo) return;
     uint n = min(64, at + 1 - t0);
     uint kv_dim = n_kv * hs, kvo = layer_off + (h / (n_heads / n_kv)) * hs;
     float s = -1.0 / 0.0;

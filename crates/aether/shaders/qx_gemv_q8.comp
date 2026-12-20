@@ -21,11 +21,6 @@
 // (+1 / −1) with IMAD + AND + IMAD + IADD, the only expansion the format
 // needs; its scale is one f16 per four pieces.
 //
-// LANES: the lanes that share 4 rows. With 32, a row whose pieces are not a
-// multiple of 32 leaves lanes idle in its last round (Gemma 4's 1536-wide
-// classifier: 48 pieces, a round and a half); with 16, a subgroup of 32 takes
-// 8 rows and every lane has pieces to the end (`Gpu::qx_gemv_q8_lanes`).
-//
 // MatQ's layouts, scales and FMT ids are qx_gemv.comp's.
 #extension GL_KHR_shader_subgroup_shuffle : enable
 #extension GL_EXT_spirv_intrinsics : require
@@ -39,7 +34,6 @@ layout(push_constant) uniform P { uint rows; uint nb; uint tokens; uint ostride;
 layout(constant_id = 0) const bool ACCUM = false;
 layout(constant_id = 1) const uint FMT = 2;
 layout(constant_id = 2) const uint NT = 1;
-layout(constant_id = 3) const uint LANES = 32;
 
 // OpSDot (SPV_KHR_integer_dot_product, capabilities DotProduct and
 // DotProductInput4x8BitPacked): the four signed bytes of a times those
@@ -106,13 +100,13 @@ float piece(uint i, uint n, uvec4 x0, uvec4 x1, ivec2 xs) {
 }
 
 void main() {
-    uint lane = gl_LocalInvocationID.x & (LANES - 1);
+    uint lane = gl_LocalInvocationID.x & 31;
     uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-    uint row0 = (wg * (gl_WorkGroupSize.x / LANES) + gl_LocalInvocationID.x / LANES) * 4;
+    uint row0 = (wg * (gl_WorkGroupSize.x / 32) + gl_LocalInvocationID.x / 32) * 4;
     vec4 acc[NT];
     for (uint t = 0; t < NT; t++) acc[t] = vec4(0.0);
     uint nr = min(4, rows - min(rows, row0)), nt = min(tokens, NT);
-    for (uint b = lane; b < nb; b += LANES) {
+    for (uint b = lane; b < nb; b += 32) {
         for (uint t = 0; t < NT; t++) {
             if (t < nt) {
                 uint at = 3 * (t * nb + b);
@@ -126,7 +120,7 @@ void main() {
         }
     }
     for (uint t = 0; t < NT; t++) {
-        for (uint m = LANES / 2; m > 0; m >>= 1) acc[t] += subgroupShuffleXor(acc[t], m);
+        for (uint m = 16; m > 0; m >>= 1) acc[t] += subgroupShuffleXor(acc[t], m);
     }
     if (lane == 0) {
         uint stride = ostride == 0 ? rows : ostride;

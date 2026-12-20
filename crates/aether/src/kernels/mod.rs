@@ -511,40 +511,20 @@ fn quantize_activations(pool: Option<&ThreadPool>, x: &[f32], t: usize) -> Vec<B
 }
 
 /// Whether decode runs without one of its work splits, for A/B runs:
-/// `AETHER_DECODE_OFF`, a comma-separated list of `wide-heads` (wide heads'
-/// attention one whole head a thread, not in chunks) and `row-pieces` (a
-/// long row's activation function and quantizing on the calling thread).
-/// Read once. The results differ by rounding at most.
+/// `AETHER_DECODE_OFF=wide-heads` (wide heads' attention one whole head a
+/// thread, not in chunks). Read once. The results differ by rounding at
+/// most.
+#[cfg(target_arch = "aarch64")]
 pub(crate) fn decode_off(what: &str) -> bool {
     static OFF: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     OFF.get_or_init(|| std::env::var("AETHER_DECODE_OFF").unwrap_or_default()).split(',').any(|w| w == what)
 }
 
-/// Values per piece when one row's element-wise work is shared
-/// ([`splits_row`]): whole Q8_K blocks and whole vectors, so each value is
-/// computed as in the undivided row.
-pub(crate) const ROW_PIECE: usize = 1024;
-
-/// Whether the element-wise work on one row of `n` values (the activation
-/// function, quantizing) is worth a job for the pool: from four pieces up.
-/// Gemma 4 E2B's MLP rows are 6144: its gelu and quantizing were the
-/// longest stretch the workers waited through (21 us a layer, iQOO 13).
-pub(crate) fn splits_row(n: usize) -> bool {
-    n >= 4 * ROW_PIECE && n.is_multiple_of(ROW_PIECE) && !decode_off("row-pieces")
-}
-
-/// How many values of `t` rows of `n` one piece quantizes: a row, or for
-/// decode's one long row a [`ROW_PIECE`].
-fn act_piece(n: usize, t: usize) -> usize {
-    if t == 1 && splits_row(n) { ROW_PIECE } else { n }
-}
-
 /// Quantizes `t` activation vectors (`x` is `[t, n]`, n a multiple of 32)
 /// to Q8_0 for the integer dot-product kernels, into `q` (its memory
-/// reused), one token (or piece of a long one, [`act_piece`]) at a time
-/// across `pool`.
+/// reused), one token at a time across `pool`.
 fn quantize_activations_into(pool: Option<&ThreadPool>, x: &[f32], t: usize, q: &mut Vec<BlockQ8_0>) {
-    let n = act_piece(x.len() / t, t);
+    let n = x.len() / t;
     q.clear();
     q.resize(x.len() / QK, BlockQ8_0 { d: 0, qs: [0; QK] });
     crate::pool::par_chunks_mut(pool, q, n / QK, &|i, q| {
@@ -586,12 +566,11 @@ fn wants_q8_k(w: &Weight, n: usize) -> bool {
 }
 
 /// Quantizes `t` activation vectors to Q8_K (256 values per block), one
-/// token (or [`act_piece`]) at a time across `pool`. K-quant matrices use these: one f32 scale
+/// token at a time across `pool`. K-quant matrices use these: one f32 scale
 /// per super-block lets their sub-block scales stay in int32.
 fn quantize_q8_k_activations(pool: Option<&ThreadPool>, x: &[f32], t: usize, q: &mut Vec<BlockQ8_K>) {
     let n = x.len() / t;
     assert!(n.is_multiple_of(QK_K), "a K-quant activation is whole super-blocks");
-    let n = act_piece(n, t);
     q.clear();
     q.resize(x.len() / QK_K, BlockQ8_K { d: 0.0, qs: [0; QK_K], bsums: [0; QK_K / 16] });
     crate::pool::par_chunks_mut(pool, q, n / QK_K, &|i, q| {

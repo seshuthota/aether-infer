@@ -255,9 +255,6 @@ pub struct GemmaGpu {
     /// 8 bits and int8 dot products (`qx_gemv_q8.comp`), where the GPU has
     /// them and unless `Options::decode_f32`, as `GpuModel` decodes.
     dec_i8: bool,
-    /// Those products with 32 lanes a row whatever its length
-    /// (`Options::gemv_lanes32`), else [`Gpu::qx_gemv_q8_lanes`].
-    gemv_lanes32: bool,
     /// Decode's `MatQ4_0T` products in int8 too (`q4_0_gemv_t_q8`, from
     /// [`GemmaGpu::gemv4_rows`] rows up `q4_0_gemv_t4_q8`), on the prompt's
     /// quantized x; else `q4_0_gemv_t` in f32.
@@ -307,8 +304,6 @@ pub struct GemmaGpu {
     /// ([`Fused`]): every layer matrix takes the same 8-bit x (`MatQ4_0T` or
     /// `MatQT`) in both passes, and not with `Options::no_fuse`.
     fuse: bool,
-    /// `Options::all_chunks`.
-    all_chunks: bool,
     stages: Vec<&'static str>,
     profile: bool,
     pub batch_profile: Vec<(&'static str, f64)>,
@@ -566,7 +561,7 @@ impl GemmaGpu {
         let argmax = Kernel::new(gpu, crate::spirv!("argmax"), 3, 8)?;
 
         let mut gemv_ks: Vec<((u32, u32, bool), Kernel)> = Vec::new();
-        let mut gemv8_ks: Vec<((u32, u32), Kernel)> = Vec::new();
+        let mut gemv8_ks: Vec<(u32, Kernel)> = Vec::new();
         let mut gemvt_ks: Vec<((bool, u32), Kernel)> = Vec::new();
         // Keyed by the format and its `Gpu::qx_gemv_t_split`.
         type TKey = (u32, (u32, u32));
@@ -587,11 +582,11 @@ impl GemmaGpu {
             let t = matches!(m, Mat::Q4_0T(_));
             // Int8 decode: x is `xqd`, whichever buffer it was quantized from.
             if dec_i8 && !t {
-                let key = (m.ty(), if opt.gemv_lanes32 { 32 } else { Gpu::qx_gemv_q8_lanes(m.nb()) });
+                let key = m.ty();
                 let i = match gemv8_ks.iter().position(|(k, _)| *k == key) {
                     Some(i) => i,
                     None => {
-                        gemv8_ks.push((key, gpu.qx_gemv_q8_lanes_kernel(key.0, false, 1, key.1)?));
+                        gemv8_ks.push((key, gpu.qx_gemv_q8_kernel(key, false, 1)?));
                         gemv8_ks.len() - 1
                     }
                 };
@@ -997,7 +992,6 @@ impl GemmaGpu {
             qx_x,
             qx_pg2,
             dec_i8,
-            gemv_lanes32: opt.gemv_lanes32,
             q4_dec_i8,
             gemv4_rows,
             i8,
@@ -1018,7 +1012,6 @@ impl GemmaGpu {
             few_ks8,
             few_ks8_4,
             fuse,
-            all_chunks: opt.all_chunks,
             stages: Vec::new(),
             profile: opt.profile,
             batch_profile: Vec::new(),
@@ -1224,12 +1217,10 @@ impl GemmaGpu {
                     end(r, "q/k/v norm + RoPE + cache");
                     if n == 1 || few {
                         let p = push(&[c.n_heads as u32, c.n_kv_heads as u32, a.hs as u32, chunks, a.cache_off as u32, a.qkv_dim as u32, a.window as u32]);
-                        // A sliding layer's window touches only a few of them.
-                        let live = if self.all_chunks { chunks } else { Gpu::window_chunks(a.window, n, chunks as usize) as u32 };
                         match self.few_attn.get(n.wrapping_sub(2)) {
                             // The rows together: each chunk read once.
-                            Some(k) if few && a.attn_kv => r.dispatch_as(&a.attn, k, &p, [c.n_kv_heads as u32, live, 1]),
-                            _ => r.dispatch(&a.attn, &p, [if a.attn_kv { c.n_kv_heads } else { c.n_heads } as u32, live, nt]),
+                            Some(k) if few && a.attn_kv => r.dispatch_as(&a.attn, k, &p, [c.n_kv_heads as u32, chunks, 1]),
+                            _ => r.dispatch(&a.attn, &p, [if a.attn_kv { c.n_kv_heads } else { c.n_heads } as u32, chunks, nt]),
                         }
                         end(r, "attention");
                         r.dispatch(&a.merge, &push(&[a.hs as u32, chunks, a.window as u32]), [c.n_heads as u32, nt, 1]);
@@ -1429,10 +1420,9 @@ impl GemmaGpu {
     }
 
     /// Dispatches `qx_gemv_q8` of `m` on one quantized token: 4 rows per
-    /// `lanes` lanes, 128 lanes a workgroup.
+    /// 32 lanes, 16 rows a workgroup.
     fn gemv8(&self, r: &mut Recorder, k: &Bound, m: &Mat) {
-        let lanes = if self.gemv_lanes32 { 32 } else { Gpu::qx_gemv_q8_lanes(m.nb()) };
-        r.dispatch(k, &push(&[m.rows() as u32, m.nb() as u32, 1, 0]), groups_for(m.rows(), 512 / lanes as usize));
+        r.dispatch(k, &push(&[m.rows() as u32, m.nb() as u32, 1, 0]), groups_for(m.rows(), 16));
     }
 
     /// Dispatches `qx_gemv_t_q8` of `m` on one quantized token.
