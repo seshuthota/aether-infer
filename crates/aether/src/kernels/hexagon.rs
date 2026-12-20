@@ -989,8 +989,24 @@ mod tests {
             ]);
             check(&d, &unpad(&std::fs::read(&out).unwrap(), n), &want, 1e-5);
         }
+        for d in cases("plefinish_") {
+            let (p, t, g, want) = (arr(&d, "p"), arr(&d, "t"), arr(&d, "g"), arr(&d, "out"));
+            let n = g.len();
+            run(&[
+                "plefinish",
+                &file("p.bin", &padded(&p, n)),
+                &file("t.bin", &padded(&t, n)),
+                &file("g.bin", &padded(&g, n)),
+                &o,
+                &(p.len() / n).to_string(),
+                &n.to_string(),
+                &arr(&d, "cs")[0].to_string(),
+                "1e-6",
+            ]);
+            check(&d, &unpad(&std::fs::read(&out).unwrap(), n), &want, 1e-5);
+        }
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(n_cases >= 40, "only {n_cases} cases");
+        assert!(n_cases >= 42, "only {n_cases} cases");
     }
 
     /// LFM3's short convolution and output gate on HVX (dsp/gemma_hvx.h),

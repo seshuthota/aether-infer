@@ -104,6 +104,22 @@ static inline void norm_add(float *x, const float *t, const float *w, uint32 n, 
     for (uint32 i = 0; i < NV(n); i++) xv[i] = VMUL(VADD(xv[i], VMUL(wv[i], VMUL(tv[i], inv))), sv);
 }
 
+// One layer's slice of Gemma 4's per-layer inputs (n = ple_dim floats):
+// o = (g ⊙ rmsnorm(p · cs) + t · √n) / √2, with p the projection's output,
+// cs = 1/√dim, t the token's table row and g the shared gain (the CPU's
+// ple_finish, src/model/transformer.rs).
+static inline void ple_finish_hvx(float *o, const float *p, const float *t, const float *g, uint32 n, float cs, float eps) {
+    const HVX_Vector *pv = (const HVX_Vector *) p, *tv = (const HVX_Vector *) t, *gv = (const HVX_Vector *) g;
+    HVX_Vector *ov = (HVX_Vector *) o, c = splat_f(cs), acc = Q6_V_vzero();
+    for (uint32 i = 0; i < NV(n); i++) {
+        HVX_Vector v = VMUL(pv[i], c);
+        acc = VADD(acc, VMUL(v, v));
+    }
+    const float r = 0.70710678118654752f;
+    HVX_Vector inv = splat_f(cs * r / sqrtf(vsum(acc) / n + eps)), s = splat_f(sqrtf((float) n) * r);
+    for (uint32 i = 0; i < NV(n); i++) ov[i] = VADD(VMUL(gv[i], VMUL(pv[i], inv)), VMUL(tv[i], s));
+}
+
 #endif
 
 // One vector group of LFM3's short convolution over n tokens: `u` holds

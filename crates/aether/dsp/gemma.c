@@ -21,8 +21,9 @@
 //   before their residual add, and the layer's output is scaled;
 // - GELU (tanh) in the FFN and the per-layer block, the logits soft-capped.
 //
-// The CPU writes per token the embedding row (× √dim), the per-layer
-// inputs (`ple_inputs`, from the 1.3 GB table the DSP never sees) and one
+// The CPU writes per token the embedding row (× √dim), its row of the
+// per-layer table (1.3 GB, which the DSP never sees; PASS_PLE: the DSP
+// makes the per-layer inputs of it, else they come made) and one
 // RoPE table per distinct (head size, θ). Element-wise steps are
 // dsp/gemma_hvx.h, attention dsp/gemma_attn.h; both run on hexagon-sim
 // against numpy (src/kernels/hexagon.rs).
@@ -78,7 +79,7 @@ enum {
     G_ATT,     // S: rows of ATT_STRIDE (the widest q)
     G_HB,      // S: rows of HB_STRIDE: gate at 0, up at the layer's hidden
     G_PG,      // S: rows of ple_dim
-    G_PLE_IN,  // S: rows of layers · ple_dim, written by the CPU
+    G_PLE_IN,  // S: rows of layers · ple_dim, written by the CPU: the per-layer inputs, or (PASS_PLE) the table's rows
     G_LOGITS,  // S: rows of vocab
     G_ROT,     // S: rows of ROT_STRIDE floats, (sin, cos) pairs
     G_SCORES,  // S: MAX_THREADS rows of KV_STRIDE floats
@@ -90,6 +91,10 @@ enum {
     G_ROT_STRIDE,
     G_KV_STRIDE,  // positions per key row of the cache (S of gemma_attn.h)
     G_CONV,       // S: the conv layers' state, 6 · dim floats each
+    G_PLE_OUT,    // S: rows of layers · ple_dim, the per-layer inputs made here
+    G_PLE_PROJ,   // W: the per-layer projection, layers · ple_dim rows of dim
+    G_PLE_FMT,    // its format; N_FORMATS or more: not here (no PASS_PLE)
+    G_PLE_NORM,   // W: its gain, ple_dim floats
     G_LAYER0,
 };
 // Per layer, from G_LAYER0 on.
@@ -132,6 +137,7 @@ enum {
 #define PASS_HMX 1u     // products on HMX (a prompt of up to G_BATCH tokens)
 #define PASS_ALL 2u     // every token's logits, else the last's (and its argmax)
 #define PASS_STREAM 4u  // long contexts' attention by blocks in VTCM
+#define PASS_PLE 8u     // per-layer inputs made here from the table's rows
 
 // Stages thread 0 times; the CPU's names are GEMMA_STAGES in dsp.rs.
 enum {
@@ -153,6 +159,7 @@ enum {
     S_CAP,
     S_ARGMAX,
     S_START,
+    S_PLE_IN,
     N_GSTAGES
 };
 
@@ -184,11 +191,11 @@ static struct gemma {
     uint32 xq_stride, qkv_stride, att_stride, hb_stride, rot_stride, S, conv;
     int w_fd, s_fd;
     char *w, *s;
-    float *x, *xb, *tmp, *qkv, *att, *hb, *pg, *ple_in, *logits, *rot, *scores;
+    float *x, *xb, *tmp, *qkv, *att, *hb, *pg, *ple_in, *ple_out, *logits, *rot, *scores;
     char *xq;
     uint64 *prof;
-    const float *final_norm;
-    struct grun cls;
+    const float *final_norm, *ple_norm;
+    struct grun cls, ple_proj;  // ple_proj: 0 rows without one
     struct glayer l[G_MAX_LAYERS];
     // Every run's format has an HMX tile dequantizer.
     int hmx;
@@ -252,9 +259,15 @@ AEEResult aether_dsp_gemma_load(remote_handle64 h, const uint32 *d, int n) {
     G.ple_in = (float *) (s + d[G_PLE_IN]), G.logits = (float *) (s + d[G_LOGITS]), G.rot = (float *) (s + d[G_ROT]);
     G.scores = (float *) (s + d[G_SCORES]), G.prof = (uint64 *) (s + d[G_PROF]);
     G.final_norm = (const float *) (w + d[G_FINAL_NORM]);
+    G.ple_out = (float *) (s + d[G_PLE_OUT]), G.ple_norm = (const float *) (w + d[G_PLE_NORM]);
     G.hmx = 1, G.max_nb = 0;
     uint32 cls[3] = {d[G_CLS], d[G_CLS_FMT], G.vocab};
     int ok = g_runs(&G.cls, cls, 1, G.vocab, G.dim / 32);
+    G.ple_proj.rows = 0;
+    if (G.pd && d[G_PLE_FMT] < N_FORMATS) {
+        uint32 pp[3] = {d[G_PLE_PROJ], d[G_PLE_FMT], G.layers * G.pd};
+        ok = ok && g_runs(&G.ple_proj, pp, 1, G.layers * G.pd, G.dim / 32);
+    }
     uint32 hs_max = 0;
     for (uint32 l = 0; ok && l < G.layers; l++) {
         const uint32 *o = d + G_LAYER0 + l * GL_N;
@@ -555,6 +568,23 @@ static void gemma_thread(void *arg, uint32 t) {
 #define ROWS for (uint32 i = gspan(n, t, T); i < gspan(n, t + 1, T); i++)
 #define XQ(i) (hvx ? xq_row(i) : NULL)
 #define ROW(buf, stride, i) ((buf) + (size_t) (i) * (stride))
+    // The per-layer inputs: the projection of x, then each layer's slice
+    // of each token (norm, the table's row) split over the threads.
+    const float *ple_in = G.ple_in;
+    if (st->flags & PASS_PLE) {
+        const uint32 row = G.layers * pd;
+        if (hvx) ROWS quantize_q8_0(ROW(G.x, dim, i), dim / 32, 0, dim / 32, xq_row(i));
+        qurt_barrier_wait(bar);
+        g_product(st, &G.ple_proj, 1, G.x, dim, dim / 32, G.ple_out, row, 2, t);
+        qurt_barrier_wait(bar);
+        const float cs = 1.0f / sqrtf((float) dim);
+        for (uint32 k = gspan(n * G.layers, t, T); k < gspan(n * G.layers, t + 1, T); k++) {
+            float *o = G.ple_out + (size_t) k * pd;
+            ple_finish_hvx(o, o, G.ple_in + (size_t) k * pd, G.ple_norm, pd, cs, G.eps);
+        }
+        ple_in = G.ple_out;
+        WAIT(S_PLE_IN);
+    }
     // The first layer's norm.
     ROWS norm_to(ROW(G.xb, dim, i), ROW(G.x, dim, i), G.l[0].attn_norm, dim, XQ(i));
     qurt_barrier_wait(bar);
@@ -629,7 +659,7 @@ static void gemma_thread(void *arg, uint32 t) {
             // gelu(inp_gate · x) ⊙ this layer's per-layer input.
             ROWS {
                 float *pg = ROW(G.pg, pd, i);
-                gelu_rows(pg, ROW(G.ple_in, G.layers * pd, i) + l * pd, pd);
+                gelu_rows(pg, ROW(ple_in, G.layers * pd, i) + l * pd, pd);
                 if (hvx) quantize_q8_0(pg, pd / 32, 0, pd / 32, xq_row(i));
             }
             WAIT(S_PLE_GELU);
@@ -686,6 +716,7 @@ AEEResult aether_dsp_gemma_pass(remote_handle64 h, uint32 pos, uint32 n, uint32 
     const int hmx = flags & PASS_HMX;
     if (!G.loaded || !n || pos + n > G.seq_len || threads < 1 || threads > MAX_THREADS) return AEE_EBADPARM;
     if (hmx ? !G.hmx || n > G.batch || !hmx_fits(G.max_nb, n) : n > MAX_FEW) return AEE_EBADPARM;
+    if ((flags & PASS_PLE) && !G.ple_proj.rows) return AEE_EBADPARM;
     char *vtcm = NULL;
     if (hmx) {
         uint32 bytes = 0;

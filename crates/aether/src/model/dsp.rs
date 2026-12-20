@@ -165,6 +165,9 @@ pub struct DspModel {
     /// `PASS_STREAM`), else every layer reads its cache from DDR. On by
     /// default; off is the reference the phone checks the stream against.
     pub stream: bool,
+    /// Gemma 4: the per-layer inputs on one CPU thread, not on the DSP
+    /// (A/B only).
+    pub ple_cpu: bool,
     /// Gemma's path: which row of the final norm's rows is the last pass's
     /// last token ([`DspModel::hidden`]).
     hidden_row: usize,
@@ -312,6 +315,7 @@ impl DspModel {
             last_us: 0,
             gemma: None,
             stream: true,
+            ple_cpu: false,
             hidden_row: 0,
         })
     }
@@ -328,6 +332,7 @@ impl DspModel {
             }
         };
         weights.ple_to_q8_0(&config);
+        weights.ple_table_to_q8_0(config.dim);
         lap("ple to q8_0");
         let (mut desc, w, state, b, hmx, rows) = {
             let p = gemma::plan(&config, &weights, batch, all_logits)?;
@@ -375,6 +380,7 @@ impl DspModel {
             last_us: 0,
             gemma: Some(rows),
             stream: true,
+            ple_cpu: false,
             hidden_row: 0,
         })
     }
@@ -385,10 +391,16 @@ impl DspModel {
         if self.gemma.is_some() { &GEMMA_STAGES } else { &STAGES }
     }
 
+    /// Whether the DSP makes the per-layer inputs from the table's rows.
+    fn ple_on_dsp(&self) -> bool {
+        !self.ple_cpu && self.gemma.as_ref().is_some_and(|g| g.ple_proj)
+    }
+
     /// A Gemma pass of `n` tokens (rows written) with dsp/gemma.c's flags;
     /// the stream flag added when on.
     fn gemma_pass(&mut self, dsp: &Dsp, pos: usize, n: usize, flags: u32, dma: u32) -> Result<()> {
-        let flags = flags | if self.stream { gemma::PASS_STREAM } else { 0 };
+        let ple = if self.ple_on_dsp() { gemma::PASS_PLE } else { 0 };
+        let flags = flags | ple | if self.stream { gemma::PASS_STREAM } else { 0 };
         let (next, us) = dsp.gemma_pass(pos as u32, n as u32, self.threads, flags, dma)?;
         self.next = next as usize;
         self.last_us = us;
@@ -474,10 +486,12 @@ impl DspModel {
     /// Writes `token`'s embedding and the RoPE table of `pos` into row `i`
     /// of the state.
     fn put_row(&mut self, i: usize, token: usize, pos: usize) {
+        let ple_on_dsp = self.ple_on_dsp();
         if let Some(g) = &self.gemma {
-            // Gemma: the embedding × √dim, its per-layer inputs (the CPU's
-            // own `ple_inputs`, from the table the DSP never sees), and a
-            // RoPE table per (head size, θ).
+            // Gemma: the embedding × √dim, its row of the per-layer table
+            // (which the DSP never sees whole), made into the per-layer
+            // inputs there or here (`ple_inputs`), and a RoPE table per
+            // (head size, θ).
             let c = &self.config;
             let (dim, n) = (c.dim, c.n_layers * c.ple_dim);
             let s = self.state.as_mut_slice::<f32>();
@@ -487,9 +501,13 @@ impl DspModel {
                 crate::kernels::scale_inplace(x, c.embed_scale);
             }
             if n > 0 {
-                let e = x.to_vec();
                 let ple = self.weights.ple.as_ref().expect("a model with `ple_dim` has the per-layer table");
-                crate::model::transformer::ple_inputs(None, c, ple, token, &e, &mut s[g.ple_at / 4 + i * n..][..n]);
+                if ple_on_dsp {
+                    ple.table.row_f32(token, &mut s[g.ple_at / 4 + i * n..][..n]);
+                } else {
+                    let e = x.to_vec();
+                    crate::model::transformer::ple_inputs(None, c, ple, token, &e, &mut s[g.ple_at / 4 + i * n..][..n]);
+                }
             }
             let rot = g.rot_at / 4 + i * g.rot_stride;
             for (hs, theta, first, freqs) in &g.rot_kinds {

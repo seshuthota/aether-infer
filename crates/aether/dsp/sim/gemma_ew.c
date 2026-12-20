@@ -10,6 +10,7 @@
 //   gemma_ew qknorm Q K V QN KN ROT OUT nq hs pairs eps
 //                    (OUT: q's nq heads ×√hs, then k, then v, each head
 //                     padded to whole vectors)
+//   gemma_ew plefinish P T G OUT rows n cs eps       (rows of n, padded)
 //   gemma_ew normadd X T W OUT rows n scale eps       (rows of n, padded)
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,6 +75,11 @@ int main(int argc, char **argv) {
         float *x = load(argv[2], rows * pad(n)), *t = load(argv[3], rows * pad(n)), *w = load(argv[4], pad(n));
         for (uint32 r = 0; r < rows; r++) norm_add(x + r * pad(n), t + r * pad(n), w, n, atof(argv[8]), atof(argv[9]));
         save(argv[5], x, rows * pad(n));
+    } else if (!strcmp(op, "plefinish") && argc == 10) {
+        uint32 rows = atoi(argv[6]), n = atoi(argv[7]);
+        float *p = load(argv[2], rows * pad(n)), *t = load(argv[3], rows * pad(n)), *g = load(argv[4], pad(n));
+        for (uint32 r = 0; r < rows; r++) ple_finish_hvx(p + r * pad(n), p + r * pad(n), t + r * pad(n), g, n, atof(argv[8]), atof(argv[9]));
+        save(argv[5], p, rows * pad(n));
     } else {
         printf("usage: see the head of dsp/sim/gemma_ew.c\n");
         return 1;

@@ -20,7 +20,7 @@ use crate::weight::Weight;
 /// compares).
 pub(super) mod g {
     #[cfg(test)]
-    pub const NAMES: [&str; 38] = [
+    pub const NAMES: [&str; 42] = [
         "G_DIM",
         "G_LAYERS",
         "G_HEADS",
@@ -59,6 +59,10 @@ pub(super) mod g {
         "G_ROT_STRIDE",
         "G_KV_STRIDE",
         "G_CONV",
+        "G_PLE_OUT",
+        "G_PLE_PROJ",
+        "G_PLE_FMT",
+        "G_PLE_NORM",
     ];
     pub const DIM: usize = 0;
     pub const LAYERS: usize = 1;
@@ -98,7 +102,11 @@ pub(super) mod g {
     pub const ROT_STRIDE: usize = 35;
     pub const KV_STRIDE: usize = 36;
     pub const CONV: usize = 37;
-    pub const LAYER0: usize = 38;
+    pub const PLE_OUT: usize = 38;
+    pub const PLE_PROJ: usize = 39;
+    pub const PLE_FMT: usize = 40;
+    pub const PLE_NORM: usize = 41;
+    pub const LAYER0: usize = 42;
     // Per layer (the C file's GL_ enum).
     #[cfg(test)]
     pub const L_NAMES: [&str; 16] = [
@@ -154,11 +162,12 @@ pub(super) mod g {
 pub(super) const PASS_HMX: u32 = 1;
 pub(super) const PASS_ALL: u32 = 2;
 pub(super) const PASS_STREAM: u32 = 4;
+pub(super) const PASS_PLE: u32 = 8;
 
 /// The stages dsp/gemma.c times (its `S_` enum), each from the end of the
 /// one before to when every thread has finished it; the first layer's norm
 /// is in `thread start`.
-pub const GEMMA_STAGES: [&str; 18] = [
+pub const GEMMA_STAGES: [&str; 19] = [
     "q/k/v",
     "short conv",
     "q/k/v norm + RoPE + cache",
@@ -177,6 +186,7 @@ pub const GEMMA_STAGES: [&str; 18] = [
     "soft-cap",
     "argmax",
     "thread start",
+    "per-layer inputs",
 ];
 
 /// Most tokens an HMX product of `nb` input blocks takes (dsp/hmx.c's
@@ -191,6 +201,9 @@ pub(super) fn hmx_tokens(nb: usize) -> usize {
 pub(super) struct Rows {
     pub x_at: usize,
     pub ple_at: usize,
+    /// The weights hold the per-layer projection: the DSP can make the
+    /// per-layer inputs from the table's rows (`PASS_PLE`).
+    pub ple_proj: bool,
     pub rot_at: usize,
     pub logits_at: usize,
     /// The final norm's rows after a pass.
@@ -470,6 +483,17 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
     let cls = w.classifier.as_ref().unwrap_or(&w.token_embedding);
     let r = place(&mut wl, &mut mats, &[(cls, vocab)], dim, "the classifier")?;
     (desc[g::CLS], desc[g::CLS_FMT]) = (r[0][0], r[0][1]);
+    // The per-layer table's projection, where it is in a DSP format
+    // ([`Weights::ple_table_to_q8_0`]).
+    desc[g::PLE_FMT] = u32::MAX;
+    let mut ple_proj = false;
+    if let Some(p) = w.ple.as_ref().filter(|p| pd > 0 && DspFormat::of(&p.proj).is_some()) {
+        let r = place(&mut wl, &mut mats, &[(&p.proj, nl * pd)], dim, "the per-layer projection")?;
+        (desc[g::PLE_PROJ], desc[g::PLE_FMT]) = (r[0][0], r[0][1]);
+        desc[g::PLE_NORM] = put_vec(&mut wl, &mut vecs, &p.proj_norm);
+        hmx &= DspFormat::on_hmx(r[0][1]);
+        ple_proj = true;
+    }
     // A prompt's products run on HMX only if each fits; the classifier's
     // run on HMX too when a prompt keeps every token's logits.
     hmx &= DspFormat::on_hmx(r[0][1]);
@@ -506,6 +530,7 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
         (g::SCORES, 4 * s_stride * 8),
         (g::PROF, 8 * GEMMA_STAGES.len()),
         (g::CONV, 4 * conv_total),
+        (g::PLE_OUT, if ple_proj { 4 * nl * pd * rows } else { 0 }),
     ] {
         desc[i] = u32::try_from(sl.take(n)).map_err(|_| "the DSP's state does not fit 4 GB")?;
     }
@@ -564,6 +589,7 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
     let rows = Rows {
         x_at: at(g::X),
         ple_at: at(g::PLE_IN),
+        ple_proj,
         rot_at: at(g::ROT),
         logits_at: at(g::LOGITS),
         xb_at: at(g::XB),
@@ -659,6 +685,7 @@ mod tests {
             let Some(path) = crate::testutil::golden(file) else { continue };
             let (c, mut w, _) = crate::model::gguf::load(&path, 4096).unwrap();
             w.ple_to_q8_0(&c);
+            w.ple_table_to_q8_0(c.dim);
             let p = plan(&c, &w, 128, false).unwrap_or_else(|e| panic!("{file}: {e}"));
             assert!(p.hmx, "{file}: every run should dequantize into HMX tiles");
             assert_eq!(p.batch, 128, "{file}");
@@ -677,6 +704,8 @@ mod tests {
                 assert!(at.is_multiple_of(128) && at + 4 * v.len() <= p.w_bytes);
             }
             let d = &p.desc;
+            assert!(p.rows.ple_proj && d[g::PLE_FMT] == DspFormat::Q8_0 as u32, "{file}: the per-layer projection");
+            assert!(d[g::PLE_OUT] as usize + 4 * c.n_layers * c.ple_dim * 128 <= p.s_bytes);
             let s = d[g::KV_STRIDE] as usize;
             assert!(s >= 4096 && s.is_multiple_of(64) && !s.is_power_of_two());
             let mut sharing = 0;
