@@ -171,6 +171,9 @@ pub struct DspModel {
     /// Gemma's path: a prompt's attention on HMX (dsp/hmx_attn.h), else on
     /// HVX as decode's (A/B).
     pub hmx_attn: bool,
+    /// Gemma's path: decode's norms and quantizing shared by all threads,
+    /// else on one (A/B).
+    pub split_rows: bool,
     /// Gemma's path: which row of the final norm's rows is the last pass's
     /// last token ([`DspModel::hidden`]).
     hidden_row: usize,
@@ -320,6 +323,7 @@ impl DspModel {
             stream: true,
             ple_cpu: false,
             hmx_attn: true,
+            split_rows: true,
             hidden_row: 0,
         })
     }
@@ -386,6 +390,7 @@ impl DspModel {
             stream: true,
             ple_cpu: false,
             hmx_attn: true,
+            split_rows: true,
             hidden_row: 0,
         })
     }
@@ -394,6 +399,19 @@ impl DspModel {
     /// order: [`STAGES`], or [`GEMMA_STAGES`] for Gemma 4.
     pub fn stages(&self) -> &'static [&'static str] {
         if self.gemma.is_some() { &GEMMA_STAGES } else { &STAGES }
+    }
+
+    /// Sets a switch by its name, for the A/B of the benches: `no-stream`,
+    /// `ple-cpu`, `hvx-attn`, `one-thread-rows`. False: no such switch.
+    pub fn switch(&mut self, name: &str) -> bool {
+        match name {
+            "no-stream" => self.stream = false,
+            "ple-cpu" => self.ple_cpu = true,
+            "hvx-attn" => self.hmx_attn = false,
+            "one-thread-rows" => self.split_rows = false,
+            _ => return false,
+        }
+        true
     }
 
     /// Whether the DSP makes the per-layer inputs from the table's rows.
@@ -406,7 +424,8 @@ impl DspModel {
     fn gemma_pass(&mut self, dsp: &Dsp, pos: usize, n: usize, flags: u32, dma: u32) -> Result<()> {
         let ple = if self.ple_on_dsp() { gemma::PASS_PLE } else { 0 };
         let hattn = if self.hmx_attn { gemma::PASS_HATTN } else { 0 };
-        let flags = flags | ple | hattn | if self.stream { gemma::PASS_STREAM } else { 0 };
+        let rows = if self.split_rows { 0 } else { gemma::PASS_ROWS };
+        let flags = flags | ple | hattn | rows | if self.stream { gemma::PASS_STREAM } else { 0 };
         let (next, us) = dsp.gemma_pass(pos as u32, n as u32, self.threads, flags, dma)?;
         self.next = next as usize;
         self.last_us = us;

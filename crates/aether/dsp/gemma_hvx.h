@@ -104,6 +104,34 @@ static inline void norm_add(float *x, const float *t, const float *w, uint32 n, 
     for (uint32 i = 0; i < NV(n); i++) xv[i] = VMUL(VADD(xv[i], VMUL(wv[i], VMUL(tv[i], inv))), sv);
 }
 
+// Vectors v0 .. v1 of o = x / rms(x), times w: one thread's share of
+// rmsnorm_hvx (every thread sums all of x, so none waits for another).
+static inline void rmsnorm_part(float *o, const float *x, const float *w, uint32 n, float eps, uint32 v0, uint32 v1) {
+    HVX_Vector inv = splat_f(rms_inv(x, n, eps));
+    const HVX_Vector *xv = (const HVX_Vector *) x, *wv = (const HVX_Vector *) w;
+    HVX_Vector *ov = (HVX_Vector *) o;
+    for (uint32 i = v0; i < v1; i++) ov[i] = VMUL(wv[i], VMUL(xv[i], inv));
+}
+
+// One thread's share, vectors v0 .. v1, of norm_add into xn, and of the
+// rmsnorm_hvx of its result, with gain g, into o (NULL: none). The second
+// norm needs the sum over all of the new x: every thread computes all of
+// it and writes only its own, so xn may be x only where o is NULL (the
+// others still read the old one).
+static inline void norm_add_part(float *xn, float *o, const float *x, const float *t, const float *w, const float *g, uint32 n, float scale, float eps, uint32 v0, uint32 v1) {
+    HVX_Vector inv = splat_f(rms_inv(t, n, eps)), sv = splat_f(scale), acc = Q6_V_vzero();
+    HVX_Vector *nv = (HVX_Vector *) xn, *ov = (HVX_Vector *) o;
+    const HVX_Vector *xv = (const HVX_Vector *) x, *tv = (const HVX_Vector *) t, *wv = (const HVX_Vector *) w, *gv = (const HVX_Vector *) g;
+    for (uint32 i = o ? 0 : v0; i < (o ? NV(n) : v1); i++) {
+        HVX_Vector v = VMUL(VADD(xv[i], VMUL(wv[i], VMUL(tv[i], inv))), sv);
+        if (i >= v0 && i < v1) nv[i] = v;
+        acc = VADD(acc, VMUL(v, v));
+    }
+    if (!o) return;
+    inv = splat_f(1.0f / sqrtf(vsum(acc) / n + eps));
+    for (uint32 i = v0; i < v1; i++) ov[i] = VMUL(gv[i], VMUL(nv[i], inv));
+}
+
 // One layer's slice of Gemma 4's per-layer inputs (n = ple_dim floats):
 // o = (g ⊙ rmsnorm(p · cs) + t · √n) / √2, with p the projection's output,
 // cs = 1/√dim, t the token's table row and g the shared gain (the CPU's

@@ -12,6 +12,10 @@
 //                     padded to whole vectors)
 //   gemma_ew plefinish P T G OUT rows n cs eps       (rows of n, padded)
 //   gemma_ew normadd X T W OUT rows n scale eps       (rows of n, padded)
+//   gemma_ew normpart X T W G OUT rows n scale eps T
+//                    (norm_add_part by T threads' shares in turn, then the
+//                     in-place one and rmsnorm_part: OUT the new x's rows
+//                     twice, then the next norm's twice)
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -75,6 +79,19 @@ int main(int argc, char **argv) {
         float *x = load(argv[2], rows * pad(n)), *t = load(argv[3], rows * pad(n)), *w = load(argv[4], pad(n));
         for (uint32 r = 0; r < rows; r++) norm_add(x + r * pad(n), t + r * pad(n), w, n, atof(argv[8]), atof(argv[9]));
         save(argv[5], x, rows * pad(n));
+    } else if (!strcmp(op, "normpart") && argc == 12) {
+        uint32 rows = atoi(argv[7]), n = atoi(argv[8]), p = pad(n), T = atoi(argv[11]);
+        float scale = atof(argv[9]), eps = atof(argv[10]);
+        float *x = load(argv[2], rows * p), *t = load(argv[3], rows * p), *w = load(argv[4], p), *g = load(argv[5], p);
+        float *out = memalign(128, (size_t) 4 * rows * p * 4);
+        for (uint32 r = 0; r < rows; r++) {
+            float *a = out + (size_t) r * p, *b = a + (size_t) rows * p, *c = b + (size_t) rows * p, *d = c + (size_t) rows * p, *xr = x + (size_t) r * p;
+            for (uint32 k = 0; k < T; k++) norm_add_part(a, c, xr, t + r * p, w, g, n, scale, eps, NV(n) * k / T, NV(n) * (k + 1) / T);
+            for (uint32 k = 0; k < T; k++) norm_add_part(xr, NULL, xr, t + r * p, w, NULL, n, scale, eps, NV(n) * k / T, NV(n) * (k + 1) / T);
+            memcpy(b, xr, p * 4);
+            for (uint32 k = 0; k < T; k++) rmsnorm_part(d, a, g, n, eps, NV(n) * k / T, NV(n) * (k + 1) / T);
+        }
+        save(argv[6], out, 4 * rows * p);
     } else if (!strcmp(op, "plefinish") && argc == 10) {
         uint32 rows = atoi(argv[6]), n = atoi(argv[7]);
         float *p = load(argv[2], rows * pad(n)), *t = load(argv[3], rows * pad(n)), *g = load(argv[4], pad(n));

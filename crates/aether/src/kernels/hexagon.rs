@@ -990,6 +990,36 @@ mod tests {
             ]);
             check(&d, &unpad(&std::fs::read(&out).unwrap(), n), &want, 1e-5);
         }
+        // The same step as six threads share it in decode, with the next
+        // norm: the reference has that one as Q8_0 (codes and f32 scales),
+        // so it must lie within half a step of them, and a little for the
+        // scales' rounding.
+        for d in cases("normaddq_") {
+            let (x, t, w, g, want) = (arr(&d, "x"), arr(&d, "t"), arr(&d, "w"), arr(&d, "g"), arr(&d, "out"));
+            let (n, scale) = (w.len(), arr(&d, "scale")[0]);
+            run(&[
+                "normpart",
+                &file("x.bin", &padded(&x, n)),
+                &file("t.bin", &padded(&t, n)),
+                &file("w.bin", &padded(&w, n)),
+                &file("g.bin", &padded(&g, n)),
+                &o,
+                &(x.len() / n).to_string(),
+                &n.to_string(),
+                &scale.to_string(),
+                "1e-6",
+                "6",
+            ]);
+            let got = unpad(&std::fs::read(&out).unwrap(), n);
+            let parts: Vec<&[f32]> = got.chunks_exact(x.len()).collect();
+            check(&d, parts[0], &want, 1e-5);
+            assert!(parts[0] == parts[1] && parts[2] == parts[3], "{}: the in-place or separate form differs", d.display());
+            let (qn, dn) = (arr(&d, "qn"), arr(&d, "dn"));
+            for (i, v) in parts[2].iter().enumerate() {
+                let step = dn[i / 32];
+                assert!((v - qn[i] * step).abs() <= 0.6 * step, "{}: next norm at {i}: {v}, want {} x {step}", d.display(), qn[i]);
+            }
+        }
         for d in cases("plefinish_") {
             let (p, t, g, want) = (arr(&d, "p"), arr(&d, "t"), arr(&d, "g"), arr(&d, "out"));
             let n = g.len();

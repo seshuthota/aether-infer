@@ -164,6 +164,7 @@ pub(super) const PASS_ALL: u32 = 2;
 pub(super) const PASS_STREAM: u32 = 4;
 pub(super) const PASS_PLE: u32 = 8;
 pub(super) const PASS_HATTN: u32 = 16;
+pub(super) const PASS_ROWS: u32 = 32;
 
 /// The stages dsp/gemma.c times (its `S_` enum), each from the end of the
 /// one before to when every thread has finished it; the first layer's norm
