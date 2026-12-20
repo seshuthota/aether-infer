@@ -57,6 +57,9 @@ enum Mat {
     Q4_0(MatQ4_0),
     Q4_0T(MatQ4_0T),
     Qx(MatQ),
+    /// [`MatQT::new_paired`]: the int8 prompt GEMM's layout for any format
+    /// (`qx_gemm_q8`), which decode reads too (`qx_gemv_t_q8`; Gemma's path).
+    QT(MatQT),
 }
 
 /// The matrices `ws` (all the same format), one under the other, as one
@@ -127,11 +130,21 @@ impl Mat {
         stacked(ws, what, |w, rows| Ok(Mat::Qx(MatQ::new(gpu, w, rows)?)))
     }
 
+    /// Every matrix in [`MatQT::new_paired`]; formats it does not have
+    /// (Q1_0, Q2_0) in `qx_gemv`'s layout.
+    fn new_qt(gpu: &Gpu, ws: &[(&Weight, usize)], what: &str) -> Result<Mat> {
+        if !matches!(ws[0].0, Weight::Q4_0(_) | Weight::Q5_0(_) | Weight::Q8_0(_) | Weight::Q4_K(_) | Weight::Q6_K(_)) {
+            return Mat::new_qx(gpu, ws, what);
+        }
+        stacked(ws, what, |w, rows| Ok(Mat::QT(MatQT::new_paired(gpu, w, rows)?)))
+    }
+
     fn rows(&self) -> usize {
         match self {
             Mat::Q4_0(m) => m.rows,
             Mat::Q4_0T(m) => m.rows,
             Mat::Qx(m) => m.rows,
+            Mat::QT(m) => m.rows,
         }
     }
 
@@ -140,6 +153,7 @@ impl Mat {
             Mat::Q4_0(m) => m.nb,
             Mat::Q4_0T(m) => m.nb,
             Mat::Qx(m) => m.nb,
+            Mat::QT(m) => m.nb,
         }
     }
 
@@ -148,6 +162,7 @@ impl Mat {
         match self {
             Mat::Q4_0(_) | Mat::Q4_0T(_) => 2,
             Mat::Qx(m) => m.ty,
+            Mat::QT(m) => m.ty,
         }
     }
 
@@ -157,6 +172,7 @@ impl Mat {
             Mat::Q4_0(m) => [&m.qs, &m.d],
             Mat::Q4_0T(m) => [&m.q, &m.d],
             Mat::Qx(m) => [&m.qs, &m.sc],
+            Mat::QT(m) => [&m.q, &m.s],
         }
     }
 
@@ -380,13 +396,20 @@ pub struct Options {
     /// [`GemmaGpu`]'s `qx_gemv_q8` products (the classifier) with 32 lanes a
     /// row even where 16 leave none idle. A/B only.
     pub gemv_lanes32: bool,
+    /// [`GemmaGpu`]'s K-quant, Q5_0 and Q8_0 layer matrices on `qx_gemv`'s
+    /// layout (the prompt in f32) instead of the int8 prompt GEMM's. A/B only.
+    pub kquant_qx: bool,
+    /// [`GemmaGpu`]'s classifier on the int8 prompt GEMM's layout
+    /// (`qx_gemv_t_q8.comp`) instead of `qx_gemv`'s: the same bytes, read
+    /// along the rows. Off until the phone has timed it.
+    pub cls_t: bool,
 }
 
 impl Options {
     /// Sets the A/B switch called `name` (the bench examples' flags), each
     /// of which puts one part of [`GemmaGpu`] back as it was before
     /// plans/gemma4-perf-unlock.md; `old` sets them all. `gemv4=N` sets
-    /// [`Options::gemv4_rows`]. False if there is no such switch.
+    /// [`Options::gemv4_rows`] and `cls-t` [`Options::cls_t`]. False if there is no such switch.
     pub fn set_ab(&mut self, name: &str) -> bool {
         let all = name == "old";
         let mut hit = all;
@@ -394,7 +417,13 @@ impl Options {
             self.gemv4_rows = n;
             return true;
         }
-        for (n, f) in [("ple-cpu", &mut self.ple_cpu), ("q4-f32", &mut self.q4_decode_f32), ("lanes32", &mut self.gemv_lanes32)] {
+        if name == "cls-t" {
+            self.cls_t = true;
+            return true;
+        }
+        for (n, f) in
+            [("ple-cpu", &mut self.ple_cpu), ("q4-f32", &mut self.q4_decode_f32), ("lanes32", &mut self.gemv_lanes32), ("kquant-qx", &mut self.kquant_qx)]
+        {
             if all || n == name {
                 *f = true;
                 hit = true;
