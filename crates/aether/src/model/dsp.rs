@@ -168,6 +168,9 @@ pub struct DspModel {
     /// Gemma 4: the per-layer inputs on one CPU thread, not on the DSP
     /// (A/B only).
     pub ple_cpu: bool,
+    /// Gemma's path: a prompt's attention on HMX (dsp/hmx_attn.h), else on
+    /// HVX as decode's (A/B).
+    pub hmx_attn: bool,
     /// Gemma's path: which row of the final norm's rows is the last pass's
     /// last token ([`DspModel::hidden`]).
     hidden_row: usize,
@@ -316,6 +319,7 @@ impl DspModel {
             gemma: None,
             stream: true,
             ple_cpu: false,
+            hmx_attn: true,
             hidden_row: 0,
         })
     }
@@ -381,6 +385,7 @@ impl DspModel {
             gemma: Some(rows),
             stream: true,
             ple_cpu: false,
+            hmx_attn: true,
             hidden_row: 0,
         })
     }
@@ -400,7 +405,8 @@ impl DspModel {
     /// the stream flag added when on.
     fn gemma_pass(&mut self, dsp: &Dsp, pos: usize, n: usize, flags: u32, dma: u32) -> Result<()> {
         let ple = if self.ple_on_dsp() { gemma::PASS_PLE } else { 0 };
-        let flags = flags | ple | if self.stream { gemma::PASS_STREAM } else { 0 };
+        let hattn = if self.hmx_attn { gemma::PASS_HATTN } else { 0 };
+        let flags = flags | ple | hattn | if self.stream { gemma::PASS_STREAM } else { 0 };
         let (next, us) = dsp.gemma_pass(pos as u32, n as u32, self.threads, flags, dma)?;
         self.next = next as usize;
         self.last_us = us;

@@ -716,11 +716,12 @@ mod tests {
         let exe = dir.join(name);
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("dsp/sim/{name}.c"));
         let st = Command::new(bin.join("hexagon-clang"))
-            .args(["-O2", "-mv79", "-mhvx", "-mhvx-length=128B", "-Wall", "-Werror"])
+            .args(["-O2", "-mv79", "-mhvx", "-mhvx-length=128B", "-mhmx", "-Wall", "-Werror"])
             .arg(format!("-I{}", sdk.join("incs/stddef").display()))
             .arg(&src)
             .arg("-o")
             .arg(&exe)
+            .arg("-lhexagon")
             .status()
             .unwrap();
         assert!(st.success(), "hexagon-clang failed on {}", src.display());
@@ -1007,6 +1008,83 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(n_cases >= 42, "only {n_cases} cases");
+    }
+
+    /// A prompt's attention on HMX (dsp/hmx_attn.h) on the simulator's
+    /// matrix unit, against the numpy goldens the HVX attention is held to
+    /// (`sim_gemma_attention_matches_numpy`): causal and sliding-window, head
+    /// sizes 64 to 512, several K/V heads, up to 1100 positions. On one hardware
+    /// thread and (every third case) on four, all the simulator has HVX for.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn sim_hmx_attention_matches_numpy() {
+        let Some(root) = crate::testutil::golden("kernels") else { return };
+        let Some(run) = sim_program("hmx_attn") else { return };
+        let dir = std::env::temp_dir().join(format!("aether-sim-{}-hmx_attn", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // (name, case dir, [heads, kv heads, head size, first position, tokens, positions, window])
+        let mut cases = Vec::new();
+        let mut dirs: Vec<_> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).collect();
+        dirs.sort();
+        for d in dirs {
+            let name = d.file_name().unwrap().to_str().unwrap().to_string();
+            let (rest, windowed) = match (name.strip_prefix("attention_causal_"), name.strip_prefix("gemma_window_")) {
+                (Some(r), _) => (r, false),
+                (_, Some(r)) => (r, true),
+                _ => continue,
+            };
+            let (shape, tail) = rest.split_once("_p").unwrap();
+            let (tail, w) = if windowed { tail.split_once("_w").unwrap() } else { (tail, "0") };
+            let (pos0, nt) = tail.split_once("_t").unwrap();
+            let s: Vec<usize> = shape.split('x').map(|s| s.parse().unwrap()).collect();
+            let (pos0, nt, w): (usize, usize, usize) = (pos0.parse().unwrap(), nt.parse().unwrap(), w.parse().unwrap());
+            if s[2] % 64 == 0 && pos0 + nt <= 1100 {
+                cases.push((name, d, [s[0], s[1], s[2], pos0, nt, pos0 + nt, w]));
+            }
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let worst = std::sync::Mutex::new((0.0f32, String::new()));
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+        std::thread::scope(|sc| {
+            for _ in 0..threads {
+                sc.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((name, d, [nh, nkv, hs, pos0, nt, npos, window])) = cases.get(i) else { break };
+                        let sub = dir.join(name);
+                        std::fs::create_dir_all(&sub).unwrap();
+                        let arr = |n: &str| crate::testutil::read_npy(&d.join(format!("{n}.npy"))).1;
+                        let file = |n: &str, v: &[f32]| {
+                            let p = sub.join(n);
+                            std::fs::write(&p, v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+                            p.to_str().unwrap().to_string()
+                        };
+                        let (v, want) = (arr("v"), arr("out"));
+                        let vmax = v.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+                        let out = sub.join("out.bin");
+                        let mut args = vec![file("q.bin", &arr("q")), file("k.bin", &arr("k")), file("v.bin", &v), out.to_str().unwrap().to_string()];
+                        args.extend([nt, nh, nkv, hs, pos0, npos, window].map(|x| x.to_string()));
+                        args.push(if i % 3 == 0 { "4" } else { "1" }.to_string());
+                        run(&args.iter().map(String::as_str).collect::<Vec<_>>());
+                        let got: Vec<f32> = std::fs::read(&out).unwrap().as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+                        let (abs, _) = crate::testutil::max_errors(&got, &want);
+                        assert!(abs <= 4.0 * 2f32.powi(-11) * vmax, "{name}: abs {abs:.2e}, {:.2e} of max |v|", abs / vmax);
+                        let mut w = worst.lock().unwrap();
+                        if abs / vmax > w.0 {
+                            *w = (abs / vmax, name.clone());
+                        }
+                    }
+                });
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        let (windows, big) = (cases.iter().filter(|c| c.2[6] > 0).count(), cases.iter().filter(|c| c.2[2] >= 256).count());
+        let (worst, at) = worst.into_inner().unwrap();
+        println!(
+            "HMX attention on the simulator: {} cases ({windows} windowed, {big} at head size 256 / 512), worst {worst:.2e} of max |v| ({at})",
+            cases.len()
+        );
+        assert!(cases.len() >= 10 && windows >= 2 && big >= 4, "only {} cases", cases.len());
     }
 
     /// LFM3's short convolution and output gate on HVX (dsp/gemma_hvx.h),

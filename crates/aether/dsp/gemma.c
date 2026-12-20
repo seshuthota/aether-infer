@@ -44,6 +44,7 @@
 #include "f16_hvx.h"
 #include "gemma_attn.h"
 #include "gemma_hvx.h"
+#include "hmx_attn.h"
 #include "hvx_hexagon_protos.h"
 #include "qurt_barrier.h"
 #include "qx_hvx.h"
@@ -138,6 +139,7 @@ enum {
 #define PASS_ALL 2u     // every token's logits, else the last's (and its argmax)
 #define PASS_STREAM 4u  // long contexts' attention by blocks in VTCM
 #define PASS_PLE 8u     // per-layer inputs made here from the table's rows
+#define PASS_HATTN 16u  // a prompt's attention on HMX too (hmx_attn.h)
 
 // Stages thread 0 times; the CPU's names are GEMMA_STAGES in dsp.rs.
 enum {
@@ -167,6 +169,8 @@ enum {
 // (model.c's measured threshold). A block of K and V is 2 · hs · B halves:
 // 256 KB at head size 256, the same at 512 with half the positions.
 #define G_STREAM_AT 256
+// The fewest tokens of a prompt pass whose attention goes to HMX.
+#define G_HATTN_AT 16
 static inline uint32 attn_block(uint32 hs) { return hs > 256 ? 128 : 256; }
 
 struct grun {
@@ -206,6 +210,7 @@ static struct gemma {
     // head). NULL: every layer reads from DDR.
     float *part;
     uint32 per, blocks;
+    float rs[HA_ROWS];  // hmx_attn.h's row factors
 } G;
 
 static int g_runs(struct grun *r, const uint32 *d, uint32 n, uint32 rows, uint32 nb) {
@@ -338,7 +343,7 @@ struct gstep {
     uint32 at[MAX_THREADS];
     int err;
     char *vtcm;
-    int hmx;  // thread 0 holds HMX (hmx_begin) for the whole pass
+    volatile int hmx;  // thread 0 holds HMX (hmx_begin) for the whole pass
 };
 
 // Thread t's share [*b0, *b1) of row i's nb items, when n rows of nb items
@@ -514,12 +519,34 @@ static void __attribute__((noinline)) attend_stream(struct gstep *st, const stru
     qurt_barrier_wait(&st->bar);
 }
 
+static void g_wait(void *bar) { qurt_barrier_wait(bar); }
+
+// The pass's attention on HMX, HA_ROWS query rows of a K/V head at a time;
+// 0 where the pass does not take it (every thread gets the same answer).
+static int attend_hmx(struct gstep *st, const struct glayer *L, uint32 t) {
+    const uint32 g = G.heads / G.kv_heads, per = HA_ROWS / g, hs = L->hs;
+    if (!st->hmx || !(st->flags & PASS_HATTN) || st->n < G_HATTN_AT) return 0;
+    // The longest a call gets: a window of any length starts 63 early.
+    uint32 len = st->pos + st->n;
+    if (L->window && len > L->window + per) len = L->window + per;
+    if (!hattn_fits(per * g, (len + 127) / 64 * 64, hs)) return 0;
+    for (uint32 kvh = 0; kvh < G.kv_heads; kvh++)
+        for (uint32 i = 0; i < st->n; i += per) {
+            struct hattn a = {L->kc + (size_t) kvh * hs * G.S, L->vc + kvh * hs, hs, L->kv_dim, G.S, G.qkv + (size_t) i * G.qkv_stride + kvh * g * hs,
+                G.att + (size_t) i * G.att_stride + kvh * g * hs, G.qkv_stride, G.att_stride, g, st->n - i < per ? st->n - i : per, st->pos + i, L->window,
+                st->vtcm, G.rs, g_wait, &st->bar};
+            hattn_run(&a, t, st->threads);
+        }
+    return 1;
+}
+
 // Every token of the pass, as model.c's attend_pass: a token under the
 // stream threshold reads from DDR; the rest share one copy of each block,
 // MAX_FEW at a time, when all of them stream, else each streams alone.
 // The choices depend only on positions and the layer, so every thread
 // takes the same barriers.
 static void attend_all(struct gstep *st, const struct glayer *L, uint32 t) {
+    if (attend_hmx(st, L, t)) return;
     for (uint32 base = 0; base < st->n; base += MAX_FEW) {
         uint32 i1 = base + MAX_FEW < st->n ? base + MAX_FEW : st->n, i = base;
         for (; i < i1 && !g_stream(st, L, st->pos + i + 1); i++) attend_one_ddr(st, L, i, t);
