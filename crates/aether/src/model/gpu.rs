@@ -370,17 +370,31 @@ pub struct Options {
     /// [`GemmaGpu`]'s decode computes Gemma 4's per-layer inputs on one CPU
     /// thread before the submit, not in the decode step. A/B only.
     pub ple_cpu: bool,
+    /// [`GemmaGpu`]'s decode products of `MatQ4_0T` matrices with x in f32
+    /// (`q4_0_gemv_t.comp`) instead of 8 bits. A/B only.
+    pub q4_decode_f32: bool,
+    /// Rows from which those int8 products give a thread 4 rows
+    /// (`q4_0_gemv_t4_q8.comp`) instead of one; 0 keeps the default. For
+    /// tuning.
+    pub gemv4_rows: usize,
+    /// [`GemmaGpu`]'s `qx_gemv_q8` products (the classifier) with 32 lanes a
+    /// row even where 16 leave none idle. A/B only.
+    pub gemv_lanes32: bool,
 }
 
 impl Options {
     /// Sets the A/B switch called `name` (the bench examples' flags), each
     /// of which puts one part of [`GemmaGpu`] back as it was before
-    /// plans/gemma4-perf-unlock.md; `old` sets them all. False if there is
-    /// no such switch.
+    /// plans/gemma4-perf-unlock.md; `old` sets them all. `gemv4=N` sets
+    /// [`Options::gemv4_rows`]. False if there is no such switch.
     pub fn set_ab(&mut self, name: &str) -> bool {
         let all = name == "old";
         let mut hit = all;
-        for (n, f) in [("ple-cpu", &mut self.ple_cpu)] {
+        if let Some(n) = name.strip_prefix("gemv4=").and_then(|v| v.parse().ok()) {
+            self.gemv4_rows = n;
+            return true;
+        }
+        for (n, f) in [("ple-cpu", &mut self.ple_cpu), ("q4-f32", &mut self.q4_decode_f32), ("lanes32", &mut self.gemv_lanes32)] {
             if all || n == name {
                 *f = true;
                 hit = true;

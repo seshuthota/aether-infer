@@ -25,6 +25,8 @@
 //! `dec-f32`: the products on `qx_gemv`'s layout with x in f32 instead of
 //! int8 (`Options::decode_f32`, P3);
 //! `plain`: the wall time only (no profiled build).
+//! Also the A/B switches of plans/gemma4-perf-unlock.md, by name
+//! (`Options::set_ab`: `old` for all of them, `ple-cpu`, `q4-f32`, …).
 //!
 //! The prefix up to each depth goes through the prompt pass; the tokens
 //! are arbitrary ids (a step's cost does not depend on them).
@@ -52,7 +54,10 @@ fn main() {
     let flags: Vec<String> = args.collect();
     let flag = |f: &str| flags.iter().any(|a| a == f);
     let spin = flag("spin");
-    let opt = Options { attn_per_head: flag("per-head"), gemv_unsplit: flag("unsplit"), decode_f32: flag("dec-f32"), ..Options::default() };
+    let mut opt = Options { attn_per_head: flag("per-head"), gemv_unsplit: flag("unsplit"), decode_f32: flag("dec-f32"), ..Options::default() };
+    for f in &flags {
+        assert!(opt.set_ab(f) || ["spin", "per-head", "unsplit", "dec-f32", "plain"].contains(&f.as_str()), "unknown flag {f:?}");
+    }
     let ctx = depths.iter().max().unwrap() + n + 64;
     let gpu = Gpu::new().unwrap();
     println!(

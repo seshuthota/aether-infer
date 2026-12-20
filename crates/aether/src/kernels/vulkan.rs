@@ -1339,6 +1339,19 @@ impl Gpu {
     /// [`Info::int_dot`]. Pushes rows, nb, tokens and the output row length
     /// (0: rows).
     pub fn qx_gemv_q8_kernel(&self, ty: u32, accum: bool, max_tokens: u32) -> Result<Kernel> {
+        self.qx_gemv_q8_lanes_kernel(ty, accum, max_tokens, 32)
+    }
+
+    /// The lanes [`Gpu::qx_gemv_q8_lanes_kernel`] should give a row of `nb`
+    /// pieces: 16 where 32 would leave half of them idle in the last round.
+    pub fn qx_gemv_q8_lanes(nb: usize) -> u32 {
+        if (1..=16).contains(&(nb % 32)) { 16 } else { 32 }
+    }
+
+    /// [`Gpu::qx_gemv_q8_kernel`] with `lanes` (16 or 32) lanes to 4 rows; a
+    /// workgroup is 512 / `lanes` rows.
+    pub fn qx_gemv_q8_lanes_kernel(&self, ty: u32, accum: bool, max_tokens: u32, lanes: u32) -> Result<Kernel> {
+        assert!(lanes == 16 || lanes == 32);
         assert!((1..=12).contains(&max_tokens), "1 to 12 tokens");
         assert!([2, 6, 8, 12, 14, 41].contains(&ty), "ggml type {ty} has no GPU kernel");
         if !self.info.int_dot {
@@ -1350,7 +1363,7 @@ impl Gpu {
                 self.info.subgroup_size, self.info.subgroup_ops
             ));
         }
-        Kernel::with_spec(self, crate::spirv!("qx_gemv_q8"), 4, 16, &[accum.into(), ty, max_tokens])
+        Kernel::with_spec(self, crate::spirv!("qx_gemv_q8"), 4, 16, &[accum.into(), ty, max_tokens, lanes])
     }
 
     /// `out[t][r] = W[r] · x[t]` for `tokens` quantized activations `xq`
@@ -1359,7 +1372,7 @@ impl Gpu {
         assert!(tokens >= 1 && tokens <= kernel.spec[2] as usize && xq.size >= tokens * w.nb * 48 && out.size >= tokens * w.rows * 4);
         assert_eq!(kernel.spec[1], w.ty, "a kernel for another format");
         let push: Vec<u8> = [w.rows as u32, w.nb as u32, tokens as u32, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
-        self.run(kernel, &[&w.qs, &w.sc, xq, out], &push, groups_for(w.rows, 16), reps)
+        self.run(kernel, &[&w.qs, &w.sc, xq, out], &push, groups_for(w.rows, 512 / kernel.spec[3] as usize), reps)
     }
 }
 
@@ -2037,6 +2050,12 @@ mod tests {
             buf
         };
         let mut cases = 0;
+        // The decode kernels by (shader, format, spec constants): a pipeline
+        // takes longer to make than a case to run.
+        let made: std::cell::RefCell<std::collections::HashMap<(u32, u32, u32, u32), std::rc::Rc<Kernel>>> = Default::default();
+        let kernel = |key: (u32, u32, u32, u32), make: &dyn Fn() -> Result<Kernel>| -> std::rc::Rc<Kernel> {
+            made.borrow_mut().entry(key).or_insert_with(|| std::rc::Rc::new(make().unwrap())).clone()
+        };
         let check = |dir: &std::path::Path, name: &str, w: Weight, rows: usize| {
             let (xs, xv) = crate::testutil::read_npy(&dir.join("x.npy"));
             let (_, want) = crate::testutil::read_npy(&dir.join(format!("out_{name}_b.npy")));
@@ -2070,8 +2089,8 @@ mod tests {
             // qx_gemv_q8.comp on gguf-py's codes.
             let m = MatQ::new(&gpu, &w, rows).unwrap();
             let plain = pieces(dir, tokens, nb, false);
-            for nt in [1usize, 3, 8] {
-                let k = gpu.qx_gemv_q8_kernel(m.ty, false, nt as u32).unwrap();
+            for (nt, lanes) in [(1usize, 32), (1, 16), (3, 32), (8, 32), (8, 16)] {
+                let k = kernel((0, m.ty, nt as u32, lanes), &|| gpu.qx_gemv_q8_lanes_kernel(m.ty, false, nt as u32, lanes));
                 for t0 in (0..tokens).step_by(nt) {
                     let n = (tokens - t0).min(nt);
                     let mut part = gpu.buffer(n * nb * 48).unwrap();
@@ -2092,7 +2111,7 @@ mod tests {
                 let push: Vec<u8> = [rows as u32, nb as u32, tokens as u32, npad as u32, stride as u32].iter().flat_map(|v| v.to_le_bytes()).collect();
                 let groups = [rows.div_ceil(256) as u32, (npad / 8) as u32, 1];
                 for accum in [false, true] {
-                    let k = gpu.qx_gemm_q8_kernel(mp.ty, accum).unwrap();
+                    let k = kernel((3, mp.ty, accum.into(), 0), &|| gpu.qx_gemm_q8_kernel(mp.ty, accum));
                     let mut out = gpu.buffer(tokens * stride * 4).unwrap();
                     out.as_mut_slice::<f32>().fill(if accum { 1.0 } else { f32::NAN });
                     gpu.run(&k, &[&mp.q, &mp.s, &xp, &out], &push, groups, 1).unwrap();
@@ -2115,7 +2134,7 @@ mod tests {
                 let mp = MatQT::new_paired(&gpu, &w, rows).unwrap();
                 let xp = pieces(dir, tokens, nb, true);
                 for (wg, ks) in [(64, 1), (32, 4), (16, 16), (8, 16), (4, 64)] {
-                    let k = gpu.qx_gemv_t_q8_kernel(mp.ty, (wg, ks)).unwrap();
+                    let k = kernel((1, mp.ty, wg, ks), &|| gpu.qx_gemv_t_q8_kernel(mp.ty, (wg, ks)));
                     for t in 0..tokens {
                         let mut part = gpu.buffer(nb * 48).unwrap();
                         part.as_mut_slice::<u8>().copy_from_slice(&xp.as_slice::<u8>()[t * nb * 48..(t + 1) * nb * 48]);
@@ -2136,10 +2155,23 @@ mod tests {
                 let mt = MatQ4_0T::new(&gpu, blocks, rows).unwrap();
                 let xp = pieces(dir, tokens, nb, true);
                 let npad = Gpu::f16t_pad(tokens);
+                // Decode's one token (a thread a row, or 4) at every split.
+                for (g4, ks) in [(false, 1), (false, 4), (false, 8), (true, 1), (true, 2), (true, 8)] {
+                    let k = kernel((2, 2, g4.into(), ks), &|| if g4 { gpu.q4_0_gemv_t4_q8_kernel(ks, 1) } else { gpu.q4_0_gemv_t_q8_kernel(ks, 1) });
+                    for t in 0..tokens {
+                        let mut part = gpu.buffer(nb * 48).unwrap();
+                        part.as_mut_slice::<u8>().copy_from_slice(&xp.as_slice::<u8>()[t * nb * 48..(t + 1) * nb * 48]);
+                        let out = gpu.buffer(rows * 4).unwrap();
+                        let groups = [rows.div_ceil(if g4 { 256 } else { 64 }) as u32, 1, 1];
+                        gpu.run(&k, &[&mt.q, &mt.d, &part, &out], &push_u32(&[rows as u32, nb as u32, 0, 0]), groups, 1).unwrap();
+                        let (_, rel) = crate::testutil::max_errors(&out.as_slice::<f32>()[..rows], &want[t * rows..(t + 1) * rows]);
+                        assert!(rel < tol, "{} {name} decode (4 rows a thread: {g4}, KS {ks}), token {t}: rel {rel:.2e}", dir.display());
+                    }
+                }
                 let push: Vec<u8> = [rows as u32, nb as u32, tokens as u32, npad as u32].iter().flat_map(|v| v.to_le_bytes()).collect();
                 let groups = [rows.div_ceil(256) as u32, (npad / 8) as u32, 1];
                 for accum in [false, true] {
-                    let k = gpu.q4_0_gemm_q8_kernel(accum).unwrap();
+                    let k = kernel((4, 2, accum.into(), 0), &|| gpu.q4_0_gemm_q8_kernel(accum));
                     let mut out = gpu.buffer(tokens * rows * 4).unwrap();
                     out.as_mut_slice::<f32>().fill(if accum { 1.0 } else { f32::NAN });
                     gpu.run(&k, &[&mt.q, &mt.d, &xp, &out], &push, groups, 1).unwrap();

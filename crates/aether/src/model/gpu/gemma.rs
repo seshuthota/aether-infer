@@ -10,11 +10,12 @@
 //! - Q4_0 matrices in the tuned path's `MatQ4_0T` (4 rows' words of a
 //!   32-value piece interleaved; one copy of the weights), any other
 //!   format in `qx_gemv`'s [`MatQ`];
-//! - decode: `q4_0_gemv_t` for the `MatQ4_0T` matrices (a sibling of
-//!   `q4_0_gemv` whose lanes run along the row dimension, where that
-//!   layout is contiguous; its product matches `qx_gemv`'s on the goldens
-//!   and the decode PPL is unchanged; matrices with few rows split each
-//!   row's blocks over 2–8 threads, `Gpu::q4_0_gemv_t_split`, x in f32);
+//! - decode: `q4_0_gemv_t_q8` (and `q4_0_gemv_t4_q8` for tall matrices)
+//!   for the `MatQ4_0T` matrices, whose lanes run along the row dimension,
+//!   where that layout is contiguous, with x in 8 bits (matrices with few
+//!   rows split each row's blocks over 2–8 threads,
+//!   `Gpu::q4_0_gemv_t_split`); `q4_0_gemv_t`, the same with x in f32,
+//!   without int8 dot products or with `Options::q4_decode_f32`;
 //!   the rest (K-quants, Q8_0, the classifier) `qx_gemv_q8` with x
 //!   quantized to 8 bits once per product (`quant_x`), where the GPU has
 //!   int8 dot products, else (and with `Options::decode_f32`) `qx_gemv`;
@@ -229,6 +230,14 @@ pub struct GemmaGpu {
     /// 8 bits and int8 dot products (`qx_gemv_q8.comp`), where the GPU has
     /// them and unless `Options::decode_f32`, as `GpuModel` decodes.
     dec_i8: bool,
+    /// Those products with 32 lanes a row whatever its length
+    /// (`Options::gemv_lanes32`), else [`Gpu::qx_gemv_q8_lanes`].
+    gemv_lanes32: bool,
+    /// Decode's `MatQ4_0T` products in int8 too (`q4_0_gemv_t_q8`, from
+    /// [`GemmaGpu::gemv4_rows`] rows up `q4_0_gemv_t4_q8`), on the prompt's
+    /// quantized x; else `q4_0_gemv_t` in f32.
+    q4_dec_i8: bool,
+    gemv4_rows: usize,
     /// The prompt's products through `q4_0_gemm_q8.comp` (int8, x in 8
     /// bits) where the matrices are Q4_0 and the GPU has int8 dot products;
     /// `Options::f32_gemm` keeps `qx_gemm.comp` on its own layout instead.
@@ -333,6 +342,9 @@ impl GemmaGpu {
         // keeps the f32 shaders on qx_gemv's layout.
         let i8 = gpu.info.int_dot && !opt.f32_gemm;
         let dec_i8 = gpu.info.int_dot && !opt.decode_f32;
+        // (`few_f32`'s pass runs on the decode products' sets, with x in f32.)
+        let q4_dec_i8 = i8 && dec_i8 && !opt.few_f32 && !opt.q4_decode_f32;
+        let gemv4_rows = if opt.gemv4_rows > 0 { opt.gemv4_rows } else { GEMV4_ROWS };
 
         let f32buf = |v: &[f32]| -> Result<Buffer> {
             let mut b = gpu.buffer(v.len().max(1) * 4)?;
@@ -516,21 +528,38 @@ impl GemmaGpu {
         let argmax = Kernel::new(gpu, crate::spirv!("argmax"), 3, 8)?;
 
         let mut gemv_ks: Vec<((u32, u32, bool), Kernel)> = Vec::new();
-        let mut gemv8_ks: Vec<(u32, Kernel)> = Vec::new();
+        let mut gemv8_ks: Vec<((u32, u32), Kernel)> = Vec::new();
+        let mut gemvt_ks: Vec<((bool, u32), Kernel)> = Vec::new();
         let mut gemv = |m: &Mat, x_in: &Buffer, out: (&Buffer, usize)| -> Result<Bound> {
             // For a MatQ4_0T, the second word is the split along the blocks.
             let t = matches!(m, Mat::Q4_0T(_));
             // Int8 decode: x is `xqd`, whichever buffer it was quantized from.
             if dec_i8 && !t {
-                let i = match gemv8_ks.iter().position(|(k, _)| *k == m.ty()) {
+                let key = (m.ty(), if opt.gemv_lanes32 { 32 } else { Gpu::qx_gemv_q8_lanes(m.nb()) });
+                let i = match gemv8_ks.iter().position(|(k, _)| *k == key) {
                     Some(i) => i,
                     None => {
-                        gemv8_ks.push((m.ty(), gpu.qx_gemv_q8_kernel(m.ty(), false, 1)?));
+                        gemv8_ks.push((key, gpu.qx_gemv_q8_lanes_kernel(key.0, false, 1, key.1)?));
                         gemv8_ks.len() - 1
                     }
                 };
                 let [q, d] = m.bufs();
                 return gemv8_ks[i].1.bind_at(gpu, &[(q, 0), (d, 0), (&xqd, 0), out]);
+            }
+            if q4_dec_i8 && t {
+                // A thread 4 rows for the tall matrices (16-byte loads), else
+                // one row (enough threads), as the few-row pass.
+                let g4 = m.rows() >= gemv4_rows;
+                let key = (g4, Gpu::q4_0_gemv_t_split(if g4 { m.rows() / 4 } else { m.rows() }));
+                let i = match gemvt_ks.iter().position(|(k, _)| *k == key) {
+                    Some(i) => i,
+                    None => {
+                        gemvt_ks.push((key, if g4 { gpu.q4_0_gemv_t4_q8_kernel(key.1, 1)? } else { gpu.q4_0_gemv_t_q8_kernel(key.1, 1)? }));
+                        gemvt_ks.len() - 1
+                    }
+                };
+                let [q, d] = m.bufs();
+                return gemvt_ks[i].1.bind_at(gpu, &[(q, 0), (d, 0), (&xq, 0), out]);
             }
             let split = if opt.gemv_unsplit { 1 } else { Gpu::q4_0_gemv_t_split(m.rows()) };
             let key = (m.ty(), if t { split } else { gemv_r(m.rows()) }, t);
@@ -804,6 +833,7 @@ impl GemmaGpu {
         kernels.extend(attn_gqa);
         kernels.extend(quant_d);
         kernels.extend(gemv8_ks.into_iter().map(|(_, k)| k));
+        kernels.extend(gemvt_ks.into_iter().map(|(_, k)| k));
         // The few-row pass: every layer's matrix on the transposed Q4_0
         // layout, so one shader reads each once for all rows.
         let t = |m: &Mat| matches!(m, Mat::Q4_0T(_));
@@ -853,6 +883,9 @@ impl GemmaGpu {
             qx_x,
             qx_pg2,
             dec_i8,
+            gemv_lanes32: opt.gemv_lanes32,
+            q4_dec_i8,
+            gemv4_rows,
             i8,
             conv_state,
             kc,
@@ -961,18 +994,32 @@ impl GemmaGpu {
             }
             if n == 1 {
                 // Int8 decode: x into 8 bits once for the matrices on
-                // qx_gemv's layout.
+                // qx_gemv's layout (`plain`), once for the transposed ones
+                // (`pairs`).
+                let q4t8 = |m: &Mat| self.q4_dec_i8 && matches!(m, Mat::Q4_0T(_));
                 let dec8 = |m: &Mat| self.dec_i8 && !matches!(m, Mat::Q4_0T(_));
-                if let (Some(qd), true) = (&qi.plain, ms.iter().any(|m| dec8(m))) {
-                    r.dispatch(qd, &push(&[ms[0].nb() as u32, 1]), groups_for(ms[0].nb(), 64));
+                let plain = qi.plain.as_ref().filter(|_| ms.iter().any(|m| dec8(m)));
+                if let Some(qd) = plain {
+                    Gpu::record_quant_x(r, qd, 32 * ms[0].nb(), 1);
+                }
+                let pairs = ms.iter().any(|m| q4t8(m));
+                if pairs {
+                    Gpu::record_quant_x(r, q, 32 * ms[0].nb(), 1);
+                }
+                if pairs || plain.is_some() {
                     r.barrier();
                 }
                 for (k, m) in v.iter().zip(ms) {
-                    // A MatQ4_0T GEMV is 64 threads (64 rows) a workgroup;
-                    // qx_gemv's is 4 · rows_per_32; qx_gemv_q8's 16 rows.
+                    // A MatQ4_0T GEMV is 64 threads (64 rows, or 256 where a
+                    // thread takes 4) a workgroup; qx_gemv's is
+                    // 4 · rows_per_32 rows.
                     match m {
+                        _ if q4t8(m) => {
+                            let per = if m.rows() >= self.gemv4_rows { 256 } else { 64 };
+                            r.dispatch(k, &push(&[m.rows() as u32, m.nb() as u32, 0, 0]), [m.rows().div_ceil(per) as u32, 1, 1])
+                        }
                         Mat::Q4_0T(_) => r.dispatch(k, &push(&[m.rows() as u32, m.nb() as u32, eps.to_bits()]), [m.rows().div_ceil(64) as u32, 1, 1]),
-                        _ if dec8(m) => r.dispatch(k, &push(&[m.rows() as u32, m.nb() as u32, 1, 0]), groups_for(m.rows(), 16)),
+                        _ if dec8(m) => self.gemv8(r, k, m),
                         _ => r.dispatch(k, &push(&[m.rows() as u32, m.nb() as u32, eps.to_bits()]), groups_for(m.rows(), 4 * gemv_r(m.rows()) as usize)),
                     }
                 }
@@ -1188,7 +1235,7 @@ impl GemmaGpu {
                         r.barrier();
                         r.dispatch(qd, &push(&[m.nb() as u32, 1]), groups_for(m.nb(), 64));
                         r.barrier();
-                        r.dispatch(&self.cls_v, &push(&[m.rows() as u32, m.nb() as u32, 1, 0]), groups_for(m.rows(), 16));
+                        self.gemv8(r, &self.cls_v, m);
                     }
                     None => {
                         r.dispatch(&self.cls_v, &push(&[m.rows() as u32, m.nb() as u32, eps.to_bits()]), groups_for(m.rows(), 4 * gemv_r(m.rows()) as usize))
@@ -1205,6 +1252,13 @@ impl GemmaGpu {
                 end(r, "argmax");
             }
         }
+    }
+
+    /// Dispatches `qx_gemv_q8` of `m` on one quantized token: 4 rows per
+    /// `lanes` lanes, 128 lanes a workgroup.
+    fn gemv8(&self, r: &mut Recorder, k: &Bound, m: &Mat) {
+        let lanes = if self.gemv_lanes32 { 32 } else { Gpu::qx_gemv_q8_lanes(m.nb()) };
+        r.dispatch(k, &push(&[m.rows() as u32, m.nb() as u32, 1, 0]), groups_for(m.rows(), 512 / lanes as usize));
     }
 
     /// Writes token `token`'s scaled embedding into row `row` of x and its
