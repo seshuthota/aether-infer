@@ -407,6 +407,16 @@ pub struct Options {
     /// can hold in the sliding-window layers too, not only those the window
     /// can touch. A/B only.
     pub all_chunks: bool,
+    /// [`GemmaGpu`]'s prompt pass: layers a submit; 0 is the default (1 on
+    /// Intel, whose driver stops long ones, else
+    /// [`gemma::LAYERS_PER_SUBMIT`]).
+    pub submit_layers: usize,
+    /// [`GemmaGpu`]'s Q4_0 prompt products through `q4_0_gemm_q8_t.comp`
+    /// with the weights unpacked a word at a time. Off until the phone has
+    /// timed it; `gemm_tile16` likewise.
+    pub gemm_stream: bool,
+    /// The same shader with 16 tokens a thread, not 8.
+    pub gemm_tile16: bool,
     /// [`GemmaGpu`]'s classifier on the int8 prompt GEMM's layout
     /// (`qx_gemv_t_q8.comp`) instead of `qx_gemv`'s: the same bytes, read
     /// along the rows. Off until the phone has timed it.
@@ -417,7 +427,9 @@ impl Options {
     /// Sets the A/B switch called `name` (the bench examples' flags), each
     /// of which puts one part of [`GemmaGpu`] back as it was before
     /// plans/gemma4-perf-unlock.md; `old` sets them all. `gemv4=N` sets
-    /// [`Options::gemv4_rows`] and `cls-t` [`Options::cls_t`]. False if there is no such switch.
+    /// [`Options::gemv4_rows`], `submit=N` [`Options::submit_layers`], and
+    /// `cls-t`, `gemm-stream` and `gemm-tile16` turn on the variants that
+    /// are off by default. False if there is no such switch.
     pub fn set_ab(&mut self, name: &str) -> bool {
         let all = name == "old";
         let mut hit = all;
@@ -425,9 +437,16 @@ impl Options {
             self.gemv4_rows = n;
             return true;
         }
-        if name == "cls-t" {
-            self.cls_t = true;
+        if let Some(n) = name.strip_prefix("submit=").and_then(|v| v.parse().ok()) {
+            self.submit_layers = n;
             return true;
+        }
+        // The variants that are off by default.
+        for (n, f) in [("cls-t", &mut self.cls_t), ("gemm-stream", &mut self.gemm_stream), ("gemm-tile16", &mut self.gemm_tile16)] {
+            if n == name {
+                *f = true;
+                return true;
+            }
         }
         for (n, f) in [
             ("ple-cpu", &mut self.ple_cpu),
@@ -441,6 +460,9 @@ impl Options {
                 *f = true;
                 hit = true;
             }
+        }
+        if all {
+            self.submit_layers = 1;
         }
         if all || name == "kv-f32" {
             self.kv_f16 = Some(false);

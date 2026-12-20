@@ -220,6 +220,11 @@ enum PleProj {
     Q8(MatQT),
 }
 
+/// Layers a submit of the prompt pass where the driver has no watchdog for
+/// long ones (the Adreno): fewer submits, with enough of them that the CPU
+/// still records ahead of the GPU.
+pub const LAYERS_PER_SUBMIT: usize = 8;
+
 /// The most rows [`GemmaGpu::forward_few_with`] takes in one pass.
 pub const FEW_ROWS: usize = 4;
 
@@ -307,6 +312,11 @@ pub struct GemmaGpu {
     /// ([`Fused`]): every layer matrix takes the same 8-bit x (`MatQ4_0T` or
     /// `MatQT`) in both passes, and not with `Options::no_fuse`.
     fuse: bool,
+    /// Tokens a thread in the Q4_0 prompt product (8, or 16 with
+    /// `Options::gemm_tile16`).
+    gemm_nt: usize,
+    /// Layers a submit in the prompt pass.
+    submit_layers: usize,
     /// `Options::all_chunks`.
     all_chunks: bool,
     stages: Vec<&'static str>,
@@ -461,7 +471,12 @@ impl GemmaGpu {
             Ok(QIn { pairs: quant_k.bind(gpu, &[b, &xq])?, plain: quant_d.as_ref().map(|k| k.bind(gpu, &[b, &xqd])).transpose()? })
         };
         let (qx_xb, qx_att, qx_hg, qx_x, qx_pg2) = (qin(&xb)?, qin(&att)?, qin(&hg)?, qin(&x)?, qin(&pg2)?);
-        let gemm_i8 = if i8 { Some(gpu.q4_0_gemm_q8_kernel(false)?) } else { None };
+        let gemm_nt = if opt.gemm_tile16 { 16 } else { 8 };
+        let gemm_i8 = match i8 {
+            true if opt.gemm_stream || opt.gemm_tile16 => Some(gpu.q4_0_gemm_q8_t_kernel(opt.gemm_stream, gemm_nt as u32)?),
+            true => Some(gpu.q4_0_gemm_q8_kernel(false)?),
+            false => None,
+        };
         let i8b = |m: &Mat, out: (&Buffer, usize), stride: usize| -> Result<Option<Bound>> {
             match (m, &gemm_i8) {
                 // `q4_0_gemm_q8` has no output stride; `mat_parts` keeps a
@@ -1016,6 +1031,12 @@ impl GemmaGpu {
             few_ks8,
             few_ks8_4,
             fuse,
+            gemm_nt,
+            submit_layers: match opt.submit_layers {
+                0 if gpu.info.vendor_id == 0x8086 => 1,
+                0 => LAYERS_PER_SUBMIT,
+                n => n,
+            },
             all_chunks: opt.all_chunks,
             stages: Vec::new(),
             profile: opt.profile,
@@ -1154,7 +1175,7 @@ impl GemmaGpu {
                 match i8.get(i).copied().flatten().filter(|_| any_i8) {
                     Some(ki) => {
                         // The shader's fourth word (`npad`) is unused.
-                        r.dispatch(&ki, &push(&[m.rows() as u32, m.nb() as u32, nt, 0]), [m.rows().div_ceil(256) as u32, n.div_ceil(8) as u32, 1])
+                        r.dispatch(&ki, &push(&[m.rows() as u32, m.nb() as u32, nt, 0]), Gpu::gemm_q8_groups(m.rows(), n, self.gemm_nt))
                     }
                     None => {
                         r.dispatch(k, &push(&[m.rows() as u32, m.nb() as u32, nt, stride as u32]), [m.rows().div_ceil(64) as u32, n.div_ceil(64) as u32, 1])
@@ -1632,8 +1653,8 @@ impl GemmaGpu {
         let all = self.logits_all.is_some();
         let nl = self.layers.len();
         let mut profile: Vec<(&'static str, f64)> = Vec::new();
-        // One submission per layer (a whole pass in one is what the PC's
-        // Intel GPU watchdog stopped part-way). The CPU records the next
+        // One submission per `submit_layers` layers: one on the PC's Intel
+        // GPU (a whole pass in one is what its watchdog stopped part-way). The CPU records the next
         // buffer while the GPU runs the ones queued; before submitting it
         // waits until fewer than `depth` are in flight. On the PC's Intel
         // GPU (i915) a submission that waits behind slow layers (Q4_K_M's
@@ -1665,15 +1686,16 @@ impl GemmaGpu {
             let cmds = if self.profile { gpu.record_timed(rec)? } else { gpu.record(rec)? };
             push(cmds, stages)?;
         }
-        // One submission per layer, then one for the classifier: a whole
+        // The layers' submissions, then one for the classifier: a whole
         // prompt pass in one command buffer outlasts the driver's watchdog
         // (on the PC's Intel GPU, i915 stopped it partway through layer 25
         // without an error: "Fence expiration time out" in the kernel log,
         // and the later rows of that product kept the previous layer's
         // values).
-        for l in 0..=nl {
+        let step = self.submit_layers;
+        for l in (0..nl).step_by(step).chain([nl]) {
             let mut stages = Vec::new();
-            let rec = |r: &mut Recorder| self.record_pass(r, n, pos, all, l.min(nl)..(l + 1).min(nl), l == nl, false, &mut stages);
+            let rec = |r: &mut Recorder| self.record_pass(r, n, pos, all, l..(l + step).min(nl), l == nl, false, &mut stages);
             let cmds = if self.profile { gpu.record_timed(rec)? } else { gpu.record(rec)? };
             push(cmds, stages)?;
         }
