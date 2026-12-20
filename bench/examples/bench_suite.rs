@@ -15,7 +15,9 @@
 //! (sample clocks, temperatures and battery power during the whole run and
 //! add a `system_state` block: what state the SoC was in while it measured),
 //! --backend cpu|gpu|dsp (default cpu; gpu needs `--features vulkan`, dsp
-//! `--features hexagon`, both a GGUF), --dsp-threads N (default 6).
+//! `--features hexagon`, both a GGUF), --dsp-threads N (default 6), --ab
+//! NAMES (A/B switches separated by commas: the GPU's `Options::set_ab`,
+//! the DSP's `DspModel::switch`; the CPU's are `AETHER_DECODE_OFF`).
 //!
 //! On the GPU and the DSP a prompt runs in passes of the model's batch
 //! size. With
@@ -76,22 +78,29 @@ enum Engine {
 }
 
 impl Engine {
-    fn new(backend: &str, config: Config, weights: Weights, dsp_threads: u32) -> Engine {
-        let _ = dsp_threads; // used with --features hexagon
+    fn new(backend: &str, config: Config, weights: Weights, dsp_threads: u32, ab: &[String]) -> Engine {
+        let _ = (dsp_threads, ab); // used with --features hexagon / vulkan
         match backend {
             "cpu" => Engine::Cpu(Box::new(Transformer::new(config, weights))),
             #[cfg(feature = "vulkan")]
             "gpu" => {
                 let gpu = aether::kernels::vulkan::Gpu::new().unwrap();
                 // GpuNet: the uniform path, or Gemma 4's (model::gpu::GemmaGpu).
-                let m = aether::model::gpu::GpuNet::with(&gpu, config, weights, aether::model::gpu::Options::default()).unwrap_or_else(|e| panic!("{e}"));
+                let mut opt = aether::model::gpu::Options::default();
+                for s in ab {
+                    assert!(opt.set_ab(s), "no GPU switch {s:?}");
+                }
+                let m = aether::model::gpu::GpuNet::with(&gpu, config, weights, opt).unwrap_or_else(|e| panic!("{e}"));
                 Engine::Gpu(Box::new(m), gpu)
             }
             #[cfg(feature = "hexagon")]
             "dsp" => {
                 let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
                 let dsp = aether::kernels::hexagon::Dsp::open(&dir).unwrap_or_else(|e| panic!("{e}"));
-                let m = aether::model::dsp::DspModel::new(&dsp, config, weights, dsp_threads, 128, false).unwrap_or_else(|e| panic!("{e}"));
+                let mut m = aether::model::dsp::DspModel::new(&dsp, config, weights, dsp_threads, 128, false).unwrap_or_else(|e| panic!("{e}"));
+                for s in ab {
+                    assert!(m.switch(s), "no DSP switch {s:?}");
+                }
                 Engine::Dsp(Box::new(m), dsp)
             }
             other => panic!("backend {other}: cpu, or gpu / dsp built with --features vulkan / hexagon"),
@@ -155,7 +164,7 @@ fn main() {
     let (mut format, mut cores, mut pp, mut tg, mut depths, mut reps, mut sustain) =
         (Format::F32, None, vec![64, 256, 512], 64usize, vec![0, 256, 512], 3usize, 0u64);
     let (mut warmup, mut json, mut monitor_on) = (0usize, false, false);
-    let (mut backend, mut dsp_threads) = ("cpu".to_string(), 6u32);
+    let (mut backend, mut dsp_threads, mut ab) = ("cpu".to_string(), 6u32, Vec::new());
     while let Some(flag) = args.next() {
         if flag == "--json" || flag == "--monitor" {
             if flag == "--json" {
@@ -176,6 +185,7 @@ fn main() {
             "--sustain" => sustain = val.parse().unwrap(),
             "--warmup" => warmup = val.parse().unwrap(),
             "--backend" => backend = val,
+            "--ab" => ab = val.split(',').map(String::from).collect(),
             "--dsp-threads" => dsp_threads = val.parse().unwrap(),
             other => panic!("unknown flag {other}"),
         }
@@ -203,7 +213,7 @@ fn main() {
     let (quant, weight_mb) = (formats.join("+"), weights.bytes() as f64 / 1e6);
     // Until the model is ready: includes the repacking in Transformer::new,
     // the upload to the GPU or the DSP.
-    let mut model = Engine::new(&backend, config, weights, dsp_threads);
+    let mut model = Engine::new(&backend, config, weights, dsp_threads, &ab);
     let load_ms = t_load.elapsed().as_secs_f64() * 1e3;
     let threads = cores.as_ref().map_or(1, |c: &Vec<usize>| c.len());
     if let (Some(c), Engine::Cpu(m)) = (&cores, &mut model) {
