@@ -110,8 +110,20 @@ impl Deref for Floats {
     }
 }
 
+/// bf16 bits as the f32 they stand for (exact).
+pub fn widen_bf16(out: &mut [f32], b: &[u16]) {
+    assert_eq!(out.len(), b.len());
+    for (o, &b) in out.iter_mut().zip(b) {
+        *o = f32::from_bits((b as u32) << 16);
+    }
+}
+
 pub enum Weight {
     F32(Floats),
+    /// f32 values that are all bf16 (the high half of an f32), row-major:
+    /// made by [`Weight::repack`]. The kernels widen them and compute what
+    /// the F32 matrix gives, bit for bit, from half the bytes.
+    BF16(Vec<u16>),
     /// Row-major blocks: row `i` is blocks `i·cols/32 .. (i+1)·cols/32`.
     Q8_0(Store<BlockQ8_0>),
     Q4_0(Store<BlockQ4_0>),
@@ -291,7 +303,7 @@ impl Weight {
     /// The format, `None` for those only read from files (K-quants).
     pub fn format(&self) -> Option<Format> {
         Some(match self {
-            Weight::F32(_) => Format::F32,
+            Weight::F32(_) | Weight::BF16(_) => Format::F32,
             Weight::Q8_0(_) | Weight::Q8_0x4(_) => Format::Q8_0,
             Weight::Q4_0(_) | Weight::Q4_0x4(_) => Format::Q4_0,
             Weight::Q5_0(_) | Weight::Q5_0x4(_) => Format::Q5_0,
@@ -315,11 +327,12 @@ impl Weight {
         }
     }
 
-    /// "f32", "q8_0", "q4_0", "q5_0", "q4_k", "q6_k", "q1_0", "q2_0" or
+    /// "f32", "bf16", "q8_0", "q4_0", "q5_0", "q4_k", "q6_k", "q1_0", "q2_0" or
     /// "iq1_s".
     pub fn format_name(&self) -> &'static str {
         match self {
             Weight::F32(_) => "f32",
+            Weight::BF16(_) => "bf16",
             Weight::Q8_0(_) | Weight::Q8_0x4(_) => "q8_0",
             Weight::Q4_0(_) | Weight::Q4_0x4(_) => "q4_0",
             Weight::Q5_0(_) | Weight::Q5_0x4(_) => "q5_0",
@@ -335,6 +348,7 @@ impl Weight {
     pub fn bytes(&self) -> usize {
         match self {
             Weight::F32(b) => b.len() * 4,
+            Weight::BF16(b) => b.len() * 2,
             Weight::Q8_0(b) => std::mem::size_of_val::<[BlockQ8_0]>(b),
             Weight::Q4_0(b) => std::mem::size_of_val::<[BlockQ4_0]>(b),
             Weight::Q5_0(b) => std::mem::size_of_val::<[BlockQ5_0]>(b),
@@ -421,11 +435,20 @@ impl Weight {
     /// lane-per-row `sdot` / `smmla` kernels, when the row count is a
     /// multiple of 4. Anything else comes back unchanged. The repacked copy
     /// lives on the heap; a mapped original's pages are released, so the
-    /// process does not hold both.
+    /// process does not hold both. An f32 matrix whose values are all bf16
+    /// (a file's bf16 tensor widened by the loader, or stored as F32 by its
+    /// converter) becomes [`Weight::BF16`].
     pub fn repack(self, cols: usize) -> Weight {
         let rows = |blocks: usize| blocks / (cols / QK);
         let krows = |blocks: usize| blocks / (cols / QK_K);
         match self {
+            Weight::F32(f) if f.iter().all(|v| v.to_bits() & 0xffff == 0) => {
+                let w = Weight::BF16(f.iter().map(|v| (v.to_bits() >> 16) as u16).collect());
+                if let Floats::Mapped(m) = &f {
+                    m.release();
+                }
+                w
+            }
             Weight::Q4_K(b) if cols.is_multiple_of(QK_K) && krows(b.len()).is_multiple_of(4) => {
                 let w = Weight::Q4_Kx4(quant::repack_q4_k(&b, krows(b.len())));
                 b.release();
@@ -495,6 +518,7 @@ impl Weight {
         let cols = out.len();
         match self {
             Weight::F32(f) => out.copy_from_slice(&f[i * cols..(i + 1) * cols]),
+            Weight::BF16(b) => widen_bf16(out, &b[i * cols..(i + 1) * cols]),
             Weight::Q8_0(b) => quant::dequantize_q8_0(&b[i * cols / QK..(i + 1) * cols / QK], out),
             Weight::Q4_0(b) => quant::dequantize_q4_0(&b[i * cols / QK..(i + 1) * cols / QK], out),
             Weight::Q5_0(b) => quant::dequantize_q5_0(&b[i * cols / QK..(i + 1) * cols / QK], out),

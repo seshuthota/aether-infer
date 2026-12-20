@@ -163,6 +163,60 @@ pub fn gemv(out: &mut [f32], x: &[f32], w: &[f32]) {
     }
 }
 
+/// [`gemv`] for a bf16 matrix: each load widens eight weights to f32 (a
+/// zip with zeros), then the same sums in the same order. The plan's
+/// `bfdot` would round x to bf16 as well, and where reading W is the cost
+/// its higher rate buys nothing.
+pub fn gemv_bf16(out: &mut [f32], x: &[f32], w: &[u16]) {
+    let (n, d) = (x.len(), out.len());
+    assert_eq!(w.len(), d * n, "W must be out.len() x x.len()");
+    let d4 = d / 4 * 4;
+    let (n8, n4) = (n / 8 * 8, n / 4 * 4);
+    let xp = x.as_ptr();
+    let wide = |b: u16| f32::from_bits((b as u32) << 16);
+    for i in (0..d4).step_by(4) {
+        // SAFETY: as in `gemv`: rows i..i+4 exist and hold n values each;
+        // the eight-value loads start at j + 8 <= n8, the four-value one at
+        // n8 + 4 <= n4.
+        unsafe {
+            let z = vdupq_n_u16(0);
+            let r = [0, 1, 2, 3].map(|k| w.as_ptr().add((i + k) * n));
+            let mut lo = [vdupq_n_f32(0.0); 4];
+            let mut hi = [vdupq_n_f32(0.0); 4];
+            for j in (0..n8).step_by(8) {
+                let (x0, x1) = (vld1q_f32(xp.add(j)), vld1q_f32(xp.add(j + 4)));
+                for k in 0..4 {
+                    let b = vld1q_u16(r[k].add(j));
+                    lo[k] = vfmaq_f32(lo[k], vreinterpretq_f32_u16(vzip1q_u16(z, b)), x0);
+                    hi[k] = vfmaq_f32(hi[k], vreinterpretq_f32_u16(vzip2q_u16(z, b)), x1);
+                }
+            }
+            if n4 > n8 {
+                let x0 = vld1q_f32(xp.add(n8));
+                for k in 0..4 {
+                    let b = vcombine_u16(vld1_u16(r[k].add(n8)), vdup_n_u16(0));
+                    lo[k] = vfmaq_f32(lo[k], vreinterpretq_f32_u16(vzip1q_u16(z, b)), x0);
+                }
+            }
+            for k in 0..4 {
+                let mut s = vaddvq_f32(vaddq_f32(lo[k], hi[k]));
+                for j in n4..n {
+                    s += wide(*r[k].add(j)) * *xp.add(j);
+                }
+                out[i + k] = s;
+            }
+        }
+    }
+    if d4 < d {
+        let mut row = vec![0.0; n];
+        for (i, o) in out.iter_mut().enumerate().skip(d4) {
+            crate::weight::widen_bf16(&mut row, &w[i * n..(i + 1) * n]);
+            // SAFETY: both hold n floats.
+            *o = unsafe { dot_row(row.as_ptr(), xp, n) };
+        }
+    }
+}
+
 /// Batched product for prefill (GEMM): `out[t] = W · x[t]` for `t` tokens.
 /// `x` is `[t, n]`, `out` is `[t, d]`, `W` is `[d, n]`, all row-major.
 ///

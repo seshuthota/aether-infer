@@ -246,6 +246,20 @@ def fused_quant(root):
         save(root, f"gegluq_{nt}x{n}", a=a, b=b, qg=qg, dg=dg, qs=qs, ds=ds)
 
 
+def bf16(root):
+    """Products with bf16 matrices (plans/gemma4-perf-unlock.md, C2): w has
+    the bits of bf16 values, widened to f32; float64 outputs. Odd row and
+    column counts, then Gemma 4's per-layer shapes (the projection cut to
+    its first 64 rows)."""
+    g = np.random.default_rng(405)
+    for t, d, n in ((1, 1, 1), (1, 3, 5), (1, 5, 12), (1, 17, 33), (1, 64, 1536), (1, 256, 1536), (1, 1536, 256),
+                    (2, 7, 31), (5, 18, 100), (9, 64, 1536)):
+        w = g.standard_normal((d, n)).astype(np.float32)
+        w = (w.view(np.uint32) & 0xFFFF0000).view(np.float32)
+        x = g.standard_normal((t, n)).astype(np.float32)
+        save(root, f"bf16_{t}x{d}x{n}", w=w, x=x, out=x.astype(np.float64) @ w.astype(np.float64).T)
+
+
 def main():
     root = Path(sys.argv[1])
     odd = [1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 127, 129]
