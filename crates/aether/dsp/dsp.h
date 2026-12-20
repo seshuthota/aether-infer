@@ -90,7 +90,17 @@ struct hmx_product {
     int accumulate;
     char *vtcm;  // from vtcm_get, 8 MB
     uint32 fmt;
+    int held;    // between hmx_begin and hmx_end (else it locks HMX itself)
+    int packed;  // X's tiles are in VTCM already (hmx_pack on every thread)
 };
+// HMX for several products in a row on the calling thread (thread 0 of
+// them): the lock and the output scales once. Returns 0 or an AEE error.
+int hmx_begin(char *vtcm);
+void hmx_end(void);
+// Thread t's share of X into VTCM's activation tiles, for every product of
+// this X until the next pack (p's x, x_stride, nb, tokens and vtcm). A
+// barrier must follow before hmx_rows with `packed`.
+void hmx_pack(const struct hmx_product *p, uint32 t, uint32 T);
 // Whether X fits VTCM (up to ~320 tokens at nb 152) and a group's tiles a buffer.
 int hmx_fits(uint32 nb, uint32 tokens);
 // Called by all T threads at once (t = 0 .. T - 1, sharing `bar`), which

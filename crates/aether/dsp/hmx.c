@@ -50,17 +50,34 @@ static inline void prefetch_l2(const void *p, uint32 bytes) {
     if (rows) Q6_l2fetch_AP((void *) p, (uint64) 4096 << 32 | 4096 << 16 | (rows > 0xffff ? 0xffff : rows));
 }
 
-// Rows of X (`tokens` of nb * 32 floats, `stride` floats apart) into
-// activation tiles, tile (r, b) for tokens 32r.. and inputs 32b..; past
-// `tokens`, zeros.
-static void activations(HVX_Vector *a, const float *x, uint32 stride, uint32 nb, uint32 tokens, uint32 rows) {
-    for (uint32 r = 0; r < rows; r += 2)
+// Rows r0 .. r1 (even) of X (`tokens` of nb * 32 floats, `stride` floats
+// apart) into activation tiles, tile (r, b) for tokens 32r.. and inputs
+// 32b..; past `tokens`, zeros.
+static void activations(HVX_Vector *a, const float *x, uint32 stride, uint32 nb, uint32 tokens, uint32 r0, uint32 r1) {
+    for (uint32 r = r0; r < r1; r += 2)
         for (uint32 b = 0; b < nb; b++) {
             HVX_Vector v0 = r < tokens ? *(const HVX_Vector *) (x + (size_t) r * stride + b * 32) : Q6_V_vzero();
             HVX_Vector v1 = r + 1 < tokens ? *(const HVX_Vector *) (x + (size_t) (r + 1) * stride + b * 32) : Q6_V_vzero();
             a[((r / 32) * nb + b) * 16 + (r % 32) / 2] = to_f16_pairs(v0, v1);
         }
 }
+
+void hmx_pack(const struct hmx_product *p, uint32 t, uint32 T) {
+    const uint32 pairs = (p->tokens + 31) / 32 * 16;
+    activations((HVX_Vector *) (p->vtcm + A_AT), p->x, p->x_stride, p->nb, p->tokens, 2 * (pairs * t / T), 2 * (pairs * (t + 1) / T));
+}
+
+int hmx_begin(char *vtcm) {
+    // Output scales: each column's 32-bit word is its scale (low half,
+    // fp16 1.0) and a bias (high half, 0), then zeros.
+    HVX_Vector *sc = (HVX_Vector *) (vtcm + SCALES_AT);
+    sc[0] = Q6_V_vsplat_R(0x3c00), sc[1] = Q6_V_vzero();
+    if (HAP_compute_res_hmx_lock(vtcm_ctx)) return AEE_EFAILED;
+    asm volatile("bias = mxmem2(%0)" : : "r"(sc) : "memory");
+    return AEE_SUCCESS;
+}
+
+void hmx_end(void) { HAP_compute_res_hmx_unlock(vtcm_ctx); }
 
 // HMX on the groups g0 .. g1 whose weight tiles are in wt: for each and
 // each row of 32 tokens, the sum over all nb tiles, into out as f32.
@@ -111,17 +128,9 @@ int hmx_rows(const struct hmx_product *p, uint32 t, uint32 T, qurt_barrier_t *ba
     const int drive = t == 0, deq = T == 1 || t > 0;
     int locked = 0, err = 0;
     if (drive) {
-        activations((HVX_Vector *) (v + A_AT), p->x, p->x_stride, nb, p->tokens, 32 * ((p->tokens + 31) / 32));
-        // Output scales: each column's 32-bit word is its scale (low half,
-        // fp16 1.0) and a bias (high half, 0), then zeros.
-        HVX_Vector *sc = (HVX_Vector *) (v + SCALES_AT);
-        sc[0] = Q6_V_vsplat_R(0x3c00), sc[1] = Q6_V_vzero();
-        if (HAP_compute_res_hmx_lock(vtcm_ctx))
-            err = AEE_EFAILED;
-        else {
-            locked = 1;
-            asm volatile("bias = mxmem2(%0)" : : "r"(sc));
-        }
+        if (!p->packed) hmx_pack(p, 0, 1);
+        if (!p->held) err = hmx_begin(v);
+        locked = !err;
     }
     // Worker wk's groups of chunk s: from .. to.
     uint32 from = 0, to = 0;
@@ -156,7 +165,7 @@ int hmx_rows(const struct hmx_product *p, uint32 t, uint32 T, qurt_barrier_t *ba
         if (T > 1) qurt_barrier_wait(bar);
     }
 #undef SHARE
-    if (locked) HAP_compute_res_hmx_unlock(vtcm_ctx);
+    if (locked && !p->held) hmx_end();
     return err;
 }
 

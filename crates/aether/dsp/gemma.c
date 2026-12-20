@@ -338,6 +338,7 @@ struct gstep {
     uint32 at[MAX_THREADS];
     int err;
     char *vtcm;
+    int hmx;  // thread 0 holds HMX (hmx_begin) for the whole pass
 };
 
 // Thread t's share [*b0, *b1) of row i's nb items, when n rows of nb items
@@ -365,10 +366,16 @@ static void norm_to(float *o, const float *x, const float *w, uint32 n, char *xq
 // floats apart, nb blocks). Bit k of the step's dma: by DMA in decode.
 static void g_product(struct gstep *st, const struct grun *r, uint32 nr, const float *x, uint32 xs, uint32 nb, float *out, uint32 os, uint32 k, uint32 t) {
     const uint32 T = st->threads, n = st->n;
+    if (st->flags & PASS_HMX) {
+        // Every thread packs its share of x's tiles, once for all the runs.
+        struct hmx_product p = {.nb = nb, .x = x, .x_stride = xs, .tokens = n, .vtcm = st->vtcm};
+        hmx_pack(&p, t, T);
+        qurt_barrier_wait(&st->bar);
+    }
     for (uint32 i = 0; i < nr && r[i].rows; out += r[i].rows, i++) {
         uint32 groups = r[i].rows / 32, g0 = pair_split(groups, t, T), g1 = pair_split(groups, t + 1, T);
         if (st->flags & PASS_HMX) {
-            struct hmx_product p = {r[i].w, r[i].rows, nb, x, xs, n, out, os, 0, st->vtcm, r[i].fmt};
+            struct hmx_product p = {r[i].w, r[i].rows, nb, x, xs, n, out, os, 0, st->vtcm, r[i].fmt, 1, 1};
             int e = hmx_rows(&p, t, T, &st->bar);
             if (e && !st->err) st->err = e;
         } else if (n == 1) {
@@ -554,6 +561,15 @@ static void gemma_thread(void *arg, uint32 t) {
     qurt_barrier_t *bar = &st->bar;
     uint64 last = HAP_perf_get_qtimer_count();
     if (t == 0) G.prof[S_START] += last - st->t0;
+    // HMX once for the pass; a pass without it stops before any product.
+    if (!hvx) {
+        if (t == 0) {
+            st->err = hmx_begin(st->vtcm);
+            st->hmx = !st->err;
+        }
+        qurt_barrier_wait(bar);
+        if (!st->hmx) return;
+    }
 #define WAIT(p)                                       \
     do {                                              \
         qurt_barrier_wait(bar);                       \
@@ -705,6 +721,7 @@ static void gemma_thread(void *arg, uint32 t) {
     WAIT(S_CAP);
     g_argmax(st, lg, t);
     if (t == 0) G.prof[S_ARGMAX] += HAP_perf_get_qtimer_count() - last;
+    if (t == 0 && st->hmx) hmx_end();
 #undef WAIT
 #undef ROWS
 #undef XQ
