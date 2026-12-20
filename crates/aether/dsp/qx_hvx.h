@@ -148,6 +148,69 @@ static inline void group_rows_n_q6_k(const HVX_Vector *w, const char *const *x, 
     }
 }
 
+// acc + one token's product with one piece of a group (w: the piece's
+// vectors), the same steps as the group_rows_n of its format. `fmt` is a
+// constant where this is called, so only its own case is compiled in.
+static inline HVX_Vector piece_acc(uint32 fmt, HVX_Vector acc, const HVX_Vector *w, const int32 *xq, int32 xs, HVX_Vector xd) {
+    const HVX_Vector low = Q6_Vb_vsplat_R(0x0f);
+    if (fmt == F_Q4_0) return block_acc(acc, block_dot(w, xq, xs, low), w[4], xd);
+    HVX_Vector s0 = Q6_V_vsplat_R(fmt == F_Q5_0 ? -16 * xs : fmt == F_Q8_0 ? -128 * xs : 0), s1 = Q6_V_vzero();
+    for (int k = 0; k < 4; k++) {
+        if (fmt == F_Q6_K) {
+            s0 = Q6_Vw_vrmpyacc_VwVbVb(s0, w[k], Q6_V_vsplat_R(xq[k]));
+            s1 = Q6_Vw_vrmpyacc_VwVbVb(s1, w[4 + k], Q6_V_vsplat_R(xq[4 + k]));
+            continue;
+        }
+        HVX_Vector a = w[k], b = a;
+        if (fmt == F_Q8_0)
+            b = w[4 + k];
+        else
+            a = Q6_V_vand_VV(a, low), b = Q6_V_vand_VV(Q6_Vuh_vlsr_VuhR(b, 4), low);
+        if (fmt == F_Q5_0) a = Q6_V_vor_VV(a, bit4(w[4], k)), b = Q6_V_vor_VV(b, bit4(w[4], 4 + k));
+        s0 = Q6_Vw_vrmpyacc_VwVubRb(s0, a, xq[k]);
+        s1 = Q6_Vw_vrmpyacc_VwVubRb(s1, b, xq[4 + k]);
+    }
+    if (fmt == F_Q5_0 || fmt == F_Q8_0) return block_acc(acc, Q6_Vw_vadd_VwVw(s0, s1), w[fmt == F_Q5_0 ? 5 : 8], xd);
+    HVX_Vector r;
+    if (fmt == F_Q4_K) {
+        // xd (d·scale·Σ q x - dmin·min·Σ x)
+        HVX_Vector m = Q6_Vsf_vmpy_VsfVsf(w[5], Q6_Vsf_equals_Vw(Q6_V_vsplat_R(xs)));
+        r = Q6_Vsf_vsub_VsfVsf(Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_Vw_vadd_VwVw(s0, s1)), w[4]), m);
+    } else {
+        r = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(s0), w[8]), Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(s1), w[9]));
+    }
+    return Q6_Vsf_vadd_VsfVsf(acc, Q6_Vsf_vmpy_VsfVsf(r, xd));
+}
+
+// Two groups (w, then the next right after it) times one token's x into
+// out[0] and out[1], their pieces in turn: as q4_0_hvx.h's pair_rows, the
+// vector unit has independent work while each vrmpy's result is still on
+// its way, and x is read once for both. Each group's sums are
+// group_rows_n's, bit for bit.
+static inline void pair_rows_fmt(uint32 fmt, const HVX_Vector *w, const char *x, uint32 nb, HVX_Vector *out, int accumulate) {
+    const uint32 pv = piece_vectors(fmt);
+    const HVX_Vector *v = w + (size_t) nb * pv;
+    HVX_Vector a0 = Q6_V_vzero(), a1 = a0;
+    for (uint32 b = 0; b < nb; b++, w += pv, v += pv) {
+        X_BLOCK(x, nb, b);
+        HVX_Vector d = splat_f(xd);
+        a0 = piece_acc(fmt, a0, w, xq, xs, d);
+        a1 = piece_acc(fmt, a1, v, xq, xs, d);
+    }
+    out[0] = accumulate ? Q6_Vsf_vadd_VsfVsf(out[0], a0) : a0;
+    out[1] = accumulate ? Q6_Vsf_vadd_VsfVsf(out[1], a1) : a1;
+}
+
+static inline void qx_pair_rows(uint32 fmt, const HVX_Vector *w, const char *x, uint32 nb, HVX_Vector *out, int accumulate) {
+    switch (fmt) {
+        case F_Q4_0: pair_rows(w, x, nb, out, accumulate); break;
+        case F_Q5_0: pair_rows_fmt(F_Q5_0, w, x, nb, out, accumulate); break;
+        case F_Q8_0: pair_rows_fmt(F_Q8_0, w, x, nb, out, accumulate); break;
+        case F_Q4_K: pair_rows_fmt(F_Q4_K, w, x, nb, out, accumulate); break;
+        default: pair_rows_fmt(F_Q6_K, w, x, nb, out, accumulate); break;
+    }
+}
+
 #undef X_BLOCK
 
 // Groups g0 .. g1 of W (format fmt) times n (at most MAX_FEW) tokens' x:

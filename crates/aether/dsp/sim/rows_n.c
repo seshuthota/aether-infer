@@ -1,4 +1,4 @@
-// Runs qx_rows_n_on (dsp/qx_hvx.h) on the Hexagon simulator for the
+// Runs qx_rows_n_on and, one token a call, qx_pair_rows (dsp/qx_hvx.h) on the Hexagon simulator for the
 // tests sim_*_rows_n_matches_reference (src/kernels/hexagon.rs), which
 // write the inputs, build this with the SDK's clang and compare the
 // output with numpy's.
@@ -40,7 +40,11 @@ int main(int argc, char **argv) {
     for (uint32 t0 = 0; t0 < tokens; t0 += per) {
         uint32 n = tokens - t0 < per ? tokens - t0 : per;
         for (uint32 t = 0; t < n; t++) xs[t] = x + (size_t) (t0 + t) * 40 * nb;
-        qx_rows_n_on(fmt, w, xs, n, nb, out + (size_t) t0 * groups, groups, 0, groups, 0);
+        HVX_Vector *o = out + (size_t) t0 * groups;
+        uint32 g = 0;
+        // One token: two groups at a time, as qx_rows (aether_dsp.c).
+        for (; per == 1 && g + 2 <= groups; g += 2) qx_pair_rows(fmt, w + (size_t) g * nb * piece_vectors(fmt), xs[0], nb, o + g, 0);
+        if (g < groups) qx_rows_n_on(fmt, w + (size_t) g * nb * piece_vectors(fmt), xs, n, nb, o + g, groups, 0, groups - g, 0);
     }
     FILE *f = fopen(argv[3], "wb");
     for (uint32 t = 0; t < tokens; t++) fwrite((const float *) (out + (size_t) t * groups), 4, rows, f);

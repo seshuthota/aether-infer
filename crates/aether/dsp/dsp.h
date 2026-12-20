@@ -34,7 +34,7 @@ int run_threads(uint32 threads, void (*fn)(void *arg, uint32 t), void *arg, uint
 void q4_0_rows(const HVX_Vector *w, const char *xq, uint32 nb, HVX_Vector *out, uint32 g0, uint32 g1, int fetch, int accumulate, uint32 t);
 
 // As q4_0_rows for a matrix in format fmt (dsp/qx_hvx.h's F_ enum, its
-// layout there); Q4_0 goes to q4_0_rows.
+// layout there), two groups at a time.
 void qx_rows(uint32 fmt, const HVX_Vector *w, const char *xq, uint32 nb, HVX_Vector *out, uint32 g0, uint32 g1, int fetch, int accumulate, uint32 t);
 // The same for n (at most MAX_FEW) tokens' xs[i]: token i's group g into
 // out[i · ostride + g] (any format, Q4_0 too).

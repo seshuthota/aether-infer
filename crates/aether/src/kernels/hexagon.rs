@@ -752,7 +752,7 @@ mod tests {
     /// goldens' llama.cpp bytes in our layout ([`repack_qx`]) and each
     /// token's x quantized by our Q8_0 quantizer (llama.cpp's bytes),
     /// against dequant(X_q8_0) @ dequant(W)ᵀ in float64 (`out_<fmt>_b`),
-    /// 1, 3 and 8 tokens a call.
+    /// 1 (by `qx_pair_rows`, two groups at once), 3 and 8 tokens a call.
     #[cfg(not(target_os = "android"))]
     #[test]
     fn sim_qx_rows_n_matches_reference() {
