@@ -8,7 +8,7 @@ Status: **S1 to S4 done** (2026-12-22); S5 next. Branch `lfm3-dflash2`, worktree
 | S2 | The real LFM3 pass on that kernel, every format of the file | done: **35 tokens in 54-57 ms** on QAD-Q4_0, every row's logits (limit 80; 32 tokens were 329 ms); Q4_K_M 100 ms (362). PPL and Gemma 4's guard hold. Q6_K keeps its f32 product: rounding the scale to fp16 first failed the DSP-to-CPU test (`../Aether/results/lfm3-dflash2/s2-summary.md`) |
 | S3 | Conv state and cache rollback on the DSP; hidden states out | done: a pass keeps its conv rows and the next one starts from the right six (`PASS_FROM`, `DspModel::roll_back`), no extra call or copy; bit for bit what a model that never saw the rejected tokens gives, also across position 256; the five hidden states in `DspModel::features`. 57.9 ms at 35 tokens (57.4 without) |
 | S4 | The drafter, on the CPU path, against its authors' model and llama.cpp | done (PC). Authors' PyTorch model in float32: layers within 3.5e-6, the same drafts, the same accepted length in all 21 passes of three prompts. llama.cpp, QAD-Q4_0 with the Q4_0 drafter: the same in 50 of 52 passes (`../Aether/results/lfm3-dflash2/s4/`) |
-| S5 | The drafter on the DSP; chain drafting end to end | not started |
+| S5 | The drafter on the DSP; chain drafting end to end | started: `bench/examples/dflash_dsp.rs` (target on the DSP, drafter on the CPU) for the acceptance on the DSP's hidden states; **phone run owed** (`../Aether/results/lfm3-dflash2/s5a-phone.sh`), with the review fixes' DSP tests |
 | S6 | Tree checking | not started |
 | S7 | API, CLI, C ABI; energy; defaults | not started |
 
