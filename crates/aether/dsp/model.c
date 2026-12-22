@@ -964,7 +964,7 @@ static void prefill_thread(void *arg, uint32 t) {
         const struct run *hr = (runs);                                                                                 \
         float *ho = (out);                                                                                             \
         for (uint32 ri = 0; ri < (nr) && hr[ri].rows; ho += hr[ri].rows, ri++) {                                       \
-            struct hmx_product p = {hr[ri].w, hr[ri].rows, nb, x, xs, n, ho, os, acc, vtcm, hr[ri].fmt};               \
+            struct hmx_product p = {hr[ri].w, hr[ri].rows, nb, x, xs, n, ho, os, acc, vtcm, hr[ri].fmt, 0};               \
             int e = hmx_rows(&p, t, T, bar);                                                                            \
             if (e && !st->err) st->err = e;                                                                             \
         }                                                                                                               \

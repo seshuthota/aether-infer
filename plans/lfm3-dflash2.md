@@ -5,7 +5,7 @@ Status: **S1 done** (2026-12-22); S2 next. Branch `lfm3-dflash2`, worktree `../a
 | step | what | status |
 | --- | --- | --- |
 | S1 | Can HMX check ~35 tokens for about the price of one? | done: 37.9 ms for all of LFM3's products at 35 tokens (random Q4_0 weights), 332 ms before at 32; same bits |
-| S2 | The real LFM3 pass on that kernel, every format of the file | not started |
+| S2 | The real LFM3 pass on that kernel, every format of the file | code in (`hmx_rows` by DMA; Q4_0, Q8_0 and Q6_K expansions), simulator check passes; **phone run owed** (`../Aether/results/lfm3-dflash2/s2-phone.sh`) |
 | S3 | Conv state and cache rollback on the DSP; hidden states out | not started |
 | S4 | The drafter, on the CPU path, against llama.cpp | not started |
 | S5 | The drafter on the DSP; chain drafting end to end | not started |
@@ -31,7 +31,7 @@ target's hidden states at layers 2, 6, 10, 18 and 22 and shares its embeddings a
 
 ## 2. S1: what a many-token pass costs (done)
 
-`bench/examples/dsp_direct.rs`, `dsp/hmx_direct.c`; raw output and conditions in `../Aether/results/lfm3-dflash2/`.
+The probe is commit 84cf46c (`dsp/hmx_direct.c`, since folded into `hmx_rows`); raw output and conditions in `../Aether/results/lfm3-dflash2/`.
 Products only, LFM3-1.7B's shapes, random Q4_0 blocks, 6 threads, milliseconds for the whole model:
 
 | | 32 tokens | 35 | 64 |

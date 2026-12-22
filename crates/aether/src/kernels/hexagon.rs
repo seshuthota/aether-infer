@@ -69,7 +69,6 @@ const GEMMA_LOAD: u32 = 15;
 const GEMMA_PASS: u32 = 16;
 const HMX_PRODUCT: u32 = 17;
 const POWER: u32 = 18;
-const HMX_DIRECT: u32 = 19;
 
 /// Held by the tests that load a model on the DSP: the DSP keeps one model
 /// (dsp/model.c's static), which tests running at once would overwrite.
@@ -368,19 +367,6 @@ impl Dsp {
         assert!(x.len >= tokens * w.nb * 128 && out.len >= tokens * stride * 4);
         let mut t = [0u8; 8];
         self.call(HMX_GEMM, &[&words(&[w.buf.fd as u32, x.fd as u32, out.fd as u32, w.rows as u32, w.nb as u32, tokens as u32, threads])], &mut [&mut t])?;
-        Ok(u64::from_le_bytes(t))
-    }
-
-    /// The few-token HMX product's stages (dsp/hmx_direct.c), Q4_0: `op` 0
-    /// expands weights already in VTCM, 1 with their DMA, 2 the DMA alone,
-    /// 3 the whole product into `out`. `kernel` 0 is hmx_tiles.h's
-    /// expansion, 1 the table lookup. Returns the DSP's microseconds.
-    #[allow(clippy::too_many_arguments)]
-    pub fn hmx_direct(&self, op: u32, w: &DspMatQ4_0, x: &Shared, out: &mut Shared, tokens: usize, threads: u32, kernel: u32) -> Result<u64> {
-        assert!(x.len >= tokens * w.nb * 128 && out.len >= tokens * w.rows.div_ceil(32) * 128);
-        let a = [op, w.buf.fd as u32, x.fd as u32, out.fd as u32, w.rows as u32, w.nb as u32, tokens as u32, threads, kernel];
-        let mut t = [0u8; 8];
-        self.call(HMX_DIRECT, &[&(a.len() as u32).to_le_bytes(), &words(&a)], &mut [&mut t])?;
         Ok(u64::from_le_bytes(t))
     }
 

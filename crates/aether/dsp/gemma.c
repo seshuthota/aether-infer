@@ -355,7 +355,7 @@ static void g_product(struct gstep *st, const struct grun *r, uint32 nr, const f
     for (uint32 i = 0; i < nr && r[i].rows; out += r[i].rows, i++) {
         uint32 groups = r[i].rows / 32, g0 = pair_split(groups, t, T), g1 = pair_split(groups, t + 1, T);
         if (st->flags & PASS_HMX) {
-            struct hmx_product p = {r[i].w, r[i].rows, nb, x, xs, n, out, os, 0, st->vtcm, r[i].fmt};
+            struct hmx_product p = {r[i].w, r[i].rows, nb, x, xs, n, out, os, 0, st->vtcm, r[i].fmt, 0};
             int e = hmx_rows(&p, t, T, &st->bar);
             if (e && !st->err) st->err = e;
         } else if (n == 1) {
