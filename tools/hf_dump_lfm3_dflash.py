@@ -10,7 +10,8 @@ checkpoint's `rope_is_neox_style: false`) into the halves order that code
 rotates; with `half` they are taken as they are (to see that this is wrong:
 the accepted lengths fall).
 
-The target runs in BF16, the drafter in float32. Nothing is cached: every
+Both run in float32 (the target in BF16 arithmetic moves its hidden states
+enough to change a drafted token here and there). Nothing is cached: every
 draft sees the target's hidden states of the whole prefix.
 """
 
@@ -41,7 +42,7 @@ def main() -> None:
     torch.set_num_threads(8)
     tok = AutoTokenizer.from_pretrained(target_dir, trust_remote_code=True, local_files_only=True)
     target = AutoModelForCausalLM.from_pretrained(
-        target_dir, dtype=torch.bfloat16, trust_remote_code=True, local_files_only=True, attn_implementation="eager"
+        target_dir, dtype=torch.float32, trust_remote_code=True, local_files_only=True, attn_implementation="eager"
     ).eval()
     j = json.loads((draft_dir / "config.json").read_text())
     cfg = Qwen3Config(
@@ -50,6 +51,7 @@ def main() -> None:
         rms_norm_eps=j["norm_eps"], vocab_size=j["vocab_size"], max_position_embeddings=j["max_position_embeddings"],
         rope_parameters={"rope_type": "default", "rope_theta": j["rope_theta"]}, attention_bias=False, hidden_act="silu",
     )
+    cfg.num_target_layers = target.config.num_hidden_layers  # only the default for target_layer_ids
     cfg.dflash_config = {
         "target_layer_ids": j["target_layer_ids"], "block_size": j["block_size"], "mask_token_id": tok.pad_token_id,
         **{k: j[k] for k in ("conv_kernel_size", "conv_group_size", "selector_rank", "selector_top_k")},

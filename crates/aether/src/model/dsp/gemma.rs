@@ -20,7 +20,7 @@ use crate::weight::Weight;
 /// compares).
 pub(super) mod g {
     #[cfg(test)]
-    pub const NAMES: [&str; 38] = [
+    pub const NAMES: [&str; 42] = [
         "G_DIM",
         "G_LAYERS",
         "G_HEADS",
@@ -59,6 +59,10 @@ pub(super) mod g {
         "G_ROT_STRIDE",
         "G_KV_STRIDE",
         "G_CONV",
+        "G_KEEP",
+        "G_FEATS",
+        "G_TAPS_LO",
+        "G_TAPS_HI",
     ];
     pub const DIM: usize = 0;
     pub const LAYERS: usize = 1;
@@ -98,7 +102,11 @@ pub(super) mod g {
     pub const ROT_STRIDE: usize = 35;
     pub const KV_STRIDE: usize = 36;
     pub const CONV: usize = 37;
-    pub const LAYER0: usize = 38;
+    pub const KEEP: usize = 38;
+    pub const FEATS: usize = 39;
+    pub const TAPS_LO: usize = 40;
+    pub const TAPS_HI: usize = 41;
+    pub const LAYER0: usize = 42;
     // Per layer (the C file's GL_ enum).
     #[cfg(test)]
     pub const L_NAMES: [&str; 16] = [
@@ -154,6 +162,11 @@ pub(super) mod g {
 pub(super) const PASS_HMX: u32 = 1;
 pub(super) const PASS_ALL: u32 = 2;
 pub(super) const PASS_STREAM: u32 = 4;
+/// Start the conv layers from their state after the first `k` tokens of
+/// the pass before.
+pub(super) fn pass_from(k: usize) -> u32 {
+    (k as u32 + 1) << 8
+}
 
 /// The stages dsp/gemma.c times (its `S_` enum), each from the end of the
 /// one before to when every thread has finished it; the first layer's norm
@@ -207,8 +220,14 @@ pub(super) struct Rows {
     pub cache: Vec<Option<(usize, usize)>>,
     /// Positions per key row of the cache.
     pub kv_stride: usize,
-    /// Per conv layer: its state's first float (6 · dim floats).
+    /// Per conv layer: its state's first float (6 · dim floats; with
+    /// `keep`, the last pass's six first rows and its own follow).
     pub conv: Vec<Option<usize>>,
+    /// A pass of up to this many tokens can be rolled back; 0: none can.
+    pub keep: usize,
+    /// The tapped layers' rows after a pass, and how many layers.
+    pub feats_at: usize,
+    pub taps: usize,
 }
 
 /// The two buffers' layout for a Gemma 4 model: `desc` (fds left 0), where
@@ -229,9 +248,11 @@ pub(super) struct Plan<'a> {
 
 /// The layout of `w` (a Gemma 4 model whose per-layer F32 matrices are
 /// already Q8_0) for the DSP, prompts of up to `batch` tokens (capped by
-/// what HMX fits), with every token's logits if `all_logits`. Anything the
+/// what HMX fits), with every token's logits if `all_logits`. With `taps`
+/// (layers, ascending) a pass also leaves the residual after each of them,
+/// and can be rolled back: what drafting needs. Anything the
 /// DSP's Gemma path does not take is an error that says what.
-pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: bool) -> Result<Plan<'a>> {
+pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: bool, taps: &[usize]) -> Result<Plan<'a>> {
     let nl = w.layers.len();
     let (dim, pd, vocab, seq) = (c.dim, c.ple_dim, c.vocab_size, c.seq_len);
     if nl != c.n_layers || nl > 64 {
@@ -480,12 +501,16 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
     // The state buffer: `rows` rows of each activation (at least MAX_FEW,
     // a few-token pass's), the cache, scores for every DSP thread.
     let rows = b.max(MAX_FEW);
+    if !taps.is_sorted_by(|a, b| a < b) || taps.iter().any(|&l| l >= nl) {
+        return Err(format!("tapped layers {taps:?} of {nl}: they must ascend"));
+    }
+    let keep = if taps.is_empty() { 0 } else { rows };
     let mut conv_off = vec![0usize; nl];
     let mut conv_total = 0usize;
     for l in 0..nl {
         if !c.is_attention(l) {
             conv_off[l] = conv_total;
-            conv_total += 6 * dim;
+            conv_total += if keep > 0 { 12 + keep } else { 6 } * dim;
         }
     }
     let round = seq.div_ceil(64) * 64;
@@ -506,6 +531,7 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
         (g::SCORES, 4 * s_stride * 8),
         (g::PROF, 8 * GEMMA_STAGES.len()),
         (g::CONV, 4 * conv_total),
+        (g::FEATS, 4 * taps.len() * dim * rows),
     ] {
         desc[i] = u32::try_from(sl.take(n)).map_err(|_| "the DSP's state does not fit 4 GB")?;
     }
@@ -560,6 +586,8 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
     desc[g::HB_STRIDE] = hb_stride as u32;
     desc[g::ROT_STRIDE] = rot_stride as u32;
     desc[g::KV_STRIDE] = s_stride as u32;
+    let mask = taps.iter().fold(0u64, |m, &l| m | 1 << l);
+    (desc[g::KEEP], desc[g::TAPS_LO], desc[g::TAPS_HI]) = (keep as u32, mask as u32, (mask >> 32) as u32);
     let at = |i: usize| desc[i] as usize;
     let rows = Rows {
         x_at: at(g::X),
@@ -572,6 +600,9 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
         rot_kinds,
         cache: (0..nl).map(|l| (c.is_attention(l) && c.owns_kv(l)).then(|| (cache[l].0 as usize, cache[l].1 as usize))).collect(),
         kv_stride: s_stride,
+        keep,
+        feats_at: at(g::FEATS),
+        taps: taps.len(),
         conv: (0..nl).map(|l| (!c.is_attention(l)).then(|| desc[g::LAYER0 + l * g::L_N + g::L_CONV_STATE] as usize)).collect(),
     };
     Ok(Plan { desc, mats, vecs, owned, w_bytes: wl.0, s_bytes: sl.0, batch: b, hmx, rows })
@@ -659,7 +690,7 @@ mod tests {
             let Some(path) = crate::testutil::golden(file) else { continue };
             let (c, mut w, _) = crate::model::gguf::load(&path, 4096).unwrap();
             w.ple_to_q8_0(&c);
-            let p = plan(&c, &w, 128, false).unwrap_or_else(|e| panic!("{file}: {e}"));
+            let p = plan(&c, &w, 128, false, &[]).unwrap_or_else(|e| panic!("{file}: {e}"));
             assert!(p.hmx, "{file}: every run should dequantize into HMX tiles");
             assert_eq!(p.batch, 128, "{file}");
             // C0 mapped 1.6 GB + 192 MB at once on the phone; Q4_K_M's
@@ -714,7 +745,7 @@ mod tests {
         for file in ["gguf/LFM3-1.7B-Q4_K_M.gguf", "gguf/LFM3-1.7B-Q8_0.gguf", "gguf/LFM3-1.7B-QAD-Q4_0.gguf"] {
             let Some(path) = crate::testutil::golden(file) else { continue };
             let (c, w, _) = crate::model::gguf::load(&path, 4096).unwrap();
-            let p = plan(&c, &w, 192, false).unwrap_or_else(|e| panic!("{file}: {e}"));
+            let p = plan(&c, &w, 192, false, &[]).unwrap_or_else(|e| panic!("{file}: {e}"));
             assert!(p.hmx && p.batch == 192, "{file}: hmx {} batch {}", p.hmx, p.batch);
             assert_eq!(p.desc[g::FLAGS] & 2, 2, "{file}: SwiGLU");
             assert_eq!(p.rows.rot_kinds.len(), 2, "{file}: two RoPE tables");
@@ -753,7 +784,7 @@ mod tests {
     fn refuses_other_models() {
         let Some(path) = crate::testutil::golden("gguf/smollm2-135m-q4_0.gguf") else { return };
         let (c, w, _) = crate::model::gguf::load(&path, 64).unwrap();
-        let e = plan(&c, &w, 32, false).err().unwrap();
+        let e = plan(&c, &w, 32, false, &[]).err().unwrap();
         assert!(e.contains("lacks a post-norm"), "{e}");
     }
 }

@@ -168,9 +168,25 @@ pub struct DspModel {
     /// Gemma's path: which row of the final norm's rows is the last pass's
     /// last token ([`DspModel::hidden`]).
     hidden_row: usize,
+    /// The last pass's first position and tokens (Gemma's path).
+    last_pass: (usize, usize),
+    /// [`DspModel::roll_back`]: the next pass starts after this many tokens
+    /// of the last one.
+    back: Option<usize>,
 }
 
 impl DspModel {
+    /// The model as a drafter's target (Gemma 4 and LFM3's path): every
+    /// token's logits, the residual after each of the layers `taps`
+    /// ([`DspModel::features`]), and passes that [`DspModel::roll_back`]
+    /// can shorten when drafts are rejected.
+    pub fn for_drafting(dsp: &Dsp, config: Config, weights: Weights, threads: u32, batch: usize, taps: &[usize]) -> Result<DspModel> {
+        if config.uniform() || taps.is_empty() {
+            return Err("a drafter's target on the DSP runs on Gemma's path (Gemma 4, LFM3) with tapped layers".into());
+        }
+        Self::new_gemma(dsp, config, weights, threads, batch, true, taps)
+    }
+
     /// `batch`: the most tokens of a [`DspModel::prefill`] (1 for decode
     /// only; up to ~320, what fits the DSP's VTCM); `all_logits`: room for
     /// every prefill token's logits (for perplexity), else the last's.
@@ -180,7 +196,7 @@ impl DspModel {
             return Err("Gated DeltaNet layers (Qwen3.5) are CPU-only; the DSP path is a later plan (plans/new-architectures.md)".into());
         }
         if !c.uniform() {
-            return Self::new_gemma(dsp, config, weights, threads, batch, all_logits);
+            return Self::new_gemma(dsp, config, weights, threads, batch, all_logits, &[]);
         }
         let (dim, kv_dim, hid, vocab) = (c.dim, c.kv_dim(), c.hidden_dim, c.vocab_size);
         let nl = weights.layers.len();
@@ -313,13 +329,15 @@ impl DspModel {
             gemma: None,
             stream: true,
             hidden_row: 0,
+            last_pass: (0, 0),
+            back: None,
         })
     }
 
     /// Gemma 4 (dsp/gemma.c): the per-layer blocks' F32 matrices to Q8_0
     /// (as on the GPU), then [`gemma::plan`]'s layout uploaded. `batch` is
     /// capped by what HMX takes (128 tokens at Gemma's widest FFN).
-    fn new_gemma(dsp: &Dsp, config: Config, mut weights: Weights, threads: u32, batch: usize, all_logits: bool) -> Result<DspModel> {
+    fn new_gemma(dsp: &Dsp, config: Config, mut weights: Weights, threads: u32, batch: usize, all_logits: bool, taps: &[usize]) -> Result<DspModel> {
         let prof = std::env::var_os("AETHER_DSP_PROFILE").is_some();
         let t = std::time::Instant::now();
         let lap = |what: &str| {
@@ -330,7 +348,7 @@ impl DspModel {
         weights.ple_to_q8_0(&config);
         lap("ple to q8_0");
         let (mut desc, w, state, b, hmx, rows) = {
-            let p = gemma::plan(&config, &weights, batch, all_logits)?;
+            let p = gemma::plan(&config, &weights, batch, all_logits, taps)?;
             lap("plan");
             let mut w = dsp.shared(p.w_bytes)?;
             lap(&format!("shared weights buffer, {} MB", p.w_bytes >> 20));
@@ -376,6 +394,8 @@ impl DspModel {
             gemma: Some(rows),
             stream: true,
             hidden_row: 0,
+            last_pass: (0, 0),
+            back: None,
         })
     }
 
@@ -388,12 +408,40 @@ impl DspModel {
     /// A Gemma pass of `n` tokens (rows written) with dsp/gemma.c's flags;
     /// the stream flag added when on.
     fn gemma_pass(&mut self, dsp: &Dsp, pos: usize, n: usize, flags: u32, dma: u32) -> Result<()> {
-        let flags = flags | if self.stream { gemma::PASS_STREAM } else { 0 };
+        let mut flags = flags | if self.stream { gemma::PASS_STREAM } else { 0 };
+        if let Some(k) = self.back {
+            let at = self.last_pass.0 + k;
+            assert!(pos == at || pos == 0, "a pass at {pos} after a roll-back to {at}");
+            flags |= gemma::pass_from(k);
+        }
         let (next, us) = dsp.gemma_pass(pos as u32, n as u32, self.threads, flags, dma)?;
         self.next = next as usize;
         self.last_us = us;
         self.hidden_row = if flags & gemma::PASS_ALL != 0 { n - 1 } else { 0 };
+        (self.last_pass, self.back) = ((pos, n), None);
         Ok(())
+    }
+
+    /// Keeps positions `0..pos` only: the last pass's later tokens were
+    /// rejected drafts. The next pass starts at `pos`, its conv layers from
+    /// the rows the last pass kept; the KV cache is written over. `pos` lies
+    /// within the last pass or at either end of it. A model made by
+    /// [`DspModel::for_drafting`] only, unless nothing is dropped.
+    pub fn roll_back(&mut self, pos: usize) {
+        let (start, n) = self.last_pass;
+        assert!((start..=start + n).contains(&pos), "position {pos} is outside the last pass, {start}..={}", start + n);
+        let k = pos - start;
+        assert!(k == n || self.gemma.as_ref().is_some_and(|g| g.keep > 0), "a model that was not made for drafting cannot roll back");
+        self.back = (k < n).then_some(k);
+    }
+
+    /// The residual after each tapped layer of the last pass's tokens,
+    /// `[tokens, taps · dim]` ([`DspModel::for_drafting`]).
+    pub fn features(&self) -> &[f32] {
+        match &self.gemma {
+            Some(g) => &self.state.as_slice::<f32>()[g.feats_at / 4..][..self.last_pass.1 * g.taps * self.config.dim],
+            None => &[],
+        }
     }
 
     /// The last pass's last token's hidden state after the final norm (what
@@ -435,6 +483,8 @@ impl DspModel {
                 cpu.put_kv_range(l, n, &k, &v);
             }
             if let Some(at) = g.conv[l] {
+                // After a roll-back, the rows the last pass kept.
+                let at = at + self.back.map_or(0, |k| (6 + k) * self.config.dim);
                 cpu.put_conv_state(l, &self.state.as_slice::<f32>()[at..at + 6 * self.config.dim]);
             }
         }
@@ -727,6 +777,84 @@ mod tests {
             pos += 1;
         }
         assert_eq!(hmx_seq, few_seq, "HMX greedy tokens differ from the 8-token path");
+    }
+
+    /// LFM3 as a drafter's target: after a pass of `n` tokens of which
+    /// only the first `k` are right and a roll-back, the next pass's logits
+    /// and tapped rows are those of a model that saw only the right tokens
+    /// (in the same passes, so on the same kernels: bit for bit), near the
+    /// start and across the sliding window's edge (256). The tapped rows
+    /// also follow the CPU's, which are checked against transformers.
+    #[test]
+    fn lfm3_passes_roll_back() {
+        let Some(path) = golden("gguf/LFM3-1.7B-QAD-Q4_0.gguf") else { return };
+        let _one = crate::kernels::hexagon::MODEL_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        let dsp = match Dsp::open(&dir) {
+            Ok(d) => d,
+            Err(e) => {
+                assert!(!cfg!(target_os = "android"), "{e}");
+                return;
+            }
+        };
+        const TAPS: [usize; 5] = [2, 6, 10, 18, 22];
+        let (config, weights, _) = crate::model::gguf::load(&path, 320).unwrap();
+        let (vocab, dim) = (config.vocab_size, config.dim);
+        let mut m = DspModel::for_drafting(&dsp, config, weights, 6, 64, &TAPS).unwrap();
+        let tokens: Vec<usize> = (0..320).map(|i| (i * 7919 + 13) % 60000).collect();
+        let wrong: Vec<usize> = (0..64).map(|i| (i * 104729 + 7) % 60000).collect();
+        // The tokens up to `to`, in the same passes every time.
+        let fill = |m: &mut DspModel, to: usize| {
+            for (i, part) in tokens[..to].chunks(50).enumerate() {
+                m.prefill(&dsp, part, i * 50).unwrap();
+            }
+        };
+        for (start, n) in [(20, 16), (249, 16), (235, 35)] {
+            for k in [0, 1, 2, 5, 6, 7, n - 1, n] {
+                let next = &tokens[start + k..start + k + 3];
+                // Right tokens only.
+                fill(&mut m, start);
+                if k > 0 {
+                    m.prefill(&dsp, &tokens[start..start + k], start).unwrap();
+                }
+                let want = m.prefill(&dsp, next, start + k).unwrap().to_vec();
+                let want_feats = m.features().to_vec();
+                let want_one = m.forward(&dsp, tokens[start + k + 3], start + k + 3).unwrap().to_vec();
+                // With n - k wrong ones after them, rolled back.
+                fill(&mut m, start);
+                let pass: Vec<usize> = tokens[start..start + k].iter().chain(&wrong[k..n]).copied().collect();
+                m.prefill(&dsp, &pass, start).unwrap();
+                m.roll_back(start + k);
+                let got = m.prefill(&dsp, next, start + k).unwrap();
+                assert!(got == &want[..] && got.len() == 3 * vocab, "{n} tokens at {start}, {k} kept: the next pass's logits differ");
+                assert!(m.features() == &want_feats[..], "{n} tokens at {start}, {k} kept: the tapped rows differ");
+                // A decode step (HVX) right after a roll-back too.
+                m.prefill(&dsp, &pass, start + k + 3).unwrap();
+                m.roll_back(start + k + 3);
+                let got = m.forward(&dsp, tokens[start + k + 3], start + k + 3).unwrap();
+                assert!(got == &want_one[..], "{n} tokens at {start}, {k} kept: the decode step after a roll-back differs");
+            }
+        }
+        let mut us = Vec::new();
+        for _ in 0..5 {
+            m.prefill(&dsp, &tokens[..35], 0).unwrap();
+            us.push(m.last_us);
+        }
+        us.sort();
+        println!("LFM3 QAD-Q4_0: 35 tokens with every logit, tapped rows and the roll-back's rows: {:.1} ms", us[2] as f64 / 1e3);
+        // The tapped rows against the CPU's.
+        let (config, weights, _) = crate::model::gguf::load(&path, 320).unwrap();
+        let mut cpu = crate::model::transformer::Transformer::new(config, weights);
+        let mut taps = crate::model::dflash::Features::of(&TAPS, dim);
+        taps.reset(0, 40);
+        cpu.forward_batch_traced(&tokens[..40], 0, &mut taps);
+        m.prefill(&dsp, &tokens[..40], 0).unwrap();
+        for (j, l) in TAPS.iter().enumerate() {
+            let col = |v: &[f32]| -> Vec<f32> { v.chunks_exact(TAPS.len() * dim).flat_map(|r| r[j * dim..(j + 1) * dim].to_vec()).collect() };
+            let rms = crate::testutil::rms_rel(&col(m.features()), &col(&taps.rows));
+            println!("LFM3 QAD-Q4_0, the residual after layer {l}: DSP against CPU, relative rms {rms:.2e}");
+            assert!(rms < 1e-1, "layer {l}: relative rms {rms:.2e}");
+        }
     }
 
     fn few_matches_decode(file: &str) {

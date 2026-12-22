@@ -102,7 +102,12 @@ pub struct Features {
 
 impl Features {
     pub fn new(c: &DflashConfig) -> Features {
-        Features { layers: c.target_layers.clone(), dim: c.dim, start: 0, rows: Vec::new() }
+        Features::of(&c.target_layers, c.dim)
+    }
+
+    /// The outputs of `layers`, each `dim` wide.
+    pub fn of(layers: &[usize], dim: usize) -> Features {
+        Features { layers: layers.to_vec(), dim, start: 0, rows: Vec::new() }
     }
 
     /// Ready for a pass of `n` tokens from position `start`.
