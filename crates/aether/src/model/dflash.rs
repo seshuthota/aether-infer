@@ -37,27 +37,27 @@ const TAPS: usize = 2;
 /// The convolution around one sublayer: `out[i][c] = Σ_t (base[t][c] +
 /// dynamic[i][t][c / group]) · x[i - t][c]`, before the sublayer and, with
 /// coefficients of their own from the same projection, after it.
-struct Conv {
+pub(super) struct Conv {
     /// `[before / after, tap, dim]`.
-    base: AlignedBuf,
+    pub(super) base: AlignedBuf,
     /// `[before / after, tap, dim / group]` rows by dim.
-    proj: Weight,
+    pub(super) proj: Weight,
 }
 
-struct Layer {
-    attn_norm: AlignedBuf,
-    attn_conv: Conv,
-    wq: Weight,
-    wk: Weight,
-    wv: Weight,
-    wo: Weight,
-    q_norm: AlignedBuf,
-    k_norm: AlignedBuf,
-    ffn_norm: AlignedBuf,
-    ffn_conv: Conv,
-    w_gate: Weight,
-    w_up: Weight,
-    w_down: Weight,
+pub(super) struct Layer {
+    pub(super) attn_norm: AlignedBuf,
+    pub(super) attn_conv: Conv,
+    pub(super) wq: Weight,
+    pub(super) wk: Weight,
+    pub(super) wv: Weight,
+    pub(super) wo: Weight,
+    pub(super) q_norm: AlignedBuf,
+    pub(super) k_norm: AlignedBuf,
+    pub(super) ffn_norm: AlignedBuf,
+    pub(super) ffn_conv: Conv,
+    pub(super) w_gate: Weight,
+    pub(super) w_up: Weight,
+    pub(super) w_down: Weight,
 }
 
 pub struct DflashConfig {
@@ -82,13 +82,13 @@ pub struct DflashConfig {
 
 pub struct Dflash {
     pub config: DflashConfig,
-    fc: Weight,
-    ctx_norm: AlignedBuf,
-    out_norm: AlignedBuf,
-    layers: Vec<Layer>,
-    sel_hidden: Weight,
-    sel_pred: Weight,
-    sel_succ: Weight,
+    pub(super) fc: Weight,
+    pub(super) ctx_norm: AlignedBuf,
+    pub(super) out_norm: AlignedBuf,
+    pub(super) layers: Vec<Layer>,
+    pub(super) sel_hidden: Weight,
+    pub(super) sel_pred: Weight,
+    pub(super) sel_succ: Weight,
 }
 
 /// Collects the features of a traced target pass: for every token, the
@@ -380,10 +380,15 @@ impl Dflash {
     }
 
     pub(crate) fn draft_traced(&self, target: &Transformer, st: &mut DflashState, anchor: usize, want: usize, trace: Trace<'_>) -> Vec<usize> {
-        let lat = self.lattice(target, st, anchor, want, trace);
+        self.walk(&self.lattice(target, st, anchor, want, trace), anchor)
+    }
+
+    /// The selector's walk over a block: at each position the candidate
+    /// that scores best after the one before it.
+    pub fn walk(&self, lat: &Lattice, anchor: usize) -> Vec<usize> {
         let mut last = anchor;
         let step = |i: usize| {
-            let s = self.scores(&lat, i, last);
+            let s = self.scores(lat, i, last);
             last = lat.cands[i][k::argmax(&s)];
             last
         };
@@ -517,9 +522,9 @@ impl Dflash {
 pub struct Lattice {
     /// Per draft position its candidates, the largest logit first.
     pub cands: Vec<Vec<usize>>,
-    logits: Vec<Vec<f32>>,
+    pub(super) logits: Vec<Vec<f32>>,
     /// The selector's gates, `[positions, rank]`.
-    gates: Vec<f32>,
+    pub(super) gates: Vec<f32>,
 }
 
 /// A token of a draft tree ([`Dflash::tree`]).

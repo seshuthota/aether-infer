@@ -94,6 +94,7 @@ enum {
     G_FEATS,      // S: rows of dim per tapped layer: the residual after each, a drafter's input
     G_TAPS_LO,    // the tapped layers, bit l for layer l
     G_TAPS_HI,
+    G_BEST,       // S: KEEP u32: with KEEP, every row's argmax after a pass with all logits
     G_LAYER0,
 };
 // Per layer, from G_LAYER0 on.
@@ -135,6 +136,7 @@ enum {
 // gemma_pass's flags.
 #define PASS_HMX 1u     // products on HMX (a prompt of up to G_BATCH tokens)
 #define PASS_ALL 2u     // every token's logits, else the last's (and its argmax)
+#define PASS_BEST 8u    // with PASS_ALL and KEEP: the CPU reads every token's argmax, not the logits
 #define PASS_STREAM 4u  // long contexts' attention by blocks in VTCM
 // Bits 8 up: k + 1 to start the conv layers from their state after the
 // first k tokens of the pass before (the rest were rejected drafts); 0
@@ -209,6 +211,7 @@ static struct gemma {
     // head). NULL: every layer reads from DDR.
     float *part;
     uint32 per, blocks;
+    uint32 *best;
 } G;
 
 static int g_runs(struct grun *r, const uint32 *d, uint32 n, uint32 rows, uint32 nb) {
@@ -230,6 +233,12 @@ static void g_release(void) {
     free(G.part);
     G.part = NULL;
     G.loaded = 0;
+}
+
+int gemma_lend(struct gemma_lent *l) {
+    if (!G.loaded) return 0;
+    *l = (struct gemma_lent) {G.feats, G.dim, G.ntaps, G.keep, G.vocab, G.cls.w, G.cls.fmt, G.hmx};
+    return 1;
 }
 
 AEEResult aether_dsp_gemma_load(remote_handle64 h, const uint32 *d, int n) {
@@ -267,7 +276,7 @@ AEEResult aether_dsp_gemma_load(remote_handle64 h, const uint32 *d, int n) {
     G.qkv = (float *) (s + d[G_QKV]), G.att = (float *) (s + d[G_ATT]), G.hb = (float *) (s + d[G_HB]), G.pg = (float *) (s + d[G_PG]);
     G.ple_in = (float *) (s + d[G_PLE_IN]), G.logits = (float *) (s + d[G_LOGITS]), G.rot = (float *) (s + d[G_ROT]);
     G.scores = (float *) (s + d[G_SCORES]), G.prof = (uint64 *) (s + d[G_PROF]);
-    G.feats = (float *) (s + d[G_FEATS]);
+    G.feats = (float *) (s + d[G_FEATS]), G.best = (uint32 *) (s + d[G_BEST]);
     G.final_norm = (const float *) (w + d[G_FINAL_NORM]);
     G.hmx = 1, G.max_nb = 0;
     uint32 cls[3] = {d[G_CLS], d[G_CLS_FMT], G.vocab};
@@ -700,7 +709,15 @@ static void gemma_thread(void *arg, uint32 t) {
         }
     }
     WAIT(S_CAP);
-    g_argmax(st, lg, t);
+    if (all && G.keep) {
+        // Every row's: what the drafts are checked against.
+        float val;
+        ROWS top_hvx(ROW(G.logits, G.vocab, i), G.vocab, 1, &G.best[i], &val);
+        qurt_barrier_wait(bar);
+        if (t == 0) st->next = G.best[n - 1];
+    } else {
+        g_argmax(st, lg, t);
+    }
     if (t == 0) G.prof[S_ARGMAX] += HAP_perf_get_qtimer_count() - last;
 #undef WAIT
 #undef ROWS
@@ -714,6 +731,7 @@ AEEResult aether_dsp_gemma_pass(remote_handle64 h, uint32 pos, uint32 n, uint32 
     if (!G.loaded || !n || pos + n > G.seq_len || threads < 1 || threads > MAX_THREADS) return AEE_EBADPARM;
     if (hmx ? !G.hmx || n > G.batch || !hmx_fits(G.max_nb, n) : n > MAX_FEW) return AEE_EBADPARM;
     if (G.keep ? n > G.keep || PASS_FROM(flags) > G.keep + 1 : PASS_FROM(flags) != 0) return AEE_EBADPARM;
+    if ((flags & PASS_BEST) && !(G.keep && (flags & PASS_ALL))) return AEE_EBADPARM;
     char *vtcm = NULL;
     if (hmx) {
         uint32 bytes = 0;
@@ -734,11 +752,12 @@ AEEResult aether_dsp_gemma_pass(remote_handle64 h, uint32 pos, uint32 n, uint32 
     dsp_free();
     qurt_barrier_destroy(&st.bar);
     if (!err) err = st.err;
-    cpu_reads(G.logits, 4 * ((flags & PASS_ALL) ? n : 1) * G.vocab);
+    if (!(flags & PASS_BEST)) cpu_reads(G.logits, 4 * ((flags & PASS_ALL) ? n : 1) * G.vocab);
     // The final norm's rows (every token's, or the last one's in row 0):
     // the hidden state LFM3-Audio's depth decoder reads.
     cpu_reads(G.xb, 4 * ((flags & PASS_ALL) ? n : 1) * G.dim);
     if (G.ntaps) cpu_reads(G.feats, 4 * n * G.ntaps * G.dim);
+    if (G.keep) cpu_reads(G.best, 4 * n);
     cpu_reads(G.prof, 8 * N_GSTAGES);
     cpu_will_write(G.x, 4 * n * G.dim);
     *next = st.next;

@@ -31,6 +31,8 @@ pub static DSP_LIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libaether_
 /// From the SDK's remote.h.
 const CDSP_DOMAIN_ID: c_int = 3;
 const DSPRPC_CONTROL_UNSIGNED_MODULE: u32 = 2;
+/// `handle_control_req_id`'s.
+const DSPRPC_CONTROL_LATENCY: u32 = 1;
 const FASTRPC_MAP_FD: c_int = 2;
 // rpcmem.h: the system heap, CPU-cached, not registered with FastRPC by
 // rpcmem itself (we map it with fastrpc_mmap).
@@ -69,6 +71,8 @@ const GEMMA_LOAD: u32 = 15;
 const GEMMA_PASS: u32 = 16;
 const HMX_PRODUCT: u32 = 17;
 const POWER: u32 = 18;
+const DFLASH_LOAD: u32 = 19;
+const DFLASH_PASS: u32 = 20;
 
 /// Held by the tests that load a model on the DSP: the DSP keeps one model
 /// (dsp/model.c's static), which tests running at once would overwrite.
@@ -84,6 +88,7 @@ struct Rpc {
     open: unsafe extern "C" fn(*const c_char, *mut u64) -> c_int,
     invoke: unsafe extern "C" fn(u64, u32, *mut Arg) -> c_int,
     close: unsafe extern "C" fn(u64) -> c_int,
+    handle_control: unsafe extern "C" fn(u64, u32, *mut c_void, u32) -> c_int,
     alloc: unsafe extern "C" fn(c_int, u32, usize) -> *mut c_void,
     to_fd: unsafe extern "C" fn(*mut c_void) -> c_int,
     free: unsafe extern "C" fn(*mut c_void),
@@ -123,6 +128,7 @@ fn rpc(dir: &Path) -> Result<&'static Rpc> {
                 open: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const c_char, *mut u64) -> c_int>(sym(c"remote_handle64_open")?),
                 invoke: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(u64, u32, *mut Arg) -> c_int>(sym(c"remote_handle64_invoke")?),
                 close: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(u64) -> c_int>(sym(c"remote_handle64_close")?),
+                handle_control: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(u64, u32, *mut c_void, u32) -> c_int>(sym(c"remote_handle64_control")?),
                 alloc: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(c_int, u32, usize) -> *mut c_void>(sym(c"rpcmem_alloc2")?),
                 to_fd: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void) -> c_int>(sym(c"rpcmem_to_fd")?),
                 free: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void)>(sym(c"rpcmem_free")?),
@@ -167,6 +173,11 @@ impl Dsp {
         if let Some(mode) = std::env::var("AETHER_DSP_POWER").ok().and_then(|v| v.parse().ok()) {
             dsp.power(mode)?;
         }
+        if let Some((mode, us)) =
+            std::env::var("AETHER_DSP_LATENCY").ok().and_then(|v| v.split_once(':').and_then(|(m, u)| Some((m.parse().ok()?, u.parse().ok()?))))
+        {
+            dsp.latency(mode, us)?;
+        }
         Ok(dsp)
     }
 
@@ -187,6 +198,18 @@ impl Dsp {
     /// sleep allowed: nominal, SVS+, SVS, nominal+. `AETHER_DSP_POWER` sets it at [`Dsp::open`].
     pub fn power(&self, mode: u32) -> Result<()> {
         self.call(POWER, &[&mode.to_le_bytes()], &mut [])
+    }
+
+    /// How the CPU waits for a call's end (remote.h's
+    /// `remote_rpc_latency_flags`): 0 as the system has it; 1 without the
+    /// CPU's deep sleep states, `us` the wake-up it may take; 2 woken for
+    /// the predicted end; 3 polling for up to `us` (at most 10000), then as
+    /// 1. `AETHER_DSP_LATENCY` (mode:us) sets it at [`Dsp::open`].
+    pub fn latency(&self, mode: u32, us: u32) -> Result<()> {
+        let mut v = [mode, us];
+        // SAFETY: the request and its 8-byte struct match remote.h.
+        let err = unsafe { (self.rpc.handle_control)(self.handle, DSPRPC_CONTROL_LATENCY, v.as_mut_ptr().cast(), 8) };
+        if err != 0 { Err(format!("remote_handle64_control(latency {mode}, {us}): 0x{err:x}")) } else { Ok(()) }
     }
 
     pub fn ping(&self, x: u32) -> Result<u32> {
@@ -342,6 +365,21 @@ impl Dsp {
         let mut out = [0u8; 16];
         self.call(GEMMA_PASS, &[&words(&[pos, n, threads, flags, dma])], &mut [&mut out])?;
         Ok((u32::from_le_bytes(out[..4].try_into().unwrap()), u64::from_le_bytes(out[8..].try_into().unwrap())))
+    }
+
+    /// Hands the DSP a DFlash2 drafter (dsp/dflash.c's `desc` layout; built
+    /// by `model::dsp::DspDrafter`) for the target [`Dsp::gemma_load`] holds.
+    pub fn dflash_load(&self, desc: &[u32]) -> Result<()> {
+        self.call(DFLASH_LOAD, &[&(desc.len() as u32).to_le_bytes(), &words(desc)], &mut [])
+    }
+
+    /// A pass of the loaded drafter: the first `n` tokens of the target's
+    /// last pass as context at positions `pos`.., then (bit 0 of `flags`)
+    /// the block after them. Returns the DSP's time in microseconds.
+    pub fn dflash_pass(&self, pos: u32, n: u32, threads: u32, flags: u32) -> Result<u64> {
+        let mut t = [0u8; 8];
+        self.call(DFLASH_PASS, &[&words(&[pos, n, threads, flags])], &mut [&mut t])?;
+        Ok(u64::from_le_bytes(t))
     }
 
     /// The decode step's vector math on the DSP (dsp/model.c), for tests:

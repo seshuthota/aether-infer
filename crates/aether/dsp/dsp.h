@@ -102,6 +102,28 @@ int hmx_fits(uint32 nb, uint32 tokens);
 // It uses each thread's DMA queue: the call counts dma_gen up first.
 int hmx_rows(const struct hmx_product *p, uint32 t, uint32 T, qurt_barrier_t *bar);
 
+// For a caller that lays out its own tiles (hmx.c describes them): HMX for
+// this thread, results as they are (their scales go to HMX_SCALES_AT, 256
+// bytes); one result tile, the sum over nb activation tiles times
+// nb weight tiles; and the end. Streamed tiles must not cross the 4 MB
+// boundary of VTCM.
+#define HMX_SCALES_AT ((7u << 20) + 2048)
+int hmx_open(char *vtcm);
+void hmx_tile_sum(const HVX_Vector *a, const HVX_Vector *wt, uint32 nb, HVX_Vector *o);
+void hmx_close(void);
+
+// What the model held by gemma.c lends a drafter (dflash.c): its last
+// pass's tapped rows (ntaps · dim floats a token, up to `keep` tokens) and
+// its output layer. Returns 0 when no model is loaded.
+struct gemma_lent {
+    const float *feats;
+    uint32 dim, ntaps, keep, vocab;
+    const HVX_Vector *cls;
+    uint32 cls_fmt;
+    int hmx;  // every matrix has HMX tiles
+};
+int gemma_lend(struct gemma_lent *l);
+
 // Where thread t of `threads` starts in `groups` row groups: an even
 // group, so groups pair up.
 static inline uint32 pair_split(uint32 groups, uint32 t, uint32 threads) {

@@ -20,7 +20,7 @@ use crate::weight::Weight;
 /// compares).
 pub(super) mod g {
     #[cfg(test)]
-    pub const NAMES: [&str; 42] = [
+    pub const NAMES: [&str; 43] = [
         "G_DIM",
         "G_LAYERS",
         "G_HEADS",
@@ -63,6 +63,7 @@ pub(super) mod g {
         "G_FEATS",
         "G_TAPS_LO",
         "G_TAPS_HI",
+        "G_BEST",
     ];
     pub const DIM: usize = 0;
     pub const LAYERS: usize = 1;
@@ -106,7 +107,8 @@ pub(super) mod g {
     pub const FEATS: usize = 39;
     pub const TAPS_LO: usize = 40;
     pub const TAPS_HI: usize = 41;
-    pub const LAYER0: usize = 42;
+    pub const BEST: usize = 42;
+    pub const LAYER0: usize = 43;
     // Per layer (the C file's GL_ enum).
     #[cfg(test)]
     pub const L_NAMES: [&str; 16] = [
@@ -162,6 +164,7 @@ pub(super) mod g {
 pub(super) const PASS_HMX: u32 = 1;
 pub(super) const PASS_ALL: u32 = 2;
 pub(super) const PASS_STREAM: u32 = 4;
+pub(super) const PASS_BEST: u32 = 8;
 /// Start the conv layers from their state after the first `k` tokens of
 /// the pass before.
 pub(super) fn pass_from(k: usize) -> u32 {
@@ -227,6 +230,8 @@ pub(super) struct Rows {
     pub keep: usize,
     /// The tapped layers' rows after a pass, and how many layers.
     pub feats_at: usize,
+    /// Every row's most likely next token (with `keep`).
+    pub best_at: usize,
     pub taps: usize,
 }
 
@@ -532,6 +537,7 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
         (g::PROF, 8 * GEMMA_STAGES.len()),
         (g::CONV, 4 * conv_total),
         (g::FEATS, 4 * taps.len() * dim * rows),
+        (g::BEST, 4 * keep),
     ] {
         desc[i] = u32::try_from(sl.take(n)).map_err(|_| "the DSP's state does not fit 4 GB")?;
     }
@@ -602,6 +608,7 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
         kv_stride: s_stride,
         keep,
         feats_at: at(g::FEATS),
+        best_at: at(g::BEST),
         taps: taps.len(),
         conv: (0..nl).map(|l| (!c.is_attention(l)).then(|| desc[g::LAYER0 + l * g::L_N + g::L_CONV_STATE] as usize)).collect(),
     };
@@ -612,19 +619,8 @@ pub(super) fn plan<'a>(c: &Config, w: &'a Weights, batch: usize, all_logits: boo
 mod tests {
     use super::*;
 
-    /// The names of dsp/gemma.c's `name { ... }` enum (the one whose first
-    /// entry is `first`), in order.
     fn c_enum(first: &str) -> Vec<String> {
-        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/dsp/gemma.c"));
-        let start = src.find(&format!("    {first},")).unwrap_or_else(|| panic!("{first} not in dsp/gemma.c"));
-        let body = &src[start..src[start..].find("};").unwrap() + start];
-        body.lines()
-            .map(|l| l.split("//").next().unwrap().trim())
-            .filter(|l| !l.is_empty())
-            .flat_map(|l| l.split(','))
-            .map(|s| s.split('=').next().unwrap().trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect()
+        super::super::tests::c_enum(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/dsp/gemma.c")), first)
     }
 
     /// The `desc` constants here and dsp/gemma.c's enums agree: names in

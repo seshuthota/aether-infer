@@ -42,7 +42,7 @@
 #define W_AT (4u << 20)
 #define W_BUF (1536u << 10)
 #define OUT_AT (7u << 20)
-#define SCALES_AT (OUT_AT + TILE)
+#define SCALES_AT HMX_SCALES_AT  // OUT_AT + TILE
 
 // The raw weights' two buffers (one filled by DMA while the other is
 // expanded) share what the activations leave of the first bank: at least
@@ -61,6 +61,17 @@ static void activations(HVX_Vector *a, const float *x, uint32 stride, uint32 nb,
         }
 }
 
+// One result tile o: the sum over nb activation tiles a times nb weight
+// tiles wt, streamed through (":deep"), DEEP at a time.
+void hmx_tile_sum(const HVX_Vector *a, const HVX_Vector *wt, uint32 nb, HVX_Vector *o) {
+    Q6_mxclracc_hf();
+    for (uint32 k = 0; k < nb; k += DEEP) {
+        uint32 lim = (nb - k < DEEP ? nb - k : DEEP) * TILE - 1;
+        asm volatile("{ activation.hf = mxmem(%0, %1):deep\n weight.hf = mxmem(%2, %3) }" : : "r"(a + (size_t) k * 16), "r"(lim), "r"(wt + (size_t) k * 16), "r"(lim) : "memory");
+    }
+    asm volatile("mxmem(%0, %1):after.hf = acc" : : "r"(o), "r"(0) : "memory");
+}
+
 // HMX on the groups g0 .. g1 whose weight tiles are in wt: for each and
 // each row of 32 tokens, the sum over all nb tiles, into out as f32.
 static void gemm_groups(const struct hmx_product *p, const HVX_Vector *wt, uint32 g0, uint32 g1) {
@@ -70,14 +81,8 @@ static void gemm_groups(const struct hmx_product *p, const HVX_Vector *wt, uint3
     const HVX_Vector one = Q6_Vh_vsplat_R(0x3c00);
     for (uint32 g = g0; g < g1; g++, wt += nb * 16)
         for (uint32 r = 0; r < rt; r++) {
-            Q6_mxclracc_hf();
-            // A row of activation tiles and the group's column of weight
-            // tiles, nb of each, streamed through (":deep"), DEEP at a time.
-            for (uint32 k = 0; k < nb; k += DEEP) {
-                uint32 lim = (nb - k < DEEP ? nb - k : DEEP) * TILE - 1;
-                asm volatile("{ activation.hf = mxmem(%0, %1):deep\n weight.hf = mxmem(%2, %3) }" : : "r"(a + ((size_t) r * nb + k) * 16), "r"(lim), "r"(wt + (size_t) k * 16), "r"(lim) : "memory");
-            }
-            asm volatile("mxmem(%0, %1):after.hf = acc" : : "r"(o), "r"(0) : "memory");
+            // A row of activation tiles and the group's column of weight tiles.
+            hmx_tile_sum(a + (size_t) r * nb * 16, wt, nb, o);
             // The result tile to f32 rows: vector i has tokens 2i, 2i + 1
             // interleaved; multiplying by 1.0 into qf32 pairs splits them.
             for (uint32 i = 0; i < 16; i++) {
@@ -92,10 +97,8 @@ static void gemm_groups(const struct hmx_product *p, const HVX_Vector *wt, uint3
         }
 }
 
-// The activations and the output scales into VTCM, and HMX for this thread.
-static int hmx_begin(const struct hmx_product *p) {
-    char *v = p->vtcm;
-    activations((HVX_Vector *) (v + A_AT), p->x, p->x_stride, p->nb, p->tokens, 32 * ((p->tokens + 31) / 32));
+// The output scales into VTCM, and HMX for this thread.
+int hmx_open(char *v) {
     // Output scales: each column's 32-bit word is its scale (low half,
     // fp16 1.0) and a bias (high half, 0), then zeros.
     HVX_Vector *sc = (HVX_Vector *) (v + SCALES_AT);
@@ -103,6 +106,14 @@ static int hmx_begin(const struct hmx_product *p) {
     if (HAP_compute_res_hmx_lock(vtcm_ctx)) return AEE_EFAILED;
     asm volatile("bias = mxmem2(%0)" : : "r"(sc));
     return 0;
+}
+
+void hmx_close(void) { HAP_compute_res_hmx_unlock(vtcm_ctx); }
+
+// The activations into VTCM, and HMX for this thread.
+static int hmx_begin(const struct hmx_product *p) {
+    activations((HVX_Vector *) (p->vtcm + A_AT), p->x, p->x_stride, p->nb, p->tokens, 32 * ((p->tokens + 31) / 32));
+    return hmx_open(p->vtcm);
 }
 
 // A pipeline over chunks of row groups: in step s the workers (threads
@@ -166,7 +177,7 @@ int hmx_rows(const struct hmx_product *p, uint32 t, uint32 T, qurt_barrier_t *ba
 #undef SRC
 #undef RAW
 #undef SHARE
-    if (locked) HAP_compute_res_hmx_unlock(vtcm_ctx);
+    if (locked) hmx_close();
     return err;
 }
 

@@ -147,3 +147,23 @@ static inline void gate_heads_hvx(float *att, const float *g, uint32 heads, uint
         }
     }
 }
+
+// The k largest of n floats (whole vectors), best first, the first of
+// equals first. Not inlined: the threads' stacks are small.
+static void __attribute__((noinline, unused)) top_hvx(const float *v, uint32 n, uint32 k, uint32 *at, float *val) {
+    for (uint32 i = 0; i < k; i++) at[i] = i, val[i] = -INFINITY;
+    for (uint32 b = 0; b < n; b += 512) {
+        const uint32 e = b + 512 < n ? b + 512 : n;
+        const HVX_Vector *vv = (const HVX_Vector *) (v + b);
+        HVX_Vector m = vv[0];
+        for (uint32 j = 1; j < (e - b) / 32; j++) m = Q6_Vsf_vfmax_VsfVsf(m, vv[j]);
+        if (!(vmax_lanes(m) > val[k - 1])) continue;
+        for (uint32 i = b; i < e; i++) {
+            const float x = v[i];
+            if (!(x > val[k - 1])) continue;
+            uint32 j = k - 1;
+            for (; j > 0 && val[j - 1] < x; j--) val[j] = val[j - 1], at[j] = at[j - 1];
+            val[j] = x, at[j] = i;
+        }
+    }
+}

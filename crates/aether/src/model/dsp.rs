@@ -22,7 +22,9 @@
 //! inputs and one RoPE table per (head size, θ), and the DSP does the rest.
 //! LFM3's conv layers stay CPU-only.
 
+mod drafter;
 mod gemma;
+pub use drafter::{DRAFT_STAGES, DspDrafter, Head};
 pub use gemma::GEMMA_STAGES;
 
 use crate::kernels::hexagon::{Dsp, DspFormat, MAX_FEW, Result, Shared, repack_qx};
@@ -444,6 +446,16 @@ impl DspModel {
         }
     }
 
+    /// The most likely next token after each token of the last pass, which
+    /// gave every token's logits ([`DspModel::prefill`], [`DspModel::few`]
+    /// on a model made by [`DspModel::for_drafting`]): found on the DSP.
+    pub fn best(&self) -> &[u32] {
+        match &self.gemma {
+            Some(g) if g.keep > 0 => &self.state.as_slice::<u32>()[g.best_at / 4..][..self.last_pass.1],
+            _ => &[],
+        }
+    }
+
     /// The last pass's last token's hidden state after the final norm (what
     /// the classifier read), as [`crate::model::Transformer::hidden`]; on
     /// Gemma's path (Gemma 4, LFM3) only.
@@ -575,17 +587,29 @@ impl DspModel {
     /// rows instead of their own embeddings (`(first position, rows [n,
     /// dim])`, used as they are; LFM3-VL's and LFM3-Audio's encoder rows).
     pub fn prefill_with(&mut self, dsp: &Dsp, tokens: &[usize], pos: usize, embeds: &[(usize, &[f32])]) -> Result<&[f32]> {
-        self.prefill_rows(dsp, tokens, pos, embeds, self.all_logits)
+        self.prefill_rows(dsp, tokens, pos, embeds, if self.all_logits { gemma::PASS_ALL } else { 0 })
     }
 
     /// [`DspModel::prefill`] with the last token's logits only, whatever
     /// the model was made with: a drafter's target needs every row's to
     /// check drafts, but not through a prompt.
     pub fn prefill_last(&mut self, dsp: &Dsp, tokens: &[usize], pos: usize) -> Result<&[f32]> {
-        self.prefill_rows(dsp, tokens, pos, &[], false)
+        self.prefill_rows(dsp, tokens, pos, &[], 0)
     }
 
-    fn prefill_rows(&mut self, dsp: &Dsp, tokens: &[usize], pos: usize, embeds: &[(usize, &[f32])], every: bool) -> Result<&[f32]> {
+    /// Runs `tokens` as [`DspModel::prefill`] does and returns the most
+    /// likely next token after each ([`DspModel::best`]) without bringing
+    /// the logits over: a greedy check of drafts.
+    pub fn check(&mut self, dsp: &Dsp, tokens: &[usize], pos: usize) -> Result<&[u32]> {
+        if self.gemma.as_ref().is_none_or(|g| g.keep == 0) {
+            return Err("a check of drafts needs a model made for drafting".into());
+        }
+        self.prefill_rows(dsp, tokens, pos, &[], gemma::PASS_ALL | gemma::PASS_BEST)?;
+        Ok(self.best())
+    }
+
+    fn prefill_rows(&mut self, dsp: &Dsp, tokens: &[usize], pos: usize, embeds: &[(usize, &[f32])], logits: u32) -> Result<&[f32]> {
+        let every = logits != 0;
         let c = &self.config;
         let n = tokens.len();
         assert!(n >= 1 && n <= self.batch && pos + n <= c.seq_len);
@@ -600,8 +624,7 @@ impl DspModel {
         if self.gemma.is_some() {
             // The classifier of the last token alone by DMA, as model.c's
             // prefill (its DMA_DEFAULT).
-            let all = if every { gemma::PASS_ALL } else { 0 };
-            self.gemma_pass(dsp, pos, n, gemma::PASS_HMX | all, 0x10)?;
+            self.gemma_pass(dsp, pos, n, gemma::PASS_HMX | logits, 0x10)?;
         } else {
             let (next, us) = dsp.model_prefill(pos as u32, n as u32, self.threads, every)?;
             self.next = next as usize;
@@ -728,6 +751,20 @@ impl DspModel {
 mod tests {
     use super::*;
     use crate::testutil::golden;
+
+    /// The names of the enum in the C source `src` whose first entry is
+    /// `first`, in order.
+    pub(super) fn c_enum(src: &str, first: &str) -> Vec<String> {
+        let start = [",", " =", "\n"].iter().find_map(|end| src.find(&format!("    {first}{end}"))).unwrap_or_else(|| panic!("{first} not in the C source"));
+        let body = &src[start..src[start..].find("};").or_else(|| src[start..].find("}\n")).unwrap() + start];
+        body.lines()
+            .map(|l| l.split("//").next().unwrap().trim())
+            .filter(|l| !l.is_empty())
+            .flat_map(|l| l.split(','))
+            .map(|s| s.split('=').next().unwrap().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
 
     /// The few-token pass gives every token the decode step's logits, bit
     /// for bit: its products add the same block sums in the same order,
@@ -856,6 +893,10 @@ mod tests {
         m.few(&dsp, &[tokens[20], tokens[21], wrong[0], wrong[1]], 20).unwrap();
         m.roll_back(22);
         assert!(m.forward(&dsp, tokens[22], 22).unwrap() == &want[..], "a decode step after a rolled-back few-token pass differs");
+        // Every row's most likely token, found on the DSP.
+        let rows: Vec<u32> = m.prefill(&dsp, &tokens[..35], 0).unwrap().chunks_exact(vocab).map(|r| crate::kernels::argmax(r) as u32).collect();
+        assert_eq!(m.best(), rows);
+        assert_eq!(m.check(&dsp, &tokens[..35], 0).unwrap(), rows);
         // A prompt's pass keeps the last row's logits and every tapped row.
         let last = m.prefill(&dsp, &tokens[..35], 0).unwrap()[34 * vocab..].to_vec();
         let feats = m.features().to_vec();

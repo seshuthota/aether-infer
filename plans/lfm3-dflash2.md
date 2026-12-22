@@ -1,6 +1,6 @@
 # LFM3-1.7B with the DFlash2 drafter, on the NPU
 
-Status: **S1 to S4 done** (2026-12-22); S5 next. Branch `lfm3-dflash2`, worktree `../aether-infer-dflash`.
+Status: **S1 to S5 done** (2026-12-22), on branch `lfm3-dflash2`, worktree `../aether-infer-dflash`. The user chose to build the DSP drafter alone first and go on to the tree (S6) only if a draft takes about 14 ms or less. It takes 10.7.
 
 | step | what | status |
 | --- | --- | --- |
@@ -8,8 +8,8 @@ Status: **S1 to S4 done** (2026-12-22); S5 next. Branch `lfm3-dflash2`, worktree
 | S2 | The real LFM3 pass on that kernel, every format of the file | done: **35 tokens in 54-57 ms** on QAD-Q4_0, every row's logits (limit 80; 32 tokens were 329 ms); Q4_K_M 100 ms (362). PPL and Gemma 4's guard hold. Q6_K keeps its f32 product: rounding the scale to fp16 first failed the DSP-to-CPU test (`../Aether/results/lfm3-dflash2/s2-summary.md`) |
 | S3 | Conv state and cache rollback on the DSP; hidden states out | done: a pass keeps its conv rows and the next one starts from the right six (`PASS_FROM`, `DspModel::roll_back`), no extra call or copy; bit for bit what a model that never saw the rejected tokens gives, also across position 256; the five hidden states in `DspModel::features`. 57.9 ms at 35 tokens (57.4 without) |
 | S4 | The drafter, on the CPU path, against its authors' model and llama.cpp | done (PC). Authors' PyTorch model in float32: layers within 3.5e-6, the same drafts, the same accepted length in all 21 passes of three prompts. llama.cpp, QAD-Q4_0 with the Q4_0 drafter: the same in 50 of 52 passes (`../Aether/results/lfm3-dflash2/s4/`) |
-| S5 | The drafter on the DSP; chain drafting end to end | **decision needed.** With the drafter on the CPU, acceptance on the DSP's hidden states holds (math 4.71, code 3.57, prose 2.0-2.4), but a chain cannot reach 1.3x plain CPU decode on prose even with a free draft: 52 ms a check for 3.0-3.4 tokens is 58-66 tok/s, 1.3x is 65-69 (`../Aether/results/lfm3-dflash2/s5a-summary.md`). Prose needs the tree (S6) |
-| S6 | Tree checking | simulated before building (`../Aether/results/lfm3-dflash2/tree/summary.md`): prose 3.6-3.8 tokens a cycle with a tree of 16 and 4.5 with 64; with an estimated 17 ms besides the check 56-59 tok/s at best, 1.05-1.1x plain CPU decode, so **the 1.3x on prose is out of reach**; math about 100, code 77-95. A tree of 16 is the size to build, if any. Awaiting the user's decision on the scope |
+| S5 | The drafter on the DSP; chain drafting end to end | **done, the 14 ms gate is met**: a draft takes 10.7 ms of wall time (9.9 on the DSP), flat in the context up to 1,000 tokens; a check of 16 tokens 49 (short contexts). math 114 tok/s, code 73, explain 59, story 55, chat 50; plain CPU decode about 53 cold. Prose stays under 1.3x, as expected of a chain. Energy on prose is plain CPU decode's within the method's 10% (120-130 mJ a token against 121-122), sustained over 4.5 minutes 37-40 tok/s against 32-37, both throttled (`../Aether/results/lfm3-dflash2/s5b-summary.md`) |
+| S6 | Tree checking | **next** (the gate is met). Simulated (`../Aether/results/lfm3-dflash2/tree/summary.md`): a tree of 16 is the size to build; prose 3.6-3.8 tokens a cycle. With 17 ms assumed besides the check that was 56-59 tok/s on prose; S5 measured about 13 (the draft, and what the check costs outside the DSP). The cost of the ancestor mask and the gathered conv rows is not known |
 | S7 | API, CLI, C ABI; energy; defaults | not started |
 
 ## 1. Why
@@ -84,6 +84,17 @@ QAD-Q4_0 as the target. Check the licence before any file of theirs goes into ou
 phone; measure it full first). Speed on prose, code, math and chat, greedy and the model card's sampling, against plain
 decode on the CPU and the DSP, with energy per token.
 **Stop and ask** if it is below 1.3x the best plain decode on prose.
+
+As built (`dsp/dflash.c`, `model/dsp/drafter.rs`):
+- One call takes the accepted rows of the check before it as context and drafts the block; both share each layer's K/V
+  product. The tapped rows and the output layer never leave the DSP. The selector's walk is the CPU's (0.2 ms).
+- The output layer was half the draft (10.2 of 18.8 ms): the target's is Q6_K, 10 vectors a block. The drafter may have a
+  Q4_0 copy of its first rows instead (`Head`): 4.7 ms for all 128k, 2.4 ms for the first 64k (82 MB more memory). Token ids follow
+  the tokenizer's merges, so the first 64k are the frequent ones: 99% of WikiText, 94-97% of code and technical text. **Not
+  checked on other languages**, which may lie mostly above them.
+- Attention on HMX: 0.3 ms, flat in the context. On HVX it was 0.9 ms at 50 positions and about 18 ms more at 1,000.
+- The check's argmaxes on the DSP (`DspModel::check`) save 5 ms a cycle of CPU time.
+- `AETHER_DSP_LATENCY=1:100` (no deep CPU sleep during calls) saves about 1.5 ms a cycle; off by default.
 
 ### S6. The tree
 
