@@ -9,7 +9,7 @@ Status: **S1 to S4 done** (2026-12-22); S5 next. Branch `lfm3-dflash2`, worktree
 | S3 | Conv state and cache rollback on the DSP; hidden states out | done: a pass keeps its conv rows and the next one starts from the right six (`PASS_FROM`, `DspModel::roll_back`), no extra call or copy; bit for bit what a model that never saw the rejected tokens gives, also across position 256; the five hidden states in `DspModel::features`. 57.9 ms at 35 tokens (57.4 without) |
 | S4 | The drafter, on the CPU path, against its authors' model and llama.cpp | done (PC). Authors' PyTorch model in float32: layers within 3.5e-6, the same drafts, the same accepted length in all 21 passes of three prompts. llama.cpp, QAD-Q4_0 with the Q4_0 drafter: the same in 50 of 52 passes (`../Aether/results/lfm3-dflash2/s4/`) |
 | S5 | The drafter on the DSP; chain drafting end to end | **decision needed.** With the drafter on the CPU, acceptance on the DSP's hidden states holds (math 4.71, code 3.57, prose 2.0-2.4), but a chain cannot reach 1.3x plain CPU decode on prose even with a free draft: 52 ms a check for 3.0-3.4 tokens is 58-66 tok/s, 1.3x is 65-69 (`../Aether/results/lfm3-dflash2/s5a-summary.md`). Prose needs the tree (S6) |
-| S6 | Tree checking | not started |
+| S6 | Tree checking | simulated before building (`../Aether/results/lfm3-dflash2/tree/summary.md`): prose 3.6-3.8 tokens a cycle with a tree of 16 and 4.5 with 64; with an estimated 17 ms besides the check 56-59 tok/s at best, 1.05-1.1x plain CPU decode, so **the 1.3x on prose is out of reach**; math about 100, code 77-95. A tree of 16 is the size to build, if any. Awaiting the user's decision on the scope |
 | S7 | API, CLI, C ABI; energy; defaults | not started |
 
 ## 1. Why

@@ -379,12 +379,29 @@ impl Dflash {
         self.draft_traced(target, st, anchor, want, None)
     }
 
-    pub(crate) fn draft_traced(&self, target: &Transformer, st: &mut DflashState, anchor: usize, want: usize, mut trace: Trace<'_>) -> Vec<usize> {
+    pub(crate) fn draft_traced(&self, target: &Transformer, st: &mut DflashState, anchor: usize, want: usize, trace: Trace<'_>) -> Vec<usize> {
+        let lat = self.lattice(target, st, anchor, want, trace);
+        let mut last = anchor;
+        let step = |i: usize| {
+            let s = self.scores(&lat, i, last);
+            last = lat.cands[i][k::argmax(&s)];
+            last
+        };
+        (0..lat.cands.len()).map(step).collect()
+    }
+
+    /// The block after `anchor` for [`Dflash::tree`], as [`Dflash::draft`]
+    /// runs it.
+    pub fn block(&self, target: &Transformer, st: &mut DflashState, anchor: usize, want: usize) -> Lattice {
+        self.lattice(target, st, anchor, want, None)
+    }
+
+    fn lattice(&self, target: &Transformer, st: &mut DflashState, anchor: usize, want: usize, mut trace: Trace<'_>) -> Lattice {
         let c = &self.config;
         let seq = st.keys[0].len() / (c.n_kv_heads * c.head_dim);
         let want = want.min(c.block - 1).min(seq.saturating_sub(st.len + 1));
         if want == 0 {
-            return Vec::new();
+            return Lattice { cands: Vec::new(), logits: Vec::new(), gates: Vec::new() };
         }
         let (dim, hs, b) = (c.dim, c.head_dim, c.block);
         let (qd, kv, per_kv) = (c.n_heads * hs, c.n_kv_heads * hs, c.n_heads / c.n_kv_heads);
@@ -448,27 +465,71 @@ impl Dflash {
         let mut best = vec![Vec::new(); want];
         par_chunks_mut(pool, &mut best, 1, &|i, o| o[0] = top(&logits[i * vocab..(i + 1) * vocab], c.top_k));
 
-        let (mut pred, mut succ) = (vec![0.0; c.rank], vec![0.0; c.rank]);
-        let mut path = Vec::with_capacity(want);
-        let mut last = anchor;
-        for (i, cands) in best.iter().enumerate() {
-            self.sel_pred.row_f32(last, &mut pred);
-            for (p, g) in pred.iter_mut().zip(&gates[i * c.rank..(i + 1) * c.rank]) {
-                *p *= g;
-            }
-            let mut pick = (f32::NEG_INFINITY, cands[0]);
-            for &t in cands {
-                self.sel_succ.row_f32(t, &mut succ);
-                let s = logits[i * vocab + t] + pred.iter().zip(&succ).map(|(a, b)| a * b).sum::<f32>();
-                if s > pick.0 {
-                    pick = (s, t);
-                }
-            }
-            last = pick.1;
-            path.push(last);
-        }
-        path
+        let at = best.iter().enumerate().map(|(i, b)| b.iter().map(|&t| logits[i * vocab + t]).collect()).collect();
+        Lattice { cands: best, logits: at, gates }
     }
+
+    /// The selector's scores of draft position `i`'s candidates after the
+    /// token `prev`: their logits plus the pair's low-rank term.
+    fn scores(&self, lat: &Lattice, i: usize, prev: usize) -> Vec<f32> {
+        let rank = self.config.rank;
+        let (mut pred, mut succ) = (vec![0.0; rank], vec![0.0; rank]);
+        self.sel_pred.row_f32(prev, &mut pred);
+        for (p, g) in pred.iter_mut().zip(&lat.gates[i * rank..(i + 1) * rank]) {
+            *p *= g;
+        }
+        let score = |(&t, &l): (&usize, &f32)| {
+            self.sel_succ.row_f32(t, &mut succ);
+            l + pred.iter().zip(&succ).map(|(a, b)| a * b).sum::<f32>()
+        };
+        lat.cands[i].iter().zip(&lat.logits[i]).map(score).collect()
+    }
+
+    /// The best `n` continuations of `anchor` as a tree, most probable
+    /// path first: a node's probability is its parent's times the softmax
+    /// of the selector's scores over its position's candidates. Every
+    /// prefix of the result is the best smaller tree.
+    pub fn tree(&self, lat: &Lattice, anchor: usize, n: usize) -> Vec<Node> {
+        let mut nodes: Vec<Node> = Vec::with_capacity(n);
+        // Not yet taken: (log-probability, node).
+        let mut open: Vec<(f32, Node)> = Vec::new();
+        let expand = |open: &mut Vec<(f32, Node)>, parent: Option<usize>, prev: usize, depth: usize, lp: f32| {
+            if depth == lat.cands.len() {
+                return;
+            }
+            let s = self.scores(lat, depth, prev);
+            let most = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let z = most + s.iter().map(|v| (v - most).exp()).sum::<f32>().ln();
+            open.extend(lat.cands[depth].iter().zip(&s).map(|(&token, v)| (lp + v - z, Node { token, parent, depth })));
+        };
+        expand(&mut open, None, anchor, 0, 0.0);
+        while nodes.len() < n && !open.is_empty() {
+            let at = (1..open.len()).fold(0, |b, i| if open[i].0 > open[b].0 { i } else { b });
+            let (lp, node) = open.swap_remove(at);
+            nodes.push(node);
+            expand(&mut open, Some(nodes.len() - 1), node.token, node.depth + 1, lp);
+        }
+        nodes
+    }
+}
+
+/// One drafted block before the selector: every position's best tokens.
+pub struct Lattice {
+    /// Per draft position its candidates, the largest logit first.
+    pub cands: Vec<Vec<usize>>,
+    logits: Vec<Vec<f32>>,
+    /// The selector's gates, `[positions, rank]`.
+    gates: Vec<f32>,
+}
+
+/// A token of a draft tree ([`Dflash::tree`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Node {
+    pub token: usize,
+    /// Its parent's index in the tree; the anchor's children have none.
+    pub parent: Option<usize>,
+    /// 0 for the anchor's children.
+    pub depth: usize,
 }
 
 #[cfg(test)]
