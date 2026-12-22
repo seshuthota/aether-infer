@@ -62,6 +62,9 @@ extern uint32 dma_gen;
 // not exceed either stride. The pointer is for `dma_wait_copy`.
 void *dma_copy_2d(uint32 t, void *dst, const void *src, uint32 dst_stride, uint32 src_stride, uint32 row_size, uint32 nrows);
 void dma_wait_copy(void *desc);
+// The same for one run of bytes (under 16 MB): through L2 if `cached`, else
+// around it (weights: nothing on this DSP writes them).
+void *dma_copy_1d(uint32 t, void *dst, const void *src, uint32 bytes, int cached);
 
 // VTCM (all of it, held once asked for) and its size, or NULL. Only the
 // calling thread may ask, before it starts workers; q4_0_rows uses what
@@ -90,12 +93,36 @@ struct hmx_product {
     int accumulate;
     char *vtcm;  // from vtcm_get, 8 MB
     uint32 fmt;
+    int fresh;  // the CPU has just written W: its DMA goes through L2
 };
 // Whether X fits VTCM (up to ~320 tokens at nb 152) and a group's tiles a buffer.
 int hmx_fits(uint32 nb, uint32 tokens);
 // Called by all T threads at once (t = 0 .. T - 1, sharing `bar`), which
 // have all finished when it returns. Returns 0 or an AEE error (thread 0).
+// It uses each thread's DMA queue: the call counts dma_gen up first.
 int hmx_rows(const struct hmx_product *p, uint32 t, uint32 T, qurt_barrier_t *bar);
+
+// For a caller that lays out its own tiles (hmx.c describes them): HMX for
+// this thread, results as they are (their scales go to HMX_SCALES_AT, 256
+// bytes); one result tile, the sum over nb activation tiles times
+// nb weight tiles; and the end. Streamed tiles must not cross the 4 MB
+// boundary of VTCM.
+#define HMX_SCALES_AT ((7u << 20) + 2048)
+int hmx_open(char *vtcm);
+void hmx_tile_sum(const HVX_Vector *a, const HVX_Vector *wt, uint32 nb, HVX_Vector *o);
+void hmx_close(void);
+
+// What the model held by gemma.c lends a drafter (dflash.c): its last
+// pass's tapped rows (ntaps · dim floats a token, up to `keep` tokens) and
+// its output layer. Returns 0 when no model is loaded.
+struct gemma_lent {
+    const float *feats;
+    uint32 dim, ntaps, keep, vocab;
+    const HVX_Vector *cls;
+    uint32 cls_fmt;
+    int hmx;  // every matrix has HMX tiles
+};
+int gemma_lend(struct gemma_lent *l);
 
 // Where thread t of `threads` starts in `groups` row groups: an even
 // group, so groups pair up.

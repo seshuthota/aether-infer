@@ -2,6 +2,7 @@
 
 pub mod codec12hz;
 pub mod config;
+pub mod dflash;
 #[cfg(feature = "hexagon")]
 pub mod dsp;
 pub mod gguf;

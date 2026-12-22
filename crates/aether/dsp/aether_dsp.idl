@@ -80,4 +80,12 @@ interface aether_dsp : remote_handle64 {
     // no sleep (as opened); 1 the same, sleep allowed between calls; 2 DCVS
     // free, sleep allowed; 3 the nominal corner, sleep allowed.
     long power(in uint32 mode);
+    // A DFlash2 drafter (dsp/dflash.c) for the target gemma_load holds.
+    long dflash_load(in sequence<uint32> desc);
+    // The drafter's pass: rows 0 .. n - 1 of the target's last pass (its
+    // tapped rows) become the context at positions pos .. pos + n - 1; with
+    // bit 0 of `flags` the block after them is drafted (the CPU wrote the
+    // anchor's embedding), its best tokens, their logits and the
+    // selector's gates left in the state.
+    long dflash_pass(in uint32 pos, in uint32 n, in uint32 threads, in uint32 flags, rout uint64 us);
 };

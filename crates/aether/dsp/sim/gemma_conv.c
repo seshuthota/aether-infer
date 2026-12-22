@@ -36,7 +36,7 @@ int main(int argc, char **argv) {
         uint32 n = atoi(argv[7]), dim = atoi(argv[8]), width = atoi(argv[9]);
         float *u = load(argv[2], n * 3 * dim), *taps = load(argv[3], width * dim);
         float *state = load(argv[4], 6 * dim), *out = memalign(128, (size_t) n * dim * 4);
-        short_conv_range(u, taps, state, dim, width, n, out, 0, dim / 32, 0);
+        short_conv_range(u, taps, state, state, NULL, dim, width, n, out, 0, dim / 32, 0);
         save(argv[5], out, n * dim);
         save(argv[6], state, 6 * dim);
     } else if (!strcmp(op, "gate") && argc == 7) {

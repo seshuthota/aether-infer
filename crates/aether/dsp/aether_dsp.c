@@ -293,9 +293,9 @@ static struct dma1d *tail[MAX_THREADS];
 static uint32 ring_next[MAX_THREADS], tail_gen[MAX_THREADS];
 uint32 dma_gen;
 
-static struct dma1d *dma_copy(uint32 t, void *dst, const void *src, uint32 bytes) {
+static struct dma1d *dma_copy_from(uint32 t, void *dst, const void *src, uint32 bytes, int cached) {
     struct dma1d *d = &ring[t][ring_next[t]++ % DMA_RING];
-    *d = (struct dma1d) {NULL, bytes, 0, 0, 0, 1, 1, 0, 0, src, dst};
+    *d = (struct dma1d) {NULL, bytes, 0, 0, 0, 1, !cached, 0, 0, src, dst};
     asm volatile(" release(%0):at" : : "r"(d));
     if (tail[t] && tail_gen[t] == dma_gen)
         asm volatile(" dmlink(%0, %1)" : : "r"(tail[t]), "r"(d));
@@ -304,6 +304,8 @@ static struct dma1d *dma_copy(uint32 t, void *dst, const void *src, uint32 bytes
     tail[t] = d, tail_gen[t] = dma_gen;
     return d;
 }
+
+static struct dma1d *dma_copy(uint32 t, void *dst, const void *src, uint32 bytes) { return dma_copy_from(t, dst, src, bytes, 0); }
 
 static inline void dma_wait(volatile struct dma1d *d) {
     while (!d->done) {
@@ -366,6 +368,7 @@ void *dma_copy_2d(uint32 t, void *dst, const void *src, uint32 dst_stride, uint3
 }
 
 void dma_wait_copy(void *desc) { dma_wait(desc); }
+void *dma_copy_1d(uint32 t, void *dst, const void *src, uint32 bytes, int cached) { return dma_copy_from(t, dst, src, bytes, cached); }
 
 // VTCM, the DSP's 8 MB of on-chip memory, held from the first use on.
 // Asked for only by the thread FastRPC calls in on, before it starts

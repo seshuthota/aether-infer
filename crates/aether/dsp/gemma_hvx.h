@@ -109,11 +109,19 @@ static inline void norm_add(float *x, const float *t, const float *w, uint32 n, 
 // One vector group of LFM3's short convolution over n tokens: `u` holds
 // the in_proj rows B, C, x per token (`3 · dim`), `taps` is transposed to
 // [tap][channel], `state` is the same channel group's six rows. `zero`
-// clears the state first (a pass starting at position 0).
-static inline void short_conv_range(const float *u, const float *taps, float *state, uint32 dim, uint32 width, uint32 n, float *out, uint32 g0, uint32 g1, int zero) {
+// clears the state first (a pass starting at position 0). The pass starts
+// from the six rows at `from` (`state`, or rows of `hist`), and leaves the
+// state after its last token in `state`. `hist`, if not NULL, gets the six
+// rows it started from and every token's new row after them, so the state
+// after k of its tokens is hist's rows k .. k + 5.
+static inline void short_conv_range(const float *u, const float *taps, float *state, const float *from, float *hist, uint32 dim, uint32 width, uint32 n, float *out,
+    uint32 g0, uint32 g1, int zero) {
     for (uint32 g = g0; g < g1; g++) {
         HVX_Vector s[6];
-        for (uint32 k = 0; k < 6; k++) s[k] = zero ? Q6_V_vzero() : *(const HVX_Vector *) (state + k * dim + 32 * g);
+        for (uint32 k = 0; k < 6; k++) s[k] = zero ? Q6_V_vzero() : *(const HVX_Vector *) (from + k * dim + 32 * g);
+        // All six are read: `from` may be rows of `hist`.
+        if (hist)
+            for (uint32 k = 0; k < 6; k++) *(HVX_Vector *) (hist + k * dim + 32 * g) = s[k];
         for (uint32 i = 0; i < n; i++) {
             const float *row = u + (size_t) i * 3 * dim + 32 * g;
             HVX_Vector b = *(const HVX_Vector *) row, c = *(const HVX_Vector *) (row + dim), x = *(const HVX_Vector *) (row + 2 * dim);
@@ -122,6 +130,7 @@ static inline void short_conv_range(const float *u, const float *taps, float *st
             y = VADD(y, VMUL(ut, *(const HVX_Vector *) (taps + (width - 1) * dim + 32 * g)));
             for (uint32 k = 0; k < 5; k++) s[k] = s[k + 1];
             s[5] = ut;
+            if (hist) *(HVX_Vector *) (hist + (size_t) (6 + i) * dim + 32 * g) = ut;
             *(HVX_Vector *) (out + (size_t) i * dim + 32 * g) = VMUL(c, y);
         }
         for (uint32 k = 0; k < 6; k++) *(HVX_Vector *) (state + k * dim + 32 * g) = s[k];
@@ -135,6 +144,26 @@ static inline void gate_heads_hvx(float *att, const float *g, uint32 heads, uint
         for (uint32 v = 0; v < hs / 32; v++) {
             HVX_Vector *p = (HVX_Vector *) (att + h * hs + 32 * v);
             *p = VMUL(*p, s);
+        }
+    }
+}
+
+// The k largest of n floats (whole vectors), best first, the first of
+// equals first. Not inlined: the threads' stacks are small.
+static void __attribute__((noinline, unused)) top_hvx(const float *v, uint32 n, uint32 k, uint32 *at, float *val) {
+    for (uint32 i = 0; i < k; i++) at[i] = i, val[i] = -INFINITY;
+    for (uint32 b = 0; b < n; b += 512) {
+        const uint32 e = b + 512 < n ? b + 512 : n;
+        const HVX_Vector *vv = (const HVX_Vector *) (v + b);
+        HVX_Vector m = vv[0];
+        for (uint32 j = 1; j < (e - b) / 32; j++) m = Q6_Vsf_vfmax_VsfVsf(m, vv[j]);
+        if (!(vmax_lanes(m) > val[k - 1])) continue;
+        for (uint32 i = b; i < e; i++) {
+            const float x = v[i];
+            if (!(x > val[k - 1])) continue;
+            uint32 j = k - 1;
+            for (; j > 0 && val[j - 1] < x; j--) val[j] = val[j - 1], at[j] = at[j - 1];
+            val[j] = x, at[j] = i;
         }
     }
 }

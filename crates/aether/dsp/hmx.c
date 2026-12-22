@@ -42,13 +42,12 @@
 #define W_AT (4u << 20)
 #define W_BUF (1536u << 10)
 #define OUT_AT (7u << 20)
-#define SCALES_AT (OUT_AT + TILE)
+#define SCALES_AT HMX_SCALES_AT  // OUT_AT + TILE
 
-// Asks the L2 for `bytes` from p on (rows of 4 KB), without waiting.
-static inline void prefetch_l2(const void *p, uint32 bytes) {
-    uint32 rows = (bytes + 4095) / 4096;
-    if (rows) Q6_l2fetch_AP((void *) p, (uint64) 4096 << 32 | 4096 << 16 | (rows > 0xffff ? 0xffff : rows));
-}
+// The raw weights' two buffers (one filled by DMA while the other is
+// expanded) share what the activations leave of the first bank: at least
+// 1 MB, 3 MB for a pass of up to 64 tokens over 240 blocks.
+#define RAW_END (4u << 20)
 
 // Rows of X (`tokens` of nb * 32 floats, `stride` floats apart) into
 // activation tiles, tile (r, b) for tokens 32r.. and inputs 32b..; past
@@ -62,6 +61,17 @@ static void activations(HVX_Vector *a, const float *x, uint32 stride, uint32 nb,
         }
 }
 
+// One result tile o: the sum over nb activation tiles a times nb weight
+// tiles wt, streamed through (":deep"), DEEP at a time.
+void hmx_tile_sum(const HVX_Vector *a, const HVX_Vector *wt, uint32 nb, HVX_Vector *o) {
+    Q6_mxclracc_hf();
+    for (uint32 k = 0; k < nb; k += DEEP) {
+        uint32 lim = (nb - k < DEEP ? nb - k : DEEP) * TILE - 1;
+        asm volatile("{ activation.hf = mxmem(%0, %1):deep\n weight.hf = mxmem(%2, %3) }" : : "r"(a + (size_t) k * 16), "r"(lim), "r"(wt + (size_t) k * 16), "r"(lim) : "memory");
+    }
+    asm volatile("mxmem(%0, %1):after.hf = acc" : : "r"(o), "r"(0) : "memory");
+}
+
 // HMX on the groups g0 .. g1 whose weight tiles are in wt: for each and
 // each row of 32 tokens, the sum over all nb tiles, into out as f32.
 static void gemm_groups(const struct hmx_product *p, const HVX_Vector *wt, uint32 g0, uint32 g1) {
@@ -71,14 +81,8 @@ static void gemm_groups(const struct hmx_product *p, const HVX_Vector *wt, uint3
     const HVX_Vector one = Q6_Vh_vsplat_R(0x3c00);
     for (uint32 g = g0; g < g1; g++, wt += nb * 16)
         for (uint32 r = 0; r < rt; r++) {
-            Q6_mxclracc_hf();
-            // A row of activation tiles and the group's column of weight
-            // tiles, nb of each, streamed through (":deep"), DEEP at a time.
-            for (uint32 k = 0; k < nb; k += DEEP) {
-                uint32 lim = (nb - k < DEEP ? nb - k : DEEP) * TILE - 1;
-                asm volatile("{ activation.hf = mxmem(%0, %1):deep\n weight.hf = mxmem(%2, %3) }" : : "r"(a + ((size_t) r * nb + k) * 16), "r"(lim), "r"(wt + (size_t) k * 16), "r"(lim) : "memory");
-            }
-            asm volatile("mxmem(%0, %1):after.hf = acc" : : "r"(o), "r"(0) : "memory");
+            // A row of activation tiles and the group's column of weight tiles.
+            hmx_tile_sum(a + (size_t) r * nb * 16, wt, nb, o);
             // The result tile to f32 rows: vector i has tokens 2i, 2i + 1
             // interleaved; multiplying by 1.0 into qf32 pairs splits them.
             for (uint32 i = 0; i < 16; i++) {
@@ -93,61 +97,75 @@ static void gemm_groups(const struct hmx_product *p, const HVX_Vector *wt, uint3
         }
 }
 
+// The output scales into VTCM, and HMX for this thread.
+int hmx_open(char *v) {
+    // Output scales: each column's 32-bit word is its scale (low half,
+    // fp16 1.0) and a bias (high half, 0), then zeros.
+    HVX_Vector *sc = (HVX_Vector *) (v + SCALES_AT);
+    sc[0] = Q6_V_vsplat_R(0x3c00), sc[1] = Q6_V_vzero();
+    if (HAP_compute_res_hmx_lock(vtcm_ctx)) return AEE_EFAILED;
+    asm volatile("bias = mxmem2(%0)" : : "r"(sc));
+    return 0;
+}
+
+void hmx_close(void) { HAP_compute_res_hmx_unlock(vtcm_ctx); }
+
+// The activations into VTCM, and HMX for this thread.
+static int hmx_begin(const struct hmx_product *p) {
+    activations((HVX_Vector *) (p->vtcm + A_AT), p->x, p->x_stride, p->nb, p->tokens, 32 * ((p->tokens + 31) / 32));
+    return hmx_open(p->vtcm);
+}
+
 // A pipeline over chunks of row groups: in step s the workers (threads
-// 1..) dequantize chunk s into one weight buffer while thread 0 runs HMX
-// on chunk s - 1 in the other. Dequantizing is most of the work (about
-// 7 in 8 parts on one thread), so it is the part spread out. With one
-// thread, thread 0 does both in turn.
+// 1..) expand chunk s from its raw bytes in VTCM into one weight buffer,
+// with chunk s + 1 on its way in by DMA, while thread 0 runs HMX on chunk
+// s - 1 in the other. With one thread, thread 0 does all of it in turn.
+// The DMA is what makes this fast: with l2fetch instead, the workers
+// waited on DRAM (LFM3-1.7B's products: 332 ms a pass against 36).
 int hmx_rows(const struct hmx_product *p, uint32 t, uint32 T, qurt_barrier_t *bar) {
     char *v = p->vtcm;
-    const uint32 nb = p->nb, groups = (p->rows + 31) / 32;
-    // As many groups as fit a buffer, but no more than a sixth of them
-    // (so the pipeline fills soon), and a multiple of the workers.
+    const uint32 nb = p->nb, groups = (p->rows + 31) / 32, pv = piece_vectors(p->fmt);
     const uint32 workers = T > 1 ? T - 1 : 1, wk = T > 1 ? t - 1 : 0;
+    const uint32 raw_at = (p->tokens + 31) / 32 * nb * TILE, raw_buf = (RAW_END - raw_at) / 2 & ~127u;
+    // As many groups as fit both kinds of buffer, but no more than a sixth
+    // of them (so the pipeline fills soon).
     uint32 chunk = W_BUF / (nb * TILE);
+    if (chunk > raw_buf / (nb * pv * 128)) chunk = raw_buf / (nb * pv * 128);
     if (chunk > (groups + 5) / 6) chunk = (groups + 5) / 6;
-    if (chunk > workers) chunk -= chunk % workers;
+    // A group's raw bytes do not fit (nb > 409 of the widest format):
+    // expanded from where they are.
+    const int in_place = !chunk;
+    if (in_place) chunk = 1;
     const uint32 chunks = (groups + chunk - 1) / chunk;
-    const int drive = t == 0, deq = T == 1 || t > 0;
+    const int drive = t == 0, expand = T == 1 || t > 0;
     int locked = 0, err = 0;
-    if (drive) {
-        activations((HVX_Vector *) (v + A_AT), p->x, p->x_stride, nb, p->tokens, 32 * ((p->tokens + 31) / 32));
-        // Output scales: each column's 32-bit word is its scale (low half,
-        // fp16 1.0) and a bias (high half, 0), then zeros.
-        HVX_Vector *sc = (HVX_Vector *) (v + SCALES_AT);
-        sc[0] = Q6_V_vsplat_R(0x3c00), sc[1] = Q6_V_vzero();
-        if (HAP_compute_res_hmx_lock(vtcm_ctx))
-            err = AEE_EFAILED;
-        else {
-            locked = 1;
-            asm volatile("bias = mxmem2(%0)" : : "r"(sc));
-        }
-    }
-    // Worker wk's groups of chunk s: from .. to.
+    void *dma[2] = {0, 0};
+    // Worker wk's tiles of chunk s, from .. to, counted from the chunk's first.
     uint32 from = 0, to = 0;
-#define SHARE(s)                                                                    \
-    do {                                                                            \
-        uint32 c0 = (s) * chunk, n = groups - c0 < chunk ? groups - c0 : chunk;     \
-        from = c0 + n * wk / workers, to = c0 + n * (wk + 1) / workers;       \
+#define SHARE(s)                                                                \
+    do {                                                                        \
+        uint32 c0 = (s) * chunk, n = groups - c0 < chunk ? groups - c0 : chunk; \
+        from = n * nb * wk / workers, to = n * nb * (wk + 1) / workers;         \
     } while (0)
-    const uint32 pv = piece_vectors(p->fmt);
-    if (deq) {
-        SHARE(0);
-        prefetch_l2(p->w + (size_t) from * nb * pv, (to - from) * nb * pv * 128);
+#define RAW(s) ((HVX_Vector *) (v + raw_at + ((s) % 2) * raw_buf) + (size_t) from * pv)
+#define SRC(s) (p->w + ((size_t) (s) * chunk * nb + from) * pv)
+#define FETCH(s)                                                                                                             \
+    do {                                                                                                                     \
+        SHARE(s);                                                                                                            \
+        dma[(s) % 2] = from < to && !in_place ? dma_copy_1d(t, RAW(s), SRC(s), (to - from) * pv * 128, p->fresh) : 0; \
+    } while (0)
+    if (expand) FETCH(0);
+    if (drive) {
+        err = hmx_begin(p);
+        locked = !err;
     }
     for (uint32 s = 0; s <= chunks; s++) {
-        if (deq && s < chunks) {
-            // Ask the L2 for this worker's share of the next chunk while
-            // dequantizing this one: without it a thread waits on DRAM
-            // for most of the time (~0.8 GB/s).
-            if (s + 1 < chunks) {
-                SHARE(s + 1);
-                prefetch_l2(p->w + (size_t) from * nb * pv, (to - from) * nb * pv * 128);
-            }
+        if (expand && s < chunks) {
+            if (s + 1 < chunks) FETCH(s + 1);
             SHARE(s);
+            if (dma[s % 2]) dma_wait_copy(dma[s % 2]);
             HVX_Vector *wt = (HVX_Vector *) (v + W_AT + (s % 2) * W_BUF);
-            for (uint32 g = from; g < to; g++)
-                hmx_weight_tiles(wt + (size_t) (g - s * chunk) * nb * 16, p->w + (size_t) g * nb * pv, nb, p->fmt);
+            hmx_weight_tiles(wt + (size_t) from * 16, in_place ? SRC(s) : RAW(s), to - from, p->fmt);
         }
         if (drive && locked && s > 0) {
             uint32 g0 = (s - 1) * chunk, g1 = g0 + chunk < groups ? g0 + chunk : groups;
@@ -155,8 +173,11 @@ int hmx_rows(const struct hmx_product *p, uint32 t, uint32 T, qurt_barrier_t *ba
         }
         if (T > 1) qurt_barrier_wait(bar);
     }
+#undef FETCH
+#undef SRC
+#undef RAW
 #undef SHARE
-    if (locked) HAP_compute_res_hmx_unlock(vtcm_ctx);
+    if (locked) hmx_close();
     return err;
 }
 
@@ -189,9 +210,10 @@ AEEResult aether_dsp_hmx_gemm(remote_handle64 h, int w_fd, int x_fd, int out_fd,
     if (w && x && out) {
         uint32 stride = (rows + 31) / 32 * 32;
         cpu_wrote(x, tokens * nb * 128);
-        struct gemm_job j = {{w, rows, nb, x, nb * 32, tokens, out, stride, 0, v, F_Q4_0}, threads};
+        struct gemm_job j = {{w, rows, nb, x, nb * 32, tokens, out, stride, 0, v, F_Q4_0, 0}, threads};
         qurt_barrier_init(&j.bar, threads);
         dsp_busy();
+        dma_gen++;
         err = run_threads(threads, gemm_thread, &j, us);
         dsp_free();
         qurt_barrier_destroy(&j.bar);
@@ -241,7 +263,8 @@ AEEResult aether_dsp_hmx_product(remote_handle64 h, const uint32 *a, int an, uin
         err = 0;
         for (uint32 t0 = 0; t0 < tokens && !err; t0 += run) {
             uint32 n = tokens - t0 < run ? tokens - t0 : run;
-            struct gemm_job j = {{(const HVX_Vector *) (w + w_off), rows, nb, xs + (size_t) t0 * nb * 32, nb * 32, n, os + (size_t) t0 * stride, stride, 0, v, fmt}, threads};
+            struct gemm_job j = {{(const HVX_Vector *) (w + w_off), rows, nb, xs + (size_t) t0 * nb * 32, nb * 32, n, os + (size_t) t0 * stride, stride, 0, v, fmt, w_fresh != 0}, threads};
+            dma_gen++;  // each run has new threads
             qurt_barrier_init(&j.bar, threads);
             uint64 t = 0;
             err = run_threads(threads, gemm_thread, &j, &t);

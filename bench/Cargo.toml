@@ -43,6 +43,18 @@ name = "dsp_gemm"
 required-features = ["hexagon"]
 
 [[example]]
+name = "dflash_dsp"
+required-features = ["hexagon"]
+
+[[example]]
+name = "dflash_tree"
+required-features = ["hexagon"]
+
+[[example]]
+name = "dsp_direct"
+required-features = ["hexagon"]
+
+[[example]]
 name = "dsp_gemma"
 required-features = ["hexagon"]
 

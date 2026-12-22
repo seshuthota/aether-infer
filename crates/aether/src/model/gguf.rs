@@ -491,10 +491,16 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
     Ok((config, weights, g))
 }
 
+/// Whether a tensor's dims are `want`; some writers pad them to four
+/// with trailing ones.
+fn same_dims(dims: &[usize], want: &[usize]) -> bool {
+    dims.len() >= want.len() && dims[..want.len()] == *want && dims[want.len()..].iter().all(|&d| d == 1)
+}
+
 /// A table `[rows, cols]` read a row at a time, left in the mapped file.
 pub(crate) fn rows(g: &Gguf, name: &str, rows: usize, cols: usize) -> io::Result<Rows> {
     let t = g.tensor(name).ok_or_else(|| bad(format!("missing tensor {name}")))?;
-    if t.dims != [cols, rows] {
+    if !same_dims(&t.dims, &[cols, rows]) {
         return Err(bad(format!("{name}: dims {:?}, expected [{cols}, {rows}]", t.dims)));
     }
     let (n, m) = (rows * cols, g.map.clone());
@@ -515,7 +521,7 @@ pub(crate) fn rows(g: &Gguf, name: &str, rows: usize, cols: usize) -> io::Result
 /// (F16 and BF16 are widened to f32).
 pub(crate) fn matrix(g: &Gguf, name: &str, rows: usize, cols: usize) -> io::Result<Weight> {
     let t = g.tensor(name).ok_or_else(|| bad(format!("missing tensor {name}")))?;
-    if t.dims != [cols, rows] {
+    if !same_dims(&t.dims, &[cols, rows]) {
         return Err(bad(format!("{name}: dims {:?}, expected [{cols}, {rows}]", t.dims)));
     }
     let n = rows * cols;
@@ -563,7 +569,7 @@ pub(crate) fn yarn(head_dim: usize, theta: f32, factor: f32, orig: usize, beta_f
 /// A small f32 vector, copied (norm gains, biases); `None` if absent.
 pub(crate) fn vector(g: &Gguf, name: &str, n: usize) -> io::Result<Option<AlignedBuf>> {
     let Some(t) = g.tensor(name) else { return Ok(None) };
-    if t.dims != [n] {
+    if !same_dims(&t.dims, &[n]) {
         return Err(bad(format!("{name}: dims {:?}, expected [{n}]", t.dims)));
     }
     float_type(name, t.ty)?;
@@ -600,7 +606,7 @@ fn widen(bytes: &[u8], ty: GgmlType, n: usize) -> AlignedBuf {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::format::safetensors::SafeTensors;
 
@@ -663,7 +669,7 @@ mod tests {
         }
     }
 
-    fn ref_tensor(st: &SafeTensors, name: &str) -> (Vec<usize>, Vec<f32>) {
+    pub(crate) fn ref_tensor(st: &SafeTensors, name: &str) -> (Vec<usize>, Vec<f32>) {
         let v = st.get(name).unwrap_or_else(|| panic!("reference has no {name}"));
         let mut all = vec![0.0; v.numel()];
         v.to_f32(&mut all);
