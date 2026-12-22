@@ -80,4 +80,6 @@ interface aether_dsp : remote_handle64 {
     // no sleep (as opened); 1 the same, sleep allowed between calls; 2 DCVS
     // free, sleep allowed; 3 the nominal corner, sleep allowed.
     long power(in uint32 mode);
+    // Experiment (dsp/hmx_direct.c): the few-token HMX product's stages.
+    long hmx_direct(in sequence<uint32> a, rout uint64 us);
 };

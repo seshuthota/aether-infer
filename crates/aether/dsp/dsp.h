@@ -62,6 +62,9 @@ extern uint32 dma_gen;
 // not exceed either stride. The pointer is for `dma_wait_copy`.
 void *dma_copy_2d(uint32 t, void *dst, const void *src, uint32 dst_stride, uint32 src_stride, uint32 row_size, uint32 nrows);
 void dma_wait_copy(void *desc);
+// The same for one run of bytes, not through L2 (weights: nothing on this
+// DSP writes them).
+void *dma_copy_1d(uint32 t, void *dst, const void *src, uint32 bytes);
 
 // VTCM (all of it, held once asked for) and its size, or NULL. Only the
 // calling thread may ask, before it starts workers; q4_0_rows uses what
@@ -96,6 +99,12 @@ int hmx_fits(uint32 nb, uint32 tokens);
 // Called by all T threads at once (t = 0 .. T - 1, sharing `bar`), which
 // have all finished when it returns. Returns 0 or an AEE error (thread 0).
 int hmx_rows(const struct hmx_product *p, uint32 t, uint32 T, qurt_barrier_t *bar);
+// Its parts, on the one thread that drives HMX: the activations into VTCM
+// and the lock (0 or an AEE error), groups g0 .. g1 from their tiles, and
+// the unlock.
+int hmx_begin(const struct hmx_product *p);
+void hmx_groups(const struct hmx_product *p, const HVX_Vector *wt, uint32 g0, uint32 g1);
+void hmx_end(void);
 
 // Where thread t of `threads` starts in `groups` row groups: an even
 // group, so groups pair up.

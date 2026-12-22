@@ -93,6 +93,22 @@ static void gemm_groups(const struct hmx_product *p, const HVX_Vector *wt, uint3
         }
 }
 
+int hmx_begin(const struct hmx_product *p) {
+    char *v = p->vtcm;
+    activations((HVX_Vector *) (v + A_AT), p->x, p->x_stride, p->nb, p->tokens, 32 * ((p->tokens + 31) / 32));
+    // Output scales: each column's 32-bit word is its scale (low half,
+    // fp16 1.0) and a bias (high half, 0), then zeros.
+    HVX_Vector *sc = (HVX_Vector *) (v + SCALES_AT);
+    sc[0] = Q6_V_vsplat_R(0x3c00), sc[1] = Q6_V_vzero();
+    if (HAP_compute_res_hmx_lock(vtcm_ctx)) return AEE_EFAILED;
+    asm volatile("bias = mxmem2(%0)" : : "r"(sc));
+    return 0;
+}
+
+void hmx_groups(const struct hmx_product *p, const HVX_Vector *wt, uint32 g0, uint32 g1) { gemm_groups(p, wt, g0, g1); }
+
+void hmx_end(void) { HAP_compute_res_hmx_unlock(vtcm_ctx); }
+
 // A pipeline over chunks of row groups: in step s the workers (threads
 // 1..) dequantize chunk s into one weight buffer while thread 0 runs HMX
 // on chunk s - 1 in the other. Dequantizing is most of the work (about
@@ -111,17 +127,8 @@ int hmx_rows(const struct hmx_product *p, uint32 t, uint32 T, qurt_barrier_t *ba
     const int drive = t == 0, deq = T == 1 || t > 0;
     int locked = 0, err = 0;
     if (drive) {
-        activations((HVX_Vector *) (v + A_AT), p->x, p->x_stride, nb, p->tokens, 32 * ((p->tokens + 31) / 32));
-        // Output scales: each column's 32-bit word is its scale (low half,
-        // fp16 1.0) and a bias (high half, 0), then zeros.
-        HVX_Vector *sc = (HVX_Vector *) (v + SCALES_AT);
-        sc[0] = Q6_V_vsplat_R(0x3c00), sc[1] = Q6_V_vzero();
-        if (HAP_compute_res_hmx_lock(vtcm_ctx))
-            err = AEE_EFAILED;
-        else {
-            locked = 1;
-            asm volatile("bias = mxmem2(%0)" : : "r"(sc));
-        }
+        err = hmx_begin(p);
+        locked = !err;
     }
     // Worker wk's groups of chunk s: from .. to.
     uint32 from = 0, to = 0;
@@ -156,7 +163,7 @@ int hmx_rows(const struct hmx_product *p, uint32 t, uint32 T, qurt_barrier_t *ba
         if (T > 1) qurt_barrier_wait(bar);
     }
 #undef SHARE
-    if (locked) HAP_compute_res_hmx_unlock(vtcm_ctx);
+    if (locked) hmx_end();
     return err;
 }
 

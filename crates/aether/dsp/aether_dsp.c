@@ -366,6 +366,7 @@ void *dma_copy_2d(uint32 t, void *dst, const void *src, uint32 dst_stride, uint3
 }
 
 void dma_wait_copy(void *desc) { dma_wait(desc); }
+void *dma_copy_1d(uint32 t, void *dst, const void *src, uint32 bytes) { return dma_copy(t, dst, src, bytes); }
 
 // VTCM, the DSP's 8 MB of on-chip memory, held from the first use on.
 // Asked for only by the thread FastRPC calls in on, before it starts
