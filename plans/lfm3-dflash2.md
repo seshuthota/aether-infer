@@ -1,11 +1,11 @@
 # LFM3-1.7B with the DFlash2 drafter, on the NPU
 
-Status: **S1 done**, S4 works on the PC (2026-12-22); S2's phone run next. Branch `lfm3-dflash2`, worktree `../aether-infer-dflash`.
+Status: **S1 and S2 done**, S4 works on the PC (2026-12-22); S3 next. Branch `lfm3-dflash2`, worktree `../aether-infer-dflash`.
 
 | step | what | status |
 | --- | --- | --- |
 | S1 | Can HMX check ~35 tokens for about the price of one? | done: 37.9 ms for all of LFM3's products at 35 tokens (random Q4_0 weights), 332 ms before at 32; same bits |
-| S2 | The real LFM3 pass on that kernel, every format of the file | code in (`hmx_rows` by DMA; Q4_0, Q8_0 and Q6_K expansions), simulator check passes; **phone run owed** (`../Aether/results/lfm3-dflash2/s2-phone.sh`) |
+| S2 | The real LFM3 pass on that kernel, every format of the file | done: **35 tokens in 54-57 ms** on QAD-Q4_0, every row's logits (limit 80; 32 tokens were 329 ms); Q4_K_M 100 ms (362). PPL and Gemma 4's guard hold. Q6_K keeps its f32 product: rounding the scale to fp16 first failed the DSP-to-CPU test (`../Aether/results/lfm3-dflash2/s2-summary.md`) |
 | S3 | Conv state and cache rollback on the DSP; hidden states out | not started |
 | S4 | The drafter, on the CPU path, against llama.cpp | works: on llama.cpp's own text the accepted length is the same in 50 of 52 passes, and text with drafts is plain decode's (PC, QAD-Q4_0, Q4_0 drafter; `../Aether/results/lfm3-dflash2/s4/`). Owed: goldens from the authors' model (`tools/hf_dump_lfm3_dflash.py`, not run yet) |
 | S5 | The drafter on the DSP; chain drafting end to end | not started |

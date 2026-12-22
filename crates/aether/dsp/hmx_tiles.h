@@ -3,7 +3,7 @@
 // is output row n (one fp16 pair). Every format uses the same layout, so
 // the matrix unit does not care which quantizer the weights came from.
 //
-// The bytes are our repacked groups (dsp/qx_hvx.h). Q4_0's path is the
+// The bytes are our repacked groups (dsp/qx_hvx.h). Q4_0's path is
 // a table lookup from the nibble to fp16 (nibble - 8), times the row's scale.
 // Q5_0 adds the fifth bit and subtracts 16. Q8_0 subtracts 128 from the
 // stored byte. Q4_K's nibbles are the code q itself, and the f32 vectors
@@ -94,9 +94,21 @@ static inline void hmx_weight_tiles(HVX_Vector *t, const HVX_Vector *w, uint32 n
             for (int k = 0; k < 8; k++) byte_pair(Q6_V_vxor_VV(w[k], sign), s, &t[2 * k]);
             w += 9;
         } else if (fmt == F_Q6_K) {
-            // The bytes are the signed codes q − 32.
-            HVX_Vector s0 = to_f16_pairs(w[8], w[8]), s1 = to_f16_pairs(w[9], w[9]);
-            for (int k = 0; k < 8; k++) byte_pair(w[k], k < 4 ? s0 : s1, &t[2 * k]);
+            // The bytes are the signed codes q − 32. The product is made in
+            // f32 and rounded once: with the scale rounded to fp16 first
+            // (byte_pair) it was up to 1e-3 off, and LFM3 Q4_K_M's logits
+            // left the CPU's by more than api.rs's DSP-to-CPU test allows.
+            const HVX_Vector b0 = Q6_V_vsplat_R(0xff), b1 = Q6_V_vsplat_R(0xff0000);
+            for (int k = 0; k < 8; k++) {
+                HVX_Vector q = w[k];
+                HVX_Vector p01 = Q6_V_vor_VV(Q6_V_vand_VV(q, b0), Q6_V_vand_VV(Q6_Vw_vasl_VwR(q, 8), b1));
+                HVX_Vector p23 = Q6_V_vor_VV(Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(q, 16), b0), Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(q, 8), b1));
+                p01 = Q6_Vh_vasr_VhR(Q6_Vh_vasl_VhR(p01, 8), 8);
+                p23 = Q6_Vh_vasr_VhR(Q6_Vh_vasl_VhR(p23, 8), 8);
+                HVX_Vector s = k < 4 ? w[8] : w[9];
+                t[2 * k] = pair_f32(p01, s, s, 0);
+                t[2 * k + 1] = pair_f32(p23, s, s, 0);
+            }
             w += 10;
         } else if (fmt == F_Q4_K) {
             const HVX_Vector b0 = Q6_V_vsplat_R(0xff), b1 = Q6_V_vsplat_R(0xff0000);
