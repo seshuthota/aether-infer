@@ -2187,17 +2187,23 @@ impl Transformer {
     /// (row `r` predicts the token after `tokens[from + r]`). Used to score
     /// text: perplexity needs a prediction at every position.
     pub fn forward_batch_logits(&mut self, tokens: &[usize], start: usize, from: usize) -> &[f32] {
+        self.forward_batch_logits_traced(tokens, start, from, &mut NoTrace)
+    }
+
+    /// [`Transformer::forward_batch_logits`] reporting every intermediate to
+    /// `obs`, as [`Transformer::forward_batch_traced`] does.
+    pub fn forward_batch_logits_traced<O: Observer>(&mut self, tokens: &[usize], start: usize, from: usize, obs: &mut O) -> &[f32] {
         assert!(from < tokens.len());
         let t = tokens.len();
         if t <= PREFILL_CHUNK || !(self.config.has_recurrent() || self.config.has_window()) {
-            return self.batch_impl(tokens, start, from, &mut NoTrace);
+            return self.batch_impl(tokens, start, from, obs);
         }
         let vocab = self.config.vocab_size;
         let mut out = Vec::with_capacity((t - from) * vocab);
         for a in (0..t).step_by(PREFILL_CHUNK) {
             let b = (a + PREFILL_CHUNK).min(t);
             let local_from = if b <= from { b - a - 1 } else { from.saturating_sub(a) };
-            let rows = self.batch_impl(&tokens[a..b], start + a, local_from, &mut NoTrace).to_vec();
+            let rows = self.batch_impl(&tokens[a..b], start + a, local_from, obs).to_vec();
             if b > from {
                 let first = from.max(a);
                 let skip = first - a - local_from;
