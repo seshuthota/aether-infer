@@ -575,6 +575,17 @@ impl DspModel {
     /// rows instead of their own embeddings (`(first position, rows [n,
     /// dim])`, used as they are; LFM3-VL's and LFM3-Audio's encoder rows).
     pub fn prefill_with(&mut self, dsp: &Dsp, tokens: &[usize], pos: usize, embeds: &[(usize, &[f32])]) -> Result<&[f32]> {
+        self.prefill_rows(dsp, tokens, pos, embeds, self.all_logits)
+    }
+
+    /// [`DspModel::prefill`] with the last token's logits only, whatever
+    /// the model was made with: a drafter's target needs every row's to
+    /// check drafts, but not through a prompt.
+    pub fn prefill_last(&mut self, dsp: &Dsp, tokens: &[usize], pos: usize) -> Result<&[f32]> {
+        self.prefill_rows(dsp, tokens, pos, &[], false)
+    }
+
+    fn prefill_rows(&mut self, dsp: &Dsp, tokens: &[usize], pos: usize, embeds: &[(usize, &[f32])], every: bool) -> Result<&[f32]> {
         let c = &self.config;
         let n = tokens.len();
         assert!(n >= 1 && n <= self.batch && pos + n <= c.seq_len);
@@ -589,14 +600,14 @@ impl DspModel {
         if self.gemma.is_some() {
             // The classifier of the last token alone by DMA, as model.c's
             // prefill (its DMA_DEFAULT).
-            let all = if self.all_logits { gemma::PASS_ALL } else { 0 };
+            let all = if every { gemma::PASS_ALL } else { 0 };
             self.gemma_pass(dsp, pos, n, gemma::PASS_HMX | all, 0x10)?;
         } else {
-            let (next, us) = dsp.model_prefill(pos as u32, n as u32, self.threads, self.all_logits)?;
+            let (next, us) = dsp.model_prefill(pos as u32, n as u32, self.threads, every)?;
             self.next = next as usize;
             self.last_us = us;
         }
-        let rows = if self.all_logits { n } else { 1 };
+        let rows = if every { n } else { 1 };
         Ok(&self.state.as_slice::<f32>()[self.logits_at / 4..][..rows * self.config.vocab_size])
     }
 
@@ -635,10 +646,10 @@ impl DspModel {
         let n = tokens.len();
         assert!((1..=MAX_FEW).contains(&n) && pos + n <= c.seq_len);
         assert!(tokens.iter().all(|&t| t < c.vocab_size));
-        // A conv layer's state cannot roll back with the cache when a
-        // draft is rejected.
-        if self.gemma.is_some() && c.has_conv() && n > 1 {
-            return Err("LFM3 on the DSP has no few-token pass: its conv state cannot roll back".into());
+        // Without the kept rows a conv layer's state cannot roll back with
+        // the cache when a draft is rejected.
+        if self.gemma.as_ref().is_some_and(|g| g.keep == 0) && c.has_conv() && n > 1 {
+            return Err("LFM3 on the DSP has a few-token pass only when made for drafting: its conv state cannot roll back".into());
         }
         for (i, &t) in tokens.iter().enumerate() {
             self.put_row(i, t, pos + i);
@@ -835,6 +846,23 @@ mod tests {
                 assert!(got == &want_one[..], "{n} tokens at {start}, {k} kept: the decode step after a roll-back differs");
             }
         }
+        // The few-token pass (HVX) rolls back too: against decode steps.
+        fill(&mut m, 20);
+        let mut want = Vec::new();
+        for p in 20..23 {
+            want = m.forward(&dsp, tokens[p], p).unwrap().to_vec();
+        }
+        fill(&mut m, 20);
+        m.few(&dsp, &[tokens[20], tokens[21], wrong[0], wrong[1]], 20).unwrap();
+        m.roll_back(22);
+        assert!(m.forward(&dsp, tokens[22], 22).unwrap() == &want[..], "a decode step after a rolled-back few-token pass differs");
+        // A prompt's pass keeps the last row's logits and every tapped row.
+        let last = m.prefill(&dsp, &tokens[..35], 0).unwrap()[34 * vocab..].to_vec();
+        let feats = m.features().to_vec();
+        let (got, best) = (m.prefill_last(&dsp, &tokens[..35], 0).unwrap().to_vec(), crate::kernels::argmax(&last));
+        println!("LFM3 QAD-Q4_0: the last of 35 rows alone (HVX) against HMX's: relative rms {:.2e}", crate::testutil::rms_rel(&got, &last));
+        assert!(got.len() == vocab && crate::testutil::rms_rel(&got, &last) < 5e-2 && got[best] >= got.iter().fold(f32::MIN, |a, &b| a.max(b)) - 0.5);
+        assert!(m.features() == &feats[..], "a prompt pass's tapped rows differ");
         let mut us = Vec::new();
         for _ in 0..5 {
             m.prefill(&dsp, &tokens[..35], 0).unwrap();

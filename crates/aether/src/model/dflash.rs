@@ -210,14 +210,17 @@ fn convolve(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], conv: &Conv, 
     });
 }
 
-/// The indices of the `n` largest values, best first.
+/// The indices of the `n` largest values, best first; a NaN counts as the
+/// smallest.
 fn top(values: &[f32], n: usize) -> Vec<usize> {
+    let value = |i: usize| if values[i].is_nan() { f32::NEG_INFINITY } else { values[i] };
     let mut best: Vec<usize> = Vec::with_capacity(n + 1);
-    for (i, &v) in values.iter().enumerate() {
-        if best.len() == n && v <= values[best[n - 1]] {
+    for i in 0..values.len() {
+        let v = value(i);
+        if best.len() == n && v <= value(best[n - 1]) {
             continue;
         }
-        let at = best.partition_point(|&j| values[j] >= v);
+        let at = best.partition_point(|&j| value(j) >= v);
         best.insert(at, i);
         best.truncate(n);
     }
@@ -258,6 +261,10 @@ impl Dflash {
             .map(|v| v.as_u64().filter(|&l| l >= 1 && l as usize <= target.n_layers).map(|l| l as usize - 1))
             .collect::<Option<_>>()
             .ok_or_else(|| bad(format!("dflash.target_layers outside the target's {} layers", target.n_layers)))?;
+        // The DSP hands the layers' outputs over in the model's order.
+        if !target_layers.is_sorted_by(|a, b| a < b) {
+            return Err(bad(format!("dflash.target_layers {target_layers:?} do not ascend")));
+        }
         let mask_token = g
             .get("tokenizer.ggml.mask_token_id")
             .and_then(Value::as_u64)
@@ -341,7 +348,9 @@ impl Dflash {
     pub fn push(&self, pool: Option<&ThreadPool>, st: &mut DflashState, feats: &[f32]) {
         let c = &self.config;
         let (dim, hs, kv) = (c.dim, c.head_dim, c.n_kv_heads * c.head_dim);
-        let n = feats.len() / (c.target_layers.len() * dim);
+        let width = c.target_layers.len() * dim;
+        assert!(feats.len().is_multiple_of(width), "{} features, not rows of {width}", feats.len());
+        let n = feats.len() / width;
         if n == 0 {
             return;
         }
@@ -364,14 +373,16 @@ impl Dflash {
     }
 
     /// Up to `want` tokens to follow `anchor`, the token at position
-    /// `st.len()` (certain, not yet through the target).
+    /// `st.len()` (certain, not yet through the target); fewer near the end
+    /// of the context, where the anchor and its drafts must still fit.
     pub fn draft(&self, target: &Transformer, st: &mut DflashState, anchor: usize, want: usize) -> Vec<usize> {
         self.draft_traced(target, st, anchor, want, None)
     }
 
     pub(crate) fn draft_traced(&self, target: &Transformer, st: &mut DflashState, anchor: usize, want: usize, mut trace: Trace<'_>) -> Vec<usize> {
         let c = &self.config;
-        let want = want.min(c.block - 1);
+        let seq = st.keys[0].len() / (c.n_kv_heads * c.head_dim);
+        let want = want.min(c.block - 1).min(seq.saturating_sub(st.len + 1));
         if want == 0 {
             return Vec::new();
         }
@@ -470,6 +481,8 @@ mod tests {
     fn top_keeps_the_best_in_order() {
         assert_eq!(top(&[1.0, 5.0, 3.0, 5.0, -1.0, 4.0], 4), [1, 3, 5, 2]);
         assert_eq!(top(&[2.0, 1.0], 2), [0, 1]);
+        assert_eq!(top(&[1.0, f32::NAN, 3.0, 2.0], 2), [2, 3]);
+        assert_eq!(top(&[f32::NAN, 1.0], 2), [1, 0]);
     }
 
     fn host(rel: &str) -> Option<std::path::PathBuf> {

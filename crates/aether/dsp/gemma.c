@@ -255,6 +255,11 @@ AEEResult aether_dsp_gemma_load(remote_handle64 h, const uint32 *d, int n) {
         return AEE_EBADPARM;
     }
     uint32 s_bytes = d[G_S_BYTES];
+    if (d[G_FEATS] + (uint64) 4 * G.ntaps * G.dim * G.keep > s_bytes || (G.ntaps && !G.keep)) {
+        release(G.w_fd);
+        release(G.s_fd);
+        return AEE_EBADPARM;
+    }
     cpu_wrote(G.w, d[G_W_BYTES]);
     cpu_will_write(G.s, s_bytes);
     char *s = G.s, *w = G.w;
@@ -733,7 +738,7 @@ AEEResult aether_dsp_gemma_pass(remote_handle64 h, uint32 pos, uint32 n, uint32 
     // The final norm's rows (every token's, or the last one's in row 0):
     // the hidden state LFM3-Audio's depth decoder reads.
     cpu_reads(G.xb, 4 * ((flags & PASS_ALL) ? n : 1) * G.dim);
-    cpu_reads(G.feats, 4 * n * G.ntaps * G.dim);
+    if (G.ntaps) cpu_reads(G.feats, 4 * n * G.ntaps * G.dim);
     cpu_reads(G.prof, 8 * N_GSTAGES);
     cpu_will_write(G.x, 4 * n * G.dim);
     *next = st.next;
