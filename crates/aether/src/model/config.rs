@@ -49,6 +49,9 @@ pub enum LayerKind {
     /// of `width` taps over q/k/v, then a fixed-size state per head updated
     /// by the gated delta rule. Shapes in [`Config::delta`].
     DeltaNet { width: usize },
+    /// No mixer: the layer is an MLP alone (Dory2, whose layers are one
+    /// sublayer each).
+    Mlp,
 }
 
 /// PrismML's folded weight basis (`prism.hadamard.*`): every folded matrix
@@ -136,12 +139,15 @@ pub struct DeltaShape {
     pub k_dim: usize,
     /// Width of one v head (the state's columns).
     pub v_dim: usize,
+    /// State updates per token, each with its own k, v and β: 1 for Gated
+    /// DeltaNet, more for Gated DeltaProduct (Dory2).
+    pub householder: usize,
 }
 
 impl DeltaShape {
     /// Channels of the q/k/v projection and of its convolution.
     pub fn conv_dim(&self) -> usize {
-        2 * self.heads * self.k_dim + self.v_heads * self.v_dim
+        self.heads * self.k_dim * (1 + self.householder) + self.v_heads * self.v_dim * self.householder
     }
 
     /// Width of the output before `out_proj` (and of the z gate).
@@ -670,7 +676,10 @@ impl Config {
             return Err("mixture-of-experts models (MiniCPM5) are CPU-only; the GPU path is a later step (plans/minicpm5-moe.md, M3)".into());
         }
         if self.has_delta() {
-            return Err("Gated DeltaNet layers (Qwen3.5) are CPU-only; the GPU and DSP paths are a later plan (plans/new-architectures.md)".into());
+            return Err(
+                "Gated DeltaNet and DeltaProduct layers (Qwen3.5, Dory2) are CPU-only; the GPU and DSP paths are a later plan (plans/new-architectures.md)"
+                    .into(),
+            );
         }
         if !self.uniform() && !self.sandwich_norm {
             return Err("this architecture (Q/K norms without sandwich norms, as Qwen3's) has no GPU or DSP path; it runs on the CPU".into());
@@ -714,7 +723,7 @@ impl Config {
     pub fn window(&self, layer: usize) -> Option<usize> {
         match self.layers[layer] {
             LayerKind::Attention { window, .. } => window,
-            LayerKind::Conv { .. } | LayerKind::DeltaNet { .. } => None,
+            LayerKind::Conv { .. } | LayerKind::DeltaNet { .. } | LayerKind::Mlp => None,
         }
     }
 
@@ -724,7 +733,7 @@ impl Config {
     pub fn rope(&self, layer: usize) -> &Rope {
         match &self.layers[layer] {
             LayerKind::Attention { rope, .. } => rope,
-            LayerKind::Conv { .. } | LayerKind::DeltaNet { .. } => panic!("layer {layer} does not attend, so it has no RoPE"),
+            LayerKind::Conv { .. } | LayerKind::DeltaNet { .. } | LayerKind::Mlp => panic!("layer {layer} does not attend, so it has no RoPE"),
         }
     }
 

@@ -503,10 +503,10 @@ unsafe fn open_with(
     kv_cache: KvCache,
 ) -> c_int {
     // SAFETY: caller's contract.
-    unsafe { open_experts(path, out, max_seq, backend, fallback, vision, kv_cache, None, None, None) }
+    unsafe { open_experts(path, out, max_seq, backend, fallback, vision, kv_cache, None, None, None, None) }
 }
 
-/// [`open_with`] with [`LoadOptions::expert_cache`], `expert_pack` and `expert_predictor`.
+/// [`open_with`] with [`LoadOptions::expert_cache`], `expert_pack`, `expert_predictor` and `loops`.
 #[allow(clippy::too_many_arguments)]
 unsafe fn open_experts(
     path: *const c_char,
@@ -519,6 +519,7 @@ unsafe fn open_experts(
     expert_cache: Option<usize>,
     expert_pack: Option<PathBuf>,
     expert_predictor: Option<PathBuf>,
+    loops: Option<usize>,
 ) -> c_int {
     if out.is_null() {
         set_error("out is null");
@@ -546,6 +547,7 @@ unsafe fn open_experts(
                 expert_cache,
                 expert_pack: expert_pack.clone(),
                 expert_predictor: expert_predictor.clone(),
+                loops,
                 ..Default::default()
             },
         )
@@ -855,7 +857,44 @@ pub unsafe extern "C" fn aether_open_experts(
             (Err(code), _) | (_, Err(code)) => return code,
         };
         // SAFETY: caller's contract.
-        unsafe { open_experts(path, out, max_seq, Backend::Cpu { cores }, None, None, kv, budget, pack, predictor) }
+        unsafe { open_experts(path, out, max_seq, Backend::Cpu { cores }, None, None, kv, budget, pack, predictor, None) }
+    })
+}
+
+/// [`aether_open_kv`] for a looped model (Dory2), running its shared middle
+/// layers `loops` times a token (`LoadOptions::loops`): 1 to 4, 0 for the
+/// file's own count. A count the model does not take, or any but 0 for a
+/// model without loops, is `AETHER_ERR_LOAD`.
+///
+/// # Safety
+/// As [`aether_open`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_open_loops(
+    path: *const c_char,
+    cores: *const c_char,
+    max_seq: u32,
+    kv_cache: c_int,
+    loops: u32,
+    out: *mut *mut AetherSession,
+) -> c_int {
+    guard(|| {
+        let kv = match kv_cache {
+            AETHER_KV_F32 => KvCache::F32,
+            AETHER_KV_F16 => KvCache::F16,
+            AETHER_KV_Q8_0 => KvCache::Q8_0,
+            _ => {
+                set_error(format!("kv_cache {kv_cache}: expected AETHER_KV_F32, AETHER_KV_F16 or AETHER_KV_Q8_0"));
+                return AETHER_ERR_ARGUMENT;
+            }
+        };
+        // SAFETY: caller's contract.
+        let cores = match unsafe { cores_arg(cores) } {
+            Ok(c) => c,
+            Err(code) => return code,
+        };
+        let loops = (loops > 0).then_some(loops as usize);
+        // SAFETY: caller's contract.
+        unsafe { open_experts(path, out, max_seq, Backend::Cpu { cores }, None, None, kv, None, None, None, loops) }
     })
 }
 

@@ -255,6 +255,7 @@ pub(crate) fn load_weights_from(src: &Tensors, config: &Config, names: &Names) -
         classifier,
         ple: None,
         experts: None,
+        looped: None,
     })
 }
 

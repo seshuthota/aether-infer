@@ -40,6 +40,8 @@ Aether's own:
   --cores LIST              the cores as a list (2-7)
   --cpu-prompt              with the GPU: the prompt on the CPU, decode on the GPU
   --cpu-decode              with the GPU or the DSP: the prompt there, decode on the CPU (Gemma 4, LFM3)
+  --loops N                 a looped model (Dory2): loops per token, 1 to 4 (default: the file's; also
+                            llama.cpp's --override-kv dory2.num_loops=int:N)
   --expert-cache MB         a mixture-of-experts model (MiniCPM5): its experts read from the file into a
                             cache of MB (default: all mapped); the cache's hits and reads per test on stderr
   --expert-pack FILE        with --expert-cache: read them from FILE (`aether pack-experts`), one read an expert
@@ -116,6 +118,7 @@ pub fn main(items: Vec<String>) {
     let (mut threads, mut kinds) = (None::<Vec<usize>>, None::<Vec<Kind>>);
     let (mut reps, mut output, mut progress) = (5usize, String::from("md"), false);
     let mut cache = CacheType::default();
+    let mut loops = None::<usize>;
     let mut experts = None::<usize>;
     let mut pack = None::<PathBuf>;
     let mut predictor = None::<PathBuf>;
@@ -165,6 +168,7 @@ pub fn main(items: Vec<String>) {
             "-r" | "--repetitions" => reps = args.parse(&flag),
             "-o" | "--output" => output = args.value(&flag),
             "--progress" => progress = true,
+            "--loops" | "--override-kv" => loops = Some(args.loops(&flag)),
             "--expert-cache" => experts = Some(args.parse::<usize>(&flag) << 20),
             "--expert-pack" => pack = Some(args.value(&flag).into()),
             "--expert-predictor" => predictor = Some(args.value(&flag).into()),
@@ -207,6 +211,7 @@ pub fn main(items: Vec<String>) {
                     expert_cache: experts,
                     expert_pack: pack.clone(),
                     expert_predictor: predictor.clone(),
+                    loops,
                     ..Default::default()
                 };
                 let model = Model::load(path, &load).unwrap_or_else(|e| crate::die(e));

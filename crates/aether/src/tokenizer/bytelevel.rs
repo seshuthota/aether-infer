@@ -23,7 +23,7 @@
 //! Decoding concatenates the tokens' stand-in characters and maps them back
 //! to bytes.
 
-use super::unicode_tables::{LETTER, MARK};
+use super::unicode_tables::{LETTER, LOWER, MARK, UPPER};
 use crate::format::json::Json;
 use std::collections::HashMap;
 use std::io;
@@ -199,6 +199,60 @@ pub fn minicpm5_split(s: &str) -> Vec<(usize, usize)> {
     out
 }
 
+/// Dory2's pre-tokenizer (llama.cpp's `pixtral`, Mistral's Tekken): Qwen2's
+/// regex without the contractions, a word ending where a lowercase letter
+/// is followed by an uppercase one (`"camelCase"` is `"camel"`, `"Case"`),
+/// combining marks counted as either case, and symbol runs that also take
+/// the slashes after them.
+///
+/// With `U` = `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]` and `W` =
+/// `[\p{Ll}\p{Lm}\p{Lo}\p{M}]`, a word is `U*W+`, else `U+W*`, after one
+/// optional character that is no letter, digit or line break. A run of `U`
+/// that no lowercase letter follows gives characters back until the last of
+/// them is in `W` too: `"中A"` is `"中"`, `"A"`.
+pub fn tekken_split(s: &str) -> Vec<(usize, usize)> {
+    let upper = |c: char| in_ranges(UPPER, c) || is_mark(c) || (is_letter(c) && !in_ranges(LOWER, c));
+    let lower = |c: char| is_mark(c) || (is_letter(c) && !in_ranges(UPPER, c));
+    let newline = |c: char| c == '\r' || c == '\n';
+    let cs: Vec<(usize, char)> = s.char_indices().collect();
+    let at = |i: usize| cs.get(i).map_or(s.len(), |&(b, _)| b);
+    let run = |i: usize, f: &dyn Fn(char) -> bool| i + cs[i.min(cs.len())..].iter().take_while(|&&(_, c)| f(c)).count();
+    // U*W+ from i: its end, if it matches.
+    let cased = |i: usize| {
+        let u = run(i, &upper);
+        let w = run(u, &lower);
+        if w > u { Some(w) } else { (i..u).rev().find(|&j| lower(cs[j].1)).map(|j| j + 1) }
+    };
+    // U+W* from i, tried after U*W+.
+    let capitals = |i: usize| Some(run(i, &upper)).filter(|&u| u > i).map(|u| run(u, &lower));
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i].1;
+        let lead = !newline(c) && !is_letter(c) && !is_number(c);
+        // The optional character is taken first, then left (a mark is both).
+        let word = |f: &dyn Fn(usize) -> Option<usize>| if lead { f(i + 1).or_else(|| f(i)) } else { f(i) };
+        let sym = if is_other(c) { i } else { i + 1 };
+        let e = if let Some(e) = word(&cased).or_else(|| word(&capitals)) {
+            e
+        } else if is_number(c) {
+            i + 1
+        } else if (is_other(c) || c == ' ') && cs.get(sym).is_some_and(|&(_, c)| is_other(c)) {
+            run(run(sym, &is_other), &|c| newline(c) || c == '/')
+        } else {
+            let ws = run(i, &char::is_whitespace);
+            match (i..ws).rev().find(|&j| newline(cs[j].1)) {
+                Some(j) => j + 1,
+                None if ws < cs.len() && ws - i > 1 => ws - 1,
+                None => ws,
+            }
+        };
+        out.push((at(i), at(e)));
+        i = e;
+    }
+    out
+}
+
 /// `marks`: `\p{M}` belongs to words (Qwen3.5), not to symbols.
 fn qwen_like_split(s: &str, max_digits: usize, marks: bool) -> Vec<(usize, usize)> {
     let is_letter = |c: char| is_letter(c) || (marks && is_mark(c));
@@ -296,6 +350,9 @@ const QWEN35_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{
 /// verbatim; llama.cpp calls the pre-tokenizer `llama-bpe` and `lfm2`).
 const LLAMA_BPE_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+/// The exact regex Dory2's tokenizer.json declares (recognised verbatim).
+const TEKKEN_REGEX: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
 /// MiniCPM5's two split regexes, in this order (recognised verbatim).
 const DIGITS3_REGEX: &str = r"\p{N}{1,3}";
 const MINICPM5_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
@@ -315,6 +372,8 @@ enum PreTokenizer {
     /// MiniCPM5: digit groups of up to three split off first, then Qwen2's
     /// regex over the rest ([`minicpm5_split`]).
     MiniCpm5,
+    /// Dory2 (`pixtral`): words split at case changes ([`tekken_split`]).
+    Tekken,
 }
 
 /// GPT-2's byte → stand-in character table: printable Latin-1 bytes map to
@@ -428,6 +487,7 @@ impl Tokenizer {
         let (mut split_digits, mut gpt2, mut qwen2, mut qwen35, mut llama_bpe) = (false, false, false, false, false);
         // MiniCPM5's pair of splits: the digit groups, then its regex.
         let (mut digits3, mut minicpm5) = (false, false);
+        let mut tekken = false;
         for step in steps {
             let flag = |k: &str| step.get(k).and_then(Json::as_bool);
             match step.get("type").and_then(Json::as_str) {
@@ -438,6 +498,7 @@ impl Tokenizer {
                         Some(QWEN2_REGEX) => qwen2 = true,
                         Some(QWEN35_REGEX) => qwen35 = true,
                         Some(LLAMA_BPE_REGEX) => llama_bpe = true,
+                        Some(TEKKEN_REGEX) => tekken = true,
                         Some(DIGITS3_REGEX) if !minicpm5 => digits3 = true,
                         Some(MINICPM5_REGEX) if digits3 => minicpm5 = true,
                         other => return Err(bad(format!("unsupported split regex {other:?}"))),
@@ -447,6 +508,8 @@ impl Tokenizer {
             }
         }
         let pre = match (gpt2, qwen2, qwen35, llama_bpe) {
+            (false, false, false, false) if tekken && !split_digits && !digits3 => PreTokenizer::Tekken,
+            _ if tekken => return Err(bad("unsupported combination of pre-tokenizers".into())),
             _ if digits3 && !minicpm5 => return Err(bad("a \\p{N}{1,3} split without MiniCPM5's regex after it is not supported".into())),
             (false, false, false, false) if minicpm5 && !split_digits => PreTokenizer::MiniCpm5,
             _ if minicpm5 => return Err(bad("unsupported combination of pre-tokenizers".into())),
@@ -571,6 +634,7 @@ impl Tokenizer {
             "qwen35" => (PreTokenizer::Qwen35, true, false),
             "llama-bpe" | "llama3" | "lfm2" => (PreTokenizer::LlamaBpe, false, true),
             "minicpm5" => (PreTokenizer::MiniCpm5, false, false),
+            "pixtral" => (PreTokenizer::Tekken, false, true),
             "gpt-2" | "default" => (PreTokenizer::Gpt2 { split_digits: false }, false, false),
             other => return Err(bad(format!("GGUF pre-tokenizer {other:?} is not supported"))),
         };
@@ -646,11 +710,12 @@ impl Tokenizer {
     fn encode_plain(&self, text: &str, out: &mut Vec<usize>) {
         let normalized = if self.nfc { super::nfc::nfc(text) } else { std::borrow::Cow::Borrowed(text) };
         let text: &str = &normalized;
-        if matches!(self.pre, PreTokenizer::Qwen2 | PreTokenizer::Qwen35 | PreTokenizer::LlamaBpe | PreTokenizer::MiniCpm5) {
+        if matches!(self.pre, PreTokenizer::Qwen2 | PreTokenizer::Qwen35 | PreTokenizer::LlamaBpe | PreTokenizer::MiniCpm5 | PreTokenizer::Tekken) {
             let spans = match self.pre {
                 PreTokenizer::Qwen2 => qwen2_split(text),
                 PreTokenizer::Qwen35 => qwen35_split(text),
                 PreTokenizer::MiniCpm5 => minicpm5_split(text),
+                PreTokenizer::Tekken => tekken_split(text),
                 _ => llama_bpe_split(text),
             };
             for (a, b) in spans {
@@ -778,6 +843,28 @@ mod tests {
         assert_eq!(w("(12)[345]"), ["(", "12", ")[", "345", "]"]);
         assert_eq!(w("IT'S ok"), ["IT", "'S", " ok"]);
         assert_eq!(w(""), Vec::<&str>::new());
+    }
+
+    /// Hand-checked splits of Dory2's regex.
+    #[test]
+    fn tekken_regex_cases() {
+        let w = |s: &'static str| tekken_split(s).into_iter().map(|(a, b)| &s[a..b]).collect::<Vec<_>>();
+        assert_eq!(w("Hello world"), ["Hello", " world"]);
+        assert_eq!(w("camelCase HTTPServer"), ["camel", "Case", " HTTPServer"]);
+        assert_eq!(w("it's 42"), ["it", "'s", " ", "4", "2"]);
+        assert_eq!(w("https://a.b/c"), ["https", "://", "a", ".b", "/c"]);
+        assert_eq!(w("中A"), ["中", "A"]);
+        assert_eq!(w("a\n\n  b"), ["a", "\n\n", " ", " b"]);
+        assert_eq!(w(""), Vec::<&str>::new());
+    }
+
+    /// Dory2's tokenizer against HF tokenizers
+    /// (`tools/gen_dory2_tokenizer.py`), from the tokenizer.json and from
+    /// the GGUF (`tokenizer.ggml.pre` `pixtral`).
+    #[test]
+    fn dory2_matches_hf_tokenizers_on_corpus() {
+        check_corpus("dory2/tokenizer.json", "dory2");
+        check_corpus("dory2/Dory2.0-4B-Q4_K_M.gguf", "dory2");
     }
 
     /// MiniCPM5's tokenizer (130k vocabulary, no normalizer, the digit split

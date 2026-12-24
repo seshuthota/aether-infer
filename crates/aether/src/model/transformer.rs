@@ -28,6 +28,8 @@ use crate::weight::{Format, Weight};
 use std::io;
 use std::sync::Arc;
 
+pub mod dory2;
+
 /// Attention weights of one layer. Matrices are row-major `[out, in]`, in
 /// any storage format; norm gains and biases are always f32.
 pub struct AttentionWeights {
@@ -213,6 +215,8 @@ pub struct Weights {
     pub ple: Option<PleTable>,
     /// The routed experts of a mixture-of-experts model.
     pub experts: Option<ExpertStore>,
+    /// A looped model's layers (Dory2), which then has no `layers`.
+    pub looped: Option<dory2::Looped>,
 }
 
 /// The matrices llama.cpp's Q4_K_M keeps in Q6_K, by llama.cpp tensor
@@ -390,6 +394,7 @@ impl Weights {
             // The table is only looked up, never converted or repacked.
             ple: self.ple.map(|p| PleTable { table: p.table, proj: f(p.proj, dim, "per_layer_model_proj.weight"), proj_norm: p.proj_norm }),
             experts: self.experts,
+            looped: self.looped.map(|l| l.map_matrices(c, &f)),
         }
     }
 
@@ -406,10 +411,14 @@ impl Weights {
             + self.final_norm.len() * 4
             + self.classifier.as_ref().map_or(0, Weight::bytes)
             + self.ple.as_ref().map_or(0, |p| p.proj.bytes())
+            + self.looped.as_ref().map_or(0, dory2::Looped::bytes)
     }
 
     /// The storage format of the first matrix, for the CLI's load line.
     pub fn format_name(&self) -> &'static str {
+        if let Some(l) = &self.looped {
+            return l.format_name();
+        }
         self.layers.iter().flat_map(|l| l.matrices()).next().map_or_else(|| self.token_embedding.format_name(), |(_, w)| w.format_name())
     }
 }
@@ -1495,6 +1504,8 @@ struct Batch {
     moe_u: AlignedBuf,
     moe_d: AlignedBuf,
     moe_acc: AlignedBuf,
+    /// A looped model's seams and adapters.
+    lp: dory2::LoopBatch,
 }
 
 /// Which logits a batched pass returns.
@@ -1541,7 +1552,7 @@ fn put_ring(dst: &mut KvBuf, off: usize, cap: usize, kv: usize, n: usize, src: &
 }
 
 impl Batch {
-    fn new(c: &Config, cap: usize) -> Batch {
+    fn new(c: &Config, w: &Weights, cap: usize) -> Batch {
         let z = |n: usize| AlignedBuf::zeros(cap * n);
         Batch {
             cap,
@@ -1561,7 +1572,7 @@ impl Batch {
             dmix: z(c.delta.conv_dim()),
             dz: z(c.delta.value_dim()),
             da: z(c.delta.v_heads),
-            db: z(c.delta.v_heads),
+            db: z(c.delta.v_heads * c.delta.householder),
             dout: z(c.delta.value_dim()),
             k: z(c.max_kv_dim()),
             v: z(c.max_kv_dim()),
@@ -1573,6 +1584,7 @@ impl Batch {
             moe_u: z(moe_dims(c).2),
             moe_d: z(if c.moe.is_some() { c.dim } else { 0 }),
             moe_acc: z(if c.moe.is_some() { c.dim } else { 0 }),
+            lp: dory2::LoopBatch::new(w, c, cap),
         }
     }
 }
@@ -1646,7 +1658,7 @@ impl Transformer {
                     delta_total += c.delta.state_len();
                     dconv_total += (width - 1) * c.delta.conv_dim();
                 }
-                LayerKind::Attention { .. } => {}
+                LayerKind::Attention { .. } | LayerKind::Mlp => {}
             }
         }
         let state = State {
@@ -1696,7 +1708,7 @@ impl Transformer {
             moe_prev: AlignedBuf::zeros(if c.moe.is_some() { c.n_layers * c.dim } else { 0 }),
             moe_pin: AlignedBuf::zeros(if c.moe.is_some() { 2 * c.dim } else { 0 }),
         };
-        let batch = Batch::new(&config, 0);
+        let batch = Batch::new(&config, &weights, 0);
         Transformer { config, weights, state, batch, pool: None }
     }
 
@@ -1914,6 +1926,14 @@ impl Transformer {
     }
 
     fn step<O: Observer>(&mut self, input: Input, pos: usize, obs: &mut O, logits: bool) -> &[f32] {
+        // A looped model has one path for a token and for a prompt.
+        if self.weights.looped.is_some() {
+            let want = if logits { Rows::From(0) } else { Rows::Select(&[]) };
+            return match input {
+                Input::Token(token) => self.batch_run(&[token], pos, want, None, obs),
+                Input::Embed(x) => self.batch_run(&[0], pos, want, Some(&Multimodal { pos: &[], embeds: &[(pos, x)] }), obs),
+            };
+        }
         let c = &self.config;
         let w = &self.weights;
         let s = &mut self.state;
@@ -2305,7 +2325,7 @@ impl Transformer {
         assert!(t > 0, "empty batch");
         assert!(start + t <= self.config.seq_len, "positions {start}..{} beyond seq_len {}", start + t, self.config.seq_len);
         if self.batch.cap < t {
-            self.batch = Batch::new(&self.config, t);
+            self.batch = Batch::new(&self.config, &self.weights, t);
         }
         let c = &self.config;
         let w = &self.weights;
@@ -2558,6 +2578,9 @@ impl Transformer {
             }
         }
 
+        if let Some(m) = &w.looped {
+            dory2::run(pool, c, m, s, b, start, t, obs);
+        }
         let cls = w.classifier.as_ref().unwrap_or(&w.token_embedding);
         let logits_from = match want {
             Rows::From(f) => f,

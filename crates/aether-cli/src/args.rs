@@ -49,6 +49,24 @@ impl Args {
         v.split(',').map(|s| s.trim().parse().unwrap_or_else(|_| self.fail(&format!("{flag} {v}: {s:?} is not a valid value")))).collect()
     }
 
+    /// `--loops N`, or llama.cpp's `--override-kv dory2.num_loops=int:N`:
+    /// the loops per token of a looped model. Other overrides are refused.
+    pub fn loops(&mut self, flag: &str) -> usize {
+        if flag == "--loops" {
+            return self.parse(flag);
+        }
+        let v = self.value(flag);
+        let mut loops = None;
+        for kv in v.split(',') {
+            match kv.split_once('=') {
+                Some(("dory2.num_loops", n)) => loops = n.strip_prefix("int:").and_then(|n| n.parse().ok()),
+                Some(("dory2.recurrent_kv_cache_mode", "str:per_loop")) => {}
+                _ => self.fail(&format!("{flag} {kv}: only dory2.num_loops=int:N can be overridden (and per_loop is the only KV cache mode)")),
+            }
+        }
+        loops.unwrap_or_else(|| self.fail(&format!("{flag} {v}: expected dory2.num_loops=int:N")))
+    }
+
     /// Exits with a usage error that names the subcommand.
     pub fn fail(&self, msg: &str) -> ! {
         eprintln!("aether {}: {msg} (aether {} --help lists the flags)", self.cmd, self.cmd);

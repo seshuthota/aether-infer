@@ -41,10 +41,23 @@ fn bad(msg: String) -> io::Error {
 
 /// Opens a GGUF file and builds the config and weights from it.
 pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weights, Gguf)> {
+    load_loops(path, max_seq, None)
+}
+
+/// [`load`] with the loops per token of a looped model (Dory2); `None` is
+/// the file's own count. A model without loops refuses a count.
+pub fn load_loops(path: impl AsRef<Path>, max_seq: usize, loops: Option<usize>) -> io::Result<(Config, Weights, Gguf)> {
     let g = Gguf::open(path.as_ref())?;
     let arch = g.get("general.architecture").and_then(Value::as_str).ok_or_else(|| bad("no general.architecture".into()))?;
+    if arch == "dory2" {
+        let (config, weights) = super::transformer::dory2::load(&g, max_seq, loops)?;
+        return Ok((config, weights, g));
+    }
+    if loops.is_some() {
+        return Err(bad(format!("a loop count is for looped models (dory2); {arch:?} has none")));
+    }
     let a = Arch::get(arch)
-        .ok_or_else(|| bad(format!("architecture {arch:?} is not supported ({})", Arch::all().map(|a| a.name).collect::<Vec<_>>().join(", "))))?;
+        .ok_or_else(|| bad(format!("architecture {arch:?} is not supported ({}, dory2)", Arch::all().map(|a| a.name).collect::<Vec<_>>().join(", "))))?;
     let key = |k: &str| g.get(&format!("{arch}.{k}"));
     let num = |k: &str| key(k).and_then(Value::as_u64).map(|v| v as usize).ok_or_else(|| bad(format!("missing {arch}.{k}")));
     let arr = |k: &str| key(k).and_then(Value::as_array);
@@ -136,7 +149,7 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
         if k_heads == 0 || !v_heads.is_multiple_of(k_heads) {
             return Err(bad(format!("Gated DeltaNet with {v_heads} v heads over {k_heads} q/k heads")));
         }
-        DeltaShape { heads: k_heads, v_heads, k_dim: num("ssm.state_size")?, v_dim: num("ssm.inner_size")? / v_heads }
+        DeltaShape { heads: k_heads, v_heads, k_dim: num("ssm.state_size")?, v_dim: num("ssm.inner_size")? / v_heads, householder: 1 }
     } else {
         DeltaShape::default()
     };
@@ -407,6 +420,7 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
                     },
                     out_proj: matrix(&format!("{p}.shortconv.out_proj.weight"), dim, dim)?,
                 }),
+                LayerKind::Mlp => unreachable!("only dory2 has layers without a mixer"),
             };
             Ok(LayerWeights {
                 attn_norm: required(&format!("{p}.attn_norm.weight"), dim)?,
@@ -487,6 +501,7 @@ pub fn load(path: impl AsRef<Path>, max_seq: usize) -> io::Result<(Config, Weigh
             }
             None => None,
         },
+        looped: None,
     };
     Ok((config, weights, g))
 }
@@ -973,7 +988,7 @@ pub(crate) mod tests {
         let Some(p) = crate::testutil::golden("gguf/Intern-Decision-0.8B-q8_0.gguf") else { return };
         let (c, w, _) = load(p, 1024).unwrap();
         assert_eq!((c.n_layers, c.dim, c.n_heads, c.n_kv_heads, c.head_dim, c.vocab_size), (24, 1024, 8, 2, 256, 248320));
-        assert_eq!(c.delta, DeltaShape { heads: 16, v_heads: 16, k_dim: 128, v_dim: 128 });
+        assert_eq!(c.delta, DeltaShape { heads: 16, v_heads: 16, k_dim: 128, v_dim: 128, householder: 1 });
         for l in 0..24 {
             let full = l % 4 == 3;
             assert_eq!(c.is_attention(l), full, "layer {l}");
@@ -1076,7 +1091,7 @@ pub(crate) mod tests {
         let (Some(p), Some(refp)) = (host_golden("gguf/Qwen3.5-2B-f32.gguf"), host_golden("qwen35-2b/ref.safetensors")) else { return };
         let (c, w, _) = load(p, 512).unwrap();
         assert_eq!((c.n_layers, c.dim, c.n_heads, c.n_kv_heads, c.head_dim, c.vocab_size), (24, 2048, 8, 2, 256, 248320));
-        assert_eq!(c.delta, DeltaShape { heads: 16, v_heads: 16, k_dim: 128, v_dim: 128 });
+        assert_eq!(c.delta, DeltaShape { heads: 16, v_heads: 16, k_dim: 128, v_dim: 128, householder: 1 });
         for l in 0..24 {
             assert_eq!(c.is_attention(l), l % 4 == 3, "layer {l}");
         }
@@ -1350,7 +1365,7 @@ pub(crate) mod tests {
         let Some(p) = host_golden("bonsai/Ternary-Bonsai-2-2B-Q2_0.gguf") else { return };
         let (c, w, _) = load(&p, 512).unwrap();
         assert_eq!((c.n_layers, c.dim, c.hidden_dim, c.head_dim, c.n_heads, c.n_kv_heads), (24, 2048, 6144, 256, 8, 2));
-        assert_eq!((c.rope_theta, c.mrope, c.delta), (1e7, [11, 11, 10], DeltaShape { heads: 16, v_heads: 16, k_dim: 128, v_dim: 128 }));
+        assert_eq!((c.rope_theta, c.mrope, c.delta), (1e7, [11, 11, 10], DeltaShape { heads: 16, v_heads: 16, k_dim: 128, v_dim: 128, householder: 1 }));
         assert_eq!(c.layers.iter().filter(|l| matches!(l, LayerKind::DeltaNet { .. })).count(), 18);
         assert!(c.q_gate && c.qk_norm && c.has_delta());
         assert_eq!(c.hadamard.as_ref().map(|h| h.block_size), Some(512));
@@ -1372,7 +1387,7 @@ pub(crate) mod tests {
         let Some(p) = host_golden("bonsai/Ternary-Bonsai-2-4B-Q2_0.gguf") else { return };
         let (c, w, _) = load(&p, 512).unwrap();
         assert_eq!((c.n_layers, c.dim, c.hidden_dim, c.head_dim, c.n_heads, c.n_kv_heads), (32, 2560, 9216, 256, 16, 4));
-        assert_eq!(c.delta, DeltaShape { heads: 16, v_heads: 32, k_dim: 128, v_dim: 128 });
+        assert_eq!(c.delta, DeltaShape { heads: 16, v_heads: 32, k_dim: 128, v_dim: 128, householder: 1 });
         assert!(c.hadamard.as_ref().is_some_and(|h| h.block_size == 512 && h.gdn_v_grouped));
         assert_eq!(c.layers.iter().filter(|l| matches!(l, LayerKind::DeltaNet { .. })).count(), 24);
         assert!(w.classifier.is_none() && w.token_embedding.format_name() == "q2_0");
@@ -1392,7 +1407,7 @@ pub(crate) mod tests {
         let Some(p) = host_golden("bonsai/Ternary-Bonsai-2-9B-Q2_0.gguf") else { return };
         let (c, w, _) = load(&p, 512).unwrap();
         assert_eq!((c.n_layers, c.dim, c.hidden_dim, c.head_dim, c.n_heads, c.n_kv_heads), (32, 4096, 12288, 256, 16, 4));
-        assert_eq!(c.delta, DeltaShape { heads: 16, v_heads: 32, k_dim: 128, v_dim: 128 });
+        assert_eq!(c.delta, DeltaShape { heads: 16, v_heads: 32, k_dim: 128, v_dim: 128, householder: 1 });
         assert!(c.hadamard.as_ref().is_some_and(|h| h.block_size == 4096 && h.gdn_v_grouped));
         assert!(w.classifier.as_ref().is_some_and(|w| w.format_name() == "q2_0"));
         drop((c, w));

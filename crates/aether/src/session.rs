@@ -393,8 +393,26 @@ impl Session {
         imatrix: Option<&Imatrix>,
         cores: Option<&[usize]>,
     ) -> io::Result<Session> {
-        let (config, weights, text) = if path.extension().is_some_and(|e| e == "gguf") {
-            let (config, weights, g) = gguf::load(path, max_seq)?;
+        Session::open_loops(path, l2c_tokenizer, max_seq, format, imatrix, cores, None)
+    }
+
+    /// [`Session::open_imatrix`] with the loops per token of a looped model
+    /// (see [`gguf::load_loops`]).
+    pub fn open_loops(
+        path: &Path,
+        l2c_tokenizer: Option<&Path>,
+        max_seq: usize,
+        format: Format,
+        imatrix: Option<&Imatrix>,
+        cores: Option<&[usize]>,
+        loops: Option<usize>,
+    ) -> io::Result<Session> {
+        let gguf_file = path.extension().is_some_and(|e| e == "gguf");
+        if loops.is_some() && !gguf_file {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "a loop count is for looped models (a dory2 GGUF)"));
+        }
+        let (config, weights, text) = if gguf_file {
+            let (config, weights, g) = gguf::load_loops(path, max_seq, loops)?;
             (config, weights, Text::from_gguf(&g)?)
         } else if path.is_dir() {
             let (config, weights) = hf::load(path, max_seq)?;

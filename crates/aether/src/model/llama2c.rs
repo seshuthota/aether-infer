@@ -156,7 +156,7 @@ pub fn load(path: impl AsRef<Path>) -> io::Result<(Config, Weights)> {
             }
         })
         .collect();
-    Ok((config, Weights { token_embedding: Weight::from(token_embedding), layers, final_norm, classifier, ple: None, experts: None }))
+    Ok((config, Weights { token_embedding: Weight::from(token_embedding), layers, final_norm, classifier, ple: None, experts: None, looped: None }))
 }
 
 struct Cursor<'a> {

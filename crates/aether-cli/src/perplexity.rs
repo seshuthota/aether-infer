@@ -33,6 +33,8 @@ Aether's own:
   --cores LIST                  the cores as a list (2-7)
   --kl-model PATH               KL against another model run here on the CPU
                                 (an f32 GGUF or the HF directory)
+  --loops N                     a looped model (Dory2): loops per token, 1 to 4 (default: the file's; also
+                                llama.cpp's --override-kv dory2.num_loops=int:N)
   --expert-cache MB             a mixture-of-experts model's experts read from
                                 the file through a cache of MB megabytes
   --expert-pack FILE            with --expert-cache: read them from FILE
@@ -73,6 +75,9 @@ pub fn main(items: Vec<String>) {
             "--kl-divergence-base" => base_file = Some(args.value(&flag).into()),
             "--kl-divergence" => kl = true,
             "--kl-model" => kl_model = Some(args.value(&flag).into()),
+            "--loops" | "--override-kv" => {
+                let _ = LOOPS.set(args.loops(&flag));
+            }
             "--expert-cache" => experts = Some(args.parse::<usize>(&flag) << 20),
             "--expert-pack" => {
                 let _ = PACK.set(args.value(&flag).into());
@@ -109,8 +114,11 @@ pub fn main(items: Vec<String>) {
     }
 }
 
+/// `--loops`, for every model the command opens.
+static LOOPS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
 fn open(path: &Path, ctx: usize, cores: &[usize]) -> Session {
-    Session::open(path, None, ctx, Format::F32, Some(cores)).unwrap_or_else(|e| crate::fail(path, e))
+    Session::open_loops(path, None, ctx, Format::F32, None, Some(cores), LOOPS.get().copied()).unwrap_or_else(|e| crate::fail(path, e))
 }
 
 /// `--decode`: [`rows`] runs one token at a time.

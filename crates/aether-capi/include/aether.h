@@ -141,6 +141,12 @@ int aether_open_kv(const char *path, const char *cores, uint32_t max_seq, int kv
 int aether_open_experts(const char *path, const char *cores, uint32_t max_seq, int kv_cache, uint64_t expert_cache_bytes,
                         const char *expert_pack, const char *expert_predictor, AetherSession **out);
 
+/* aether_open_kv for a looped model (Dory2), running its shared middle layers
+ * loops times a token: 1 to 4, 0 for the file's own count. More loops answer
+ * better and cost more time and KV cache per token. A count the model does not
+ * take, or any but 0 for a model without loops, is AETHER_ERR_LOAD. */
+int aether_open_loops(const char *path, const char *cores, uint32_t max_seq, int kv_cache, uint32_t loops, AetherSession **out);
+
 /* Writes the expert pack of the MoE model at path to out_path, for aether_open_experts' expert_pack: the
  * experts with each one's matrices side by side, so a cache miss is one read (8.2 GB for MiniCPM5 Q4_K_M; once,
  * offline or at install). AETHER_ERR_ARGUMENT for a model without experts, AETHER_ERR_LOAD on a read or write

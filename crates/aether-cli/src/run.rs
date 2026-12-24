@@ -56,6 +56,8 @@ Aether's own:
   --mmproj-gpu              the mmproj's encoders (images, audio) on the GPU, the LM on -dev
   --hide-reasoning          keep a <think> span out of the output
   --lookup K                prompt-lookup decoding with up to K draft tokens
+  --loops N                 a looped model (Dory2): loops per token, 1 to 4 (default: the file's; also
+                            llama.cpp's --override-kv dory2.num_loops=int:N)
   --expert-cache MB         a mixture-of-experts model (MiniCPM5): its experts read from the
                             file through a cache of MB megabytes (default: all mapped)
   --expert-pack FILE        with --expert-cache: read them from FILE (`aether pack-experts`), one read an expert
@@ -74,6 +76,7 @@ pub fn main(items: Vec<String>) {
     let mut last_n = 64i64;
     let (mut mmproj, mut image_files, mut image_max_tokens) = (None::<PathBuf>, Vec::<PathBuf>::new(), 256usize);
     let mut cache = CacheType::default();
+    let mut loops = None::<usize>;
     let mut experts = None::<usize>;
     let mut pack = None::<PathBuf>;
     let mut predictor = None::<PathBuf>;
@@ -115,6 +118,7 @@ pub fn main(items: Vec<String>) {
             "--draft-max" | "--draft" | "--draft-n" => opts.draft_k = args.parse(&flag),
             "--hide-reasoning" => opts.hide_think = true,
             "--lookup" => opts.lookup = args.parse(&flag),
+            "--loops" | "--override-kv" => loops = Some(args.loops(&flag)),
             "--expert-cache" => experts = Some(args.parse::<usize>(&flag) << 20),
             "--expert-pack" => pack = Some(args.value(&flag).into()),
             "--expert-predictor" => predictor = Some(args.value(&flag).into()),
@@ -173,6 +177,7 @@ pub fn main(items: Vec<String>) {
         expert_cache: experts,
         expert_pack: pack,
         expert_predictor: predictor,
+        loops,
         ..Default::default()
     };
     let model = Model::load(&model_path, &load).unwrap_or_else(|e| crate::die(e));

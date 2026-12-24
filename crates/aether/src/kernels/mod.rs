@@ -287,6 +287,65 @@ pub fn delta_rule_step(state: &mut [f32], q: &[f32], k: &[f32], v: &[f32], decay
     }
 }
 
+/// `x = max(x, 0)²` in place (squared ReLU).
+pub fn relu2_inplace(x: &mut [f32]) {
+    for v in x {
+        let r = v.max(0.0);
+        *v = r * r;
+    }
+}
+
+/// One token of the gated delta *product* rule for one head: as
+/// [`delta_rule_step`], with `n` updates per token, each with its own key,
+/// value and β, before the one read:
+///
+/// ```text
+/// S ← decay · S
+/// for j in 0..n:  S ← S + k_j (β_j (v_j − Sᵀk_j))ᵀ
+/// out = Sᵀq
+/// ```
+///
+/// The state is walked `n + 1` times: each walk applies one update and
+/// recalls the next key (the last one reads `q`).
+#[allow(clippy::too_many_arguments)]
+pub fn delta_product_step<'a>(
+    state: &mut [f32],
+    q: &[f32],
+    n: usize,
+    key: impl Fn(usize) -> &'a [f32],
+    value: impl Fn(usize) -> &'a [f32],
+    beta: impl Fn(usize) -> f32,
+    decay: f32,
+    out: &mut [f32],
+) {
+    let vd = out.len();
+    assert_eq!(state.len(), q.len() * vd);
+    assert!(vd <= 256 && n > 0, "v heads wider than 256");
+    let (mut delta, mut recall) = ([0f32; 256], [0f32; 256]);
+    let (delta, recall) = (&mut delta[..vd], &mut recall[..vd]);
+    for (row, &k0) in state.chunks_exact_mut(vd).zip(key(0)) {
+        for (s, r) in row.iter_mut().zip(recall.iter_mut()) {
+            *s *= decay;
+            *r += *s * k0;
+        }
+    }
+    for j in 0..n {
+        let b = beta(j);
+        for ((d, r), &v) in delta.iter_mut().zip(recall.iter_mut()).zip(value(j)) {
+            *d = (v - *r) * b;
+            *r = 0.0;
+        }
+        let next = if j + 1 < n { key(j + 1) } else { q };
+        for ((row, &kj), &x) in state.chunks_exact_mut(vd).zip(key(j)).zip(next) {
+            for ((s, &d), r) in row.iter_mut().zip(delta.iter()).zip(recall.iter_mut()) {
+                *s += kj * d;
+                *r += *s * x;
+            }
+        }
+    }
+    out.copy_from_slice(recall);
+}
+
 /// [`short_conv_step`] for `t` consecutive tokens.
 pub fn short_conv_rows(u: &[f32], weight: &[f32], state: &mut [f32], dim: usize, width: usize, out: &mut [f32], t: usize) {
     assert_eq!((u.len(), out.len()), (t * dim, t * dim));

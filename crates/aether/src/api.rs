@@ -321,6 +321,13 @@ pub struct LoadOptions {
     /// file that is not a predictor of this model is [`ErrorKind::Load`];
     /// without an expert cache it is [`ErrorKind::InvalidInput`].
     pub expert_predictor: Option<PathBuf>,
+    /// For a looped model (Dory2) on the CPU: how many times a token runs
+    /// the model's shared middle layers, 1 to 4 (`None`: the file's own
+    /// count, 4 for Dory2.0-4B; NVIDIA recommends 2). More loops answer
+    /// better and cost more time and KV cache per token. A count the model
+    /// does not take, or any for a model without loops, is
+    /// [`ErrorKind::Load`].
+    pub loops: Option<usize>,
 }
 
 impl Default for LoadOptions {
@@ -339,6 +346,7 @@ impl Default for LoadOptions {
             expert_cache: None,
             expert_pack: None,
             expert_predictor: None,
+            loops: None,
         }
     }
 }
@@ -3128,7 +3136,7 @@ impl Session {
         }
         let speculative = opts.lookup > 0 || self.draft.is_some();
         if speculative && self.engine.config().has_delta() {
-            return Err(Error::unsupported("lookup and draft models need a state that rolls back; Gated DeltaNet layers (Qwen3.5) keep none"));
+            return Err(Error::unsupported("lookup and draft models need a state that rolls back; Gated DeltaNet layers (Qwen3.5, Dory2) keep none"));
         }
         let text = Arc::clone(&self.shared.text);
         // Lookup and draft models check drafts against the plain
@@ -3774,7 +3782,7 @@ fn load_engine(path: &Path, opts: &LoadOptions) -> Result<Engine, Error> {
                 Some(p) => Some(crate::format::imatrix::Imatrix::open(p).map_err(|e| Error::load(p, e))?),
                 None => None,
             };
-            let mut s = CpuSession::open_imatrix(path, opts.l2c_tokenizer.as_deref(), opts.context, opts.format, imatrix.as_ref(), cores.as_deref())
+            let mut s = CpuSession::open_loops(path, opts.l2c_tokenizer.as_deref(), opts.context, opts.format, imatrix.as_ref(), cores.as_deref(), opts.loops)
                 .map_err(|e| Error::load(path, e))?;
             kv_fits(&s.model.config, opts.kv_cache)?;
             s.model.set_kv_type(opts.kv_cache);
@@ -3944,7 +3952,7 @@ fn render_chat(text: &Text, audio: bool, messages: &[Message], tools: &[Tool], t
         return Ok(crate::chat::lfm3_audio_messages(messages, prefill));
     }
     text.render_chat(messages, tools, thinking.unwrap_or(text.thinks_by_default())).ok_or_else(|| match text.chat_template() {
-        Some(_) => Error::unsupported("this model's chat template is not one the engine renders (ChatML, Qwen3.5, LFM3, Gemma 3, Gemma 4)"),
+        Some(_) => Error::unsupported("this model's chat template is not one the engine renders (ChatML, Qwen3.5, LFM3, Gemma 3, Gemma 4, Dory2)"),
         None => Error::unsupported("this model has no chat template"),
     })
 }

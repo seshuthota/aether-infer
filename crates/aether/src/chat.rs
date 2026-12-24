@@ -38,6 +38,8 @@ pub enum ChatTemplate {
     Llama3,
     /// MiniCPM5's ChatML with a reasoning block ([`minicpm5_messages`]).
     MiniCpm5,
+    /// Dory2's ChatML with a reasoning block ([`dory2_messages`]).
+    Dory2,
     /// A template the engine does not render: rendering it as ChatML would
     /// give the model text it was never trained on, so chat is refused
     /// instead.
@@ -66,6 +68,10 @@ impl ChatTemplate {
         // (`<think>\n`), where Qwen3's leaves that to the model.
         if t.contains("enable_thinking is false") && t.contains("{{- '<think>\\n' }}") {
             return ChatTemplate::MiniCpm5;
+        }
+        // Dory2's generation prompt, with the reasoning off.
+        if t.contains("<|im_start|>assistant\\n<think></think>") {
+            return ChatTemplate::Dory2;
         }
         // Qwen3 and Qwen3.5 differ in the reasoning block's default: Qwen3
         // writes it unless `enable_thinking` is false, Qwen3.5 only when it
@@ -133,10 +139,10 @@ impl ChatTemplate {
         }
     }
 
-    /// Whether the template reasons unless told not to (LFM3, Qwen3 and
-    /// MiniCPM5 do; Qwen3.5's `enable_thinking` is off unless set).
+    /// Whether the template reasons unless told not to (LFM3, Qwen3,
+    /// MiniCPM5 and Dory2 do; Qwen3.5's `enable_thinking` is off unless set).
     pub fn thinks_by_default(&self) -> bool {
-        matches!(self, ChatTemplate::Lfm3 | ChatTemplate::Qwen3 | ChatTemplate::MiniCpm5)
+        matches!(self, ChatTemplate::Lfm3 | ChatTemplate::Qwen3 | ChatTemplate::MiniCpm5 | ChatTemplate::Dory2)
     }
 
     /// The conversation in this template, ready for the assistant's next
@@ -151,6 +157,7 @@ impl ChatTemplate {
             ChatTemplate::Lfm3 => lfm3_messages(messages, tools, thinking),
             ChatTemplate::Llama3 => llama3_messages(messages, tools),
             ChatTemplate::MiniCpm5 => minicpm5_messages(messages, thinking),
+            ChatTemplate::Dory2 => dory2_messages(messages, thinking),
             ChatTemplate::Unsupported => return None,
         })
     }
@@ -594,6 +601,40 @@ pub fn minicpm5_messages(messages: &[Message], thinking: bool) -> String {
     }
     s.push_str("<|im_start|>assistant\n");
     s.push_str(if thinking { "<think>\n" } else { "<think>\n\n</think>\n\n" });
+    s
+}
+
+/// Dory2's template without tools (checked against its Jinja,
+/// `tools/gen_dory2_golden.py`): ChatML that always opens with a system turn,
+/// empty when the conversation has none. An assistant message is trimmed and
+/// starts with a reasoning block, `<think></think>` if it has none; before
+/// the last user message only the answer after the block is kept.
+pub fn dory2_messages(messages: &[Message], thinking: bool) -> String {
+    let mut s = String::new();
+    if messages.first().is_none_or(|m| m.role != Role::System) {
+        s.push_str("<|im_start|>system\n<|im_end|>\n");
+    }
+    let last_user = messages.iter().rposition(|m| m.role == Role::User);
+    for (i, m) in messages.iter().enumerate() {
+        let content = m.content.as_str();
+        match m.role {
+            Role::System | Role::User => s.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", m.role.name(), content)),
+            Role::Tool => tool_response(&mut s, messages, i, content, true),
+            Role::Assistant => {
+                let (open, close) = (content.contains("<think>"), content.contains("</think>"));
+                let text = if !open && !close {
+                    format!("<think></think>{content}")
+                } else if open && close && last_user.is_some_and(|u| i < u) {
+                    format!("<think></think>{}", content.rsplit_once("</think>").map_or("", |(_, a)| a))
+                } else {
+                    content.to_string()
+                };
+                s.push_str(&format!("<|im_start|>assistant\n{}<|im_end|>\n", text.trim()));
+            }
+        }
+    }
+    s.push_str("<|im_start|>assistant\n");
+    s.push_str(if thinking { "<think>\n" } else { "<think></think>" });
     s
 }
 
@@ -1521,6 +1562,7 @@ pub(crate) mod tests {
             ("gguf/Llama-3.2-1B-Instruct-Q8_0.gguf", "llama3.2-1b/chat_multiturn.jsonl", 8),
             ("gguf/Supra2.5-65M-fixed.Q8_0.gguf", "supra2.5/chat_multiturn.jsonl", 8),
             ("../hostdata/minicpm5/gguf/MiniCPM5-15B-A2.5B-Q4_K_M.gguf", "minicpm5/chat_multiturn.jsonl", 8),
+            ("dory2/Dory2.0-4B-Q4_K_M.gguf", "dory2/chat_multiturn.jsonl", 16),
             // Gemma 3's template refuses two assistant messages in a row.
             ("gguf/Gemma-3-270M-it-Q8_0.gguf", "gemma3/chat_multiturn.jsonl", 7),
         ] {
@@ -1623,6 +1665,7 @@ pub(crate) mod tests {
             ("gguf/LFM3-1.7B-Q4_K_M.gguf", ChatTemplate::Lfm3),
             ("gguf/Llama-3.2-1B-Instruct-Q8_0.gguf", ChatTemplate::Llama3),
             ("../hostdata/minicpm5/gguf/MiniCPM5-15B-A2.5B-Q4_K_M.gguf", ChatTemplate::MiniCpm5),
+            ("dory2/Dory2.0-4B-Q4_K_M.gguf", ChatTemplate::Dory2),
         ];
         for (gguf, want) in cases {
             let Some(gguf) = crate::testutil::optional_golden(gguf) else { continue };

@@ -61,6 +61,8 @@ llama-server's flags:
   -c, --ctx-size N          context positions of each slot (default 4096; 0 = the model's own)
   -ctk, --cache-type-k T    KV cache format on the CPU: f32 (default), f16 or q8_0
   -ctv, --cache-type-v T    the same as -ctk (keys and values share one format)
+  --loops N                 a looped model (Dory2): loops per token, 1 to 4 (default: the file's; also
+                            llama.cpp's --override-kv dory2.num_loops=int:N)
   --mmproj FILE             a vision encoder: /v1/chat/completions (LFM3-VL) or /v1/decide
                             (Intern-Decision) then takes images, as data URLs; or
                             LFM3-Audio's audio mmproj: the audio endpoints transcribe and
@@ -156,6 +158,7 @@ pub fn main(items: Vec<String>) {
     let (mut tts, mut tts_load) = (None::<PathBuf>, SynthesizerOptions::default());
     let mut defaults = GenerateOptions::default();
     let mut cache = CacheType::default();
+    let mut loops = None::<usize>;
     while let Some(flag) = args.next() {
         if dev.take(&flag, &mut args) || cache.take(&flag, &mut args) || args.ignored(&flag) || ignored(&flag, &mut args) {
             continue;
@@ -177,6 +180,7 @@ pub fn main(items: Vec<String>) {
             }
             "-np" | "--parallel" => parallel = args.parse(&flag),
             "-c" | "--ctx-size" => ctx = args.parse(&flag),
+            "--loops" | "--override-kv" => loops = Some(args.loops(&flag)),
             "--mmproj" => mmproj = Some(args.value(&flag).into()),
             "--image-max-tokens" => image_max_tokens = args.parse(&flag),
             "--whisper" => whisper = Some(args.value(&flag).into()),
@@ -234,6 +238,7 @@ pub fn main(items: Vec<String>) {
         image_max_tokens,
         encoders_on_gpu: dev.mmproj_gpu,
         kv_cache: cache.get(&args, KvCache::F32),
+        loops,
         ..Default::default()
     };
     let model = Model::load(&model_path, &load).unwrap_or_else(|e| crate::die(e));

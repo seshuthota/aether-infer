@@ -2,7 +2,8 @@
 general category L (letters: Lu, Ll, Lt, Lm, Lo), i.e. regex `\\p{L}`, of
 category M (marks: Mn, Mc, Me, `\\p{M}`, which Qwen3.5's pre-tokenizer joins
 to letters), and the data for NFC normalization (Qwen's tokenizer normalizes
-to NFC).
+to NFC), and of the cased letters (Ll; Lu and Lt), which Dory2's
+pre-tokenizer splits words at.
 
     python3.14 -I tools/gen_unicode_tables.py crates/aether/src/tokenizer/unicode_tables.rs
 
@@ -46,10 +47,10 @@ def nfc_tables():
     return ccc, decomp, sorted(compose)
 
 
-def category_ranges(prefix):
+def category_ranges(*prefixes):
     ranges = []
     for cp in range(0x110000):
-        if unicodedata.category(chr(cp)).startswith(prefix):
+        if unicodedata.category(chr(cp)).startswith(prefixes):
             if ranges and ranges[-1][1] == cp - 1:
                 ranges[-1][1] = cp
             else:
@@ -74,6 +75,10 @@ def main():
     lines += ["/// Inclusive code-point ranges of general category M (`\\p{M}`), sorted.", "pub const MARK: &[(u32, u32)] = &["]
     lines += [f"    (0x{a:04X}, 0x{b:04X})," for a, b in marks]
     lines += ["];", ""]
+    for name, what, cats in [("LOWER", "Ll", ("Ll",)), ("UPPER", "Lu or Lt", ("Lu", "Lt"))]:
+        lines += [f"/// Inclusive code-point ranges of general category {what}, sorted.", f"pub const {name}: &[(u32, u32)] = &["]
+        lines += [f"    (0x{a:04X}, 0x{b:04X})," for a, b in category_ranges(*cats)]
+        lines += ["];", ""]
     ccc, decomp, compose = nfc_tables()
     lines += ["/// (code point, canonical combining class) for every class ≠ 0, sorted.", "pub const CCC: &[(u32, u8)] = &["]
     lines += [f"    (0x{a:04X}, {k})," for a, k in ccc]
