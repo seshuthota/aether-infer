@@ -35,6 +35,7 @@
 
 use super::*;
 use crate::format::gguf::{Gguf, Value};
+use crate::kernels::columns::{Active, Columns};
 use crate::model::gguf::{matrix, vector};
 
 /// A Gated DeltaProduct layer: Gated DeltaNet with `householder` updates of
@@ -67,7 +68,14 @@ pub struct Gdp {
 pub enum Body {
     Attention(AttentionWeights),
     Gdp(Gdp),
-    Mlp { up: Weight, down: Weight },
+    Mlp { up: Weight, down: Down },
+}
+
+/// An MLP's second matrix. Its input is mostly zeros (squared ReLU), so a
+/// quantized one is stored by column to read only the columns it needs.
+pub enum Down {
+    Rows(Weight),
+    Columns(Columns),
 }
 
 pub struct Layer {
@@ -148,7 +156,13 @@ impl Looped {
                         out: g(p.out, d.value_dim(), "ssm_out"),
                         ..p
                     }),
-                    Body::Mlp { up, down } => Body::Mlp { up: g(up, dim, "ffn_up"), down: g(down, c.hidden_dim, "ffn_down") },
+                    Body::Mlp { up, down } => {
+                        let down = match down {
+                            Down::Rows(w) => Down::Rows(g(w, c.hidden_dim, "ffn_down")),
+                            by_column => by_column,
+                        };
+                        Body::Mlp { up: g(up, dim, "ffn_up"), down }
+                    }
                 };
                 let adapter = l.adapter.map(|(b, a)| (g(b, dim, "loop_adapter_down"), g(a, rank, "loop_adapter_up")));
                 Layer { norm: l.norm, body, adapter }
@@ -157,12 +171,34 @@ impl Looped {
         Looped { layers, update: f(self.update, dim, "state_update.weight"), ..self }
     }
 
+    /// Turns the MLPs' second matrices of up to six bits to
+    /// [`Down::Columns`] (`AETHER_DOWN_ROWS=1` leaves them as they are).
+    pub(super) fn down_by_column(&mut self, c: &Config) {
+        if std::env::var_os("AETHER_DOWN_ROWS").is_some_and(|v| v == "1") {
+            return;
+        }
+        for l in &mut self.layers {
+            let Body::Mlp { down, .. } = &mut l.body else { continue };
+            if let Down::Rows(w @ (Weight::Q4_K(_) | Weight::Q6_K(_) | Weight::Q4_0(_) | Weight::Q5_0(_))) = &*down
+                && Columns::fits(c.dim, c.hidden_dim)
+            {
+                *down = Down::Columns(Columns::new(c.dim, c.hidden_dim, &|r, o| w.row_f32(r, o)));
+            }
+        }
+    }
+
     pub(super) fn bytes(&self) -> usize {
         let layer = |l: &Layer| {
             let body = match &l.body {
                 Body::Attention(a) => a.wq.bytes() + a.wo.bytes() + a.kv().map_or(0, |(k, v)| k.bytes() + v.bytes()),
                 Body::Gdp(p) => [&p.q, &p.k, &p.v, &p.z, &p.a, &p.b, &p.out].iter().map(|w| w.bytes()).sum::<usize>() + p.taps.len() * 4,
-                Body::Mlp { up, down } => up.bytes() + down.bytes(),
+                Body::Mlp { up, down } => {
+                    up.bytes()
+                        + match down {
+                            Down::Rows(w) => w.bytes(),
+                            Down::Columns(c) => c.bytes(),
+                        }
+                }
             };
             body + l.norm.len() * 4 + l.adapter.as_ref().map_or(0, |(b, a)| b.bytes() + a.bytes())
         };
@@ -302,7 +338,7 @@ pub(crate) fn load(g: &Gguf, max_seq: usize, loops: Option<usize>) -> io::Result
                     k_norm: None,
                     gate: None,
                 }),
-                LayerKind::Mlp => Body::Mlp { up: m("ffn_up", hidden, dim)?, down: m("ffn_down", dim, hidden)? },
+                LayerKind::Mlp => Body::Mlp { up: m("ffn_up", hidden, dim)?, down: Down::Rows(m("ffn_down", dim, hidden)?) },
                 _ => {
                     let (cd, n) = (delta.conv_dim(), delta.householder);
                     let conv = crate::model::gguf::floats(g, &format!("{p}.ssm_conv1d.weight"), cd * width)?;
@@ -444,13 +480,15 @@ pub(super) struct LoopBatch {
     rate: AlignedBuf,
     /// `B x~`: `[cap, rank]`.
     low: AlignedBuf,
+    /// The nonzero MLP activations of each token.
+    active: Vec<Active>,
 }
 
 impl LoopBatch {
     pub(super) fn new(w: &Weights, c: &Config, cap: usize) -> LoopBatch {
         let (dim, rank) = w.looped.as_ref().map_or((0, 0), |l| (c.dim, l.rank));
         let z = |n: usize| AlignedBuf::zeros(cap * n);
-        LoopBatch { h: z(dim), state: z(dim), rate: z(dim), low: z(rank) }
+        LoopBatch { h: z(dim), state: z(dim), rate: z(dim), low: z(rank), active: vec![Active::default(); if w.looped.is_some() { cap } else { 0 }] }
     }
 }
 
@@ -500,7 +538,10 @@ pub(super) fn run<O: Observer>(pool: Option<&ThreadPool>, c: &Config, m: &Looped
                 let h = &mut b.hb[..t * c.hidden_dim];
                 k::linear_batch_on(pool, h, &b.xb[..n], up, t);
                 par_chunks_mut(pool, h, c.hidden_dim, &|_, r| k::relu2_inplace(r));
-                k::linear_batch_on(pool, &mut b.xb2[..n], h, down, t);
+                match down {
+                    Down::Rows(w) => k::linear_batch_on(pool, &mut b.xb2[..n], h, w, t),
+                    Down::Columns(m) => m.mul(pool, &mut b.xb2[..n], h, t, &mut b.lp.active),
+                }
             }
         }
         let out = &b.xb2;

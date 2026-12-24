@@ -5,6 +5,7 @@
 //! On AArch64 the hot ops dispatch to `neon`; elsewhere (the x86 host that
 //! runs `cargo test` without a phone) they fall back to `scalar`.
 
+pub mod columns;
 #[cfg(feature = "hexagon")]
 pub mod hexagon;
 pub mod kv;

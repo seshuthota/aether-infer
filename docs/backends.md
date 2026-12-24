@@ -35,6 +35,13 @@ In the C ABI that is `AETHER_ERR_UNSUPPORTED`, in the AAR an
   load time (with an importance matrix if given).
 - **Memory.** GGUF weights are memory-mapped, not copied; repacked layouts
   (four rows interleaved for `sdot` / `smmla`) are built once at load.
+- **Loops** (Dory2.0-4B, CPU only). The model runs its 24 middle layers 1
+  to 4 times a token: `LoadOptions::loops`, `--loops N` (or llama.cpp's
+  `--override-kv dory2.num_loops=int:N`), `aether_open_loops`. The file's
+  own count is 4; NVIDIA recommends 2. More loops answer better, and cost
+  time and KV cache per token (52, 76, 100 or 124 layers). The KV cache is
+  kept per loop (llama.cpp's `per_loop`). Lookup and draft models are not
+  supported, nor are tools in chat.
 - **Mixture of experts** (MiniCPM5-15B-A2.5B, CPU only).
   `LoadOptions::expert_cache` (bytes; `aether run`, `bench` and `perplexity --expert-cache MB`,
   `aether_open_experts`) reads the routed experts (8.2 GB of the 9.1 GB

@@ -38,6 +38,7 @@ cc -O2 -Icrates/aether-capi/include app.c -Ltarget/release -laether
 | `aether_open(path, cores, max_seq, &s)` | load on the CPU (`cores` e.g. `"2-7"`, or NULL) |
 | `aether_open_kv(path, cores, max_seq, kv_cache, &s)` | `aether_open` with the KV cache's format, `AETHER_KV_F32` or `AETHER_KV_F16` (half the cache's memory) |
 | `aether_open_experts(path, cores, max_seq, kv_cache, expert_cache_bytes, expert_pack, &s)` | `aether_open_kv` for a mixture-of-experts model (MiniCPM5) with its experts read through a cache of that many bytes (0: all mapped), from the model file or its expert pack (`NULL`: the file) ([backends.md](backends.md)) |
+| `aether_open_loops(path, cores, max_seq, kv_cache, loops, &s)` | `aether_open_kv` for a looped model (Dory2) with its loops per token, 1 to 4 (0: the file's own count) ([backends.md](backends.md)) |
 | `aether_pack_experts(path, out_path)` | writes a MoE model's expert pack: each expert's matrices side by side, one read an expert |
 | `aether_expert_cache_stats(s, &stats)` | the expert cache's hits, misses, read-ahead (and how much of it was dropped unread), bytes read and time spent waiting for experts (`AetherExpertStats`) |
 | `aether_open_gpu(path, cores, max_seq, &s)` | load for the GPU; with `cores`, prompts on the CPU |
