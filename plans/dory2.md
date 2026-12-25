@@ -78,14 +78,22 @@ Tried on `ffn_down` and dropped, us a vector at one token against 170: tiles
 of 64 rows 186, of 256 rows 185, tiles of 64 with a steady prefetch 12
 columns ahead 201.
 
-What is left of decode is reading weights. The file keeps 13 of the 23 GDP
-`attn_v` matrices, and the output matrix, in Q6_K. Requantized to Q4_K at load as an experiment (no importance matrix; not in the code):
+Release build, `aether bench`, prompt 256 / decode 64: 73.9 / 26.8 tok/s at 1
+loop, 51.5 / 18.2 at 2, 28.8 / 10.0 at 4 (63.2 / 21.4, 41.8 / 14.3 and 24.4 /
+8.7 before the work on speed).
 
-| Q4_K instead of Q6_K | Decode | Perplexity, 8 chunks |
-| --- | --- | --- |
-| none | 17.5 | 7.1450 |
-| `attn_v` | 17.8 | 7.1483 |
-| `attn_v` and output | **18.9** | 7.1860 |
+What is left of decode is reading weights. The usual Q4_K_M keeps 13 of the 23
+GDP `attn_v` matrices, and the output matrix, in Q6_K. All of them in Q4_K,
+from NVIDIA's BF16 with the GGUF repository's importance matrix (`aether
+quantize --imatrix … --tensor-type attn_v=q4_k --output-tensor-type q4_k …
+Q4_K_M`; six `ffn_down` in Q6_K as in the repository's file):
+
+| File | Size | Decode, 2 loops | Perplexity, 20 chunks |
+| --- | --- | --- | --- |
+| Q8_0 | 4.39 GB | | 6.884 |
+| Q4_K_M | 2.69 GB | 17.7 | 6.902 |
+| `attn_v` and output in Q4_K, imatrix | 2.49 GB | **19.1** | 6.988 |
+| the same without the imatrix | 2.49 GB | | 6.999 |
 
 ## Checks
 
@@ -94,8 +102,25 @@ What is left of decode is reading weights. The file keeps 13 of the 23 GDP
   against flash-linear-attention, prefill against decode.
 - `dory2_ppl` (ignored): perplexity as `llama-perplexity` measures it.
 
+Against llama.cpp's implementation, without running it: the GGUF repository
+publishes the importance matrix of each 500 chunks of its calibration text,
+with the mean and mean square of every input of 307 matrices, made with a
+llama.cpp fork from a Q8_0 file at 2 loops. Our means over the first 20 chunks
+of the same text, from a Q8_0 file (1 − cosine, average over the layers),
+beside what sampling 20 chunks for 500 gives, taken from two of its own parts:
+
+| Input of | Ours against theirs | Expected of sampling |
+| --- | --- | --- |
+| `attn_q` (every mixer's input) | 0.014 | 0.016 |
+| `ssm_out` | 0.028 | 0.033 |
+| `ffn_up` | 0.020 | 0.020 |
+| `ffn_down` | 0.041 | 0.048 |
+| `attn_output` | 0.022 | 0.029 |
+
+So the forward pass agrees with theirs as closely as this can tell. From the
+Q4_K_M file `attn_output` is at 0.052: its quantization, not the code.
+
 Perplexity of Q4_K_M at 2 loops, 512 tokens a chunk, 50 chunks of the GGUF
 repository's `calib_holdout.txt`: 7.06 +/- 0.19. The repository gives 5.94 for
-BF16 and does not name its text, so the two may not be comparable; a small
-error of ours is not ruled out. An exact check needs llama.cpp's fork on the
-same text, and has not been made.
+BF16 and does not name its text; with the check above, another text is the
+likely reason.
