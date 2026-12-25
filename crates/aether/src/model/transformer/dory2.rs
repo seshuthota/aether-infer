@@ -130,9 +130,68 @@ pub struct Looped {
     n_input: usize,
     n_recurrent: usize,
     rank: usize,
+    /// The prompt's products on the DSP.
+    #[cfg(feature = "hexagon")]
+    dsp: Option<super::dory2_dsp::Products>,
+}
+
+/// A layer's products by where they are in the layer (`dory2_dsp`).
+#[derive(Clone, Copy)]
+enum At {
+    Input,
+    Output,
+    Low,
+    High,
 }
 
 impl Looped {
+    #[cfg(feature = "hexagon")]
+    pub(super) fn update(&self) -> &Weight {
+        &self.update
+    }
+
+    /// Copies the products' matrices to the DSP, if the experiment is on;
+    /// before [`Looped::down_by_column`] and the repacking.
+    #[cfg(feature = "hexagon")]
+    pub(super) fn load_dsp(&mut self, c: &Config) {
+        if super::dory2_dsp::wanted().is_some() {
+            let t0 = std::time::Instant::now();
+            match super::dory2_dsp::Products::new(self, c, self.rank) {
+                Ok(p) => self.dsp = Some(p),
+                Err(e) => eprintln!("dory2: the prompt stays on the CPU: {e}"),
+            }
+            eprintln!("dory2: matrices on the DSP in {:.1} s", t0.elapsed().as_secs_f64());
+        }
+    }
+
+    /// The products of `ws` over `x`: layer `l`'s at `at` (`None`: the state
+    /// update's), on the DSP for a prompt when they are there.
+    #[allow(clippy::too_many_arguments, unused_variables)]
+    fn products(&self, pool: Option<&ThreadPool>, l: Option<usize>, at: At, outs: &mut [&mut [f32]], x: &[f32], ws: &[&Weight], t: usize) {
+        #[cfg(feature = "hexagon")]
+        if let Some(d) = &self.dsp
+            && t >= super::dory2_dsp::MIN_TOKENS
+        {
+            let slot = match (l, at) {
+                (None, _) => &d.update,
+                (Some(l), At::Input) => &d.layers[l].input,
+                (Some(l), At::Output) => &d.layers[l].output,
+                (Some(l), At::Low) => &d.layers[l].low,
+                (Some(l), At::High) => &d.layers[l].high,
+            };
+            return d.run(pool, slot, outs, x, t);
+        }
+        k::linear_many_batch_on(pool, outs, x, ws, t);
+    }
+
+    /// Whether a pass of `t` tokens has its products on the DSP.
+    #[allow(unused_variables)]
+    fn on_dsp(&self, t: usize) -> bool {
+        #[cfg(feature = "hexagon")]
+        return self.dsp.is_some() && t >= super::dory2_dsp::MIN_TOKENS;
+        #[cfg(not(feature = "hexagon"))]
+        false
+    }
     /// The loops per token that `c`, a config of this model, runs.
     pub fn loops(&self, c: &Config) -> usize {
         (c.n_layers - self.layers.len()) / self.n_recurrent + 1
@@ -500,6 +559,8 @@ pub(crate) fn load(g: &Gguf, max_seq: usize, loops: Option<usize>) -> io::Result
             n_input,
             n_recurrent,
             rank,
+            #[cfg(feature = "hexagon")]
+            dsp: None,
         }),
     };
     Ok((config, weights))
@@ -545,6 +606,8 @@ pub(super) fn run<O: Observer>(pool: Option<&ThreadPool>, c: &Config, m: &Looped
     let loops = m.loops(c);
     let plan = &m.plans[loops - 1];
     let looped = m.n_input..m.n_input + loops * m.n_recurrent;
+    #[cfg(feature = "hexagon")]
+    let (t0, mut kinds) = (std::time::Instant::now(), [0f64; 3]);
     for (l, step) in plan.steps.iter().enumerate() {
         let at = looped.contains(&l).then(|| ((l - m.n_input) / m.n_recurrent, (l - m.n_input) % m.n_recurrent));
         if let Some((i, 0)) = at {
@@ -565,24 +628,30 @@ pub(super) fn run<O: Observer>(pool: Option<&ThreadPool>, c: &Config, m: &Looped
                 });
                 if let Some((down, up)) = &layer.adapter {
                     let low = &mut b.lp.low[..t * m.rank];
-                    k::linear_batch_on(pool, low, &b.xb[..n], down, t);
+                    m.products(pool, Some(step.layer), At::Low, &mut [&mut *low], &b.xb[..n], &[down], t);
                     for r in low.chunks_exact_mut(m.rank) {
                         r.iter_mut().zip(md.gate.iter()).for_each(|(v, g)| *v *= g);
                     }
-                    k::linear_batch_on(pool, &mut b.xb2[..n], low, up, t);
+                    m.products(pool, Some(step.layer), At::High, &mut [&mut b.xb2[..n]], low, &[up], t);
                     let d = &b.xb2;
                     par_chunks_mut(pool, &mut b.xb[..n], dim, &|i, o| k::add_inplace(o, &d[i * dim..(i + 1) * dim]));
                 }
             }
         }
 
+        #[cfg(feature = "hexagon")]
+        let t1 = std::time::Instant::now();
         match &layer.body {
-            Body::Attention(a) => attend(pool, c, s, b, l, a, start, t),
-            Body::Gdp(p) => gdp(pool, c, s, b, l, p, t),
+            Body::Attention(a) => attend(pool, c, m, step.layer, s, b, l, a, start, t),
+            Body::Gdp(p) => gdp(pool, c, m, step.layer, s, b, l, p, t),
             Body::Mlp { up, down } => {
                 let h = &mut b.hb[..t * c.hidden_dim];
-                k::linear_batch_on(pool, h, &b.xb[..n], up, t);
+                m.products(pool, Some(step.layer), At::Input, &mut [&mut *h], &b.xb[..n], &[up], t);
                 match down {
+                    _ if m.on_dsp(t) && std::env::var_os("AETHER_DORY2_DOWN_CPU").is_none() => {
+                        par_chunks_mut(pool, h, c.hidden_dim, &|_, r| k::relu2_inplace(r));
+                        m.products(pool, Some(step.layer), At::Output, &mut [&mut b.xb2[..n]], h, &[], t);
+                    }
                     Down::Rows(w) => {
                         par_chunks_mut(pool, h, c.hidden_dim, &|_, r| k::relu2_inplace(r));
                         k::linear_batch_on(pool, &mut b.xb2[..n], h, w, t);
@@ -590,6 +659,14 @@ pub(super) fn run<O: Observer>(pool: Option<&ThreadPool>, c: &Config, m: &Looped
                     Down::Columns(m) => m.mul_relu2(pool, &mut b.xb2[..n], h, t, &mut b.lp.active),
                 }
             }
+        }
+        #[cfg(feature = "hexagon")]
+        {
+            kinds[match &layer.body {
+                Body::Attention(_) => 0,
+                Body::Gdp(_) => 1,
+                Body::Mlp { .. } => 2,
+            }] += t1.elapsed().as_secs_f64() * 1e3;
         }
         let out = &b.xb2;
         par_chunks_mut(pool, &mut b.x[..n], dim, &|i, x| {
@@ -613,6 +690,20 @@ pub(super) fn run<O: Observer>(pool: Option<&ThreadPool>, c: &Config, m: &Looped
             obs.tap("layer_out", Some(l), start + j, &b.x[j * dim..(j + 1) * dim]);
         }
     }
+    #[cfg(feature = "hexagon")]
+    if t > 1 && super::dory2_dsp::wanted() == Some(true) {
+        let spent = |i: usize| m.dsp.as_ref().map_or(0.0, |d| d.spent[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
+        eprintln!(
+            "dory2: {t} tokens {:.0} ms; attention {:.0}, gdp {:.0}, mlp {:.0}; of it calls {:.0} (DSP's own {:.0}), copies {:.0}",
+            t0.elapsed().as_secs_f64() * 1e3,
+            kinds[0],
+            kinds[1],
+            kinds[2],
+            spent(0),
+            spent(1),
+            spent(2)
+        );
+    }
 }
 
 /// The seam into a loop: `b.x` holds s_{i-1} and gets z_i; the
@@ -625,7 +716,7 @@ fn enter(pool: Option<&ThreadPool>, m: &Looped, seam: &Seam, b: &mut Batch, dim:
     }
     let h = &b.lp.h;
     par_chunks_mut(pool, &mut b.x[..n], dim, &|j, x| k::add_inplace(x, &h[j * dim..(j + 1) * dim]));
-    k::linear_batch_on(pool, &mut b.lp.rate[..n], &b.x[..n], &m.update, t);
+    m.products(pool, None, At::Input, &mut [&mut b.lp.rate[..n]], &b.x[..n], &[&m.update], t);
     par_chunks_mut(pool, &mut b.lp.rate[..n], dim, &|_, r| {
         r.iter_mut().zip(m.update_bias.iter()).zip(seam.exit.iter()).for_each(|((r, b), e)| *r = sigmoid(*r + b) * e);
     });
@@ -640,11 +731,22 @@ fn enter(pool: Option<&ThreadPool>, m: &Looped, seam: &Seam, b: &mut Batch, dim:
 
 /// Grouped-query attention without position encoding: `b.xb` to `b.xb2`.
 #[allow(clippy::too_many_arguments)]
-fn attend(pool: Option<&ThreadPool>, c: &Config, s: &mut State, b: &mut Batch, l: usize, a: &AttentionWeights, start: usize, t: usize) {
+fn attend(
+    pool: Option<&ThreadPool>,
+    c: &Config,
+    m: &Looped,
+    layer: usize,
+    s: &mut State,
+    b: &mut Batch,
+    l: usize,
+    a: &AttentionWeights,
+    start: usize,
+    t: usize,
+) {
     let (dim, qd, kv) = (c.dim, c.q_dim(l), c.kv_dim_of(l));
     let (wk, wv) = a.kv().expect("every attention layer has K and V");
     let (q, kr, vr) = (&mut b.q[..t * qd], &mut b.k[..t * kv], &mut b.v[..t * kv]);
-    k::linear_many_batch_on(pool, &mut [&mut *q, &mut *kr, &mut *vr], &b.xb[..t * dim], &[&a.wq, wk, wv], t);
+    m.products(pool, Some(layer), At::Input, &mut [&mut *q, &mut *kr, &mut *vr], &b.xb[..t * dim], &[&a.wq, wk, wv], t);
     let off = s.cache_off[l];
     s.key_cache.store(off + start * kv, kr);
     s.value_cache.store(off + start * kv, vr);
@@ -654,11 +756,12 @@ fn attend(pool: Option<&ThreadPool>, c: &Config, s: &mut State, b: &mut Batch, l
     } else {
         attention_batch(pool, c, l, out, q, kc, vc, &mut s.att, start, t)
     });
-    k::linear_batch_on(pool, &mut b.xb2[..t * dim], &b.xb[..t * qd], &a.wo, t);
+    m.products(pool, Some(layer), At::Output, &mut [&mut b.xb2[..t * dim]], &b.xb[..t * qd], &[&a.wo], t);
 }
 
 /// A Gated DeltaProduct layer: `b.xb` to `b.xb2`.
-fn gdp(pool: Option<&ThreadPool>, c: &Config, s: &mut State, b: &mut Batch, l: usize, p: &Gdp, t: usize) {
+#[allow(clippy::too_many_arguments)]
+fn gdp(pool: Option<&ThreadPool>, c: &Config, m: &Looped, layer: usize, s: &mut State, b: &mut Batch, l: usize, p: &Gdp, t: usize) {
     let d = c.delta;
     let (dim, cd, vdim, nv, nh) = (c.dim, d.conv_dim(), d.value_dim(), d.v_heads, d.householder);
     let kd = d.k_dim;
@@ -668,7 +771,7 @@ fn gdp(pool: Option<&ThreadPool>, c: &Config, s: &mut State, b: &mut Batch, l: u
         let (q, rest) = b.dqkv[..t * cd].split_at_mut(t * qw);
         let (kk, v) = rest.split_at_mut(t * kw);
         let outs: &mut [&mut [f32]] = &mut [q, kk, v, &mut b.dz[..t * vdim], &mut b.da[..t * nv], &mut b.db[..t * nh * nv]];
-        k::linear_many_batch_on(pool, outs, &b.xb[..t * dim], &[&p.q, &p.k, &p.v, &p.z, &p.a, &p.b], t);
+        m.products(pool, Some(layer), At::Input, outs, &b.xb[..t * dim], &[&p.q, &p.k, &p.v, &p.z, &p.a, &p.b], t);
     }
     // The causal conv over each channel, SiLU, and q and k on the unit
     // sphere (q also scaled by 1/√k_dim). `row(i)` is token i's input to
@@ -753,7 +856,7 @@ fn gdp(pool: Option<&ThreadPool>, c: &Config, s: &mut State, b: &mut Batch, l: u
         k::swiglu(z, &out[i * vdim..(i + 1) * vdim]);
         z.chunks_exact_mut(vdim / d.heads).zip(p.norm.chunks_exact(vdim / d.heads)).for_each(|(z, g)| k::rmsnorm_inplace(z, g, c.norm_eps));
     });
-    k::linear_batch_on(pool, &mut b.xb2[..t * dim], &b.dz[..t * vdim], &p.out, t);
+    m.products(pool, Some(layer), At::Output, &mut [&mut b.xb2[..t * dim]], &b.dz[..t * vdim], &[&p.out], t);
 }
 
 #[cfg(test)]

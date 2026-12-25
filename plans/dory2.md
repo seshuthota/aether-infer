@@ -140,3 +140,45 @@ Perplexity of Q4_K_M at 2 loops, 512 tokens a chunk, 50 chunks of the GGUF
 repository's `calib_holdout.txt`: 7.06 +/- 0.19. The repository gives 5.94 for
 BF16 and does not name its text; with the check above, another text is the
 likely reason.
+
+## The prompt on the DSP (experiment, branch `dory2-dsp`)
+
+`AETHER_DORY2_DSP=1` in a `hexagon` build runs every matrix product of a
+prompt chunk of 32 tokens or more on HMX (`dory2_dsp.rs`), one call a product
+through the existing `hmx_product`; the GDP recurrence, attention, norms and
+all of decode stay on the CPU, so no state is handed over.
+
+Why the DSP and not the GPU (`bench/examples/dory2_offload.rs`, the file's own
+matrices, 256 tokens, products only, tok/s by the device's own time):
+
+| Loops | Adreno, int8 | HMX, fp16 |
+| --- | --- | --- |
+| 1 | 189 | 557 |
+| 2 | 129 | 378 |
+| 4 | 79 | 231 |
+
+A whole prompt of 490 tokens, release build, Q4_K_M, phone charging at 40 to
+42 C with the clocks capped at 1.56 / 1.69 GHz:
+
+| Loops | CPU | DSP products |
+| --- | --- | --- |
+| 1 | | 245 |
+| 2 | 50.6, 46.8 | 151.6, 169.6 |
+| 4 | | 100.6 |
+
+Of 2.7 s at 2 loops: calls 1.35 (the DSP's own time 1.03), GDP on the CPU,
+attention 0.33, copies 0.25. The greedy text of 40 tokens is the CPU's;
+perplexity over 8 chunks 7.1490 against 7.1450.
+
+Open:
+
+- **Memory.** The DSP has its own copy of the matrices: the phone's available
+  memory falls by 5.6 GB (RSS does not show shared buffers). One copy both
+  read is the next step.
+- **Decode after it** runs at 15 tok/s instead of 17 to 18, cause not looked
+  into; the DSP's clock vote is the first suspect.
+- Load takes 1.3 to 1.8 s more.
+- No API: it needs `Backend::DspWithCpuDecode` to take Dory2.
+
+Speeds of builds without LTO mislead here: `group_128`'s closures are not
+inlined in them and attention takes seven times as long.

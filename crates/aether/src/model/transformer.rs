@@ -29,6 +29,8 @@ use std::io;
 use std::sync::Arc;
 
 pub mod dory2;
+#[cfg(feature = "hexagon")]
+pub mod dory2_dsp;
 
 /// Attention weights of one layer. Matrices are row-major `[out, in]`, in
 /// any storage format; norm gains and biases are always f32.
@@ -1606,6 +1608,8 @@ impl Transformer {
     pub fn new(config: Config, weights: Weights) -> Transformer {
         let mut weights = weights;
         if let Some(l) = &mut weights.looped {
+            #[cfg(feature = "hexagon")]
+            l.load_dsp(&config);
             l.down_by_column(&config);
         }
         let weights = if k::repack_weights() { weights.repack(&config) } else { weights };
