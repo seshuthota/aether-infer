@@ -2391,14 +2391,13 @@ impl Session {
     /// ([`LoadOptions::draft`]): a CPU draft model or an LFM3 DFlash2
     /// drafter on the DSP.
     pub fn has_draft(&self) -> bool {
-        if self.draft.is_some() {
+        #[cfg(feature = "hexagon")]
+        if let Engine::Dsp(s) = &*self.engine
+            && s.drafter.is_some()
+        {
             return true;
         }
-        #[cfg(feature = "hexagon")]
-        if let Engine::Dsp(s) = &*self.engine {
-            return s.drafter.is_some();
-        }
-        false
+        self.draft.is_some()
     }
 
     /// As [`Model::tokenize`].

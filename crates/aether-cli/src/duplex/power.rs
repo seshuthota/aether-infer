@@ -49,13 +49,13 @@ pub struct Window {
 impl Window {
     /// The samples' average power in watts, if there are samples.
     pub fn mean(self) -> Option<f64> {
-        (self.samples > 0).then(|| self.watts / self.samples as f64)
+        (self.samples > 0).then_some(self.watts / self.samples as f64)
     }
 
     /// Average power from the charge counter's drop over the window's time,
     /// if it moved.
     pub fn counter_watts(self) -> Option<f64> {
-        (self.secs > 0.0 && self.charge_uah > 0.0).then(|| self.charge_uah_v * 1e-6 * 3600.0 / self.secs)
+        (self.secs > 0.0 && self.charge_uah > 0.0).then_some(self.charge_uah_v * 1e-6 * 3600.0 / self.secs)
     }
 
     /// The counter's drop in µAh.
