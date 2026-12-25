@@ -327,6 +327,11 @@ impl DspDrafter {
         self.len == 0
     }
 
+    /// The most context rows one pass can take from the target.
+    pub fn max_n(&self) -> usize {
+        self.max_n
+    }
+
     /// Forgets the context from position `len` on.
     pub fn truncate(&mut self, len: usize) {
         self.len = self.len.min(len);
@@ -353,7 +358,13 @@ impl DspDrafter {
     pub fn block(&mut self, dsp: &Dsp, target: &DspModel, n: usize, anchor: usize, want: usize) -> Result<Lattice> {
         let c = &self.drafter.config;
         let (dim, k, rank) = (c.dim, c.top_k, c.rank);
-        let want = want.min(c.block - 1).min(self.seq.saturating_sub(self.len + n + 1));
+        // The block always runs whole on the DSP; skip drafting when the
+        // context has no room for it (the last block's positions go plain).
+        let want = if self.len + n + c.block > self.seq {
+            0
+        } else {
+            want.min(c.block - 1).min(self.seq.saturating_sub(self.len + n + 1))
+        };
         if want == 0 {
             if n > 0 {
                 self.push(dsp, target, n)?;

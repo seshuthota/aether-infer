@@ -80,6 +80,9 @@ typedef struct {
     uint32_t reply_tokens;     /* reply tokens, an end token not counted */
     int finish;                /* an AETHER_FINISH_* */
     uint32_t dropped;          /* AETHER_DROPPED_* bits: sampling dropped for lookup */
+    uint32_t draft_passes;     /* checking passes with lookup or a draft model */
+    uint32_t drafted;          /* tokens proposed; accepted: the model agreed */
+    uint32_t accepted;
 } AetherStatsV2;
 
 /* Sampling a call dropped (AetherStatsV2.dropped): prompt lookup checks
@@ -106,6 +109,7 @@ typedef struct {
     uint32_t lookup_ngram;     /* default 2, at least 1 */
     int thinking;              /* -1 (default) the family's, 0 off, 1 on */
     int hide_think;            /* non-zero: a reasoning span is kept out of on_text */
+    uint32_t draft_k;          /* draft tokens per pass with a draft model; 0 (default) off */
 } AetherOptions;
 
 /* Reports reading a prompt: done of total new tokens (the tokens the KV cache
@@ -210,6 +214,11 @@ int aether_open_gpu_cpu_decode(const char *path, const char *cores, uint32_t max
  * refuses unsigned modules), the model has no DSP path, or a matrix is in
  * another format (Q4_0, Q5_0, Q8_0, Q4_K and Q6_K work). */
 int aether_open_dsp(const char *path, const char *dir, uint32_t max_seq, AetherSession **out);
+
+/* aether_open_dsp with an LFM3 DFlash2 drafter (draft: a dflash GGUF, e.g.
+ * LFM3-1.7B-DFlash2-Q4_0.gguf): both run on the DSP. Drafting is off until
+ * aether_set_draft or AetherOptions.draft_k turns it on. */
+int aether_open_dsp_draft(const char *path, const char *draft, const char *dir, uint32_t max_seq, AetherSession **out);
 
 /* aether_open_dsp for the DSP's prompt and the CPU's decode: the prompt on
  * the DSP, its KV cache (and LFM3's conv states) copied to a CPU copy of
@@ -319,6 +328,12 @@ int aether_set_sampling(AetherSession *session, int top_k, float min_p, float re
  * (code edits, quoting). k = 0 turns it off; ngram >= 1 (2 is a good default).
  * The GPU and the DSP check up to 7 drafts per pass. */
 int aether_set_lookup(AetherSession *session, uint32_t k, uint32_t ngram);
+
+/* Turns draft-model decoding on for later calls with a session opened by
+ * aether_open_dsp_draft: up to k draft tokens a pass (0 turns it off).
+ * AETHER_ERR_UNSUPPORTED without a draft model; AetherOptions.draft_k on a
+ * call overrides the session's setting. */
+int aether_set_draft(AetherSession *session, uint32_t k);
 
 /* 1 if the session's prompts run on the CPU (aether_open, or aether_open_gpu
  * with cores for a model that takes a CPU prompt), 0 if on the GPU or the

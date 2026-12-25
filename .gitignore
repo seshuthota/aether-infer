@@ -18,3 +18,4 @@
 # Local junk
 __pycache__/
 nohup.out
+/graphify-out/

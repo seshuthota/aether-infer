@@ -437,6 +437,11 @@ impl DspModel {
         self.back = (k < n).then_some(k);
     }
 
+    /// Forgets a pending roll-back so a new generation starts from scratch.
+    pub fn clear_rollback(&mut self) {
+        self.back = None;
+    }
+
     /// The residual after each tapped layer of the last pass's tokens,
     /// `[tokens, taps · dim]` ([`DspModel::for_drafting`]).
     pub fn features(&self) -> &[f32] {
@@ -594,7 +599,13 @@ impl DspModel {
     /// the model was made with: a drafter's target needs every row's to
     /// check drafts, but not through a prompt.
     pub fn prefill_last(&mut self, dsp: &Dsp, tokens: &[usize], pos: usize) -> Result<&[f32]> {
-        self.prefill_rows(dsp, tokens, pos, &[], 0)
+        self.prefill_last_with(dsp, tokens, pos, &[])
+    }
+
+    /// [`DspModel::prefill_last`] with given rows for some tokens, as
+    /// [`DspModel::prefill_with`].
+    pub fn prefill_last_with(&mut self, dsp: &Dsp, tokens: &[usize], pos: usize, embeds: &[(usize, &[f32])]) -> Result<&[f32]> {
+        self.prefill_rows(dsp, tokens, pos, embeds, 0)
     }
 
     /// Runs `tokens` as [`DspModel::prefill`] does and returns the most
