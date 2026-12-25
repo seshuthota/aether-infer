@@ -67,6 +67,21 @@ Java_dev_aether_Aether_nativeOpenLoops(JNIEnv *env, jclass cls, jbyteArray path,
     return (jlong)(intptr_t)s;
 }
 
+/* aether_loops: a looped model's loops a token, 0 for a model without loops. */
+JNIEXPORT jint JNICALL
+Java_dev_aether_Aether_nativeLoops(JNIEnv *env, jclass cls, jlong handle) {
+    (void)cls;
+    int loops = aether_loops((const AetherSession *)(intptr_t)handle);
+    if (loops < 0) throw_error(env);
+    return loops;
+}
+
+JNIEXPORT void JNICALL
+Java_dev_aether_Aether_nativeSetLoops(JNIEnv *env, jclass cls, jlong handle, jint loops) {
+    (void)cls;
+    if (aether_set_loops((AetherSession *)(intptr_t)handle, (uint32_t)loops) != AETHER_OK) throw_error(env);
+}
+
 JNIEXPORT jlong JNICALL
 Java_dev_aether_Aether_nativeOpenExperts(JNIEnv *env, jclass cls, jbyteArray path, jbyteArray cores, jint max_seq, jint kv_cache,
                                          jlong expert_cache_bytes, jbyteArray expert_pack, jbyteArray expert_predictor) {

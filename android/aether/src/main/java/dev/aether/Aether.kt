@@ -199,7 +199,7 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         return JsonReply(st, String(reply[0] ?: ByteArray(0)))
     }
 
-    /** Whether the model renders tools for [chatJson] (LFM3, Qwen2.5, Qwen3, Qwen3.5, Llama 3, Gemma 4). */
+    /** Whether the model renders tools for [chatJson] (LFM3, Qwen2.5, Qwen3, Qwen3.5, Dory2, Llama 3, Gemma 4). */
     fun hasTools(): Boolean {
         check(handle != 0L) { "session is closed" }
         return nativeHasTools(handle)
@@ -348,6 +348,24 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         nativeSetThinking(handle, if (thinking == null) -1 else if (thinking) 1 else 0)
     }
 
+    /** A looped model's (Dory2, [openLoops]) loops a token; 0 for a model without loops. */
+    val loops: Int
+        get() {
+            check(handle != 0L) { "session is closed" }
+            return nativeLoops(handle)
+        }
+
+    /**
+     * Runs a looped model with [loops] loops a token from now on (1 to 4 for Dory2.0-4B),
+     * without loading it again. Another count than [Aether.loops] empties the KV cache, so the
+     * next prompt is read whole; the same one changes nothing. A count the model does not take,
+     * or a model without loops, throws and changes nothing. Not while a reply is generated.
+     */
+    fun setLoops(loops: Int) {
+        check(handle != 0L) { "session is closed" }
+        nativeSetLoops(handle, loops)
+    }
+
     /** The expert cache's counts ([openExperts]); null for a session without one. */
     fun expertCacheStats(): ExpertCacheStats? {
         check(handle != 0L) { "session is closed" }
@@ -444,7 +462,7 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         /**
          * [open] for a looped model (Dory2.0-4B), which runs its shared middle layers [loops]
          * times a token: 1 to 4, or 0 for the file's own count (4; NVIDIA recommends 2). More
-         * loops answer better and slower, with more memory. A count the model does not take, or
+         * loops answer better and slower, with more memory; [setLoops] changes it later. A count the model does not take, or
          * any but 0 for a model without loops, throws. CPU.
          */
         fun openLoops(path: String, cores: String, maxSeq: Int, loops: Int, kvCache: KvCache = KvCache.F32) =
@@ -552,6 +570,10 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         @JvmStatic private external fun nativeOpen(path: ByteArray, cores: ByteArray, maxSeq: Int, kvCache: Int): Long
 
         @JvmStatic private external fun nativeOpenLoops(path: ByteArray, cores: ByteArray, maxSeq: Int, kvCache: Int, loops: Int): Long
+
+        @JvmStatic private external fun nativeLoops(handle: Long): Int
+
+        @JvmStatic private external fun nativeSetLoops(handle: Long, loops: Int)
 
         @JvmStatic private external fun nativeOpenExperts(
             path: ByteArray, cores: ByteArray, maxSeq: Int, kvCache: Int, expertCacheBytes: Long, expertPack: ByteArray?,
