@@ -182,3 +182,32 @@ Open:
 
 Speeds of builds without LTO mislead here: `group_128`'s closures are not
 inlined in them and attention takes seven times as long.
+
+### One copy of the weights for both (designed, not started)
+
+The CPU's run-time layouts stay as they are, but live in shared memory, and
+the DSP learns to expand them into HMX tiles. Nothing changes for decode
+except where the bytes are.
+
+1. **Q4_Kx4 / Q6_Kx4** (592 / 840 bytes for 4 rows x 256 inputs). 32 rows are
+   8 bands, contiguous together: `nb * 592` or `nb * 840` bytes a group, against
+   768 / 1280 in the DSP's layout. The unit to expand is 32 rows x 256 inputs
+   (one block of each band, 8 tiles): an 8 x 8 transpose of 16-byte pieces gives
+   vectors with one row a lane, then `hmx_tiles.h`'s arithmetic as it is.
+   - A worker's share of a chunk is no longer one contiguous run: let each
+     worker DMA any contiguous part, and add a barrier of the workers alone
+     before they expand (not thread 0, which drives HMX).
+   - Rows are multiples of 32 in every Dory2 matrix, so stacking still works.
+2. **`Columns`** (`ffn_down`, int8, 128-row tiles by column). A pair of columns
+   is one tile vector for each of 4 groups. A whole 128-row tile expands to
+   3 MB, over the 1.5 MB buffer: take 4096 columns at a time (512 KB raw, 1 MB
+   expanded) and add the partial products into the output.
+3. **Rust**: a `Store` variant that keeps a shared buffer alive;
+   `Weight::Q4_Kx4` / `Q6_Kx4` and `Columns` built into it. `load_dsp` then runs
+   after the repacking, not before.
+
+Order: the Q4_Kx4 and Q6_Kx4 expansion first, checked by
+`dsp_hmx_product_matches_reference` on repacked goldens and timed with
+`dory2_offload` against the present layout, before the model uses it. Then
+check that the CPU decodes as fast from shared memory as from the heap; if it
+does not, the design falls.
