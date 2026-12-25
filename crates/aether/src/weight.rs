@@ -68,10 +68,42 @@ impl<T> Deref for Mapped<T> {
     }
 }
 
-/// Values owned in memory, or used in place from a mapped file.
+/// Values inside memory that something else owns and keeps for us, as a
+/// buffer the DSP reads too.
+pub struct Kept<T> {
+    ptr: *const T,
+    len: usize,
+    _owner: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+// SAFETY: only read, for as long as the owner lives.
+unsafe impl<T: Sync> Send for Kept<T> {}
+// SAFETY: as above.
+unsafe impl<T: Sync> Sync for Kept<T> {}
+
+impl<T> Kept<T> {
+    /// # Safety
+    /// `ptr` is `len` valid values, aligned, that stay in place unchanged
+    /// while `owner` lives.
+    pub unsafe fn new(owner: Arc<dyn std::any::Any + Send + Sync>, ptr: *const T, len: usize) -> Kept<T> {
+        Kept { ptr, len, _owner: owner }
+    }
+}
+
+impl<T> Deref for Kept<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        // SAFETY: `new`'s contract.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+/// Values owned in memory, or used in place from a mapped file or another
+/// owner's memory.
 pub enum Store<T> {
     Owned(Vec<T>),
     Mapped(Mapped<T>),
+    Kept(Kept<T>),
 }
 
 impl<T> Store<T> {
@@ -90,6 +122,7 @@ impl<T> Deref for Store<T> {
         match self {
             Store::Owned(v) => v,
             Store::Mapped(m) => m,
+            Store::Kept(k) => k,
         }
     }
 }
@@ -153,9 +186,9 @@ pub enum Weight {
     /// Q4_K / Q6_K rows repacked four at a time ([`BlockQ4_Kx4`] /
     /// [`BlockQ6_Kx4`]) for the lane-per-row `sdot` kernels.
     #[allow(non_camel_case_types)]
-    Q4_Kx4(Vec<BlockQ4_Kx4>),
+    Q4_Kx4(Store<BlockQ4_Kx4>),
     #[allow(non_camel_case_types)]
-    Q6_Kx4(Vec<BlockQ6_Kx4>),
+    Q6_Kx4(Store<BlockQ6_Kx4>),
 }
 
 /// A table only ever read one row at a time (Gemma 4's per-layer embedding
@@ -427,12 +460,12 @@ impl Weight {
         let krows = |blocks: usize| blocks / (cols / QK_K);
         match self {
             Weight::Q4_K(b) if cols.is_multiple_of(QK_K) && krows(b.len()).is_multiple_of(4) => {
-                let w = Weight::Q4_Kx4(quant::repack_q4_k(&b, krows(b.len())));
+                let w = Weight::Q4_Kx4(Store::Owned(quant::repack_q4_k(&b, krows(b.len()))));
                 b.release();
                 w
             }
             Weight::Q6_K(b) if cols.is_multiple_of(QK_K) && krows(b.len()).is_multiple_of(4) => {
-                let w = Weight::Q6_Kx4(quant::repack_q6_k(&b, krows(b.len())));
+                let w = Weight::Q6_Kx4(Store::Owned(quant::repack_q6_k(&b, krows(b.len()))));
                 b.release();
                 w
             }

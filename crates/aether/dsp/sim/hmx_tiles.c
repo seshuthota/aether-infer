@@ -29,7 +29,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     uint32 groups = atoi(argv[3]), nb = atoi(argv[4]), fmt = atoi(argv[5]);
-    if (!groups || !nb || fmt >= N_PRODUCT_FORMATS || (fmt >= N_FORMATS && nb % 8)) return 1;
+    if (!groups || !nb || fmt >= F_COLUMNS || (fmt >= N_FORMATS && nb % 8)) return 1;
     const char *w = load(argv[1], (size_t) groups * nb * piece_bytes(fmt));
     HVX_Vector *out = memalign(128, (size_t) groups * nb * 16 * 128);
     // In two parts, as two workers would.

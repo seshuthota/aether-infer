@@ -1608,11 +1608,14 @@ impl Transformer {
     pub fn new(config: Config, weights: Weights) -> Transformer {
         let mut weights = weights;
         if let Some(l) = &mut weights.looped {
-            #[cfg(feature = "hexagon")]
-            l.load_dsp(&config);
             l.down_by_column(&config);
         }
-        let weights = if k::repack_weights() { weights.repack(&config) } else { weights };
+        #[allow(unused_mut)]
+        let mut weights = if k::repack_weights() { weights.repack(&config) } else { weights };
+        #[cfg(feature = "hexagon")]
+        if let Some(l) = &mut weights.looped {
+            l.load_dsp(&config);
+        }
         Transformer::on(config, Arc::new(weights))
     }
 

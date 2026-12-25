@@ -12,7 +12,11 @@
 //! sub-block. The rows are cut into tiles of 128, the unit of work of a
 //! thread; in a tile a column is two whole cache lines.
 
+use std::any::Any;
+use std::sync::Arc;
+
 use crate::pool::{SharedOut, ThreadPool, par_chunks_mut};
+use crate::weight::{Kept, Store};
 
 const TILE: usize = 128;
 const RUN: usize = 256;
@@ -30,9 +34,9 @@ pub struct Columns {
     rows: usize,
     cols: usize,
     /// `[tile][col][TILE / 64]`.
-    data: Vec<Line>,
+    data: Store<Line>,
     /// `[tile][cols / 256][TILE]`: each row's scale.
-    scales: Vec<f32>,
+    scales: Store<f32>,
 }
 
 /// The nonzero entries of one vector, in 7 bits per run of 256 columns.
@@ -127,11 +131,44 @@ impl Columns {
                 });
             }
         });
-        Columns { rows, cols, data, scales }
+        Columns { rows, cols, data: Store::Owned(data), scales: Store::Owned(scales) }
     }
 
     pub fn bytes(&self) -> usize {
         self.data.len() * 64 + self.scales.len() * 4
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Writes the columns and behind them the scales, [`Columns::bytes`] in
+    /// all: what the DSP's product reads.
+    pub fn write(&self, out: &mut [u8]) {
+        let n = self.data.len() * 64;
+        // SAFETY: both are plain bytes without padding.
+        let (data, scales) = unsafe {
+            (
+                std::slice::from_raw_parts(self.data.as_ptr().cast::<u8>(), n),
+                std::slice::from_raw_parts(self.scales.as_ptr().cast::<u8>(), self.scales.len() * 4),
+            )
+        };
+        out[..n].copy_from_slice(data);
+        out[n..self.bytes()].copy_from_slice(scales);
+    }
+
+    /// Reads from `at` from now on, and frees its own copy.
+    ///
+    /// # Safety
+    /// `at` has what [`Columns::write`] wrote, 64-byte aligned, and stays so
+    /// while `owner` lives.
+    pub unsafe fn keep(&mut self, owner: Arc<dyn Any + Send + Sync>, at: *const u8) {
+        let (n, m) = (self.data.len(), self.scales.len());
+        // SAFETY: the caller's word; the scales are behind n lines.
+        unsafe {
+            self.data = Store::Kept(Kept::new(owner.clone(), at.cast(), n));
+            self.scales = Store::Kept(Kept::new(owner, at.add(n * 64).cast(), m));
+        }
     }
 
     /// `y = W max(x, 0)²` for the `t` vectors of `x`. `active` is scratch,

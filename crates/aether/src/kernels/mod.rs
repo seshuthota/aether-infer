@@ -1748,8 +1748,8 @@ mod tests {
                     #[cfg(target_arch = "aarch64")]
                     if d.is_multiple_of(4) {
                         let r = match &w {
-                            Weight::Q4_K(b) => Weight::Q4_Kx4(crate::quant::repack_q4_k(b, d)),
-                            Weight::Q6_K(b) => Weight::Q6_Kx4(crate::quant::repack_q6_k(b, d)),
+                            Weight::Q4_K(b) => Weight::Q4_Kx4(crate::weight::Store::Owned(crate::quant::repack_q4_k(b, d))),
+                            Weight::Q6_K(b) => Weight::Q6_Kx4(crate::weight::Store::Owned(crate::quant::repack_q6_k(b, d))),
                             _ => unreachable!(),
                         };
                         for p in [None, Some(&pool)] {

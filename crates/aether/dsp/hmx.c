@@ -217,6 +217,51 @@ int hmx_rows(const struct hmx_product *p, uint32 t, uint32 T, qurt_barrier_t *ba
     return err;
 }
 
+// A matrix by column (F_COLUMNS): 128 rows are one run of columns, a whole
+// matrix of which is too long to bring in at once. So the product goes over
+// COLUMN_NB pieces of the inputs at a time, adding up, and the activations
+// in VTCM are only those.
+#define COLUMN_NB 128
+// Each worker's scales of the chunk it expands and of the next.
+#define COLUMN_SCALES(wk, s) ((8u << 20) - (((wk) * 2 + (s) % 2) + 1) * (COLUMN_NB / 8 * 512))
+
+struct columns {
+    const char *scales;             // of the first run of inputs
+    uint32 w_stride, scale_stride;  // bytes from 128 rows to the next
+};
+
+// hmx_rows for a product over p->nb pieces of such a matrix: a chunk is 128
+// rows, and the workers share out its pieces.
+static int hmx_column_rows(const struct hmx_product *p, const struct columns *c, uint32 t, uint32 T, qurt_barrier_t *bar) {
+    char *v = p->vtcm;
+    const uint32 nb = p->nb, chunks = p->rows / 128;
+    const uint32 workers = T > 1 ? T - 1 : 1, wk = T > 1 ? t - 1 : 0;
+    const uint32 raw_at = (p->tokens + 31) / 32 * nb * TILE, raw_buf = nb * 4096;
+    const int drive = t == 0, expand = T == 1 || t > 0;
+    const uint32 from = nb * wk / workers, to = nb * (wk + 1) / workers, run0 = from / 8, runs = (to + 7) / 8 - run0;
+    int locked = 0, err = 0;
+    void *dma[2][2] = {{0}};
+    for (uint32 s = 0; s <= chunks; s++) {
+        // Chunk s, and before the first, chunk 0.
+        for (uint32 n = s ? s + 1 : 0; expand && from < to && n <= s + 1 && n < chunks; n++) {
+            dma[n % 2][0] = dma_copy_1d(t, v + raw_at + n % 2 * raw_buf + from * 4096, (const char *) p->w + (size_t) n * c->w_stride + from * 4096, (to - from) * 4096, 0);
+            dma[n % 2][1] = dma_copy_1d(t, v + COLUMN_SCALES(wk, n) + run0 * 512, c->scales + (size_t) n * c->scale_stride + run0 * 512, runs * 512, 0);
+        }
+        if (drive && s == 0) {
+            err = hmx_begin(p);
+            locked = !err;
+        }
+        if (expand && from < to && s < chunks) {
+            dma_wait_copy(dma[s % 2][0]), dma_wait_copy(dma[s % 2][1]);
+            hmx_column_tiles((HVX_Vector *) (v + W_AT + s % 2 * W_BUF), (const HVX_Vector *) (v + raw_at + s % 2 * raw_buf), (const HVX_Vector *) (v + COLUMN_SCALES(wk, s)), from, to, nb);
+        }
+        if (drive && locked && s > 0) gemm_groups(p, (const HVX_Vector *) (v + W_AT + (s - 1) % 2 * W_BUF), 4 * (s - 1), 4 * s);
+        if (T > 1) qurt_barrier_wait(bar);
+    }
+    if (locked) hmx_close();
+    return err;
+}
+
 int hmx_fits(uint32 nb, uint32 tokens) {
     return tokens && nb && (size_t) (tokens + 31) / 32 * nb * TILE <= A_MAX && (size_t) nb * TILE <= W_BUF;
 }
@@ -226,11 +271,12 @@ struct gemm_job {
     uint32 threads;
     qurt_barrier_t bar;
     int err;
+    struct columns c;
 };
 
 static void gemm_thread(void *arg, uint32 t) {
     struct gemm_job *j = arg;
-    int err = hmx_rows(&j->p, t, j->threads, &j->bar);
+    int err = j->p.fmt == F_COLUMNS ? hmx_column_rows(&j->p, &j->c, t, j->threads, &j->bar) : hmx_rows(&j->p, t, j->threads, &j->bar);
     if (err) j->err = err;
 }
 
@@ -277,12 +323,13 @@ AEEResult aether_dsp_hmx_product(remote_handle64 h, const uint32 *a, int an, uin
     const uint32 w_fresh = an == 12 ? a[11] : 0;
     const int w_fd = (int) a[0], x_fd = (int) a[5], out_fd = (int) a[7];
     const uint32 w_off = a[1], fmt = a[2], rows = a[3], nb = a[4], x_off = a[6], out_off = a[8], tokens = a[9], threads = a[10];
-    if (!tokens || !rows || fmt >= N_PRODUCT_FORMATS || (fmt >= N_FORMATS && (rows % 32 || nb % 8)) || threads < 1 || threads > MAX_THREADS || (w_off | x_off | out_off) % 128) return AEE_EBADPARM;
+    if (!tokens || !rows || fmt >= N_PRODUCT_FORMATS || (fmt >= N_FORMATS && (rows % (fmt == F_COLUMNS ? 128 : 32) || nb % 8)) || threads < 1 || threads > MAX_THREADS || (w_off | x_off | out_off) % 128) return AEE_EBADPARM;
     // The most tokens of one run: whole tiles of 32 that fit the
     // activations' space.
+    const uint32 part = fmt == F_COLUMNS && nb > COLUMN_NB ? COLUMN_NB : nb;
     uint32 run = 32;
-    while (run + 32 <= tokens + 31 && hmx_fits(nb, run + 32)) run += 32;
-    if (!hmx_fits(nb, run)) return AEE_EBADPARM;
+    while (run + 32 <= tokens + 31 && hmx_fits(part, run + 32)) run += 32;
+    if (!hmx_fits(part, run)) return AEE_EBADPARM;
     uint32 bytes = 0;
     char *v = vtcm_get(&bytes);
     if (!v || bytes < (8u << 20)) return AEE_ENOMEMORY;
@@ -299,14 +346,21 @@ AEEResult aether_dsp_hmx_product(remote_handle64 h, const uint32 *a, int an, uin
         err = 0;
         for (uint32 t0 = 0; t0 < tokens && !err; t0 += run) {
             uint32 n = tokens - t0 < run ? tokens - t0 : run;
-            struct gemm_job j = {{(const HVX_Vector *) (w + w_off), rows, nb, xs + (size_t) t0 * nb * 32, nb * 32, n, os + (size_t) t0 * stride, stride, 0, v, fmt, w_fresh != 0}, threads};
-            dma_gen++;  // each run has new threads
-            qurt_barrier_init(&j.bar, threads);
-            uint64 t = 0;
-            err = run_threads(threads, gemm_thread, &j, &t);
-            qurt_barrier_destroy(&j.bar);
-            if (!err) err = j.err;
-            *us += t;
+            // Once over all inputs, but for a matrix by column.
+            for (uint32 b0 = 0; b0 < nb && !err; b0 += part) {
+                const uint32 m = nb - b0 < part ? nb - b0 : part;
+                const char *wp = w + w_off + (fmt == F_COLUMNS ? (size_t) b0 * 4096 : 0);
+                struct gemm_job j = {{(const HVX_Vector *) wp, rows, m, xs + (size_t) t0 * nb * 32 + b0 * 32, nb * 32, n, os + (size_t) t0 * stride, stride, b0 > 0, v, fmt, w_fresh != 0}, threads};
+                // The scales are behind all the columns.
+                j.c = (struct columns) {w + w_off + (size_t) rows * nb * 32 + b0 / 8 * 512, nb * 4096, nb / 8 * 512};
+                dma_gen++;  // each run has new threads
+                qurt_barrier_init(&j.bar, threads);
+                uint64 t = 0;
+                err = run_threads(threads, gemm_thread, &j, &t);
+                qurt_barrier_destroy(&j.bar);
+                if (!err) err = j.err;
+                *us += t;
+            }
         }
         dsp_free();
         cpu_reads(os, tokens * stride * 4);

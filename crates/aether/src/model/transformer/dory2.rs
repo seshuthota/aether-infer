@@ -125,7 +125,7 @@ pub struct Looped {
     /// One loop, two, and so on up to the most the model takes.
     plans: Vec<Plan>,
     /// `W` and `b` of the state update's gate.
-    update: Weight,
+    pub(super) update: Weight,
     update_bias: AlignedBuf,
     n_input: usize,
     n_recurrent: usize,
@@ -145,13 +145,8 @@ enum At {
 }
 
 impl Looped {
-    #[cfg(feature = "hexagon")]
-    pub(super) fn update(&self) -> &Weight {
-        &self.update
-    }
-
-    /// Copies the products' matrices to the DSP, if the experiment is on;
-    /// before [`Looped::down_by_column`] and the repacking.
+    /// Moves the products' matrices into memory the DSP reads too, if the
+    /// experiment is on; after the repacking.
     #[cfg(feature = "hexagon")]
     pub(super) fn load_dsp(&mut self, c: &Config) {
         if super::dory2_dsp::wanted().is_some() {
@@ -648,7 +643,7 @@ pub(super) fn run<O: Observer>(pool: Option<&ThreadPool>, c: &Config, m: &Looped
                 let h = &mut b.hb[..t * c.hidden_dim];
                 m.products(pool, Some(step.layer), At::Input, &mut [&mut *h], &b.xb[..n], &[up], t);
                 match down {
-                    _ if m.on_dsp(t) && std::env::var_os("AETHER_DORY2_DOWN_CPU").is_none() => {
+                    _ if m.on_dsp(t) => {
                         par_chunks_mut(pool, h, c.hidden_dim, &|_, r| k::relu2_inplace(r));
                         m.products(pool, Some(step.layer), At::Output, &mut [&mut b.xb2[..n]], h, &[], t);
                     }

@@ -146,8 +146,8 @@ fn run(device: &str, all: &[Product], tokens: &[usize]) {
         time = Some(Box::new(move |p, t| {
             let nb = p.cols / 32;
             let x4 = blocks.then(|| match p.w {
-                Weight::Q4_K(b) => Weight::Q4_Kx4(repack_q4_k(b, p.rows)),
-                Weight::Q6_K(b) => Weight::Q6_Kx4(repack_q6_k(b, p.rows)),
+                Weight::Q4_K(b) => Weight::Q4_Kx4(aether::weight::Store::Owned(repack_q4_k(b, p.rows))),
+                Weight::Q6_K(b) => Weight::Q6_Kx4(aether::weight::Store::Owned(repack_q6_k(b, p.rows))),
                 _ => unreachable!(),
             });
             let f = x4.as_ref().map_or_else(|| DspFormat::of(p.w), DspFormat::in_place).unwrap();

@@ -515,6 +515,9 @@ pub enum DspFormat {
     /// HMX only ([`Dsp::hmx_product`]), of a multiple of 32 rows.
     Q4_Kx4 = 5,
     Q6_Kx4 = 6,
+    /// A matrix by column (`kernels::columns`) of a multiple of 128 rows and
+    /// 256 columns, likewise.
+    Columns = 7,
 }
 
 impl DspFormat {
@@ -543,7 +546,7 @@ impl DspFormat {
     /// Vectors of 128 bytes per 32-value piece of a 32-row group
     /// (dsp/hmx_tiles.h's `piece_bytes`), on average for the CPU's blocks.
     fn piece_bytes(self) -> usize {
-        [640, 768, 1152, 768, 1280, 592, 840][self as usize]
+        [640, 768, 1152, 768, 1280, 592, 840, 1040][self as usize]
     }
 
     /// Bytes of a matrix of `rows` rows of `nb` pieces in its DSP layout.
@@ -1572,6 +1575,63 @@ mod tests {
             }
         }
         assert!(cases >= 40, "only {cases} golden cases");
+    }
+
+    /// The product of a matrix by column against numpy's: dequant(W) @ X of
+    /// the K-quant goldens, W beside itself until it is wider than what the
+    /// DSP takes at once, and under rows of zeros up to 128. The bound adds
+    /// the int8 rounding of the columns, half a step for every weight, to
+    /// fp16's.
+    #[test]
+    fn dsp_columns_product_matches_reference() {
+        use crate::kernels::columns::Columns;
+        let Some(root) = crate::testutil::golden("quant_k") else { return };
+        let Some(d) = dsp() else { return };
+        let mut cases = 0;
+        for dir in std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path()) {
+            let read = |n: &str| crate::testutil::read_npy(&dir.join(n));
+            let ((xs, x1), (ws, w1), (_, want)) = (read("x.npy"), read("deq_q6_k.npy"), read("out_q6_k_a.npy"));
+            let (t0, rows, cols) = (xs[0], ws[0], ws[1]);
+            for times in [1, 4096 / cols + 1] {
+                let (full, wide, tokens) = (rows.next_multiple_of(128), cols * times, 300);
+                let c = Columns::new(full, wide, &|r, o| o.iter_mut().enumerate().for_each(|(j, v)| *v = if r < rows { w1[r * cols + j % cols] } else { 0.0 }));
+                let nb = wide / QK;
+                assert_eq!(c.bytes(), DspFormat::Columns.bytes(full, nb));
+                let mut w = d.shared(128 + c.bytes()).unwrap();
+                c.write(&mut w.as_mut_slice::<u8>()[128..]);
+                d.sync(&w, w.len()).unwrap();
+                let mut x = d.shared(4 * tokens * wide).unwrap();
+                x.as_mut_slice::<f32>()[..tokens * wide].iter_mut().enumerate().for_each(|(i, v)| *v = x1[i / wide % t0 * cols + i % wide % cols]);
+                let mut out = d.shared(4 * tokens * full).unwrap();
+                out.as_mut_slice::<f32>().fill(f32::NAN);
+                d.hmx_product(&w, 128, DspFormat::Columns, full, nb, &x, 0, &out, 0, tokens, 6).unwrap();
+                let out = out.as_slice::<f32>();
+                let mut worst = 0f32;
+                for t in 0..t0 {
+                    let xr = &x1[t * cols..][..cols];
+                    for r in 0..rows {
+                        let wr = &w1[r * cols..][..cols];
+                        let bound: f32 = xr
+                            .chunks(256)
+                            .zip(wr.chunks(256))
+                            .map(|(x, w)| {
+                                let step = w.iter().fold(0f32, |a, v| a.max(v.abs())) / 127.0;
+                                x.iter().zip(w).map(|(x, w)| x.abs() * (0.5 * step + 3.0 * 2f32.powi(-11) * w.abs().max(step))).sum::<f32>()
+                            })
+                            .sum::<f32>()
+                            * times as f32;
+                        for tt in (t..tokens).step_by(t0) {
+                            let (got, want) = (out[tt * full + r], want[t * rows + r] * times as f32);
+                            worst = worst.max((got - want).abs() / bound);
+                            assert!((got - want).abs() <= bound, "{} x{times} token {tt} row {r}: {got} against {want}, bound {bound}", dir.display());
+                        }
+                    }
+                }
+                println!("{} x{times}: worst {worst:.2} of the bound", dir.display());
+                cases += 1;
+            }
+        }
+        assert!(cases >= 10, "only {cases} golden cases");
     }
 
     /// The matrix unit's product on llama.cpp's Q4_0 bytes against

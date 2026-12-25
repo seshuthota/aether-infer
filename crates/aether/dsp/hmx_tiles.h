@@ -278,4 +278,28 @@ static inline void hmx_expand(HVX_Vector *t, const char *w, uint32 from, uint32 
     for (uint32 i = from; i < to; i += 8, t += 8 * 16) hmx_block_tiles(t, w + i / nb * band * 8 + i % nb / 8 * pb, band, fmt);
 }
 
+// Pieces from .. to of 128 rows held by column (F_COLUMNS: int8, a column
+// is one vector) into the tiles of their four groups, each nb tiles long
+// from t on. w is piece 0's first column; the scales are f32, four vectors
+// (a group each) a run of eight pieces, s being run 0's.
+static inline void hmx_column_tiles(HVX_Vector *t, const HVX_Vector *w, const HVX_Vector *s, uint32 from, uint32 to, uint32 nb) {
+    HVX_Vector f[4];
+    for (uint32 b = from; b < to; b++) {
+        if (b == from || b % 8 == 0)
+            for (int g = 0; g < 4; g++) f[g] = to_f16_pairs(s[b / 8 * 4 + g], s[b / 8 * 4 + g]);
+        const HVX_Vector *c = w + (size_t) b * 32;
+        HVX_Vector *o = t + (size_t) b * 16;
+        for (int i = 0; i < 16; i++) {
+            // Two inputs' bytes a row, then rows r and r + 32 in one lane,
+            // which byte_pair takes apart.
+            HVX_VectorPair p = Q6_W_vshuff_VVR(c[2 * i + 1], c[2 * i], -1);
+            HVX_VectorPair a = Q6_Whf_vcvt_Vb(Q6_Vh_vshuff_Vh(Q6_V_lo_W(p))), z = Q6_Whf_vcvt_Vb(Q6_Vh_vshuff_Vh(Q6_V_hi_W(p)));
+            o[i] = Q6_Vhf_vmpy_VhfVhf(Q6_V_lo_W(a), f[0]);
+            o[i + (size_t) nb * 16] = Q6_Vhf_vmpy_VhfVhf(Q6_V_hi_W(a), f[1]);
+            o[i + (size_t) nb * 32] = Q6_Vhf_vmpy_VhfVhf(Q6_V_lo_W(z), f[2]);
+            o[i + (size_t) nb * 48] = Q6_Vhf_vmpy_VhfVhf(Q6_V_hi_W(z), f[3]);
+        }
+    }
+}
+
 #endif
