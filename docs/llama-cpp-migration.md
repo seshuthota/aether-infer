@@ -168,8 +168,11 @@ byte for byte (checked against `llama-quantize` `d02b4c0d6` on SmolLM2-135M
 and Qwen2.5-0.5B: `--pure Q4_0`, `Q8_0`, `Q4_K_M`, and `--pure Q4_0` with
 an imatrix). Q4_0 and Q5_0 always come out `--pure` (every matrix in that
 type; without `--pure`, llama.cpp puts a few tensors in Q6_K): the command
-warns when `--pure` is missing. The other llama.cpp types and options
-(`--output-tensor-type`, `--leave-output-tensor`, …) are not there yet.
+warns when `--pure` is missing. `--tensor-type NAME=TYPE` and
+`--output-tensor-type TYPE` give single matrices another type (Q4_K, Q6_K,
+Q8_0, Q4_0, Q5_0); NAME is plain text the matrix's name contains, not a
+regular expression. The other llama.cpp types and options
+(`--leave-output-tensor`, …) are not there yet.
 
 `aether-quantize` and `aether-imatrix`, the older binaries with positional
 arguments, do the same and stay for one release.

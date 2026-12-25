@@ -34,7 +34,7 @@ fn main() {
         }
     });
     let t = Instant::now();
-    if let Err(e) = quantize_with(Path::new(input), Path::new(output), recipe, imatrix.as_ref().map(|(im, p)| (im, *p))) {
+    if let Err(e) = quantize_with(Path::new(input), Path::new(output), recipe, &[], imatrix.as_ref().map(|(im, p)| (im, *p))) {
         eprintln!("{input} -> {output}: {e}");
         std::process::exit(1)
     }

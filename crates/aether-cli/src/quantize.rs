@@ -8,18 +8,21 @@
 
 use crate::args::{Args, Device, Kind};
 use aether::format::imatrix::Imatrix;
-use aether::format::quantize::{Recipe, quantize_with};
+use aether::format::quantize::{Override, Recipe, quantize_with};
 use aether::model::qwen3tts::{TtsImatrix, write_gguf};
 use aether::session::Session;
 use aether::weight::Format;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const QUANTIZE_HELP: &str = "usage: aether quantize [--imatrix FILE] [--pure] IN.gguf OUT.gguf TYPE [NTHREADS]
+const QUANTIZE_HELP: &str = "usage: aether quantize [--imatrix FILE] [--pure] [--tensor-type NAME=TYPE]... IN.gguf OUT.gguf TYPE [NTHREADS]
 
 llama.cpp's flags (llama-quantize):
   --imatrix FILE   importance matrix (a GGUF from llama-imatrix or aether imatrix)
   --pure           every matrix in TYPE (Q4_0 and Q5_0 are always made pure here)
+  --tensor-type NAME=TYPE    the matrices whose name contains NAME (plain text, not
+                   a regular expression) in Q4_K, Q6_K, Q8_0, Q4_0 or Q5_0; repeatable
+  --output-tensor-type TYPE  the same for output.weight
   TYPE             Q8_0, Q4_0, Q5_0 or Q4_K_M (any case)
 
 For the same input, the file is the same byte for byte as llama-quantize's
@@ -35,6 +38,7 @@ Q5_0, Q4_0 or Q4_K_M, and --imatrix takes the file aether imatrix -m DIR made:
 pub fn main(items: Vec<String>) {
     let mut args = Args::new("quantize", items);
     let (mut imatrix, mut pure) = (None::<String>, false);
+    let mut overrides = Vec::new();
     let mut positional = Vec::new();
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -44,6 +48,15 @@ pub fn main(items: Vec<String>) {
             }
             "--imatrix" => imatrix = Some(args.value(&a)),
             "--pure" => pure = true,
+            "--tensor-type" | "--output-tensor-type" => {
+                let v = args.value(&a);
+                let made = if a == "--output-tensor-type" {
+                    Override::parse_type(&v).map(Override::Output)
+                } else {
+                    v.split_once('=').filter(|(n, _)| !n.is_empty()).and_then(|(n, t)| Some(Override::Named(n.into(), Override::parse_type(t)?)))
+                };
+                overrides.push(made.unwrap_or_else(|| args.fail(&format!("{a} {v}: expected Q4_K, Q6_K, Q8_0, Q4_0 or Q5_0"))));
+            }
             _ if a.starts_with('-') && a.len() > 1 => args.unknown(&a),
             _ => positional.push(a),
         }
@@ -57,6 +70,9 @@ pub fn main(items: Vec<String>) {
         _ => args.fail("expected IN.gguf OUT.gguf TYPE"),
     };
     if Path::new(input).join("speech_tokenizer").is_dir() {
+        if !overrides.is_empty() {
+            args.fail("--tensor-type and --output-tensor-type do not apply to a Qwen3-TTS checkpoint");
+        }
         let format = Format::parse(ty).unwrap_or_else(|| args.fail(&format!("type {ty}: expected F32, Q8_0, Q5_0, Q4_0 or Q4_K_M")));
         let im = imatrix.as_ref().map(|p| TtsImatrix::open(p).unwrap_or_else(|e| crate::fail(Path::new(p), e)));
         let t = Instant::now();
@@ -80,7 +96,7 @@ pub fn main(items: Vec<String>) {
     }
     let im = imatrix.as_ref().map(|p| (Imatrix::open(p).unwrap_or_else(|e| crate::fail(Path::new(p), e)), p.as_str()));
     let t = Instant::now();
-    if let Err(e) = quantize_with(Path::new(input), Path::new(output), recipe, im.as_ref().map(|(im, p)| (im, *p))) {
+    if let Err(e) = quantize_with(Path::new(input), Path::new(output), recipe, &overrides, im.as_ref().map(|(im, p)| (im, *p))) {
         eprintln!("aether quantize: {input} -> {output}: {e}");
         std::process::exit(1)
     }
