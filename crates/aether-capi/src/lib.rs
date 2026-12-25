@@ -50,6 +50,8 @@ pub struct AetherSession {
     session: Session,
     lookup_k: usize,
     lookup_ngram: usize,
+    /// `aether_set_draft`: the draft length (0 = off; a call's options override it).
+    draft_k: usize,
     /// `aether_set_hide_think`: keep a reasoning span out of the callback.
     hide_think: bool,
     /// `aether_set_thinking`: the template's reasoning switch; -1 = the family's default.
@@ -107,6 +109,11 @@ pub struct AetherStatsV2 {
     /// Sampling the call dropped (`AETHER_DROPPED_*` bits): min-p and the
     /// penalties with prompt lookup.
     pub dropped: u32,
+    /// Speculative decoding counts: checking passes, tokens proposed, and
+    /// how many the target accepted (prompt lookup or a draft model).
+    pub draft_passes: u32,
+    pub drafted: u32,
+    pub accepted: u32,
 }
 
 pub const AETHER_DROPPED_MIN_P: u32 = 1;
@@ -140,6 +147,8 @@ pub struct AetherOptions {
     pub thinking: c_int,
     /// Non-zero: a reasoning span is kept out of `on_text`.
     pub hide_think: c_int,
+    /// Draft tokens a pass with a loaded draft model (0, the default, is off).
+    pub draft_k: u32,
 }
 
 impl Default for AetherOptions {
@@ -158,6 +167,7 @@ impl Default for AetherOptions {
             lookup_ngram: 2,
             thinking: -1,
             hide_think: 0,
+            draft_k: 0,
         }
     }
 }
@@ -205,6 +215,7 @@ unsafe fn options_arg(o: *const AetherOptions) -> Result<GenerateOptions, c_int>
         max_tokens: v.max_tokens as usize,
         lookup: v.lookup as usize,
         ngram: v.lookup_ngram as usize,
+        draft_k: v.draft_k as usize,
         hide_think: v.hide_think != 0,
         thinking: match v.thinking {
             -1 => None,
@@ -249,6 +260,9 @@ impl AetherStatsV2 {
                 _ => AETHER_FINISH_LENGTH,
             },
             dropped: u32::from(st.dropped.min_p) * AETHER_DROPPED_MIN_P + u32::from(st.dropped.penalties) * AETHER_DROPPED_PENALTIES,
+            draft_passes: st.speculative.map_or(0, |x| x.passes as u32),
+            drafted: st.speculative.map_or(0, |x| x.drafted as u32),
+            accepted: st.speculative.map_or(0, |x| x.accepted as u32),
         }
     }
 }
@@ -291,6 +305,7 @@ fn options(s: &AetherSession, temperature: f32, top_p: f32, max_tokens: u32, see
         max_tokens: max_tokens as usize,
         lookup: s.lookup_k,
         ngram: s.lookup_ngram,
+        draft_k: s.draft_k,
         hide_think: s.hide_think,
         thinking: match s.thinking {
             -1 => None,
@@ -486,13 +501,14 @@ unsafe fn cores_arg(cores: *const c_char) -> Result<Option<Vec<usize>>, c_int> {
 /// `path` must be null or NUL-terminated; `out` null or writable.
 unsafe fn open(path: *const c_char, out: *mut *mut AetherSession, max_seq: u32, backend: Backend, fallback: Option<Backend>) -> c_int {
     // SAFETY: caller's contract.
-    unsafe { open_with(path, out, max_seq, backend, fallback, None, LoadOptions::default().kv_cache) }
+    unsafe { open_with(path, out, max_seq, backend, fallback, None, LoadOptions::default().kv_cache, None) }
 }
 
 /// [`open`] with a vision encoder: (mmproj path, image token cap).
 ///
 /// # Safety
 /// As [`open`].
+#[allow(clippy::too_many_arguments)]
 unsafe fn open_with(
     path: *const c_char,
     out: *mut *mut AetherSession,
@@ -501,9 +517,10 @@ unsafe fn open_with(
     fallback: Option<Backend>,
     vision: Option<(PathBuf, usize, bool)>,
     kv_cache: KvCache,
+    draft: Option<PathBuf>,
 ) -> c_int {
     // SAFETY: caller's contract.
-    unsafe { open_experts(path, out, max_seq, backend, fallback, vision, kv_cache, None, None, None, None) }
+    unsafe { open_experts(path, out, max_seq, backend, fallback, vision, kv_cache, draft, None, None, None, None) }
 }
 
 /// [`open_with`] with [`LoadOptions::expert_cache`], `expert_pack`, `expert_predictor` and `loops`.
@@ -516,6 +533,7 @@ unsafe fn open_experts(
     fallback: Option<Backend>,
     vision: Option<(PathBuf, usize, bool)>,
     kv_cache: KvCache,
+    draft: Option<PathBuf>,
     expert_cache: Option<usize>,
     expert_pack: Option<PathBuf>,
     expert_predictor: Option<PathBuf>,
@@ -544,6 +562,7 @@ unsafe fn open_experts(
                 image_max_tokens,
                 encoders_on_gpu,
                 kv_cache,
+                draft: draft.clone(),
                 expert_cache,
                 expert_pack: expert_pack.clone(),
                 expert_predictor: expert_predictor.clone(),
@@ -568,6 +587,7 @@ unsafe fn open_experts(
                 session,
                 lookup_k: 0,
                 lookup_ngram: 2,
+                draft_k: 0,
                 hide_think: false,
                 thinking: -1,
                 top_k: None,
@@ -632,7 +652,7 @@ pub unsafe extern "C" fn aether_open_vision(
         };
         let n = if image_max_tokens == 0 { LoadOptions::default().image_max_tokens } else { image_max_tokens as usize };
         // SAFETY: caller's contract.
-        unsafe { open_with(path, out, max_seq, Backend::Cpu { cores }, None, Some((PathBuf::from(mmproj), n, false)), LoadOptions::default().kv_cache) }
+        unsafe { open_with(path, out, max_seq, Backend::Cpu { cores }, None, Some((PathBuf::from(mmproj), n, false)), LoadOptions::default().kv_cache, None) }
     })
 }
 
@@ -689,7 +709,7 @@ pub unsafe extern "C" fn aether_open_media_gpu(
         };
         let n = if image_max_tokens == 0 { LoadOptions::default().image_max_tokens } else { image_max_tokens as usize };
         // SAFETY: caller's contract.
-        unsafe { open_with(path, out, max_seq, backend, None, Some((PathBuf::from(mmproj), n, false)), LoadOptions::default().kv_cache) }
+        unsafe { open_with(path, out, max_seq, backend, None, Some((PathBuf::from(mmproj), n, false)), LoadOptions::default().kv_cache, None) }
     })
 }
 
@@ -727,6 +747,7 @@ pub unsafe extern "C" fn aether_open_media_dsp(
                 None,
                 Some((PathBuf::from(mmproj), n, false)),
                 LoadOptions::default().kv_cache,
+                None,
             )
         }
     })
@@ -770,7 +791,7 @@ pub unsafe extern "C" fn aether_open_media_encoders_gpu(
         };
         let n = if image_max_tokens == 0 { LoadOptions::default().image_max_tokens } else { image_max_tokens as usize };
         // SAFETY: caller's contract.
-        unsafe { open_with(path, out, max_seq, backend, None, Some((PathBuf::from(mmproj), n, true)), LoadOptions::default().kv_cache) }
+        unsafe { open_with(path, out, max_seq, backend, None, Some((PathBuf::from(mmproj), n, true)), LoadOptions::default().kv_cache, None) }
     })
 }
 
@@ -798,7 +819,7 @@ pub unsafe extern "C" fn aether_open_kv(path: *const c_char, cores: *const c_cha
             Err(code) => return code,
         };
         // SAFETY: caller's contract.
-        unsafe { open_with(path, out, max_seq, Backend::Cpu { cores }, None, None, kv) }
+        unsafe { open_with(path, out, max_seq, Backend::Cpu { cores }, None, None, kv, None) }
     })
 }
 
@@ -857,7 +878,7 @@ pub unsafe extern "C" fn aether_open_experts(
             (Err(code), _) | (_, Err(code)) => return code,
         };
         // SAFETY: caller's contract.
-        unsafe { open_experts(path, out, max_seq, Backend::Cpu { cores }, None, None, kv, budget, pack, predictor, None) }
+        unsafe { open_experts(path, out, max_seq, Backend::Cpu { cores }, None, None, kv, None, budget, pack, predictor, None) }
     })
 }
 
@@ -894,7 +915,49 @@ pub unsafe extern "C" fn aether_open_loops(
         };
         let loops = (loops > 0).then_some(loops as usize);
         // SAFETY: caller's contract.
-        unsafe { open_experts(path, out, max_seq, Backend::Cpu { cores }, None, None, kv, None, None, None, loops) }
+        unsafe { open_experts(path, out, max_seq, Backend::Cpu { cores }, None, None, kv, None, None, None, None, loops) }
+    })
+}
+
+/// [`aether_open_loops`] with the prompts' matrix products on the DSP: a
+/// Dory2 session on `cores` whose prompts of 32 tokens or more, later turns'
+/// too, run about four times as fast, over the same one copy of the weights.
+/// `dir` as in [`aether_open_dsp`]. `AETHER_ERR_UNSUPPORTED` without the
+/// `hexagon` feature or a usable DSP: open it with [`aether_open_loops`]
+/// then. A model without loops takes only `loops` 0, and opens as
+/// [`aether_open_dsp_cpu_decode`] does.
+///
+/// # Safety
+/// `path`, `dir` and `cores` must be valid NUL-terminated strings; `out`
+/// as in `aether_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_open_loops_dsp(
+    path: *const c_char,
+    dir: *const c_char,
+    cores: *const c_char,
+    max_seq: u32,
+    kv_cache: c_int,
+    loops: u32,
+    out: *mut *mut AetherSession,
+) -> c_int {
+    guard(|| {
+        let kv = match kv_cache {
+            AETHER_KV_F32 => KvCache::F32,
+            AETHER_KV_F16 => KvCache::F16,
+            AETHER_KV_Q8_0 => KvCache::Q8_0,
+            _ => {
+                set_error(format!("kv_cache {kv_cache}: expected AETHER_KV_F32, AETHER_KV_F16 or AETHER_KV_Q8_0"));
+                return AETHER_ERR_ARGUMENT;
+            }
+        };
+        // SAFETY: caller's contract.
+        let backend = match unsafe { dsp_cpu_decode(dir, cores) } {
+            Ok(b) => b,
+            Err(code) => return code,
+        };
+        let loops = (loops > 0).then_some(loops as usize);
+        // SAFETY: caller's contract.
+        unsafe { open_experts(path, out, max_seq, backend, None, None, kv, None, None, None, None, loops) }
     })
 }
 
@@ -1602,6 +1665,35 @@ pub unsafe extern "C" fn aether_open_dsp(path: *const c_char, dir: *const c_char
     })
 }
 
+/// [`aether_open_dsp`] with an LFM3 DFlash2 drafter (`draft`, a
+/// `dflash`-architecture GGUF; plans/lfm3-dflash2.md): the target and the
+/// drafter both run on the DSP. Drafting is off until `aether_set_draft`
+/// or `AetherOptions.draft_k` turns it on. The target's matrices must be
+/// ones the DSP's HMX path takes (Q4_0 or Q4_K_M), and it must be LFM3.
+///
+/// # Safety
+/// `path`, `draft` and `dir` must be valid NUL-terminated strings; `out`
+/// as in `aether_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_open_dsp_draft(
+    path: *const c_char,
+    draft: *const c_char,
+    dir: *const c_char,
+    max_seq: u32,
+    out: *mut *mut AetherSession,
+) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let (draft, dir) = match unsafe { (str_arg(draft, "draft"), str_arg(dir, "dir")) } {
+            (Ok(d), Ok(f)) => (PathBuf::from(d), PathBuf::from(f)),
+            (Err(code), _) | (_, Err(code)) => return code,
+        };
+        let backend = Backend::Dsp { dir: Some(dir), threads: 6 };
+        // SAFETY: caller's contract.
+        unsafe { open_with(path, out, max_seq, backend, None, None, LoadOptions::default().kv_cache, Some(draft)) }
+    })
+}
+
 /// [`aether_open_dsp`] for the DSP's prompt and the CPU's decode: the
 /// prompt on the DSP, then its KV cache (and LFM3's conv states) copied
 /// to a CPU copy of the model on `cores` (e.g. `"2-7"`), which decodes;
@@ -1661,7 +1753,7 @@ pub unsafe extern "C" fn aether_open_media_dsp_cpu_decode(
         };
         let n = if image_max_tokens == 0 { LoadOptions::default().image_max_tokens } else { image_max_tokens as usize };
         // SAFETY: caller's contract.
-        unsafe { open_with(path, out, max_seq, backend, None, Some((PathBuf::from(mmproj), n, false)), LoadOptions::default().kv_cache) }
+        unsafe { open_with(path, out, max_seq, backend, None, Some((PathBuf::from(mmproj), n, false)), LoadOptions::default().kv_cache, None) }
     })
 }
 
@@ -1781,6 +1873,31 @@ pub unsafe extern "C" fn aether_set_lookup(session: *mut AetherSession, k: u32, 
             return AETHER_ERR_ARGUMENT;
         }
         (s.lookup_k, s.lookup_ngram) = (k as usize, ngram as usize);
+        AETHER_OK
+    })
+}
+
+/// Turns draft-model decoding on for later `aether_generate` / `aether_chat`
+/// calls (`k` = draft tokens a pass, 0 turns it off): needs a session
+/// opened with a draft model (`aether_open_dsp_draft`), else
+/// `AETHER_ERR_UNSUPPORTED`. An `AetherOptions.draft_k` on a call overrides
+/// it.
+///
+/// # Safety
+/// `session` must come from `aether_open*` and not be closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_set_draft(session: *mut AetherSession, k: u32) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let s = match unsafe { session_arg(session) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        if k > 0 && !s.session.has_draft() {
+            set_error("the session has no draft model: open it with aether_open_dsp_draft");
+            return AETHER_ERR_UNSUPPORTED;
+        }
+        s.draft_k = k as usize;
         AETHER_OK
     })
 }

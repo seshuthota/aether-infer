@@ -177,6 +177,34 @@ impl Products {
         Ok(Products { layers, update, io: Mutex::new(io), threads, dsp })
     }
 
+    /// An MLP, `y[t] = down · max(up · x[t], 0)²`: what `up` gives goes back
+    /// in without a stop in the CPU's own buffers.
+    pub(super) fn mlp(&self, pool: Option<&ThreadPool>, l: &LayerSlots, y: &mut [f32], x: &[f32], t: usize) {
+        let ([up], [down]) = (&l.input[..], &l.output[..]) else { unreachable!("one matrix each") };
+        let mut io = self.io.lock().unwrap_or_else(|e| e.into_inner());
+        let io = &mut *io;
+        let (cols, rows) = (x.len() / t, y.len() / t);
+        par_chunks_mut(pool, &mut io.x.as_mut_slice::<f32>()[..t * cols], cols, &|i, o| o.copy_from_slice(&x[i * cols..(i + 1) * cols]));
+        self.call(up, cols, io, t);
+        let h = io.out.as_slice::<f32>();
+        // Both widths are multiples of 32 (`new`), so rows are dense.
+        par_chunks_mut(pool, &mut io.x.as_mut_slice::<f32>()[..t * up.rows], up.rows, &|i, o| {
+            o.iter_mut().zip(&h[i * up.rows..]).for_each(|(o, &v)| {
+                let v = if v > 0.0 { v } else { 0.0 };
+                *o = v * v;
+            })
+        });
+        self.call(down, up.rows, io, t);
+        let out = io.out.as_slice::<f32>();
+        par_chunks_mut(pool, y, rows, &|i, o| o.copy_from_slice(&out[i * rows..(i + 1) * rows]));
+    }
+
+    fn call(&self, s: &Stack, cols: usize, io: &Io, t: usize) {
+        self.dsp
+            .hmx_product(&s.w.0, 0, s.fmt, s.rows, cols / 32, &io.x, 0, &io.out, 0, t, self.threads)
+            .unwrap_or_else(|e| panic!("a product on the DSP: {e}"));
+    }
+
     /// `outs[i][t] = W_i · x[t]` for `t` rows of `x`, for the matrices of
     /// `slot`.
     pub(super) fn run(&self, pool: Option<&ThreadPool>, slot: &Slot, outs: &mut [&mut [f32]], x: &[f32], t: usize) {
@@ -185,9 +213,7 @@ impl Products {
         par_chunks_mut(pool, &mut io.x.as_mut_slice::<f32>()[..t * cols], cols, &|i, o| o.copy_from_slice(&x[i * cols..(i + 1) * cols]));
         for s in slot {
             let stride = s.rows.next_multiple_of(32);
-            self.dsp
-                .hmx_product(&s.w.0, 0, s.fmt, s.rows, cols / 32, &io.x, 0, &io.out, 0, t, self.threads)
-                .unwrap_or_else(|e| panic!("a product on the DSP: {e}"));
+            self.call(s, cols, &io, t);
             let all = io.out.as_slice::<f32>();
             for &(i, at, n) in &s.parts {
                 par_chunks_mut(pool, &mut outs[i][..t * n], n, &|j, o| o.copy_from_slice(&all[j * stride + at..j * stride + at + n]));

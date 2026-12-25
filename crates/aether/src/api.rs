@@ -45,7 +45,7 @@ pub use crate::audio::Audio;
 use crate::chat::ThinkFilter;
 pub use crate::chat::{Message, Role, Tool, ToolCall};
 pub use crate::decision::{Answer, Decision, QuestionKind};
-use crate::format::gguf::Gguf;
+use crate::format::gguf::{Gguf, Value};
 use crate::format::imatrix::Collector;
 pub use crate::image::Image;
 use crate::model::Transformer;
@@ -250,7 +250,7 @@ pub enum Backend {
     /// Dory2 too, its own way: a CPU session over weights in memory that the
     /// DSP reads as well, whose prompts of 32 tokens or more, later turns'
     /// included, have their matrix products there. No second copy, and all
-    /// that a CPU session does (sessions beside each other, loops, lookup).
+    /// that a CPU session does (sessions beside each other, loops).
     DspWithCpuDecode { dir: Option<PathBuf>, threads: u32, cores: Vec<usize> },
 }
 
@@ -454,8 +454,28 @@ impl Model {
         if opts.context == 0 {
             return Err(Error::invalid("context must be at least one position"));
         }
-        if opts.draft.is_some() && !matches!(opts.backend, Backend::Cpu { .. }) {
-            return Err(Error::unsupported("a draft model runs on the cpu backend only"));
+        // A DFlash2 drafter (`general.architecture = dflash`) runs on the
+        // DSP beside LFM3; a standalone draft model runs on the CPU.
+        let is_dflash = match &opts.draft {
+            None => false,
+            Some(p) if p.extension().is_some_and(|e| e == "gguf") => {
+                let g = Gguf::open(p).map_err(|e| Error::load(p, e))?;
+                g.get("general.architecture").and_then(Value::as_str) == Some("dflash")
+            }
+            Some(_) => false,
+        };
+        if opts.draft.is_some() {
+            match (&opts.backend, is_dflash) {
+                (Backend::Cpu { .. }, false) => {}
+                (Backend::Dsp { .. }, true) => {}
+                (Backend::Cpu { .. }, true) => {
+                    return Err(Error::unsupported("a DFlash2 drafter runs on the DSP backend only (with LFM3 on the DSP)"));
+                }
+                (Backend::Dsp { .. }, false) => {
+                    return Err(Error::unsupported("the DSP backend takes a DFlash2 drafter (general.architecture = dflash) only"));
+                }
+                _ => return Err(Error::unsupported("a draft model runs on the CPU or DSP backend only")),
+            }
         }
         let engine = load_engine(path, opts)?;
         let (vision, audio) = match &opts.mmproj {
@@ -506,17 +526,21 @@ impl Model {
             }
             None => Vec::new(),
         };
-        let draft = match &opts.draft {
-            None => None,
-            Some(p) => {
-                let mut d = CpuSession::open(p, None, opts.context, opts.format, None).map_err(|e| Error::load(p, e))?;
-                kv_fits(&d.model.config, opts.kv_cache)?;
-                d.model.set_kv_type(opts.kv_cache);
-                let (target, draft) = (engine.vocab_size(), d.model.config.vocab_size);
-                if draft != target {
-                    return Err(Error::invalid(format!("the draft model's vocabulary has {draft} tokens, the model's {target}")));
+        let draft = if is_dflash {
+            None
+        } else {
+            match &opts.draft {
+                None => None,
+                Some(p) => {
+                    let mut d = CpuSession::open(p, None, opts.context, opts.format, None).map_err(|e| Error::load(p, e))?;
+                    kv_fits(&d.model.config, opts.kv_cache)?;
+                    d.model.set_kv_type(opts.kv_cache);
+                    let (target, draft) = (engine.vocab_size(), d.model.config.vocab_size);
+                    if draft != target {
+                        return Err(Error::invalid(format!("the draft model's vocabulary has {draft} tokens, the model's {target}")));
+                    }
+                    Some(Drafter::new(d))
                 }
-                Some(Drafter::new(d))
             }
         };
         let cpu = match (&engine, &opts.backend) {
@@ -2363,6 +2387,20 @@ impl Session {
         self.images.retain(|i| i.first + i.len <= pos);
     }
 
+    /// Whether the model was loaded with a draft model or drafter
+    /// ([`LoadOptions::draft`]): a CPU draft model or an LFM3 DFlash2
+    /// drafter on the DSP.
+    pub fn has_draft(&self) -> bool {
+        if self.draft.is_some() {
+            return true;
+        }
+        #[cfg(feature = "hexagon")]
+        if let Engine::Dsp(s) = &*self.engine {
+            return s.drafter.is_some();
+        }
+        false
+    }
+
     /// As [`Model::tokenize`].
     pub fn tokenize(&self, text: &str) -> Vec<u32> {
         tokenize(self.engine.text(), text)
@@ -2663,7 +2701,7 @@ impl Session {
             return self.run(&ids, &[], opts, &mut on_prompt, emit);
         }
         let v = Arc::clone(self.chat_vision(messages)?);
-        if opts.lookup > 0 || self.draft.is_some() {
+        if opts.lookup > 0 || self.has_draft() {
             return Err(Error::unsupported("lookup and draft models do not take images yet"));
         }
         let image = text.token_id("<|image|>").ok_or_else(|| Error::unsupported("the tokenizer has no <|image|> token"))?;
@@ -2698,7 +2736,7 @@ impl Session {
         if clips.is_empty() {
             return self.run(ids, &[], opts, on_prompt, emit);
         }
-        if opts.lookup > 0 || self.draft.is_some() {
+        if opts.lookup > 0 || self.has_draft() {
             return Err(Error::unsupported("lookup and draft models do not take audio yet"));
         }
         let placeholder = self.shared.text.token_id(crate::chat::LFM3_AUDIO).ok_or_else(|| Error::unsupported("the tokenizer has no <|audio|> token"))?;
@@ -2770,7 +2808,7 @@ impl Session {
         if speech.voice.is_some() || speech.language.is_some() || speech.max_seconds.is_some() {
             return Err(Error::invalid("an interleaved reply takes no voice, language or max_seconds"));
         }
-        if opts.lookup > 0 || self.draft.is_some() {
+        if opts.lookup > 0 || self.has_draft() {
             return Err(Error::unsupported("lookup and draft models do not speak"));
         }
         let mut talk: Vec<Message> = Vec::with_capacity(messages.len() + 1);
@@ -3187,10 +3225,11 @@ impl Session {
         on_prompt: &mut dyn FnMut(usize, usize) -> bool,
         mut emit: impl FnMut(&[u8]) -> bool,
     ) -> Result<Stats, Error> {
-        if opts.lookup > 0 && self.draft.is_some() {
+        let has_draft = self.has_draft();
+        if opts.lookup > 0 && has_draft {
             return Err(Error::invalid("lookup and a draft model cannot be used together"));
         }
-        let speculative = opts.lookup > 0 || self.draft.is_some();
+        let speculative = opts.lookup > 0 || (has_draft && opts.draft_k > 0);
         if speculative && self.engine.config().has_delta() {
             return Err(Error::unsupported("lookup and draft models need a state that rolls back; Gated DeltaNet layers (Qwen3.5, Dory2) keep none"));
         }
@@ -3467,8 +3506,8 @@ impl Session {
                 s.lookup_fixed = opts.lookup_fixed;
                 let k = opts.draft_k;
                 match &mut self.draft {
-                    Some(d) => Stats::speculative(s.generate_draft(d, prompt, sampler, positions, k, on_prompt, write)),
-                    None => Stats::speculative(s.generate_lookup(prompt, sampler, positions, opts.lookup, opts.ngram, on_prompt, write)),
+                    Some(d) if k > 0 => Stats::speculative(s.generate_draft(d, prompt, sampler, positions, k, on_prompt, write)),
+                    _ => Stats::speculative(s.generate_lookup(prompt, sampler, positions, opts.lookup, opts.ngram, on_prompt, write)),
                 }
             }
             #[cfg(feature = "vulkan")]
@@ -3479,7 +3518,11 @@ impl Session {
             #[cfg(feature = "hexagon")]
             Engine::Dsp(s) => {
                 s.lookup_fixed = opts.lookup_fixed;
-                Stats::speculative(s.generate_lookup(prompt, sampler, positions, opts.lookup, opts.ngram, on_prompt, write).map_err(Error::backend)?)
+                if s.drafter.is_some() && opts.draft_k > 0 {
+                    Stats::speculative(s.generate_dflash(prompt, sampler, positions, opts.draft_k, on_prompt, write).map_err(Error::backend)?)
+                } else {
+                    Stats::speculative(s.generate_lookup(prompt, sampler, positions, opts.lookup, opts.ngram, on_prompt, write).map_err(Error::backend)?)
+                }
             }
         })
     }
@@ -3601,7 +3644,7 @@ pub struct GenerateOptions {
     /// while drafts keep failing).
     pub lookup_fixed: bool,
     /// Draft tokens proposed per pass when [`LoadOptions::draft`] is set
-    /// (default 4).
+    /// (default 4); without a draft model it means nothing.
     pub draft_k: usize,
     /// Min-p: drop tokens less likely than this times the most likely one
     /// (0, the default, is off).
@@ -3911,15 +3954,28 @@ fn dsp(path: &Path, opts: &LoadOptions, dir: Option<&Path>, threads: u32, cpu_de
     // products run on the DSP.
     if let Some(cores) = cpu_decode
         && path.extension().is_some_and(|e| e == "gguf")
-        && crate::model::gguf::load_loops(path, opts.context, opts.loops).is_ok_and(|(_, w, _)| w.looped.is_some())
     {
-        let mut s = cpu_session(path, opts, Some(cores))?;
-        s.model.prompt_on_dsp(dir, threads).map_err(|e| Error::load(path, std::io::Error::new(std::io::ErrorKind::Unsupported, e)))?;
-        return Ok(Engine::Cpu(s));
+        let (_, w, _) = crate::model::gguf::load_loops(path, opts.context, opts.loops).map_err(|e| Error::load(path, e))?;
+        if w.looped.is_some() {
+            drop(w);
+            let mut s = cpu_session(path, opts, Some(cores))?;
+            s.model.prompt_on_dsp(dir, threads).map_err(|e| Error::load(path, std::io::Error::new(std::io::ErrorKind::Unsupported, e)))?;
+            return Ok(Engine::Cpu(s));
+        }
     }
     let s = match cpu_decode {
-        Some(cores) => DspSession::open_prompt_dsp(path, opts.context, dir, threads, cores),
-        None => DspSession::open(path, opts.context, dir, threads),
+        Some(cores) => {
+            if opts.draft.is_some() {
+                return Err(Error::unsupported(
+                    "lookup/draft decoding needs the device's decode loop; a draft model is not part of the DSP-prompt/CPU-decode backend",
+                ));
+            }
+            DspSession::open_prompt_dsp(path, opts.context, dir, threads, cores)
+        }
+        None => match &opts.draft {
+            Some(draft) => DspSession::open_draft(path, opts.context, dir, threads, draft),
+            None => DspSession::open(path, opts.context, dir, threads),
+        },
     }
     .map_err(|e| Error::load(path, e))?;
     Ok(Engine::Dsp(Box::new(s)))
@@ -4077,6 +4133,12 @@ fn summary(engine: &Engine, draft: Option<&Drafter>) -> String {
         && s.decode.is_some()
     {
         lines.push(format!("CPU decode: {} cores {:?}", s.decode_cores.len(), s.decode_cores));
+    }
+    #[cfg(feature = "hexagon")]
+    if let Engine::Dsp(s) = engine
+        && let Some(d) = &s.drafter
+    {
+        lines.push(format!("draft: LFM3 DFlash2 on the DSP, {} layers, {} drafts a block", d.drafter.config.n_layers, d.drafter.config.block - 1));
     }
     lines.join("\n")
 }

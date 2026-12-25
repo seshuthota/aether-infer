@@ -76,6 +76,8 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         val reusedTokens: Int = 0, val replyTokens: Int = 0, val finish: Finish = Finish.LENGTH,
         /** Sampling the call dropped: with [ChatOptions.lookup], min-p and the penalty. */
         val dropped: Set<Dropped> = emptySet(),
+        /** Speculative decoding counts: checking passes, tokens proposed and accepted (lookup or draft). */
+        val draftPasses: Int = 0, val drafted: Int = 0, val accepted: Int = 0,
     )
 
     /**
@@ -119,11 +121,13 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         val thinking: Boolean? = null,
         /** Keep a reasoning span out of onText. */
         val hideThink: Boolean = false,
+        /** Draft tokens per pass with a draft model loaded by [openDspDraft]; 0 (default) is off. */
+        val draftK: Int = 0,
     ) {
         internal fun floats() = floatArrayOf(temperature ?: -1f, topP ?: -1f, minP, repeatPenalty)
         internal fun ints() = intArrayOf(
             maxTokens, topK ?: -1, repeatLastN, lookup, lookupNgram,
-            when (thinking) { null -> -1; false -> 0; true -> 1 }, if (hideThink) 1 else 0,
+            when (thinking) { null -> -1; false -> 0; true -> 1 }, if (hideThink) 1 else 0, draftK,
         )
     }
 
@@ -195,7 +199,7 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         return JsonReply(st, String(reply[0] ?: ByteArray(0)))
     }
 
-    /** Whether the model renders tools for [chatJson] (LFM3, Qwen2.5, Qwen3, Qwen3.5, Llama 3, Gemma 4). */
+    /** Whether the model renders tools for [chatJson] (LFM3, Qwen2.5, Qwen3, Qwen3.5, Dory2, Llama 3, Gemma 4). */
     fun hasTools(): Boolean {
         check(handle != 0L) { "session is closed" }
         return nativeHasTools(handle)
@@ -290,7 +294,10 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
             if (dropped and 1 != 0) add(Dropped.MIN_P)
             if (dropped and 2 != 0) add(Dropped.PENALTY)
         }
-        return Stats(s[0].toInt(), s[1], s[2].toInt(), s[3], s[4].toInt(), s[5].toInt(), finishOf(s[6].toInt()), set)
+        return Stats(
+            s[0].toInt(), s[1], s[2].toInt(), s[3], s[4].toInt(), s[5].toInt(), finishOf(s[6].toInt()), set,
+            s.getOrElse(8) { 0.0 }.toInt(), s.getOrElse(9) { 0.0 }.toInt(), s.getOrElse(10) { 0.0 }.toInt(),
+        )
     }
 
     /** The C ABI's `AETHER_FINISH_*` code; [Finish.UNKNOWN] for one this layer does not know. */
@@ -304,6 +311,18 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
     fun setLookup(k: Int, ngram: Int = 2) {
         check(handle != 0L) { "session is closed" }
         nativeSetLookup(handle, k, ngram)
+    }
+
+    /**
+     * Draft-model decoding for later [generate] and [chat] calls with a
+     * session from [openDspDraft]: up to [k] draft tokens a pass, 0 turns it
+     * off (the default). DFlash2 drafts a block of 15; [ChatOptions.draftK]
+     * sets it per call, overriding this.
+     */
+    fun setDraft(k: Int) {
+        check(handle != 0L) { "session is closed" }
+        require(k >= 0) { "draft k must be >= 0" }
+        nativeSetDraft(handle, k)
     }
 
     /**
@@ -327,6 +346,24 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
     fun setThinking(thinking: Boolean?) {
         check(handle != 0L) { "session is closed" }
         nativeSetThinking(handle, if (thinking == null) -1 else if (thinking) 1 else 0)
+    }
+
+    /** A looped model's (Dory2, [openLoops]) loops a token; 0 for a model without loops. */
+    val loops: Int
+        get() {
+            check(handle != 0L) { "session is closed" }
+            return nativeLoops(handle)
+        }
+
+    /**
+     * Runs a looped model with [loops] loops a token from now on (1 to 4 for Dory2.0-4B),
+     * without loading it again. Another count than [Aether.loops] empties the KV cache, so the
+     * next prompt is read whole; the same one changes nothing. A count the model does not take,
+     * or a model without loops, throws and changes nothing. Not while a reply is generated.
+     */
+    fun setLoops(loops: Int) {
+        check(handle != 0L) { "session is closed" }
+        nativeSetLoops(handle, loops)
     }
 
     /** The expert cache's counts ([openExperts]); null for a session without one. */
@@ -423,6 +460,23 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
             Aether(nativeOpen(path.toByteArray(), cores.toByteArray(), maxSeq, kvCache.ordinal))
 
         /**
+         * [open] for a looped model (Dory2.0-4B), which runs its shared middle layers [loops]
+         * times a token: 1 to 4, or 0 for the file's own count (4; NVIDIA recommends 2). More
+         * loops answer better and slower, with more memory; [setLoops] changes it later. A count the model does not take, or
+         * any but 0 for a model without loops, throws. CPU.
+         */
+        fun openLoops(path: String, cores: String, maxSeq: Int, loops: Int, kvCache: KvCache = KvCache.F32) =
+            Aether(nativeOpenLoops(path.toByteArray(), cores.toByteArray(), maxSeq, kvCache.ordinal, loops))
+
+        /**
+         * [openLoops] with the prompts' matrix products on the DSP: prompts of 32 tokens or more,
+         * later turns' too, run about four times as fast, for the same memory. [dir] as in
+         * [openDsp]. Throws where the DSP cannot be used: open with [openLoops] then.
+         */
+        fun openLoopsDsp(path: String, dir: String, cores: String, maxSeq: Int, loops: Int, kvCache: KvCache = KvCache.F32) =
+            Aether(nativeOpenLoopsDsp(path.toByteArray(), dir.toByteArray(), cores.toByteArray(), maxSeq, kvCache.ordinal, loops))
+
+        /**
          * [open] for a mixture-of-experts model (MiniCPM5-15B-A2.5B) with its routed experts read
          * from flash through a cache of [expertCacheMb] MB instead of all mapped: the model then
          * needs about that much memory plus its other weights (~1 GB), with the same output.
@@ -504,6 +558,16 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         fun openDsp(path: String, dir: String, maxSeq: Int) = Aether(nativeOpenDsp(path.toByteArray(), dir.toByteArray(), maxSeq))
 
         /**
+         * [openDsp] with an LFM3 DFlash2 drafter ([draft], a `dflash`-architecture GGUF
+         * such as LFM3-1.7B-DFlash2-Q4_0.gguf): both the target and the drafter run on the
+         * DSP. Drafting is off until [setDraft] or [ChatOptions.draftK] turns it on (15 is
+         * the drafter's block). The target must be LFM3 in a format the DSP takes (Q4_0 or
+         * Q4_K_M); Q4_0 pays most.
+         */
+        fun openDspDraft(path: String, draft: String, dir: String, maxSeq: Int) =
+            Aether(nativeOpenDspDraft(path.toByteArray(), draft.toByteArray(), dir.toByteArray(), maxSeq))
+
+        /**
          * [openDsp] for the DSP's prompt and the CPU's decode: the prompt on the DSP, its KV
          * cache (and LFM3's conv states) copied into a CPU copy of the model on [cores], which
          * then decodes. LFM3 and Gemma 4, in twice the memory of [openDsp]; and Dory2
@@ -513,6 +577,15 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
             Aether(nativeOpenDspCpuDecode(path.toByteArray(), dir.toByteArray(), cores.toByteArray(), maxSeq))
 
         @JvmStatic private external fun nativeOpen(path: ByteArray, cores: ByteArray, maxSeq: Int, kvCache: Int): Long
+
+        @JvmStatic private external fun nativeOpenLoops(path: ByteArray, cores: ByteArray, maxSeq: Int, kvCache: Int, loops: Int): Long
+        @JvmStatic private external fun nativeOpenLoopsDsp(
+            path: ByteArray, dir: ByteArray, cores: ByteArray, maxSeq: Int, kvCache: Int, loops: Int,
+        ): Long
+
+        @JvmStatic private external fun nativeLoops(handle: Long): Int
+
+        @JvmStatic private external fun nativeSetLoops(handle: Long, loops: Int)
 
         @JvmStatic private external fun nativeOpenExperts(
             path: ByteArray, cores: ByteArray, maxSeq: Int, kvCache: Int, expertCacheBytes: Long, expertPack: ByteArray?,
@@ -546,6 +619,8 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         @JvmStatic private external fun nativeOpenGpuCpuDecode(path: ByteArray, cores: ByteArray, maxSeq: Int): Long
 
         @JvmStatic private external fun nativeOpenDsp(path: ByteArray, dir: ByteArray, maxSeq: Int): Long
+
+        @JvmStatic private external fun nativeOpenDspDraft(path: ByteArray, draft: ByteArray, dir: ByteArray, maxSeq: Int): Long
 
         @JvmStatic private external fun nativeOpenDspCpuDecode(path: ByteArray, dir: ByteArray, cores: ByteArray, maxSeq: Int): Long
 
@@ -604,6 +679,8 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         @JvmStatic private external fun nativeContext(handle: Long): Int
 
         @JvmStatic private external fun nativeSetLookup(handle: Long, k: Int, ngram: Int)
+
+        @JvmStatic private external fun nativeSetDraft(handle: Long, k: Int)
 
         @JvmStatic private external fun nativeSetSampling(handle: Long, topK: Int, minP: Float, repeatPenalty: Float, repeatLastN: Int)
 

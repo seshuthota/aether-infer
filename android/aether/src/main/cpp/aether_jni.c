@@ -51,6 +51,55 @@ Java_dev_aether_Aether_nativeOpen(JNIEnv *env, jclass cls, jbyteArray path, jbyt
     return (jlong)(intptr_t)s;
 }
 
+/* aether_open_loops: nativeOpen for a looped model (Dory2), loops 1 to 4 or 0 for the file's own count. */
+JNIEXPORT jlong JNICALL
+Java_dev_aether_Aether_nativeOpenLoops(JNIEnv *env, jclass cls, jbyteArray path, jbyteArray cores, jint max_seq, jint kv_cache, jint loops) {
+    (void)cls;
+    char *p = cstr(env, path), *c = cstr(env, cores);
+    AetherSession *s = NULL;
+    int code = aether_open_loops(p, c, (uint32_t)max_seq, kv_cache, (uint32_t)loops, &s);
+    free(p);
+    free(c);
+    if (code != AETHER_OK) {
+        throw_error(env);
+        return 0;
+    }
+    return (jlong)(intptr_t)s;
+}
+
+/* aether_open_loops_dsp: the same with the prompts' products on the DSP. */
+JNIEXPORT jlong JNICALL
+Java_dev_aether_Aether_nativeOpenLoopsDsp(JNIEnv *env, jclass cls, jbyteArray path, jbyteArray dir, jbyteArray cores, jint max_seq,
+                                          jint kv_cache, jint loops) {
+    (void)cls;
+    char *p = cstr(env, path), *d = cstr(env, dir), *c = cstr(env, cores);
+    AetherSession *s = NULL;
+    int code = aether_open_loops_dsp(p, d, c, (uint32_t)max_seq, kv_cache, (uint32_t)loops, &s);
+    free(p);
+    free(d);
+    free(c);
+    if (code != AETHER_OK) {
+        throw_error(env);
+        return 0;
+    }
+    return (jlong)(intptr_t)s;
+}
+
+/* aether_loops: a looped model's loops a token, 0 for a model without loops. */
+JNIEXPORT jint JNICALL
+Java_dev_aether_Aether_nativeLoops(JNIEnv *env, jclass cls, jlong handle) {
+    (void)cls;
+    int loops = aether_loops((const AetherSession *)(intptr_t)handle);
+    if (loops < 0) throw_error(env);
+    return loops;
+}
+
+JNIEXPORT void JNICALL
+Java_dev_aether_Aether_nativeSetLoops(JNIEnv *env, jclass cls, jlong handle, jint loops) {
+    (void)cls;
+    if (aether_set_loops((AetherSession *)(intptr_t)handle, (uint32_t)loops) != AETHER_OK) throw_error(env);
+}
+
 JNIEXPORT jlong JNICALL
 Java_dev_aether_Aether_nativeOpenExperts(JNIEnv *env, jclass cls, jbyteArray path, jbyteArray cores, jint max_seq, jint kv_cache,
                                          jlong expert_cache_bytes, jbyteArray expert_pack, jbyteArray expert_predictor) {
@@ -155,6 +204,22 @@ Java_dev_aether_Aether_nativeOpenDsp(JNIEnv *env, jclass cls, jbyteArray path, j
 }
 
 JNIEXPORT jlong JNICALL
+Java_dev_aether_Aether_nativeOpenDspDraft(JNIEnv *env, jclass cls, jbyteArray path, jbyteArray draft, jbyteArray dir, jint max_seq) {
+    (void)cls;
+    char *p = cstr(env, path), *f = cstr(env, draft), *d = cstr(env, dir);
+    AetherSession *s = NULL;
+    int code = aether_open_dsp_draft(p, f, d, (uint32_t)max_seq, &s);
+    free(p);
+    free(f);
+    free(d);
+    if (code != AETHER_OK) {
+        throw_error(env);
+        return 0;
+    }
+    return (jlong)(intptr_t)s;
+}
+
+JNIEXPORT jlong JNICALL
 Java_dev_aether_Aether_nativeOpenDspCpuDecode(JNIEnv *env, jclass cls, jbyteArray path, jbyteArray dir, jbyteArray cores, jint max_seq) {
     (void)cls;
     char *p = cstr(env, path), *d = cstr(env, dir), *c = cstr(env, cores);
@@ -217,14 +282,14 @@ static struct callback callbacks(JNIEnv *env, jobject target, jobject prompt_tar
 
 /* ChatOptions as Kotlin passes it: floats {temperature, top_p, min_p,
  * repeat_penalty}, ints {max_tokens, top_k, repeat_last_n, lookup,
- * lookup_ngram, thinking, hide_think}, the seed. */
+ * lookup_ngram, thinking, hide_think, draft_k}, the seed. */
 static AetherOptions chat_options(JNIEnv *env, jfloatArray floats, jintArray ints, jlong seed) {
     AetherOptions o;
     aether_options_default(&o);
     jfloat f[4];
-    jint i[7];
+    jint i[8];
     (*env)->GetFloatArrayRegion(env, floats, 0, 4, f);
-    (*env)->GetIntArrayRegion(env, ints, 0, 7, i);
+    (*env)->GetIntArrayRegion(env, ints, 0, 8, i);
     o.temperature = f[0];
     o.top_p = f[1];
     o.min_p = f[2];
@@ -236,6 +301,7 @@ static AetherOptions chat_options(JNIEnv *env, jfloatArray floats, jintArray int
     o.lookup_ngram = (uint32_t)i[4];
     o.thinking = i[5];
     o.hide_think = i[6];
+    o.draft_k = (uint32_t)i[7];
     o.seed = (uint64_t)seed;
     return o;
 }
@@ -254,17 +320,18 @@ static int on_text(const uint8_t *bytes, size_t len, void *user) {
 
 /* The full stats of the session's last call as Kotlin reads them:
  * {prefill tokens, prefill ms, decode tokens, decode ms, reused tokens,
- * reply tokens, finish, dropped}. */
+ * reply tokens, finish, dropped, draft passes, drafted, accepted}. */
 static jdoubleArray stats_array(JNIEnv *env, AetherSession *s) {
     AetherStatsV2 st = {.size = sizeof st};
     if (aether_last_stats(s, &st) != AETHER_OK) {
         throw_error(env);
         return NULL;
     }
-    jdouble v[8] = {st.prefill_tokens, st.prefill_ms,    st.decode_tokens, st.decode_ms,
-                    st.reused_tokens,  st.reply_tokens, st.finish,        st.dropped};
-    jdoubleArray out = (*env)->NewDoubleArray(env, 8);
-    (*env)->SetDoubleArrayRegion(env, out, 0, 8, v);
+    jdouble v[11] = {st.prefill_tokens, st.prefill_ms,    st.decode_tokens, st.decode_ms,
+                     st.reused_tokens,  st.reply_tokens, st.finish,        st.dropped,
+                     st.draft_passes,   st.drafted,      st.accepted};
+    jdoubleArray out = (*env)->NewDoubleArray(env, 11);
+    (*env)->SetDoubleArrayRegion(env, out, 0, 11, v);
     return out;
 }
 
@@ -695,6 +762,12 @@ JNIEXPORT void JNICALL
 Java_dev_aether_Aether_nativeSetLookup(JNIEnv *env, jclass cls, jlong handle, jint k, jint ngram) {
     (void)cls;
     if (aether_set_lookup((AetherSession *)(intptr_t)handle, (uint32_t)k, (uint32_t)ngram) != AETHER_OK) throw_error(env);
+}
+
+JNIEXPORT void JNICALL
+Java_dev_aether_Aether_nativeSetDraft(JNIEnv *env, jclass cls, jlong handle, jint k) {
+    (void)cls;
+    if (aether_set_draft((AetherSession *)(intptr_t)handle, (uint32_t)k) != AETHER_OK) throw_error(env);
 }
 
 JNIEXPORT jboolean JNICALL

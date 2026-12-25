@@ -1163,6 +1163,8 @@ pub struct DspSession {
     pub text: Arc<Text>,
     /// As [`Session::lookup_fixed`].
     pub lookup_fixed: bool,
+    /// With [`DspSession::open_draft`]: the LFM3 DFlash2 drafter on the DSP.
+    pub drafter: Option<crate::model::dsp::DspDrafter>,
     /// With [`DspSession::open_prompt_dsp`]: the CPU model that decodes,
     /// after the DSP prompt's KV cache (and LFM3's conv states) are copied
     /// into it.
@@ -1190,6 +1192,18 @@ impl DspSession {
     /// from (see [`crate::kernels::hexagon::Dsp::open`]); `threads`: DSP
     /// threads (6 is the fastest measured).
     pub fn open(path: &Path, max_seq: usize, dir: &Path, threads: u32) -> io::Result<DspSession> {
+        Self::open_impl(path, max_seq, dir, threads, None)
+    }
+
+    /// [`DspSession::open`] with an LFM3 DFlash2 drafter (`draft`, a
+    /// `dflash`-architecture GGUF; plans/lfm3-dflash2.md S7): the target is
+    /// made for drafting (tapped layers, every check row's logits and conv
+    /// rollback), and the drafter runs beside it on the DSP.
+    pub fn open_draft(path: &Path, max_seq: usize, dir: &Path, threads: u32, draft: &Path) -> io::Result<DspSession> {
+        Self::open_impl(path, max_seq, dir, threads, Some(draft))
+    }
+
+    fn open_impl(path: &Path, max_seq: usize, dir: &Path, threads: u32, draft: Option<&Path>) -> io::Result<DspSession> {
         let t = std::time::Instant::now();
         let prof = std::env::var_os("AETHER_DSP_PROFILE").is_some();
         let (config, weights, g) = gguf::load(path, max_seq)?;
@@ -1209,9 +1223,28 @@ impl DspSession {
         let batch = if config.uniform() { Self::BATCH } else { 192 }.min(config.seq_len);
         // Its refusals (a layer kind, a format, a head size) are what this
         // backend has no path for: the CPU may run the model.
-        let model =
-            crate::model::dsp::DspModel::new(&dsp, config, weights, threads, batch, false).map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
-        Ok(DspSession { model, vision: None, dsp, text: Arc::new(text), lookup_fixed: false, decode: None, decode_cores: Vec::new() })
+        let (model, drafter) = match draft {
+            None => {
+                let model = crate::model::dsp::DspModel::new(&dsp, config, weights, threads, batch, false)
+                    .map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
+                (model, None)
+            }
+            Some(draft) => {
+                use std::io::ErrorKind;
+                let dflash = crate::model::dflash::Dflash::load(draft, &config)?;
+                if !config.has_conv() {
+                    return Err(io::Error::new(ErrorKind::Unsupported, "a DFlash2 drafter runs with LFM3 (a model with short-conv layers) only"));
+                }
+                let model = crate::model::dsp::DspModel::for_drafting(&dsp, config, weights, threads, batch, &dflash.config.target_layers)
+                    .map_err(|e| io::Error::new(ErrorKind::Unsupported, e))?;
+                // The Q4_0 copy of the target's first 64k output rows: 10.7 ms
+                // a draft instead of 18.7 with the target's own Q6_K layer.
+                let head = crate::model::dsp::Head::Q4_0(65536.min(model.config.vocab_size));
+                let drafter = crate::model::dsp::DspDrafter::new(&dsp, dflash, &model, threads, head).map_err(|e| io::Error::new(ErrorKind::Unsupported, e))?;
+                (model, Some(drafter))
+            }
+        };
+        Ok(DspSession { model, drafter, vision: None, dsp, text: Arc::new(text), lookup_fixed: false, decode: None, decode_cores: Vec::new() })
     }
 
     /// [`DspSession::open`] for the DSP prompt and the CPU decode: the
@@ -1328,7 +1361,7 @@ impl DspSession {
         }
         for (i, part) in tokens.chunks(b).enumerate() {
             let at = start + i * b;
-            logits = self.model.prefill_with(&self.dsp, part, at, &embeds_within(embeds, at, at + part.len(), dim))?.to_vec();
+            logits = self.model.prefill_last_with(&self.dsp, part, at, &embeds_within(embeds, at, at + part.len(), dim))?.to_vec();
         }
         Ok(logits)
     }
@@ -1404,6 +1437,155 @@ impl DspSession {
                 // Every draft accepted: the last row gives the next token.
                 len.update(draft.len(), draft.len());
                 next = sampler.pick(rows.next().unwrap());
+            }
+        }
+        stats.decode = t1.elapsed();
+        stats.decode_tokens = pos - np;
+        Ok((stats, look))
+    }
+
+    /// LFM3 with a DFlash2 drafter on the DSP (plans/lfm3-dflash2.md S7):
+    /// after the prompt, the drafter proposes a block of up to `k` tokens
+    /// (the drafter's block - 1) and the target checks the anchor and the
+    /// block in one DSP pass. Greedy checking reads the target's argmaxes;
+    /// sampled checking reads each row's logits and accepts drafts with
+    /// [`Sampler::pick_draft`], so its distribution is the target's plain
+    /// one. The reply starts from position 0 on every call (the target's
+    /// conv state is rolled back between passes, not kept across calls).
+    pub fn generate_dflash(
+        &mut self,
+        prompt: &str,
+        sampler: &mut Sampler,
+        steps: usize,
+        k: usize,
+        on_prompt: &mut dyn FnMut(usize, usize) -> bool,
+        mut emit: impl FnMut(&[u8]) -> bool,
+    ) -> Result<(Stats, Lookup), String> {
+        use crate::model::dsp::DspDrafter;
+        let steps = steps.min(self.model.config.seq_len);
+        let text = Arc::clone(&self.text);
+        let fixed = self.lookup_fixed;
+        let mut hist = text.encode(prompt);
+        let (mut stats, mut look) = (Stats::default(), Lookup::default());
+        let np = hist.len().min(steps);
+        let t0 = Instant::now();
+        // A pass pushes its tokens' features into the drafter's context, so
+        // prompt chunks stay within the drafter's per-pass limit.
+        let chunk = self.prompt_chunk(0, crate::api::PROMPT_CHUNK).unwrap_or(np).min(self.drafter.as_ref().map_or(1, |d| d.max_n())).max(1);
+        let DspSession { model, dsp, drafter, .. } = self;
+        let drafter: &mut DspDrafter = drafter.as_mut().ok_or("this DSP session has no drafter")?;
+        let k = k.min(drafter.drafter.config.block - 1);
+        let mut len = DraftLen::new(k);
+        if !on_prompt(0, np) {
+            return Ok((stats, look));
+        }
+        drafter.truncate(0);
+        model.clear_rollback();
+        let mut logits = Vec::new();
+        let mut at = 0;
+        while at < np {
+            let end = (at + chunk).min(np);
+            logits = model.prefill_last(dsp, &hist[at..end], at).map_err(|e| e.to_string())?.to_vec();
+            drafter.push(dsp, model, end - at).map_err(|e| e.to_string())?;
+            at = end;
+            if !on_prompt(at, np) {
+                stats.prefill_tokens = at;
+                stats.prefill = t0.elapsed();
+                return Ok((stats, look));
+            }
+        }
+        stats.prefill_tokens = at;
+        stats.prefill = t0.elapsed();
+        if np < hist.len() {
+            return Ok((stats, look));
+        }
+        let vocab = model.config.vocab_size;
+        let mut next = sampler.pick(&mut logits);
+        let t1 = Instant::now();
+        let mut pos = np;
+        // Rows of the last target pass that are certain and not yet in the
+        // drafter's context (after a check: the anchor and accepted drafts).
+        let mut kept = 0usize;
+        'tokens: loop {
+            if text.is_stop(next) || !emit(&text.piece(hist[pos - 1], next)) || pos >= steps {
+                break;
+            }
+            hist.push(next);
+            let allow = if fixed { k } else { len.allow() }.min(steps.saturating_sub(pos + 1));
+            let path = if allow == 0 && kept == 0 { Vec::new() } else { drafter.draft(dsp, model, kept, next, allow).map_err(|e| e.to_string())? };
+            if path.is_empty() {
+                let mut l = model.forward(dsp, next, pos).map_err(|e| e.to_string())?.to_vec();
+                next = sampler.pick(&mut l);
+                pos += 1;
+                // The target's last pass ran this token; push it next time.
+                kept = 1;
+                continue;
+            }
+            let input: Vec<usize> = std::iter::once(next).chain(path.iter().copied()).collect();
+            look.passes += 1;
+            look.drafted += path.len();
+            let check_start = pos;
+            if sampler.temperature == 0.0 {
+                let after: Vec<usize> = model.check(dsp, &input, check_start).map_err(|e| e.to_string())?.iter().map(|&t| t as usize).collect();
+                pos += 1;
+                let mut accepted = 0;
+                let mut stopped = false;
+                for (i, &d) in path.iter().enumerate() {
+                    if after[i] != d {
+                        break;
+                    }
+                    if text.is_stop(d) || !emit(&text.piece(hist[pos - 1], d)) {
+                        stopped = true;
+                        break;
+                    }
+                    look.accepted += 1;
+                    hist.push(d);
+                    pos += 1;
+                    accepted += 1;
+                }
+                if stopped {
+                    break 'tokens;
+                }
+                len.update(path.len(), accepted);
+                model.roll_back(check_start + accepted + 1);
+                kept = accepted + 1;
+                next = after[accepted];
+            } else {
+                let (new_next, accepted, stopped) = {
+                    let rows = model.prefill(dsp, &input, check_start).map_err(|e| e.to_string())?;
+                    let mut chunks = rows.chunks_exact(vocab);
+                    pos += 1;
+                    let (mut accepted, mut stopped) = (0usize, false);
+                    let mut replacement = None;
+                    for &d in &path {
+                        let mut row = chunks.next().expect("a row for every check token").to_vec();
+                        let (t, ok) = sampler.pick_draft(&mut row, d);
+                        if !ok {
+                            replacement = Some(t);
+                            break;
+                        }
+                        if text.is_stop(d) || !emit(&text.piece(hist[pos - 1], d)) {
+                            stopped = true;
+                            break;
+                        }
+                        look.accepted += 1;
+                        hist.push(d);
+                        pos += 1;
+                        accepted += 1;
+                    }
+                    if !stopped && replacement.is_none() {
+                        let mut last = chunks.next().expect("the last check row").to_vec();
+                        replacement = Some(sampler.pick(&mut last));
+                    }
+                    (replacement, accepted, stopped)
+                };
+                if stopped {
+                    break 'tokens;
+                }
+                len.update(path.len(), accepted);
+                model.roll_back(check_start + accepted + 1);
+                kept = accepted + 1;
+                next = new_next.expect("a rejection replacement or the last row's pick");
             }
         }
         stats.decode = t1.elapsed();

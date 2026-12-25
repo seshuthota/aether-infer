@@ -51,6 +51,7 @@ cc -O2 -Icrates/aether-capi/include app.c -Ltarget/release -laether
 | `aether_last_stats(s, &stats_v2)` | the full stats of the last `aether_generate` / `aether_chat` |
 | `aether_n_ctx(s)` | the context the session was opened with (`max_seq`) |
 | `aether_set_lookup(s, k, ngram)` | prompt lookup decoding for later `aether_generate` calls |
+| `aether_open_loops_dsp(path, dir, cores, max_seq, kv_cache, loops, &s)` | `aether_open_loops` with the prompts' matrix products on the DSP, over one copy of the weights |
 | `aether_loops(s)` | a looped model's (Dory2) loops per token; 0 for a model without loops |
 | `aether_set_loops(s, loops)` | another count from now on, without loading again; it empties the KV cache |
 | `aether_prompt_on_cpu(s)` | 1 if prompts run on the CPU |

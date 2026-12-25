@@ -181,12 +181,9 @@ impl Looped {
     }
 
     /// Whether a pass of `t` tokens has its products on the DSP.
-    #[allow(unused_variables)]
+    #[cfg(feature = "hexagon")]
     fn on_dsp(&self, t: usize) -> bool {
-        #[cfg(feature = "hexagon")]
-        return self.has_dsp() && t >= super::dory2_dsp::MIN_TOKENS;
-        #[cfg(not(feature = "hexagon"))]
-        false
+        self.has_dsp() && t >= super::dory2_dsp::MIN_TOKENS
     }
     /// The loops per token that `c`, a config of this model, runs.
     pub fn loops(&self, c: &Config) -> usize {
@@ -636,14 +633,15 @@ pub(super) fn run<O: Observer>(pool: Option<&ThreadPool>, c: &Config, m: &Looped
         match &layer.body {
             Body::Attention(a) => attend(pool, c, m, step.layer, s, b, l, a, start, t),
             Body::Gdp(p) => gdp(pool, c, m, step.layer, s, b, l, p, t),
+            #[cfg(feature = "hexagon")]
+            Body::Mlp { .. } if m.on_dsp(t) => {
+                let d = m.dsp.as_ref().expect("on_dsp");
+                d.mlp(pool, &d.layers[step.layer], &mut b.xb2[..n], &b.xb[..n], t);
+            }
             Body::Mlp { up, down } => {
                 let h = &mut b.hb[..t * c.hidden_dim];
                 m.products(pool, Some(step.layer), At::Input, &mut [&mut *h], &b.xb[..n], &[up], t);
                 match down {
-                    _ if m.on_dsp(t) => {
-                        par_chunks_mut(pool, h, c.hidden_dim, &|_, r| k::relu2_inplace(r));
-                        m.products(pool, Some(step.layer), At::Output, &mut [&mut b.xb2[..n]], h, &[], t);
-                    }
                     Down::Rows(w) => {
                         par_chunks_mut(pool, h, c.hidden_dim, &|_, r| k::relu2_inplace(r));
                         k::linear_batch_on(pool, &mut b.xb2[..n], h, w, t);
