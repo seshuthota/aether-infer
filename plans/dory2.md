@@ -41,8 +41,6 @@ as in the reference) and once an update differ by 0.01 in mean loss.
   snapshots.
 - Tools are not rendered in chat.
 - Q5_K matrices do not load (Q5_K_M files); Q4_K_M, Q6_K and Q8_0 do.
-- GDP's recurrence is plain Rust (9 to 11 % of the prompt's time, about 5 %
-  of decode's).
 
 ## Speed
 
@@ -65,6 +63,29 @@ columns in 16, applying them to every row is most of the work. The int8 form
 rounds the file's values again: perplexity over 8 chunks 7.1518 against
 7.1429. It takes 868 MB for the 23 matrices; peak memory, which counts the
 file's own pages too, rises from 2.7 to 3.5 GB.
+
+GDP's recurrence (`kernels/delta_product.rs`) reads the recalls of the three
+keys and `q` from the state as the last token left it and corrects them with
+the keys' dot products, so a token is one walk of the state (two at one token
+a pass) instead of four, in NEON; the convolution, SiLU and output gate use
+the polynomial `exp`. Batched `ffn_down` sums its tiles side by side before
+writing them out (72 to 52 us a vector). Together, interleaved with the
+version before (non-LTO, 2 loops, 40 to 37 C, clocks capped): prompt 33.5 to
+**44.1**, decode 15.4 to **16.9** tok/s; perplexity over 8 chunks 7.1450
+(7.1518 before).
+
+Tried on `ffn_down` and dropped, us a vector at one token against 170: tiles
+of 64 rows 186, of 256 rows 185, tiles of 64 with a steady prefetch 12
+columns ahead 201.
+
+What is left of decode is reading weights. The file keeps 13 of the 23 GDP
+`attn_v` matrices, and the output matrix, in Q6_K. Requantized to Q4_K at load as an experiment (no importance matrix; not in the code):
+
+| Q4_K instead of Q6_K | Decode | Perplexity, 8 chunks |
+| --- | --- | --- |
+| none | 17.5 | 7.1450 |
+| `attn_v` | 17.8 | 7.1483 |
+| `attn_v` and output | **18.9** | 7.1860 |
 
 ## Checks
 
