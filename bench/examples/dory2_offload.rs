@@ -3,9 +3,10 @@
 //! then summed over the products a prompt of 1, 2 or 4 loops runs. The
 //! device's own time, and the wall time of the call from the CPU.
 //!
-//!   dory2_offload MODEL.gguf gpu|dsp [TOKENS ...]
+//!   dory2_offload MODEL.gguf gpu|dsp|dspx4 [TOKENS ...]
 //!
-//! `dsp` also maps shared buffers up to the weights' size, to see whether
+//! `dspx4` has the DSP read the CPU's own blocks of four rows instead of its
+//! layout. `dsp` also maps shared buffers up to the weights' size, to see whether
 //! they fit the DSP's address space.
 
 use aether::model::transformer::dory2::{Body, Down};
@@ -122,12 +123,14 @@ fn run(device: &str, all: &[Product], tokens: &[usize]) {
         }));
     }
     #[cfg(feature = "hexagon")]
-    if device == "dsp" {
+    if device == "dsp" || device == "dspx4" {
+        let blocks = device == "dspx4";
         use aether::kernels::hexagon::{Dsp, DspFormat, repack_qx};
+        use aether::quant::{repack_q4_k, repack_q6_k};
         let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
         let d: &'static Dsp = Box::leak(Box::new(Dsp::open(&dir).unwrap()));
-        println!("Hexagon, HMX fp16 products");
-        {
+        println!("Hexagon, HMX fp16 products{}", if blocks { ", the CPU's blocks" } else { "" });
+        if !blocks {
             let mut held = Vec::new();
             for _ in 0..16 {
                 match d.shared(256 << 20) {
@@ -141,10 +144,19 @@ fn run(device: &str, all: &[Product], tokens: &[usize]) {
             println!("mapped at once: {} MB", held.len() * 256);
         }
         time = Some(Box::new(move |p, t| {
-            let f = DspFormat::of(p.w).unwrap();
             let nb = p.cols / 32;
+            let x4 = blocks.then(|| match p.w {
+                Weight::Q4_K(b) => Weight::Q4_Kx4(repack_q4_k(b, p.rows)),
+                Weight::Q6_K(b) => Weight::Q6_Kx4(repack_q6_k(b, p.rows)),
+                _ => unreachable!(),
+            });
+            let f = x4.as_ref().map_or_else(|| DspFormat::of(p.w), DspFormat::in_place).unwrap();
             let mut w = d.shared(f.bytes(p.rows, nb)).unwrap();
-            repack_qx(p.w, p.rows, w.as_mut_slice());
+            match &x4 {
+                Some(Weight::Q4_Kx4(b)) => w.as_mut_slice()[..b.len()].copy_from_slice(b),
+                Some(Weight::Q6_Kx4(b)) => w.as_mut_slice()[..b.len()].copy_from_slice(b),
+                _ => repack_qx(p.w, p.rows, w.as_mut_slice()),
+            }
             d.sync(&w, w.len()).unwrap();
             let mut x = d.shared(4 * t * p.cols).unwrap();
             x.as_mut_slice::<f32>().iter_mut().enumerate().for_each(|(i, v)| *v = ((i * 7919 % 2001) as f32 - 1000.0) / 1000.0);

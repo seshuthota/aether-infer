@@ -61,6 +61,7 @@ extern uint32 dma_gen;
 // and both strides must fit in 24 bits, `nrows` in 16, and `row_size` must
 // not exceed either stride. The pointer is for `dma_wait_copy`.
 void *dma_copy_2d(uint32 t, void *dst, const void *src, uint32 dst_stride, uint32 src_stride, uint32 row_size, uint32 nrows);
+void *dma_copy_2d_from(uint32 t, void *dst, const void *src, uint32 dst_stride, uint32 src_stride, uint32 row_size, uint32 nrows, int cached);
 void dma_wait_copy(void *desc);
 // The same for one run of bytes (under 16 MB): through L2 if `cached`, else
 // around it (weights: nothing on this DSP writes them).

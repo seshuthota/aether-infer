@@ -28,6 +28,9 @@
 #include "q4_0_hvx.h"
 
 enum { F_Q4_0, F_Q5_0, F_Q8_0, F_Q4_K, F_Q6_K, N_FORMATS };
+// The CPU's own blocks of four rows (BlockQ4_Kx4, BlockQ6_Kx4 of quant.rs),
+// which only hmx.c's products take (hmx_tiles.h).
+enum { F_Q4_KX4 = N_FORMATS, F_Q6_KX4, N_PRODUCT_FORMATS };
 
 // Vectors per piece of a group, by format.
 static inline uint32 piece_vectors(uint32 fmt) {

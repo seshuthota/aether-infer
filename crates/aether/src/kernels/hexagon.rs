@@ -511,6 +511,10 @@ pub enum DspFormat {
     Q8_0 = 2,
     Q4_K = 3,
     Q6_K = 4,
+    /// The CPU's own repacked blocks of four rows, in place: products on
+    /// HMX only ([`Dsp::hmx_product`]), of a multiple of 32 rows.
+    Q4_Kx4 = 5,
+    Q6_Kx4 = 6,
 }
 
 impl DspFormat {
@@ -526,15 +530,25 @@ impl DspFormat {
         }
     }
 
+    /// The format of a weight that [`Dsp::hmx_product`] can read as the CPU
+    /// has it.
+    pub fn in_place(w: &Weight) -> Option<DspFormat> {
+        match w {
+            Weight::Q4_Kx4(_) => Some(DspFormat::Q4_Kx4),
+            Weight::Q6_Kx4(_) => Some(DspFormat::Q6_Kx4),
+            _ => None,
+        }
+    }
+
     /// Vectors of 128 bytes per 32-value piece of a 32-row group
-    /// (dsp/qx_hvx.h's `piece_vectors`).
-    pub fn piece_vectors(self) -> usize {
-        [5, 6, 9, 6, 10][self as usize]
+    /// (dsp/hmx_tiles.h's `piece_bytes`), on average for the CPU's blocks.
+    fn piece_bytes(self) -> usize {
+        [640, 768, 1152, 768, 1280, 592, 840][self as usize]
     }
 
     /// Bytes of a matrix of `rows` rows of `nb` pieces in its DSP layout.
     pub fn bytes(self, rows: usize, nb: usize) -> usize {
-        rows.div_ceil(32) * nb * self.piece_vectors() * 128
+        rows.div_ceil(32) * nb * self.piece_bytes()
     }
 
     /// Whether a descriptor format has an HMX tile dequantizer. The five
@@ -1231,14 +1245,19 @@ mod tests {
         let dir_out = std::env::temp_dir().join(format!("aether-sim-{}-hmx_tiles", std::process::id()));
         std::fs::create_dir_all(&dir_out).unwrap();
         let script = "import sys\nsys.path.insert(0, sys.argv[1])\nimport numpy as np\nfrom gguf import GGMLQuantizationType as T\nfrom gguf.quants import dequantize\ntyp = {'q4_0': T.Q4_0, 'q5_0': T.Q5_0, 'q8_0': T.Q8_0, 'q4_k': T.Q4_K, 'q6_k': T.Q6_K}[sys.argv[2]]\nrows, cols = int(sys.argv[3]), int(sys.argv[4])\nraw = np.fromfile(sys.argv[5], dtype=np.uint8).reshape(rows, -1)\nwd = dequantize(raw, typ)\nassert wd.shape == (rows, cols), (wd.shape, rows, cols)\nwd.astype(np.float16).view(np.uint16).tofile(sys.argv[6])\n";
-        let check = |dir: &Path, name: &str, w: Weight, rows_full: usize, cols: usize| {
+        let check = |dir: &Path, name: &str, w: Weight, rows_full: usize, cols: usize, in_place: bool| {
             // Two groups is enough to see the lane order; a short matrix
             // still contributes its tail rows.
             let rows = rows_full.min(64);
-            let fmt = DspFormat::of(&w).unwrap();
             let nb = cols / QK;
-            let mut wb = vec![0u8; fmt.bytes(rows, nb)];
-            repack_qx(&w, rows, &mut wb);
+            let (fmt, wb) = if in_place {
+                as_cpu_blocks(&w, rows, nb)
+            } else {
+                let fmt = DspFormat::of(&w).unwrap();
+                let mut wb = vec![0u8; fmt.bytes(rows, nb)];
+                repack_qx(&w, rows, &mut wb);
+                (fmt, wb)
+            };
             let (wp, tp, hp, bp) = (
                 dir_out.join(format!("{name}.w")),
                 dir_out.join(format!("{name}.tiles")),
@@ -1305,9 +1324,9 @@ mod tests {
                 all[..all.len() / ws[0] * rows].to_vec()
             };
             let cols = ws[1];
-            check(&dir, "q4_0", Weight::Q4_0(crate::weight::Store::Owned(crate::quant::blocks_from_bytes(&bytes("q4_0")))), ws[0], cols);
-            check(&dir, "q5_0", Weight::Q5_0(crate::weight::Store::Owned(crate::quant::blocks_from_bytes(&bytes("q5_0")))), ws[0], cols);
-            check(&dir, "q8_0", Weight::Q8_0(crate::weight::Store::Owned(crate::quant::blocks_from_bytes(&bytes("q8_0")))), ws[0], cols);
+            check(&dir, "q4_0", Weight::Q4_0(crate::weight::Store::Owned(crate::quant::blocks_from_bytes(&bytes("q4_0")))), ws[0], cols, false);
+            check(&dir, "q5_0", Weight::Q5_0(crate::weight::Store::Owned(crate::quant::blocks_from_bytes(&bytes("q5_0")))), ws[0], cols, false);
+            check(&dir, "q8_0", Weight::Q8_0(crate::weight::Store::Owned(crate::quant::blocks_from_bytes(&bytes("q8_0")))), ws[0], cols, false);
             cases += 1;
         }
         for dir in std::fs::read_dir(&root_k).unwrap().map(|e| e.unwrap().path()) {
@@ -1318,12 +1337,35 @@ mod tests {
                 all[..all.len() / ds[0] * rows].to_vec()
             };
             let cols = ds[1];
-            check(&dir, "q4_k", Weight::Q4_K(crate::weight::Store::Owned(crate::quant::blocks_from_bytes(&bytes("q4_k")))), ds[0], cols);
-            check(&dir, "q6_k", Weight::Q6_K(crate::weight::Store::Owned(crate::quant::blocks_from_bytes(&bytes("q6_k")))), ds[0], cols);
+            for in_place in [false, true] {
+                check(&dir, "q4_k", Weight::Q4_K(crate::weight::Store::Owned(crate::quant::blocks_from_bytes(&bytes("q4_k")))), ds[0], cols, in_place);
+            }
+            for in_place in [false, true] {
+                check(&dir, "q6_k", Weight::Q6_K(crate::weight::Store::Owned(crate::quant::blocks_from_bytes(&bytes("q6_k")))), ds[0], cols, in_place);
+            }
             cases += 1;
         }
         let _ = std::fs::remove_dir_all(&dir_out);
         assert!(cases >= 10, "only {cases} golden cases");
+    }
+
+    /// A K-quant weight as the CPU repacks it (four rows interleaved), with
+    /// rows of zeros up to a multiple of 32: its format and bytes.
+    fn as_cpu_blocks(w: &Weight, rows: usize, nb: usize) -> (DspFormat, Vec<u8>) {
+        fn bytes<T>(v: &[T]) -> Vec<u8> {
+            // SAFETY: the blocks are plain bytes without padding.
+            unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v)) }.to_vec()
+        }
+        fn padded<T: Copy>(b: &[T], n: usize) -> Vec<T> {
+            // SAFETY: all-zero bytes are a block (of zeros).
+            b.iter().copied().chain(std::iter::repeat_n(unsafe { std::mem::zeroed() }, n - b.len())).collect()
+        }
+        let full = rows.next_multiple_of(32);
+        match w {
+            Weight::Q4_K(b) => (DspFormat::Q4_Kx4, bytes(&crate::quant::repack_q4_k(&padded(&b[..rows * nb / 8], full * nb / 8), full))),
+            Weight::Q6_K(b) => (DspFormat::Q6_Kx4, bytes(&crate::quant::repack_q6_k(&padded(&b[..rows * nb / 8], full * nb / 8), full))),
+            _ => unreachable!(),
+        }
     }
 
     fn dsp() -> Option<Dsp> {
@@ -1451,14 +1493,21 @@ mod tests {
         let Some(d) = dsp() else { return };
         let dirs = |r: &Path| std::fs::read_dir(r).unwrap().map(|e| e.unwrap().path()).collect::<Vec<_>>();
         let mut cases = 0;
-        let mut check = |dir: &Path, name: &str, w: Weight, rows: usize, want_file: &str, scale_file: &str| {
+        let mut check = |dir: &Path, name: &str, w: Weight, rows: usize, want_file: &str, scale_file: &str, in_place: bool| {
             let (xs, xv) = crate::testutil::read_npy(&dir.join("x.npy"));
             let (_, want) = crate::testutil::read_npy(&dir.join(want_file));
             let (_, wf) = crate::testutil::read_npy(&dir.join(scale_file));
             let (t0, cols) = (xs[0], xs[1]);
-            let (nb, fmt) = (cols / QK, DspFormat::of(&w).unwrap());
+            let nb = cols / QK;
+            let (fmt, blocks) = if in_place { as_cpu_blocks(&w, rows, nb) } else { (DspFormat::of(&w).unwrap(), vec![]) };
             let mut wb = d.shared(128 + fmt.bytes(rows, nb)).unwrap();
-            repack_qx(&w, rows, &mut wb.as_mut_slice::<u8>()[128..]);
+            let bytes = &mut wb.as_mut_slice::<u8>()[128..];
+            if in_place {
+                bytes[..blocks.len()].copy_from_slice(&blocks)
+            } else {
+                repack_qx(&w, rows, bytes)
+            }
+            d.sync(&wb, wb.len()).unwrap();
             let tokens = 1000;
             let mut x = d.shared(256 + tokens * cols * 4).unwrap();
             for t in 0..tokens {
@@ -1467,7 +1516,8 @@ mod tests {
             let stride = rows.div_ceil(32) * 32;
             let mut out = d.shared(128 + tokens * stride * 4).unwrap();
             out.as_mut_slice::<f32>().fill(f32::NAN);
-            d.hmx_product(&wb, 128, fmt, rows, nb, &x, 256, &out, 128, tokens, 6).unwrap_or_else(|e| panic!("{} {name}: {e}", dir.display()));
+            let full = if in_place { rows.next_multiple_of(32) } else { rows };
+            d.hmx_product(&wb, 128, fmt, full, nb, &x, 256, &out, 128, tokens, 6).unwrap_or_else(|e| panic!("{} {name}: {e}", dir.display()));
             let got: Vec<f32> = (0..tokens).flat_map(|t| out.as_slice::<f32>()[32 + t * stride..][..rows].to_vec()).collect();
             let want: Vec<f32> = (0..tokens).flat_map(|t| want[(t % t0) * rows..][..rows].to_vec()).collect();
             // Σ|x·w| per (token, row) of the golden's t0 tokens.
@@ -1491,15 +1541,35 @@ mod tests {
         for dir in dirs(&root) {
             let (ws, _) = crate::testutil::read_npy(&dir.join("w.npy"));
             let bytes = |n: &str| std::fs::read(dir.join(format!("w_{n}.bin"))).unwrap();
-            check(&dir, "q4_0", Weight::Q4_0(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q4_0")))), ws[0], "out_q4_0_a.npy", "w.npy");
-            check(&dir, "q5_0", Weight::Q5_0(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q5_0")))), ws[0], "out_q5_0_a.npy", "w.npy");
-            check(&dir, "q8_0", Weight::Q8_0(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q8_0")))), ws[0], "out_q8_0_a.npy", "w.npy");
+            check(&dir, "q4_0", Weight::Q4_0(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q4_0")))), ws[0], "out_q4_0_a.npy", "w.npy", false);
+            check(&dir, "q5_0", Weight::Q5_0(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q5_0")))), ws[0], "out_q5_0_a.npy", "w.npy", false);
+            check(&dir, "q8_0", Weight::Q8_0(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q8_0")))), ws[0], "out_q8_0_a.npy", "w.npy", false);
         }
         for dir in dirs(&root_k) {
             let bytes = |n: &str| std::fs::read(dir.join(format!("w_{n}.bin"))).unwrap();
             let (ds, _) = crate::testutil::read_npy(&dir.join("deq_q4_k.npy"));
-            check(&dir, "q4_k", Weight::Q4_K(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q4_k")))), ds[0], "out_q4_k_a.npy", "deq_q4_k.npy");
-            check(&dir, "q6_k", Weight::Q6_K(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q6_k")))), ds[0], "out_q6_k_a.npy", "deq_q6_k.npy");
+            for in_place in [false, true] {
+                check(
+                    &dir,
+                    "q4_k",
+                    Weight::Q4_K(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q4_k")))),
+                    ds[0],
+                    "out_q4_k_a.npy",
+                    "deq_q4_k.npy",
+                    in_place,
+                );
+            }
+            for in_place in [false, true] {
+                check(
+                    &dir,
+                    "q6_k",
+                    Weight::Q6_K(Store::Owned(crate::quant::blocks_from_bytes(&bytes("q6_k")))),
+                    ds[0],
+                    "out_q6_k_a.npy",
+                    "deq_q6_k.npy",
+                    in_place,
+                );
+            }
         }
         assert!(cases >= 40, "only {cases} golden cases");
     }

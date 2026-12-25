@@ -341,16 +341,15 @@ struct dma2d {
 };
 _Static_assert(sizeof(struct dma2d) == 32, "v79 2D DMA descriptor is 32 bytes");
 
-void *dma_copy_2d(uint32 t, void *dst, const void *src, uint32 dst_stride, uint32 src_stride, uint32 row_size, uint32 nrows) {
+// `cached`: read the source through L2 (it may hold newer bytes than DDR).
+void *dma_copy_2d_from(uint32 t, void *dst, const void *src, uint32 dst_stride, uint32 src_stride, uint32 row_size, uint32 nrows, int cached) {
     struct dma2d *d = (struct dma2d *) &ring[t][ring_next[t]++ % DMA_RING];
     memset(d, 0, sizeof(*d));
     d->dst_stride = dst_stride;
     d->desc_size = 1;
-    // VTCM is not cached. The source is: qkv_post just stored the new key
-    // and value through the cache, and L1 is write-through, so L2 has them.
-    // Bypassing L2 here would copy the stale DDR line.
+    // VTCM is not cached.
     d->dst_bypass = 1;
-    d->src_bypass = 0;
+    d->src_bypass = !cached;
     d->src = src;
     d->dst = dst;
     d->desc_type = 9;
@@ -365,6 +364,13 @@ void *dma_copy_2d(uint32 t, void *dst, const void *src, uint32 dst_stride, uint3
         asm volatile(" dmstart(%0)" : : "r"(d));
     tail[t] = (struct dma1d *) d, tail_gen[t] = dma_gen;
     return d;
+}
+
+// Of a source just stored through the cache, as qkv_post's new key and
+// value: L1 is write-through, so L2 has them, and bypassing it would copy
+// the stale DDR line.
+void *dma_copy_2d(uint32 t, void *dst, const void *src, uint32 dst_stride, uint32 src_stride, uint32 row_size, uint32 nrows) {
+    return dma_copy_2d_from(t, dst, src, dst_stride, src_stride, row_size, nrows, 1);
 }
 
 void dma_wait_copy(void *desc) { dma_wait(desc); }

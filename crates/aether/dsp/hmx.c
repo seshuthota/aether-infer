@@ -15,7 +15,8 @@
 // The weights come in our 32-row groups (qx_hvx.h). Lane j of a group is
 // row j, which is output j of a weight tile, so a block becomes a tile
 // without shuffling across lanes. Q4_0, Q5_0, Q8_0, Q4_K and Q6_K all
-// land in the same fp16 tiles (hmx_tiles.h).
+// land in the same fp16 tiles (hmx_tiles.h). So do the CPU's blocks of four
+// rows (F_Q4_KX4, F_Q6_KX4), eight of them to a group.
 
 #include <string.h>
 
@@ -116,6 +117,38 @@ static int hmx_begin(const struct hmx_product *p) {
     return hmx_open(p->vtcm);
 }
 
+// The copies that bring a worker's raw bytes: at most three.
+struct fetched {
+    void *d[3];
+};
+
+// Starts copying the bytes of tiles from .. to of the groups at src to the
+// same place after dst. In our layout they are one run. In the CPU's blocks
+// a part of a group is a strip of each of its eight rows of blocks; whole
+// groups are one run again.
+static void fetch(struct fetched *f, uint32 t, char *dst, const char *src, uint32 from, uint32 to, uint32 nb, uint32 fmt, int cached) {
+    const uint32 pb = piece_bytes(fmt);
+    f->d[0] = f->d[1] = f->d[2] = 0;
+    if (from >= to) return;
+    if (fmt < N_FORMATS) {
+        f->d[0] = dma_copy_1d(t, dst + (size_t) from * pb, src + (size_t) from * pb, (to - from) * pb, cached);
+        return;
+    }
+    const uint32 band = nb / 8 * pb;
+    for (int i = 0; i < 3 && from < to; i++) {
+        uint32 end = (from / nb + 1) * nb;
+        const uint32 at = from / nb * nb * pb + from % nb / 8 * pb;
+        if (from % nb == 0 && to >= end) {
+            end = to / nb * nb;
+            f->d[i] = dma_copy_1d(t, dst + at, src + at, (end - from) * pb, cached);
+        } else {
+            if (end > to) end = to;
+            f->d[i] = dma_copy_2d_from(t, dst + at, src + at, band, band, (end - from) / 8 * pb, 8, cached);
+        }
+        from = end;
+    }
+}
+
 // A pipeline over chunks of row groups: in step s the workers (threads
 // 1..) expand chunk s from its raw bytes in VTCM into one weight buffer,
 // with chunk s + 1 on its way in by DMA, while thread 0 runs HMX on chunk
@@ -124,13 +157,15 @@ static int hmx_begin(const struct hmx_product *p) {
 // waited on DRAM (LFM3-1.7B's products: 332 ms a pass against 36).
 int hmx_rows(const struct hmx_product *p, uint32 t, uint32 T, qurt_barrier_t *bar) {
     char *v = p->vtcm;
-    const uint32 nb = p->nb, groups = (p->rows + 31) / 32, pv = piece_vectors(p->fmt);
+    const uint32 nb = p->nb, groups = (p->rows + 31) / 32, pb = piece_bytes(p->fmt);
+    // Tiles expanded together: the CPU's blocks are eight wide.
+    const uint32 unit = p->fmt < N_FORMATS ? 1 : 8;
     const uint32 workers = T > 1 ? T - 1 : 1, wk = T > 1 ? t - 1 : 0;
     const uint32 raw_at = (p->tokens + 31) / 32 * nb * TILE, raw_buf = (RAW_END - raw_at) / 2 & ~127u;
     // As many groups as fit both kinds of buffer, but no more than a sixth
     // of them (so the pipeline fills soon).
     uint32 chunk = W_BUF / (nb * TILE);
-    if (chunk > raw_buf / (nb * pv * 128)) chunk = raw_buf / (nb * pv * 128);
+    if (chunk > raw_buf / (nb * pb)) chunk = raw_buf / (nb * pb);
     if (chunk > (groups + 5) / 6) chunk = (groups + 5) / 6;
     // A group's raw bytes do not fit (nb > 409 of the widest format):
     // expanded from where they are.
@@ -139,20 +174,20 @@ int hmx_rows(const struct hmx_product *p, uint32 t, uint32 T, qurt_barrier_t *ba
     const uint32 chunks = (groups + chunk - 1) / chunk;
     const int drive = t == 0, expand = T == 1 || t > 0;
     int locked = 0, err = 0;
-    void *dma[2] = {0, 0};
+    struct fetched dma[2] = {{{0}}};
     // Worker wk's tiles of chunk s, from .. to, counted from the chunk's first.
     uint32 from = 0, to = 0;
-#define SHARE(s)                                                                \
-    do {                                                                        \
-        uint32 c0 = (s) * chunk, n = groups - c0 < chunk ? groups - c0 : chunk; \
-        from = n * nb * wk / workers, to = n * nb * (wk + 1) / workers;         \
+#define SHARE(s)                                                                                \
+    do {                                                                                        \
+        uint32 c0 = (s) * chunk, n = groups - c0 < chunk ? groups - c0 : chunk;                 \
+        from = n * nb / unit * wk / workers * unit, to = n * nb / unit * (wk + 1) / workers * unit; \
     } while (0)
-#define RAW(s) ((HVX_Vector *) (v + raw_at + ((s) % 2) * raw_buf) + (size_t) from * pv)
-#define SRC(s) (p->w + ((size_t) (s) * chunk * nb + from) * pv)
-#define FETCH(s)                                                                                                             \
-    do {                                                                                                                     \
-        SHARE(s);                                                                                                            \
-        dma[(s) % 2] = from < to && !in_place ? dma_copy_1d(t, RAW(s), SRC(s), (to - from) * pv * 128, p->fresh) : 0; \
+#define RAW(s) (v + raw_at + ((s) % 2) * raw_buf)
+#define SRC(s) ((const char *) p->w + (size_t) (s) * chunk * nb * pb)
+#define FETCH(s)                                                                            \
+    do {                                                                                    \
+        SHARE(s);                                                                           \
+        if (!in_place) fetch(&dma[(s) % 2], t, RAW(s), SRC(s), from, to, nb, p->fmt, p->fresh); \
     } while (0)
     if (expand) FETCH(0);
     if (drive) {
@@ -163,9 +198,10 @@ int hmx_rows(const struct hmx_product *p, uint32 t, uint32 T, qurt_barrier_t *ba
         if (expand && s < chunks) {
             if (s + 1 < chunks) FETCH(s + 1);
             SHARE(s);
-            if (dma[s % 2]) dma_wait_copy(dma[s % 2]);
+            for (int i = 0; i < 3; i++)
+                if (dma[s % 2].d[i]) dma_wait_copy(dma[s % 2].d[i]);
             HVX_Vector *wt = (HVX_Vector *) (v + W_AT + (s % 2) * W_BUF);
-            hmx_weight_tiles(wt + (size_t) from * 16, in_place ? SRC(s) : RAW(s), to - from, p->fmt);
+            hmx_expand(wt + (size_t) from * 16, in_place ? SRC(s) : RAW(s), from, to, nb, p->fmt);
         }
         if (drive && locked && s > 0) {
             uint32 g0 = (s - 1) * chunk, g1 = g0 + chunk < groups ? g0 + chunk : groups;
@@ -241,7 +277,7 @@ AEEResult aether_dsp_hmx_product(remote_handle64 h, const uint32 *a, int an, uin
     const uint32 w_fresh = an == 12 ? a[11] : 0;
     const int w_fd = (int) a[0], x_fd = (int) a[5], out_fd = (int) a[7];
     const uint32 w_off = a[1], fmt = a[2], rows = a[3], nb = a[4], x_off = a[6], out_off = a[8], tokens = a[9], threads = a[10];
-    if (!tokens || !rows || fmt >= N_FORMATS || threads < 1 || threads > MAX_THREADS || (w_off | x_off | out_off) % 128) return AEE_EBADPARM;
+    if (!tokens || !rows || fmt >= N_PRODUCT_FORMATS || (fmt >= N_FORMATS && (rows % 32 || nb % 8)) || threads < 1 || threads > MAX_THREADS || (w_off | x_off | out_off) % 128) return AEE_EBADPARM;
     // The most tokens of one run: whole tiles of 32 that fit the
     // activations' space.
     uint32 run = 32;
