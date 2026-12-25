@@ -246,6 +246,11 @@ pub enum Backend {
     /// `cores`, which decodes. For Gemma's DSP path (LFM3, Gemma 4): the
     /// DSP's prompt is faster than the CPU's, its decode slower. Costs a
     /// second copy of the weights in memory. Later turns prompt on the CPU.
+    ///
+    /// Dory2 too, its own way: a CPU session over weights in memory that the
+    /// DSP reads as well, whose prompts of 32 tokens or more, later turns'
+    /// included, have their matrix products there. No second copy, and all
+    /// that a CPU session does (sessions beside each other, loops, lookup).
     DspWithCpuDecode { dir: Option<PathBuf>, threads: u32, cores: Vec<usize> },
 }
 
@@ -515,10 +520,15 @@ impl Model {
             }
         };
         let cpu = match (&engine, &opts.backend) {
-            (Engine::Cpu(s), Backend::Cpu { cores }) => {
+            (Engine::Cpu(s), Backend::Cpu { .. } | Backend::DspWithCpuDecode { .. }) => {
+                let cores = match &opts.backend {
+                    Backend::DspWithCpuDecode { cores, .. } => Some(cores.clone()),
+                    Backend::Cpu { cores } => cores.clone(),
+                    _ => None,
+                };
                 let parts = |m: &Transformer| (m.config.clone(), Arc::clone(&m.weights));
                 let (config, weights) = parts(&s.model);
-                Some(CpuParts { config, weights, cores: cores.clone(), kv: opts.kv_cache, draft: draft.as_ref().map(|d| parts(&d.model)) })
+                Some(CpuParts { config, weights, cores, kv: opts.kv_cache, draft: draft.as_ref().map(|d| parts(&d.model)) })
             }
             _ => None,
         };
@@ -2408,7 +2418,7 @@ impl Session {
     /// [`Session::decode_on_cpu`] says where decode runs).
     pub fn prompt_on_cpu(&self) -> bool {
         match &*self.engine {
-            Engine::Cpu(_) => true,
+            Engine::Cpu(s) => !s.model.has_dsp_prompt(),
             #[cfg(feature = "vulkan")]
             Engine::Gpu(s) => s.cpu.is_some(),
             #[cfg(feature = "hexagon")]
@@ -2420,7 +2430,7 @@ impl Session {
     /// ([`Backend::GpuWithCpuDecode`], [`Backend::DspWithCpuDecode`]):
     /// false everywhere else.
     pub fn decode_on_cpu(&self) -> bool {
-        self.engine.decode_on_cpu()
+        self.engine.decode_on_cpu() || matches!(&*self.engine, Engine::Cpu(s) if s.model.has_dsp_prompt())
     }
 
     /// The positions `prompt` takes once [`Session::generate`] has put it
@@ -3824,23 +3834,7 @@ fn load_engine(path: &Path, opts: &LoadOptions) -> Result<Engine, Error> {
             if let Some(c) = cores {
                 validate_cores(c)?;
             }
-            let imatrix = match &opts.imatrix {
-                Some(p) => Some(crate::format::imatrix::Imatrix::open(p).map_err(|e| Error::load(p, e))?),
-                None => None,
-            };
-            let mut s = CpuSession::open_loops(path, opts.l2c_tokenizer.as_deref(), opts.context, opts.format, imatrix.as_ref(), cores.as_deref(), opts.loops)
-                .map_err(|e| Error::load(path, e))?;
-            kv_fits(&s.model.config, opts.kv_cache)?;
-            s.model.set_kv_type(opts.kv_cache);
-            if let Some(budget) = opts.expert_cache
-                && s.model.config.moe.is_some()
-            {
-                s.model.stream_experts(budget, crate::model::moe::io_threads(), opts.expert_pack.as_deref()).map_err(|e| Error::load(path, e))?;
-                if let Some(p) = &opts.expert_predictor {
-                    s.model.load_expert_predictor(p).map_err(|e| Error::load(p, e))?;
-                }
-            }
-            Ok(Engine::Cpu(s))
+            Ok(Engine::Cpu(cpu_session(path, opts, cores.as_deref())?))
         }
         Backend::Gpu => gpu(path, opts, None, None),
         Backend::GpuWithCpuPrompt { cores } => {
@@ -3865,6 +3859,26 @@ fn load_engine(path: &Path, opts: &LoadOptions) -> Result<Engine, Error> {
             dsp(path, opts, dir.as_deref(), *threads, Some(cores))
         }
     }
+}
+
+fn cpu_session(path: &Path, opts: &LoadOptions, cores: Option<&[usize]>) -> Result<CpuSession, Error> {
+    let imatrix = match &opts.imatrix {
+        Some(p) => Some(crate::format::imatrix::Imatrix::open(p).map_err(|e| Error::load(p, e))?),
+        None => None,
+    };
+    let mut s = CpuSession::open_loops(path, opts.l2c_tokenizer.as_deref(), opts.context, opts.format, imatrix.as_ref(), cores, opts.loops)
+        .map_err(|e| Error::load(path, e))?;
+    kv_fits(&s.model.config, opts.kv_cache)?;
+    s.model.set_kv_type(opts.kv_cache);
+    if let Some(budget) = opts.expert_cache
+        && s.model.config.moe.is_some()
+    {
+        s.model.stream_experts(budget, crate::model::moe::io_threads(), opts.expert_pack.as_deref()).map_err(|e| Error::load(path, e))?;
+        if let Some(p) = &opts.expert_predictor {
+            s.model.load_expert_predictor(p).map_err(|e| Error::load(p, e))?;
+        }
+    }
+    Ok(s)
 }
 
 #[cfg(feature = "vulkan")]
@@ -3893,6 +3907,16 @@ fn dsp(path: &Path, opts: &LoadOptions, dir: Option<&Path>, threads: u32, cpu_de
             &default_dir
         }
     };
+    // A looped model's state stays with the CPU: a CPU session whose prompts'
+    // products run on the DSP.
+    if let Some(cores) = cpu_decode
+        && path.extension().is_some_and(|e| e == "gguf")
+        && crate::model::gguf::load_loops(path, opts.context, opts.loops).is_ok_and(|(_, w, _)| w.looped.is_some())
+    {
+        let mut s = cpu_session(path, opts, Some(cores))?;
+        s.model.prompt_on_dsp(dir, threads).map_err(|e| Error::load(path, std::io::Error::new(std::io::ErrorKind::Unsupported, e)))?;
+        return Ok(Engine::Cpu(s));
+    }
     let s = match cpu_decode {
         Some(cores) => DspSession::open_prompt_dsp(path, opts.context, dir, threads, cores),
         None => DspSession::open(path, opts.context, dir, threads),
@@ -4023,6 +4047,9 @@ fn summary(engine: &Engine, draft: Option<&Drafter>) -> String {
                 s.model.kv_type().name(),
                 mb(s.model.kv_bytes())
             );
+            if s.model.has_dsp_prompt() {
+                l += "\nprompt: matrix products on the DSP; CPU decode";
+            }
             if let Some(x) = &s.model.weights.experts {
                 l += &match x.streaming() {
                     true => format!("\nexperts: {:.1} MB in the file, a cache of {:.1} MB ({} experts)", mb(x.total_bytes()), mb(x.cache_bytes()), x.slots()),
@@ -5822,6 +5849,57 @@ mod tests {
             drop(m);
             let g = Model::load(lm, &load(Backend::Gpu, true)).unwrap();
             assert!(g.shared.media_gpu.is_none(), "{name}: a GPU model made a second set of encoders");
+        }
+    }
+
+    /// [`Backend::DspWithCpuDecode`] for Dory2: its logits after a prompt
+    /// follow the CPU's at every loop count, decode goes on from there, two
+    /// sessions share the weights, and a later turn's prompt is read there.
+    /// Phone only (the DSP).
+    #[cfg(feature = "hexagon")]
+    #[test]
+    fn dory2_dsp_prompt_matches_the_cpu() {
+        let Some(path) = golden("dory2/Dory2.0-4B-Q4_K_M.gguf") else { return };
+        let cores: Vec<usize> = crate::sys::affinity::online_cpus().unwrap().into_iter().rev().take(6).collect();
+        let load = |backend| LoadOptions { backend, context: 512, loops: Some(2), ..Default::default() };
+        let dm = match Model::load(&path, &load(Backend::DspWithCpuDecode { dir: None, threads: 6, cores: cores.clone() })) {
+            Ok(m) => m,
+            Err(e) => {
+                assert!(!cfg!(target_os = "android"), "{e}");
+                assert_eq!(e.kind(), ErrorKind::Unsupported);
+                return;
+            }
+        };
+        assert!(dm.summary().contains("CPU decode"), "{}", dm.summary());
+        let text = "The ocean covers most of the Earth, and its deepest point is in the Mariana Trench. ".repeat(6);
+        let ids = dm.tokenize(&text);
+        let more = dm.tokenize(&"Few people have been there, fewer than have walked on the Moon. ".repeat(4));
+        assert!(ids.len() > 64 && more.len() >= 32);
+        let run = |m: &Model, loops: usize| {
+            let mut s = m.session().unwrap();
+            s.set_loops(loops).unwrap();
+            let mut all = vec![s.eval(&ids, 0).unwrap().to_vec()];
+            for (k, &t) in more[..4].iter().enumerate() {
+                all.push(s.eval(&[t], ids.len() + k).unwrap().to_vec());
+            }
+            all.push(s.eval(&more[4..], ids.len() + 4).unwrap().to_vec());
+            (all, s.prompt_on_cpu(), s.decode_on_cpu())
+        };
+        let mut beside = dm.session().unwrap();
+        let first = beside.eval(&ids, 0).unwrap().to_vec();
+        let on_dsp: Vec<_> = [1, 2, 4].map(|n| run(&dm, n)).into();
+        assert!(on_dsp[1].0[0] == first, "two sessions of a model differ");
+        drop((beside, dm));
+        let cm = Model::load(&path, &load(Backend::Cpu { cores: Some(cores) })).unwrap();
+        for (n, (d, prompt, decode)) in [1, 2, 4].into_iter().zip(on_dsp) {
+            assert!(!prompt && decode);
+            let (c, prompt, decode) = run(&cm, n);
+            assert!(prompt && !decode);
+            let worst = d.iter().zip(&c).map(|(d, c)| max_errors(d, c).1).fold(0.0, f32::max);
+            println!("{n} loops: DSP prompt {worst:.2e} of max from the CPU's");
+            assert!(d[0] != c[0], "the prompt did not run on the DSP");
+            // fp16 products against 8-bit activations, as the other hand-overs.
+            assert!(worst < 1.5e-1, "{n} loops: {worst:.2e}");
         }
     }
 

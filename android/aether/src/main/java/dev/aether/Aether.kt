@@ -506,7 +506,8 @@ class Aether private constructor(internal var handle: Long) : AutoCloseable {
         /**
          * [openDsp] for the DSP's prompt and the CPU's decode: the prompt on the DSP, its KV
          * cache (and LFM3's conv states) copied into a CPU copy of the model on [cores], which
-         * then decodes. LFM3 and Gemma 4 only. Twice the memory of [openDsp].
+         * then decodes. LFM3 and Gemma 4, in twice the memory of [openDsp]; and Dory2
+         * over one copy of the weights, where every prompt of 32 tokens or more uses the DSP.
          */
         fun openDspCpuDecode(path: String, dir: String, cores: String, maxSeq: Int) =
             Aether(nativeOpenDspCpuDecode(path.toByteArray(), dir.toByteArray(), cores.toByteArray(), maxSeq))

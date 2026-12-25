@@ -4,19 +4,14 @@
 //! Each product copies its activations in and its result out, and is one
 //! call. Matrices that read the same activations are stacked into one
 //! product where their formats agree.
-//!
-//! An experiment: `AETHER_DORY2_DSP=1` turns it on (2 also prints where a
-//! pass's time went).
 
 use super::dory2::{Body, Down, Looped};
 use super::*;
 use crate::kernels::hexagon::{Dsp, DspFormat, Result, Shared};
 use crate::weight::{Kept, Store};
+use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Instant;
 
-const THREADS: u32 = 6;
 /// The fewest tokens worth a pass on the DSP.
 pub(super) const MIN_TOKENS: usize = 32;
 
@@ -61,8 +56,7 @@ pub struct Products {
     pub(super) layers: Vec<LayerSlots>,
     pub(super) update: Slot,
     io: Mutex<Io>,
-    /// Nanoseconds in calls, in the DSP's own time, and in copies.
-    pub(super) spent: [AtomicU64; 3],
+    threads: u32,
     dsp: Dsp,
 }
 
@@ -71,11 +65,6 @@ pub struct Products {
 unsafe impl Send for Products {}
 // SAFETY: as above.
 unsafe impl Sync for Products {}
-
-/// Whether the experiment is on, and whether it prints.
-pub(super) fn wanted() -> Option<bool> {
-    std::env::var("AETHER_DORY2_DSP").ok().filter(|v| v != "0").map(|v| v == "2")
-}
 
 /// Copies the blocks of `w` into `buf` at byte `at` and frees them; returns
 /// how many.
@@ -111,9 +100,8 @@ fn view<T: Send + Sync + 'static>(w: &Arc<Loaded>, at: usize, len: usize) -> Sto
 impl Products {
     /// The matrices of `m`, repacked for the CPU already, move into shared
     /// memory. On an error some may have moved; the CPU reads them there.
-    pub(super) fn new(m: &mut Looped, c: &Config, rank: usize) -> Result<Products> {
-        let dir = std::env::current_exe().map_err(|e| e.to_string())?.parent().ok_or("no directory")?.to_path_buf();
-        let dsp = Dsp::open(&dir)?;
+    pub(super) fn new(m: &mut Looped, c: &Config, rank: usize, dir: &Path, threads: u32) -> Result<Products> {
+        let dsp = Dsp::open(dir)?;
         let slot = |mut weights: Vec<&mut Weight>, cols: usize| -> Result<Slot> {
             let nb = cols / 32;
             let mut groups: Vec<(DspFormat, Vec<Part>, usize)> = Vec::new();
@@ -186,7 +174,7 @@ impl Products {
         let widest = layers.iter().flat_map(|l| [&l.input, &l.output, &l.low, &l.high]).flatten().map(|s| s.rows).max().unwrap_or(0);
         let cols = c.dim.max(c.hidden_dim).max(c.delta.value_dim());
         let io = Io { x: dsp.shared(4 * PREFILL_CHUNK * cols)?, out: dsp.shared(4 * PREFILL_CHUNK * widest.next_multiple_of(32))? };
-        Ok(Products { layers, update, io: Mutex::new(io), spent: Default::default(), dsp })
+        Ok(Products { layers, update, io: Mutex::new(io), threads, dsp })
     }
 
     /// `outs[i][t] = W_i · x[t]` for `t` rows of `x`, for the matrices of
@@ -194,25 +182,16 @@ impl Products {
     pub(super) fn run(&self, pool: Option<&ThreadPool>, slot: &Slot, outs: &mut [&mut [f32]], x: &[f32], t: usize) {
         let mut io = self.io.lock().unwrap_or_else(|e| e.into_inner());
         let cols = x.len() / t;
-        let add = |i: usize, ns: u128| self.spent[i].fetch_add(ns as u64, Relaxed);
-        let t0 = Instant::now();
         par_chunks_mut(pool, &mut io.x.as_mut_slice::<f32>()[..t * cols], cols, &|i, o| o.copy_from_slice(&x[i * cols..(i + 1) * cols]));
-        add(2, t0.elapsed().as_nanos());
         for s in slot {
             let stride = s.rows.next_multiple_of(32);
-            let t0 = Instant::now();
-            let us = self
-                .dsp
-                .hmx_product(&s.w.0, 0, s.fmt, s.rows, cols / 32, &io.x, 0, &io.out, 0, t, THREADS)
+            self.dsp
+                .hmx_product(&s.w.0, 0, s.fmt, s.rows, cols / 32, &io.x, 0, &io.out, 0, t, self.threads)
                 .unwrap_or_else(|e| panic!("a product on the DSP: {e}"));
-            add(0, t0.elapsed().as_nanos());
-            add(1, us as u128 * 1000);
-            let t0 = Instant::now();
             let all = io.out.as_slice::<f32>();
             for &(i, at, n) in &s.parts {
                 par_chunks_mut(pool, &mut outs[i][..t * n], n, &|j, o| o.copy_from_slice(&all[j * stride + at..j * stride + at + n]));
             }
-            add(2, t0.elapsed().as_nanos());
         }
     }
 }

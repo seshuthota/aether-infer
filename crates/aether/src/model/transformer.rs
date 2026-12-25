@@ -1610,13 +1610,21 @@ impl Transformer {
         if let Some(l) = &mut weights.looped {
             l.down_by_column(&config);
         }
-        #[allow(unused_mut)]
-        let mut weights = if k::repack_weights() { weights.repack(&config) } else { weights };
-        #[cfg(feature = "hexagon")]
-        if let Some(l) = &mut weights.looped {
-            l.load_dsp(&config);
-        }
+        let weights = if k::repack_weights() { weights.repack(&config) } else { weights };
         Transformer::on(config, Arc::new(weights))
+    }
+
+    /// Runs the matrix products of a looped model's prompts on the DSP from
+    /// now on (`dory2_dsp`). Before the weights are shared.
+    #[cfg(feature = "hexagon")]
+    pub fn prompt_on_dsp(&mut self, dir: &std::path::Path, threads: u32) -> std::result::Result<(), String> {
+        let weights = Arc::get_mut(&mut self.weights).ok_or("the weights are shared already")?;
+        weights.looped.as_mut().ok_or("not a looped model")?.load_dsp(&self.config, dir, threads)
+    }
+
+    /// Whether [`Transformer::prompt_on_dsp`] was done to these weights.
+    pub fn has_dsp_prompt(&self) -> bool {
+        self.weights.looped.as_ref().is_some_and(|l| l.has_dsp())
     }
 
     /// Another model over the same weights, with a KV cache and scratch of

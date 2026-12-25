@@ -9,7 +9,7 @@ One `Model::load` call, the backend as an option (`aether::Backend`):
 | `GpuWithCpuPrompt { cores }` | `--features vulkan` | prompt batched on the CPU, its KV cache copied to the GPU, decode on the GPU | as `Gpu`; not Gemma 4 or LFM3 (`Unsupported`) |
 | `GpuWithCpuDecode { cores }` | `--features vulkan` | prompt batched on the GPU, its KV cache (and LFM3's conv states) copied to a CPU copy of the model, decode on the CPU; later turns prompt on the CPU | Gemma 4 and LFM3 (the per-layer GPU path); uniform models (Qwen, SmolLM2, Llama) are `Unsupported` |
 | `Dsp { dir, threads }` | `--features hexagon` | Hexagon v79 cDSP (Snapdragon 8 Elite) through FastRPC | `--pure` Q4_0 GGUF, or Q4_K_M; including LFM3 |
-| `DspWithCpuDecode { dir, threads, cores }` | `--features hexagon` | prompt on the DSP, its KV cache (and LFM3's conv states) copied to a CPU copy of the model, decode on the CPU; later turns prompt on the CPU | LFM3 and Gemma 4 (the DSP's per-layer path); uniform models are `Unsupported` |
+| `DspWithCpuDecode { dir, threads, cores }` | `--features hexagon` | prompt on the DSP, its KV cache (and LFM3's conv states) copied to a CPU copy of the model, decode on the CPU; later turns prompt on the CPU | LFM3 and Gemma 4 (the DSP's per-layer path); uniform models are `Unsupported`. Dory2 too: its prompts' matrix products (32 tokens or more, later turns' as well) run on the DSP over the CPU's one copy of the weights |
 
 A build without a backend's feature loads to an `ErrorKind::Unsupported`
 error; so do a phone without a usable GPU or DSP, and a model or a matrix
@@ -35,7 +35,7 @@ In the C ABI that is `AETHER_ERR_UNSUPPORTED`, in the AAR an
   load time (with an importance matrix if given).
 - **Memory.** GGUF weights are memory-mapped, not copied; repacked layouts
   (four rows interleaved for `sdot` / `smmla`) are built once at load.
-- **Loops** (Dory2.0-4B, CPU only). The model runs its 24 middle layers 1
+- **Loops** (Dory2.0-4B, on the CPU or `DspWithCpuDecode`). The model runs its 24 middle layers 1
   to 4 times a token: `LoadOptions::loops`, `--loops N` (or llama.cpp's
   `--override-kv dory2.num_loops=int:N`), `aether_open_loops`. The file's
   own count is 4; NVIDIA recommends 2. More loops answer better, and cost

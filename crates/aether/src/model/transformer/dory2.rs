@@ -145,18 +145,19 @@ enum At {
 }
 
 impl Looped {
-    /// Moves the products' matrices into memory the DSP reads too, if the
-    /// experiment is on; after the repacking.
+    /// Moves the products' matrices into memory the DSP reads too, and has
+    /// it run them for a prompt; after the repacking.
     #[cfg(feature = "hexagon")]
-    pub(super) fn load_dsp(&mut self, c: &Config) {
-        if super::dory2_dsp::wanted().is_some() {
-            let t0 = std::time::Instant::now();
-            match super::dory2_dsp::Products::new(self, c, self.rank) {
-                Ok(p) => self.dsp = Some(p),
-                Err(e) => eprintln!("dory2: the prompt stays on the CPU: {e}"),
-            }
-            eprintln!("dory2: matrices on the DSP in {:.1} s", t0.elapsed().as_secs_f64());
-        }
+    pub(super) fn load_dsp(&mut self, c: &Config, dir: &std::path::Path, threads: u32) -> Result<(), String> {
+        self.dsp = Some(super::dory2_dsp::Products::new(self, c, self.rank, dir, threads)?);
+        Ok(())
+    }
+
+    pub(super) fn has_dsp(&self) -> bool {
+        #[cfg(feature = "hexagon")]
+        return self.dsp.is_some();
+        #[cfg(not(feature = "hexagon"))]
+        false
     }
 
     /// The products of `ws` over `x`: layer `l`'s at `at` (`None`: the state
@@ -183,7 +184,7 @@ impl Looped {
     #[allow(unused_variables)]
     fn on_dsp(&self, t: usize) -> bool {
         #[cfg(feature = "hexagon")]
-        return self.dsp.is_some() && t >= super::dory2_dsp::MIN_TOKENS;
+        return self.has_dsp() && t >= super::dory2_dsp::MIN_TOKENS;
         #[cfg(not(feature = "hexagon"))]
         false
     }
@@ -601,8 +602,6 @@ pub(super) fn run<O: Observer>(pool: Option<&ThreadPool>, c: &Config, m: &Looped
     let loops = m.loops(c);
     let plan = &m.plans[loops - 1];
     let looped = m.n_input..m.n_input + loops * m.n_recurrent;
-    #[cfg(feature = "hexagon")]
-    let (t0, mut kinds) = (std::time::Instant::now(), [0f64; 3]);
     for (l, step) in plan.steps.iter().enumerate() {
         let at = looped.contains(&l).then(|| ((l - m.n_input) / m.n_recurrent, (l - m.n_input) % m.n_recurrent));
         if let Some((i, 0)) = at {
@@ -634,8 +633,6 @@ pub(super) fn run<O: Observer>(pool: Option<&ThreadPool>, c: &Config, m: &Looped
             }
         }
 
-        #[cfg(feature = "hexagon")]
-        let t1 = std::time::Instant::now();
         match &layer.body {
             Body::Attention(a) => attend(pool, c, m, step.layer, s, b, l, a, start, t),
             Body::Gdp(p) => gdp(pool, c, m, step.layer, s, b, l, p, t),
@@ -654,14 +651,6 @@ pub(super) fn run<O: Observer>(pool: Option<&ThreadPool>, c: &Config, m: &Looped
                     Down::Columns(m) => m.mul_relu2(pool, &mut b.xb2[..n], h, t, &mut b.lp.active),
                 }
             }
-        }
-        #[cfg(feature = "hexagon")]
-        {
-            kinds[match &layer.body {
-                Body::Attention(_) => 0,
-                Body::Gdp(_) => 1,
-                Body::Mlp { .. } => 2,
-            }] += t1.elapsed().as_secs_f64() * 1e3;
         }
         let out = &b.xb2;
         par_chunks_mut(pool, &mut b.x[..n], dim, &|i, x| {
@@ -684,20 +673,6 @@ pub(super) fn run<O: Observer>(pool: Option<&ThreadPool>, c: &Config, m: &Looped
         for j in 0..t {
             obs.tap("layer_out", Some(l), start + j, &b.x[j * dim..(j + 1) * dim]);
         }
-    }
-    #[cfg(feature = "hexagon")]
-    if t > 1 && super::dory2_dsp::wanted() == Some(true) {
-        let spent = |i: usize| m.dsp.as_ref().map_or(0.0, |d| d.spent[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
-        eprintln!(
-            "dory2: {t} tokens {:.0} ms; attention {:.0}, gdp {:.0}, mlp {:.0}; of it calls {:.0} (DSP's own {:.0}), copies {:.0}",
-            t0.elapsed().as_secs_f64() * 1e3,
-            kinds[0],
-            kinds[1],
-            kinds[2],
-            spent(0),
-            spent(1),
-            spent(2)
-        );
     }
 }
 

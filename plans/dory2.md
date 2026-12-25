@@ -141,12 +141,14 @@ repository's `calib_holdout.txt`: 7.06 +/- 0.19. The repository gives 5.94 for
 BF16 and does not name its text; with the check above, another text is the
 likely reason.
 
-## The prompt on the DSP (experiment, branch `dory2-dsp`)
+## The prompt on the DSP
 
-`AETHER_DORY2_DSP=1` in a `hexagon` build runs every matrix product of a
-prompt chunk of 32 tokens or more on HMX (`dory2_dsp.rs`), one call a product
-through the existing `hmx_product`; the GDP recurrence, attention, norms and
-all of decode stay on the CPU, so no state is handed over.
+`Backend::DspWithCpuDecode` (`aether_open_dsp_cpu_decode`, the CLI's `--device
+hexagon --cpu-decode`) runs every matrix product of a prompt chunk of 32
+tokens or more on HMX (`dory2_dsp.rs`), one call a product through
+`hmx_product`. The GDP recurrence, attention, norms and all of decode stay on
+the CPU, so no state is handed over: it is a CPU session otherwise, and later
+turns, `set_loops` and sessions beside each other work as they do there.
 
 Why the DSP and not the GPU (`bench/examples/dory2_offload.rs`, the file's own
 matrices, 256 tokens, products only, tok/s by the device's own time):
@@ -157,57 +159,43 @@ matrices, 256 tokens, products only, tok/s by the device's own time):
 | 2 | 129 | 378 |
 | 4 | 79 | 231 |
 
-A whole prompt of 490 tokens, release build, Q4_K_M, phone charging at 40 to
-42 C with the clocks capped at 1.56 / 1.69 GHz:
+A whole prompt of 490 tokens and 63 tokens after it, release build, Q4_K_M,
+on battery at 34 to 37 C, tok/s:
 
-| Loops | CPU | DSP products |
-| --- | --- | --- |
-| 1 | | 245 |
-| 2 | 50.6, 46.8 | 151.6, 169.6 |
-| 4 | | 100.6 |
+| Loops | CPU prompt | DSP prompt | Decode after CPU | Decode after DSP |
+| --- | --- | --- | --- | --- |
+| 1 | | 272 | | 25.8 |
+| 2 | 50.4, 49.5 | 199.7, 195.7 | 18.2, 17.9 | 18.0, 17.8 |
+| 4 | | 118.5 | | 10.8 |
 
-Of 2.7 s at 2 loops: calls 1.35 (the DSP's own time 1.03), GDP on the CPU,
-attention 0.33, copies 0.25. The greedy text of 40 tokens is the CPU's;
-perplexity over 8 chunks 7.1490 against 7.1450.
+The greedy text is the CPU's; perplexity over 8 chunks 7.1426 against 7.1450.
 
-Open:
+### One copy of the weights
 
-- **Memory.** The DSP has its own copy of the matrices: the phone's available
-  memory falls by 5.6 GB (RSS does not show shared buffers). One copy both
-  read is the next step.
-- **Decode after it** runs at 15 tok/s instead of 17 to 18, cause not looked
-  into; the DSP's clock vote is the first suspect.
-- Load takes 1.3 to 1.8 s more.
-- No API: it needs `Backend::DspWithCpuDecode` to take Dory2.
+The first version gave the DSP its own copy, and the phone's available memory
+fell by 5.6 GB. Now the CPU's run-time layouts live in shared memory
+(`Store::Kept`) and the DSP expands them into HMX tiles itself; the fall is
+2.8 GB, no more than the CPU's own session takes. Moving them there takes
+0.6 s at load.
+
+- **Q4_Kx4 / Q6_Kx4**: the unit is 32 rows x 256 inputs, a block from each of
+  eight bands of four rows. An 8 x 8 transpose of 16-byte pieces gives vectors
+  with one row a lane, then the arithmetic is that of our own layout. A worker
+  brings its strip of all eight bands with one 2D DMA copy, so the workers need
+  not wait for each other. As fast as our layout: 576 / 389 / 236 tok/s at 1 / 2
+  / 4 loops against 567 / 386 / 235.
+- **`Columns`** (`ffn_down`, int8): 4096 columns at a time, adding up into the
+  output, with only those columns' activations in VTCM.
+- The CPU decodes as fast from shared memory as from the heap (three runs
+  each, mixed: 19.1, 15.5, 16.5 tok/s against 18.5, 14.6, 10.2 on a phone that
+  was not quiet).
+- Decode was slower after a DSP prompt with two copies (15 against 17 to 18
+  tok/s) and is not with one; the cause was not looked into.
+
+What is left of a 256-token chunk at 2 loops (1.17 s): 0.68 s in calls (the
+DSP's own time 0.52), 0.12 s in copies, the rest the CPU's, most of it the GDP
+recurrence. Fewer, larger calls and copies written by the CPU straight into
+shared buffers are the next levers.
 
 Speeds of builds without LTO mislead here: `group_128`'s closures are not
 inlined in them and attention takes seven times as long.
-
-### One copy of the weights for both (designed, not started)
-
-The CPU's run-time layouts stay as they are, but live in shared memory, and
-the DSP learns to expand them into HMX tiles. Nothing changes for decode
-except where the bytes are.
-
-1. **Q4_Kx4 / Q6_Kx4** (592 / 840 bytes for 4 rows x 256 inputs). 32 rows are
-   8 bands, contiguous together: `nb * 592` or `nb * 840` bytes a group, against
-   768 / 1280 in the DSP's layout. The unit to expand is 32 rows x 256 inputs
-   (one block of each band, 8 tiles): an 8 x 8 transpose of 16-byte pieces gives
-   vectors with one row a lane, then `hmx_tiles.h`'s arithmetic as it is.
-   - A worker's share of a chunk is no longer one contiguous run: let each
-     worker DMA any contiguous part, and add a barrier of the workers alone
-     before they expand (not thread 0, which drives HMX).
-   - Rows are multiples of 32 in every Dory2 matrix, so stacking still works.
-2. **`Columns`** (`ffn_down`, int8, 128-row tiles by column). A pair of columns
-   is one tile vector for each of 4 groups. A whole 128-row tile expands to
-   3 MB, over the 1.5 MB buffer: take 4096 columns at a time (512 KB raw, 1 MB
-   expanded) and add the partial products into the output.
-3. **Rust**: a `Store` variant that keeps a shared buffer alive;
-   `Weight::Q4_Kx4` / `Q6_Kx4` and `Columns` built into it. `load_dsp` then runs
-   after the repacking, not before.
-
-Order: the Q4_Kx4 and Q6_Kx4 expansion first, checked by
-`dsp_hmx_product_matches_reference` on repacked goldens and timed with
-`dory2_offload` against the present layout, before the model uses it. Then
-check that the CPU decodes as fast from shared memory as from the heap; if it
-does not, the design falls.

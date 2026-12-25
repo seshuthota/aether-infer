@@ -1609,6 +1609,11 @@ pub unsafe extern "C" fn aether_open_dsp(path: *const c_char, dir: *const c_char
 /// (Qwen, SmolLM2, Llama) fails with `AETHER_ERR_UNSUPPORTED`, as does a build
 /// without the `hexagon` feature. Twice the weights in memory.
 ///
+/// Dory2 as well: a session of [`aether_open_loops`] at the default count
+/// whose prompts of 32 tokens or more, later turns' too, have their matrix
+/// products on the DSP, over one copy of the weights;
+/// [`aether_set_loops`] works on it.
+///
 /// # Safety
 /// `path`, `dir` and `cores` must be valid NUL-terminated strings; `out`
 /// as in `aether_open`.

@@ -226,7 +226,10 @@ int aether_open_dsp(const char *path, const char *dir, uint32_t max_seq, AetherS
  * the model on cores (e.g. "2-7"), which decodes; later turns prompt on the
  * CPU. LFM3 and Gemma 4; a uniform model (Qwen, SmolLM2, Llama) fails with
  * AETHER_ERR_UNSUPPORTED, as does a build without hexagon. Twice the weights in
- * memory. */
+ * memory. Dory2 as well: a session of aether_open_loops at the default count
+ * whose prompts of 32 tokens or more, later turns' too, have their matrix
+ * products on the DSP, over one copy of the weights; aether_set_loops works
+ * on it. */
 int aether_open_dsp_cpu_decode(const char *path, const char *dir, const char *cores, uint32_t max_seq, AetherSession **out);
 
 /* Generates a reply. chat != 0 uses the loaded model's chat template;
