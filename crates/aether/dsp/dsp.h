@@ -34,7 +34,7 @@ int run_threads(uint32 threads, void (*fn)(void *arg, uint32 t), void *arg, uint
 void q4_0_rows(const HVX_Vector *w, const char *xq, uint32 nb, HVX_Vector *out, uint32 g0, uint32 g1, int fetch, int accumulate, uint32 t);
 
 // As q4_0_rows for a matrix in format fmt (dsp/qx_hvx.h's F_ enum, its
-// layout there); Q4_0 goes to q4_0_rows.
+// layout there), two groups at a time.
 void qx_rows(uint32 fmt, const HVX_Vector *w, const char *xq, uint32 nb, HVX_Vector *out, uint32 g0, uint32 g1, int fetch, int accumulate, uint32 t);
 // The same for n (at most MAX_FEW) tokens' xs[i]: token i's group g into
 // out[i · ostride + g] (any format, Q4_0 too).
@@ -95,7 +95,17 @@ struct hmx_product {
     char *vtcm;  // from vtcm_get, 8 MB
     uint32 fmt;
     int fresh;  // the CPU has just written W: its DMA goes through L2
+    int held;    // between hmx_begin and hmx_end (else it locks HMX itself)
+    int packed;  // X's tiles are in VTCM already (hmx_pack on every thread)
 };
+// HMX for several products in a row on the calling thread (thread 0 of
+// them): the lock and the output scales once. Returns 0 or an AEE error.
+int hmx_begin(char *vtcm);
+void hmx_end(void);
+// Thread t's share of X into VTCM's activation tiles, for every product of
+// this X until the next pack (p's x, x_stride, nb, tokens and vtcm). A
+// barrier must follow before hmx_rows with `packed`.
+void hmx_pack(const struct hmx_product *p, uint32 t, uint32 T);
 // Whether X fits VTCM (up to ~320 tokens at nb 152) and a group's tiles a buffer.
 int hmx_fits(uint32 nb, uint32 tokens);
 // Called by all T threads at once (t = 0 .. T - 1, sharing `bar`), which
@@ -103,15 +113,12 @@ int hmx_fits(uint32 nb, uint32 tokens);
 // It uses each thread's DMA queue: the call counts dma_gen up first.
 int hmx_rows(const struct hmx_product *p, uint32 t, uint32 T, qurt_barrier_t *bar);
 
-// For a caller that lays out its own tiles (hmx.c describes them): HMX for
-// this thread, results as they are (their scales go to HMX_SCALES_AT, 256
-// bytes); one result tile, the sum over nb activation tiles times
-// nb weight tiles; and the end. Streamed tiles must not cross the 4 MB
-// boundary of VTCM.
+// For a caller that lays out its own tiles (hmx.c describes them), between
+// hmx_begin (whose output scales take 256 bytes at HMX_SCALES_AT) and
+// hmx_end: one result tile, the sum over nb activation tiles times nb
+// weight tiles. Streamed tiles must not cross the 4 MB boundary of VTCM.
 #define HMX_SCALES_AT ((7u << 20) + 2048)
-int hmx_open(char *vtcm);
 void hmx_tile_sum(const HVX_Vector *a, const HVX_Vector *wt, uint32 nb, HVX_Vector *o);
-void hmx_close(void);
 
 // What the model held by gemma.c lends a drafter (dflash.c): its last
 // pass's tapped rows (ntaps · dim floats a token, up to `keep` tokens) and

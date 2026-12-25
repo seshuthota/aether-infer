@@ -30,10 +30,10 @@ int main(int argc, char **argv) {
     }
     uint32 groups = atoi(argv[3]), nb = atoi(argv[4]), fmt = atoi(argv[5]);
     if (!groups || !nb || fmt >= F_COLUMNS || (fmt >= N_FORMATS && nb % 8)) return 1;
-    const char *w = load(argv[1], (size_t) groups * nb * piece_bytes(fmt));
+    const char *w = load(argv[1], (size_t) groups * group_bytes(fmt, nb));
     HVX_Vector *out = memalign(128, (size_t) groups * nb * 16 * 128);
     // In two parts, as two workers would.
-    uint32 mid = groups * nb / 2 & ~7u;
+    const uint32 span = unit_pieces(fmt), mid = unit_start(fmt, nb, groups * ((nb + span - 1) / span) / 2);
     hmx_expand(out, w, 0, mid, nb, fmt);
     hmx_expand(out + (size_t) mid * 16, w, mid, groups * nb, nb, fmt);
     FILE *f = fopen(argv[2], "wb");

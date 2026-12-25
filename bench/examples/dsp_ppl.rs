@@ -30,9 +30,14 @@ use std::time::Instant;
 
 /// Gemma 4's streamed attention (`DspModel::stream`): on unless
 /// AETHER_DSP_STREAM=0, which makes every layer read its cache from DDR
-/// (the reference the stream is checked against on the phone).
-fn stream() -> bool {
-    std::env::var("AETHER_DSP_STREAM").map_or(true, |v| v != "0")
+/// (the reference the stream is checked against on the phone). Then the
+/// A/B switches named in AETHER_DSP (`DspModel::switch`).
+fn switches(m: &mut DspModel) {
+    m.stream = std::env::var("AETHER_DSP_STREAM").map_or(true, |v| v != "0");
+    for s in std::env::var("AETHER_DSP").unwrap_or_default().split_whitespace() {
+        assert!(m.switch(s), "no such switch: {s}");
+        println!("# switch {s}");
+    }
 }
 
 /// Temperature, CPU clocks and battery status, read on the phone at `when`.
@@ -74,7 +79,7 @@ fn profile_depths(path: PathBuf, spec: &str, threads: u32) {
     let dsp = Dsp::open(&dir).unwrap_or_else(|e| panic!("{e}"));
     let t0 = Instant::now();
     let mut m = DspModel::new(&dsp, config, weights, threads, 1, false).unwrap_or_else(|e| panic!("{e}"));
-    m.stream = stream();
+    switches(&mut m);
     println!("# {} on the DSP, {threads} threads, DMA mask {:#x} | upload {:.0} ms", path.display(), m.dma, t0.elapsed().as_secs_f64() * 1e3);
     conditions("at start");
 
@@ -161,7 +166,7 @@ fn few_at(path: PathBuf, depth: usize, threads: u32) {
     let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
     let dsp = Dsp::open(&dir).unwrap_or_else(|e| panic!("{e}"));
     let mut m = DspModel::new(&dsp, config, weights, threads, 1, false).unwrap_or_else(|e| panic!("{e}"));
-    m.stream = stream();
+    switches(&mut m);
     let data = std::env::var("AETHER_TESTDATA").unwrap_or_else(|_| "testdata".into());
     let raw = std::fs::read_to_string(PathBuf::from(data).join("wikitext/wikitext-2-raw/wiki.test.raw")).unwrap();
     let tokens = text.encode(&raw);
@@ -245,7 +250,7 @@ fn main() {
     let t0 = Instant::now();
     let vocab = config.vocab_size;
     let mut m = DspModel::new(&dsp, config, weights, threads, batch, batch > 1).unwrap_or_else(|e| panic!("{e}"));
-    m.stream = stream();
+    switches(&mut m);
     m.dma = dma;
     println!("# {} on the DSP, {threads} threads, DMA mask {dma:#x}, batch {batch} | upload {:.0} ms", path.display(), t0.elapsed().as_secs_f64() * 1e3);
 

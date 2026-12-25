@@ -1628,7 +1628,7 @@ pub fn bench(
                 if !matches!(setup.kv, KvCache::F32 | KvCache::F16) {
                     return Err(io::Error::new(io::ErrorKind::Unsupported, "the GPU's KV cache is f32 or f16"));
                 }
-                let kv_f16 = setup.kv == KvCache::F16;
+                let kv_f16 = Some(setup.kv == KvCache::F16);
                 let s = crate::session::GpuSession::open_with(lm, context, crate::model::gpu::Options { kv_f16, ..Default::default() })?;
                 if s.model.hidden().is_none() {
                     return Err(io::Error::new(io::ErrorKind::Unsupported, "the duplex LM on the GPU needs the per-layer path (LFM3)"));

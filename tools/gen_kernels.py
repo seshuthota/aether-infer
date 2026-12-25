@@ -207,6 +207,59 @@ def f16_kv(root):
         np.save(d / "out_f16kv.npy", np.ascontiguousarray(out, dtype=np.float32))
 
 
+def q8_pieces(y):
+    """Rows of y as quant_x.comp stores them: per 32 values the codes (value
+    order), d = max|y| / 127 and nothing else (the sums follow from the codes).
+    Codes round half away from zero, as gguf-py's np_roundf."""
+    p = y.reshape(-1, 32)
+    d = np.abs(p).max(axis=1) / 127.0
+    r = p * np.where(d == 0, 0.0, 1.0 / np.where(d == 0, 1.0, d))[:, None]
+    a = np.floor(np.abs(r))
+    return np.sign(r) * (a + np.floor(2 * (np.abs(r) - a))), d
+
+
+def fused_quant(root):
+    """The steps that end in 8-bit codes for the next int8 product
+    (plans/gemma4-perf-unlock.md, G4), computed in float64: norm_add_quant.comp
+    (x = (x + w * rmsnorm(t)) * scale, then g * rmsnorm(x) or x itself) and
+    geglu_quant.comp (gelu or silu of a, times b)."""
+    g = np.random.default_rng(404)
+
+    def f32(*shape, scale=1.0):
+        return (g.standard_normal(shape) * scale).astype(np.float32)
+
+    def norm(v):
+        return v / np.sqrt((v * v).mean(axis=1, keepdims=True) + 1e-6)
+
+    for nt, n in ((1, 1536), (3, 1536), (2, 2048), (3, 64)):
+        x, t, w, gain = f32(nt, n), f32(nt, n, scale=4.0), f32(n, scale=0.5) + 1.0, f32(n, scale=0.5) + 1.0
+        out = (x.astype(np.float64) + norm(t.astype(np.float64)) * w.astype(np.float64)) * np.float64(np.float32(0.7))
+        qn, dn = q8_pieces(norm(out) * gain.astype(np.float64))
+        qx, dx = q8_pieces(out)
+        save(root, f"normaddq_{nt}x{n}", x=x, t=t, w=w, g=gain, scale=np.array([0.7], np.float32), out=out, qn=qn, dn=dn, qx=qx, dx=dx)
+    for nt, n in ((1, 6144), (3, 256), (2, 96)):
+        a, b = f32(nt, n, scale=2.0), f32(nt, n)
+        a64, b64 = a.astype(np.float64), b.astype(np.float64)
+        gelu = 0.5 * a64 * (1 + np.tanh(np.sqrt(2 / np.pi) * (a64 + 0.044715 * a64**3))) * b64
+        silu = a64 / (1 + np.exp(-a64)) * b64
+        (qg, dg), (qs, ds) = q8_pieces(gelu), q8_pieces(silu)
+        save(root, f"gegluq_{nt}x{n}", a=a, b=b, qg=qg, dg=dg, qs=qs, ds=ds)
+
+
+def bf16(root):
+    """Products with bf16 matrices (plans/gemma4-perf-unlock.md, C2): w has
+    the bits of bf16 values, widened to f32; float64 outputs. Odd row and
+    column counts, then Gemma 4's per-layer shapes (the projection cut to
+    its first 64 rows)."""
+    g = np.random.default_rng(405)
+    for t, d, n in ((1, 1, 1), (1, 3, 5), (1, 5, 12), (1, 17, 33), (1, 64, 1536), (1, 256, 1536), (1, 1536, 256),
+                    (2, 7, 31), (5, 18, 100), (9, 64, 1536)):
+        w = g.standard_normal((d, n)).astype(np.float32)
+        w = (w.view(np.uint32) & 0xFFFF0000).view(np.float32)
+        x = g.standard_normal((t, n)).astype(np.float32)
+        save(root, f"bf16_{t}x{d}x{n}", w=w, x=x, out=x.astype(np.float64) @ w.astype(np.float64).T)
+
+
 def main():
     root = Path(sys.argv[1])
     odd = [1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 127, 129]
@@ -386,6 +439,7 @@ def main():
         save(root, f"gemma_window_8x1x{hs}_p{pos0}_t{nt}_w{window}", q=q, k=k, v=v,
              window=np.array(window, np.float32), out=attention_causal_window_ref(q, k, v, pos0, window))
     f16_kv(root)
+    fused_quant(root)
     print(f"wrote {len(list(root.iterdir()))} cases to {root}")
 
 

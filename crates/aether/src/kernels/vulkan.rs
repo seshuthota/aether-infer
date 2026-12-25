@@ -1081,12 +1081,14 @@ impl Gpu {
     /// [`Gpu::attention_flash_gemma_kernel`]): the f16 operands' gather
     /// (`shaders/attn_stage.comp`, two bindings, nine words pushed:
     /// R, K, ldo, ibase, rg, irs1, irs0, iks, mul); `tiled`: 32 × 32 tiles
-    /// through shared memory (the transposes), else 256 threads along r.
-    pub fn attn_stage_kernel(&self, tiled: bool) -> Result<Kernel> {
+    /// through shared memory (the transposes), else 256 threads along r;
+    /// `kv16`: from a cache in f16.
+    pub fn attn_stage_kernel(&self, tiled: bool, kv16: bool) -> Result<Kernel> {
         if !self.info.fp16 {
             return Err("the attention products need fp16 arithmetic and 16-bit storage buffers".into());
         }
-        Kernel::with_spec(self, crate::spirv!("attn_stage"), 2, 36, &[tiled.into()])
+        let spv: &[u8] = if kv16 { crate::spirv!("attn_stage_kv16") } else { crate::spirv!("attn_stage") };
+        Kernel::with_spec(self, spv, 2, 36, &[tiled.into()])
     }
 
     /// `shaders/attn_mm.comp`: the scores (`mode` 0) or the output (1) as
@@ -1193,30 +1195,32 @@ pub struct AttnGemmShape {
 }
 
 impl Gpu {
-    /// Binds [`Gpu::record_attn_gemm`]'s kernels (`[tiled stage, stage,
-    /// scores, softmax, out]`) to the q/k/v rows, the caches, the five
+    /// Binds [`Gpu::record_attn_gemm`]'s kernels (`[q stage, key stage,
+    /// value stage, scores, softmax, out]`) to the q/k/v rows, the caches, the five
     /// buffers of [`Gpu::attn_gemm_sizes`] and the output.
     #[allow(clippy::too_many_arguments)]
-    pub fn bind_attn_gemm(&self, k: &[Kernel; 5], qkv: &Buffer, kc: &Buffer, vc: &Buffer, bufs: &[Buffer; 5], att: &Buffer) -> Result<AttnGemmBinds> {
+    pub fn bind_attn_gemm(&self, k: &[Kernel; 6], qkv: &Buffer, kc: &Buffer, vc: &Buffer, bufs: &[Buffer; 5], att: &Buffer) -> Result<AttnGemmBinds> {
         let [qt, kt, vs, s, pt] = bufs;
         Ok(AttnGemmBinds {
             stage_q: k[0].bind(self, &[qkv, qt])?,
-            stage_k: k[0].bind(self, &[kc, kt])?,
-            stage_v: k[1].bind(self, &[vc, vs])?,
-            scores: k[2].bind(self, &[kt, qt, s])?,
-            softmax: k[3].bind(self, &[s, pt])?,
-            out: k[4].bind(self, &[vs, pt, att])?,
+            stage_k: k[1].bind(self, &[kc, kt])?,
+            stage_v: k[2].bind(self, &[vc, vs])?,
+            scores: k[3].bind(self, &[kt, qt, s])?,
+            softmax: k[4].bind(self, &[s, pt])?,
+            out: k[5].bind(self, &[vs, pt, att])?,
         })
     }
 
-    /// The five kernels of [`Gpu::bind_attn_gemm`]: the scores summed in
+    /// The six kernels of [`Gpu::bind_attn_gemm`] (`kv16`: the cache in
+    /// f16): the scores summed in
     /// f32 (f16 sums of 16 were no faster on the Adreno 830 at 2048 tokens,
     /// 1112 against 1100 ms, and less accurate), the output in f16 sums of
     /// 16 (P ≤ 1).
-    pub fn attn_gemm_kernels(&self) -> Result<[Kernel; 5]> {
+    pub fn attn_gemm_kernels(&self, kv16: bool) -> Result<[Kernel; 6]> {
         Ok([
-            self.attn_stage_kernel(true)?,
-            self.attn_stage_kernel(false)?,
+            self.attn_stage_kernel(true, false)?,
+            self.attn_stage_kernel(true, kv16)?,
+            self.attn_stage_kernel(false, kv16)?,
             self.attn_mm_kernel(0, true)?,
             self.attn_softmax_kernel()?,
             self.attn_mm_kernel(1, false)?,
@@ -1309,6 +1313,23 @@ impl Gpu {
         assert!(tokens >= 1 && tokens <= kernel.spec[5] as usize && x.size >= tokens * w.nb * 32 * 4 && out.size >= tokens * w.rows * 4);
         let push: Vec<u8> = [w.rows as u32, w.nb as u32, 0, tokens as u32, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
         self.run(kernel, &[&w.qs, &w.sc, x, out, x], &push, groups_for(w.rows, 16), reps)
+    }
+
+    /// `norm_add_quant.comp`: a post-norm and residual add, the next RMS norm
+    /// (`norm`) and the result's 8 bits for an int8 product, in one pass over
+    /// rows of `n` values. Bindings x, the product, its gain, the next gain
+    /// (bound but unread without `norm`) and xq; `n`, eps and the add's scale
+    /// pushed; one workgroup a token.
+    pub fn norm_add_quant_kernel(&self, n: usize, norm: bool) -> Result<Kernel> {
+        assert!(n.is_multiple_of(32) && n <= 8192, "rows of {n} values");
+        Kernel::with_spec(self, crate::spirv!("norm_add_quant"), 5, 12, &[n as u32, norm.into()])
+    }
+
+    /// `geglu_quant.comp`: gelu(a) · b (`silu`: silu(a) · b) in 8 bits.
+    /// Bindings a, b and xq; n, the strides of a and b, and the tokens
+    /// pushed; [`groups_for`] (tokens · n / 32, 64) workgroups.
+    pub fn geglu_quant_kernel(&self, silu: bool) -> Result<Kernel> {
+        Kernel::with_spec(self, crate::spirv!("geglu_quant"), 3, 16, &[silu.into()])
     }
 
     /// `quant_x.comp`: each token's x (with `glu`, silu(gate) · up) to 8
@@ -1732,6 +1753,39 @@ impl Gpu {
         Kernel::with_spec(self, crate::spirv!("qx_gemm_q8"), 4, 20, &[accum.into(), ty])
     }
 
+    /// `qx_gemv_t_q8.comp`: the decode product of a [`MatQT::new_paired`] of
+    /// ggml type `ty` with x quantized by [`Gpu::quant_xp_kernel`], a thread
+    /// 4 rows, `wg` × `ks` threads a workgroup (each row's pieces split `ks`
+    /// ways). [`Gpu::qx_gemm_q8_kernel`]'s bindings and push range, so it
+    /// runs on that kernel's bound sets ([`Recorder::dispatch_as`]). Needs
+    /// [`Info::int_dot`].
+    pub fn qx_gemv_t_q8_kernel(&self, ty: u32, (wg, ks): (u32, u32)) -> Result<Kernel> {
+        if !self.info.int_dot {
+            return Err("qx_gemv_t_q8 needs int8 dot products (VK_KHR_shader_integer_dot_product)".into());
+        }
+        assert!(wg > 0 && ks > 0 && wg * ks <= 1024, "at most 1024 threads a workgroup");
+        MatQT::words(ty);
+        Kernel::with_spec(self, crate::spirv!("qx_gemv_t_q8"), 4, 20, &[ty, ks, wg])
+    }
+
+    /// The `(wg, ks)` [`Gpu::qx_gemv_t_q8_kernel`] takes for a matrix of
+    /// `rows`: the threads a matrix gets stay near
+    /// [`Gpu::q4_0_gemv_t_split`]'s, with 4 rows a thread.
+    pub fn qx_gemv_t_split(rows: usize) -> (u32, u32) {
+        match rows {
+            0..1024 => (8, 16),
+            1024..4096 => (16, 16),
+            4096..8192 => (32, 4),
+            _ => (64, 1),
+        }
+    }
+
+    /// The push constants and workgroups of [`Gpu::qx_gemv_t_q8_kernel`] for
+    /// `w`, `wg` as the kernel was made with.
+    pub fn qx_gemv_t_dispatch(rows: usize, nb: usize, wg: u32) -> (Vec<u8>, [u32; 3]) {
+        (push_u32(&[rows as u32, nb as u32, 1, 1, 0]), [rows.div_ceil(4 * wg as usize) as u32, 1, 1])
+    }
+
     /// The f16 prefill shader for matrices of ggml type `ty`
     /// (`shaders/qx_gemm_h.comp`, a [`MatQT`]); with `accum` it adds to
     /// `out`. Its input is transposed by [`Gpu::to_f16t_kernel`]. Needs
@@ -2004,6 +2058,13 @@ mod tests {
             buf
         };
         let mut cases = 0;
+        // The decode kernels by (shader, format, spec constants): a pipeline
+        // takes longer to make than a case to run.
+        type Key = (u32, u32, u32, u32);
+        let made: std::cell::RefCell<std::collections::HashMap<Key, std::rc::Rc<Kernel>>> = Default::default();
+        let kernel = |key: Key, make: &dyn Fn() -> Result<Kernel>| -> std::rc::Rc<Kernel> {
+            made.borrow_mut().entry(key).or_insert_with(|| std::rc::Rc::new(make().unwrap())).clone()
+        };
         let check = |dir: &std::path::Path, name: &str, w: Weight, rows: usize| {
             let (xs, xv) = crate::testutil::read_npy(&dir.join("x.npy"));
             let (_, want) = crate::testutil::read_npy(&dir.join(format!("out_{name}_b.npy")));
@@ -2038,7 +2099,7 @@ mod tests {
             let m = MatQ::new(&gpu, &w, rows).unwrap();
             let plain = pieces(dir, tokens, nb, false);
             for nt in [1usize, 3, 8] {
-                let k = gpu.qx_gemv_q8_kernel(m.ty, false, nt as u32).unwrap();
+                let k = kernel((0, m.ty, nt as u32, 0), &|| gpu.qx_gemv_q8_kernel(m.ty, false, nt as u32));
                 for t0 in (0..tokens).step_by(nt) {
                     let n = (tokens - t0).min(nt);
                     let mut part = gpu.buffer(n * nb * 48).unwrap();
@@ -2059,7 +2120,7 @@ mod tests {
                 let push: Vec<u8> = [rows as u32, nb as u32, tokens as u32, npad as u32, stride as u32].iter().flat_map(|v| v.to_le_bytes()).collect();
                 let groups = [rows.div_ceil(256) as u32, (npad / 8) as u32, 1];
                 for accum in [false, true] {
-                    let k = gpu.qx_gemm_q8_kernel(mp.ty, accum).unwrap();
+                    let k = kernel((3, mp.ty, accum.into(), 0), &|| gpu.qx_gemm_q8_kernel(mp.ty, accum));
                     let mut out = gpu.buffer(tokens * stride * 4).unwrap();
                     out.as_mut_slice::<f32>().fill(if accum { 1.0 } else { f32::NAN });
                     gpu.run(&k, &[&mp.q, &mp.s, &xp, &out], &push, groups, 1).unwrap();
@@ -2076,15 +2137,50 @@ mod tests {
                     assert!(rel < bound, "{} {name} qx gemm (accum {accum}): rel {rel:.2e}", dir.display());
                 }
             }
+            // qx_gemv_t_q8.comp on every format, a token at a time, at the
+            // splits the models use and one with more splits than pieces.
+            {
+                let mp = MatQT::new_paired(&gpu, &w, rows).unwrap();
+                let xp = pieces(dir, tokens, nb, true);
+                for (wg, ks) in [(64, 1), (32, 4), (16, 16), (8, 16), (4, 64)] {
+                    let k = kernel((1, mp.ty, wg, ks), &|| gpu.qx_gemv_t_q8_kernel(mp.ty, (wg, ks)));
+                    for t in 0..tokens {
+                        let mut part = gpu.buffer(nb * 48).unwrap();
+                        part.as_mut_slice::<u8>().copy_from_slice(&xp.as_slice::<u8>()[t * nb * 48..(t + 1) * nb * 48]);
+                        let mut out = gpu.buffer(rows * 4).unwrap();
+                        out.as_mut_slice::<f32>().fill(f32::NAN);
+                        let (push, groups) = Gpu::qx_gemv_t_dispatch(rows, nb, wg);
+                        gpu.run(&k, &[&mp.q, &mp.s, &part, &out], &push, groups, 1).unwrap();
+                        let (_, rel) = crate::testutil::max_errors(&out.as_slice::<f32>()[..rows], &want[t * rows..(t + 1) * rows]);
+                        // The K-quants' f16 scales, as for the GEMM above.
+                        // One token's largest output can be smaller than the batch's.
+                        let bound = if mp.ty >= 12 { 2.5e-2 } else { tol };
+                        assert!(rel < bound, "{} {name} gemv_t {wg}x{ks}, token {t}: rel {rel:.2e}", dir.display());
+                    }
+                }
+            }
             // q4_0_gemm_q8.comp, set and accumulating.
             if let Weight::Q4_0(blocks) = &w {
                 let mt = MatQ4_0T::new(&gpu, blocks, rows).unwrap();
                 let xp = pieces(dir, tokens, nb, true);
                 let npad = Gpu::f16t_pad(tokens);
+                // Decode's one token (a thread a row, or 4) at every split.
+                for (g4, ks) in [(false, 1), (false, 4), (false, 8), (true, 1), (true, 2), (true, 8)] {
+                    let k = kernel((2, 2, g4.into(), ks), &|| if g4 { gpu.q4_0_gemv_t4_q8_kernel(ks, 1) } else { gpu.q4_0_gemv_t_q8_kernel(ks, 1) });
+                    for t in 0..tokens {
+                        let mut part = gpu.buffer(nb * 48).unwrap();
+                        part.as_mut_slice::<u8>().copy_from_slice(&xp.as_slice::<u8>()[t * nb * 48..(t + 1) * nb * 48]);
+                        let out = gpu.buffer(rows * 4).unwrap();
+                        let groups = [rows.div_ceil(if g4 { 256 } else { 64 }) as u32, 1, 1];
+                        gpu.run(&k, &[&mt.q, &mt.d, &part, &out], &push_u32(&[rows as u32, nb as u32, 0, 0]), groups, 1).unwrap();
+                        let (_, rel) = crate::testutil::max_errors(&out.as_slice::<f32>()[..rows], &want[t * rows..(t + 1) * rows]);
+                        assert!(rel < tol, "{} {name} decode (4 rows a thread: {g4}, KS {ks}), token {t}: rel {rel:.2e}", dir.display());
+                    }
+                }
                 let push: Vec<u8> = [rows as u32, nb as u32, tokens as u32, npad as u32].iter().flat_map(|v| v.to_le_bytes()).collect();
                 let groups = [rows.div_ceil(256) as u32, (npad / 8) as u32, 1];
                 for accum in [false, true] {
-                    let k = gpu.q4_0_gemm_q8_kernel(accum).unwrap();
+                    let k = kernel((4, 2, accum.into(), 0), &|| gpu.q4_0_gemm_q8_kernel(accum));
                     let mut out = gpu.buffer(tokens * rows * 4).unwrap();
                     out.as_mut_slice::<f32>().fill(if accum { 1.0 } else { f32::NAN });
                     gpu.run(&k, &[&mt.q, &mt.d, &xp, &out], &push, groups, 1).unwrap();
@@ -2963,6 +3059,57 @@ mod tests {
             assert!(rel < 1e-5, "{}: rel {rel:.2e}", d.display());
             n += 1;
         }
+        // The fused steps that end in 8-bit codes, in the nibble-pair order.
+        let check_codes = |what: &str, xq: &Buffer, q: &[f32], d: &[f32]| {
+            let (raw, mut differ) = (xq.as_slice::<u8>(), 0);
+            for (p, &dr) in d.iter().enumerate() {
+                let piece = &raw[48 * p..48 * p + 48];
+                let got = f32::from_le_bytes(piece[32..36].try_into().unwrap());
+                assert!((got - dr).abs() <= dr * 1e-5, "{what} piece {p}: d {got}, numpy {dr}");
+                let mut sums = [0i32; 2];
+                for k in 0..32 {
+                    // Value k: word 2(k / 8) + k % 2, byte (k % 8) / 2.
+                    let c = piece[8 * (k / 8) + 4 * (k % 2) + (k % 8) / 2] as i8 as i32;
+                    let want = q[32 * p + k] as i32;
+                    assert!((c - want).abs() <= 1, "{what} piece {p} value {k}: code {c}, numpy {want}");
+                    differ += usize::from(c != want);
+                    sums[k / 16] += c;
+                }
+                for (h, s) in sums.iter().enumerate() {
+                    assert_eq!(i32::from_le_bytes(piece[36 + 4 * h..40 + 4 * h].try_into().unwrap()), *s, "{what} piece {p}: sum {h}");
+                }
+            }
+            assert!(differ * 500 <= q.len(), "{what}: {differ} of {} codes differ from numpy", q.len());
+        };
+        let fused = cases("normaddq_").len() + cases("gegluq_").len();
+        assert!(fused >= 7, "{fused} fused cases: regenerate with tools/gen_kernels.py");
+        for d in cases("normaddq_") {
+            let name = d.file_name().unwrap().to_str().unwrap().to_string();
+            let (x, t, w, g, sc, want) = (arr(&d, "x"), arr(&d, "t"), arr(&d, "w"), arr(&d, "g"), arr(&d, "scale")[0], arr(&d, "out"));
+            for (norm, q, dq) in [(true, arr(&d, "qn"), arr(&d, "dn")), (false, arr(&d, "qx"), arr(&d, "dx"))] {
+                let (xb, tb, wb, gb, xq) = (buf(&x), buf(&t), buf(&w), buf(&g), gpu.buffer(x.len() / 32 * 48).unwrap());
+                let k = gpu.norm_add_quant_kernel(w.len(), norm).unwrap();
+                let p: Vec<u8> = [(w.len() as u32).to_le_bytes(), 1e-6f32.to_le_bytes(), sc.to_le_bytes()].concat();
+                run(&k.bind(&gpu, &[&xb, &tb, &wb, &gb, &xq]).unwrap(), &p, [(x.len() / w.len()) as u32, 1, 1]);
+                let (_, rel) = crate::testutil::max_errors(xb.as_slice::<f32>(), &want);
+                assert!(rel < 1e-5, "{name}: x rel {rel:.2e}");
+                check_codes(&format!("{name} (norm {norm})"), &xq, &q, &dq);
+            }
+            n += 1;
+        }
+        for d in cases("gegluq_") {
+            let name = d.file_name().unwrap().to_str().unwrap().to_string();
+            let len: usize = name.rsplit('x').next().unwrap().parse().unwrap();
+            let (a, b) = (arr(&d, "a"), arr(&d, "b"));
+            for (silu, q, dq) in [(false, arr(&d, "qg"), arr(&d, "dg")), (true, arr(&d, "qs"), arr(&d, "ds"))] {
+                let (ab, bb, xq) = (buf(&a), buf(&b), gpu.buffer(a.len() / 32 * 48).unwrap());
+                let k = gpu.geglu_quant_kernel(silu).unwrap();
+                let l = len as u32;
+                run(&k.bind(&gpu, &[&ab, &bb, &xq]).unwrap(), &push_u32(&[l, l, l, (a.len() / len) as u32]), groups_for(a.len() / 32, 64));
+                check_codes(&format!("{name} (silu {silu})"), &xq, &q, &dq);
+            }
+            n += 1;
+        }
         println!("Gemma shaders: {n} cases vs numpy");
         assert!(n >= 20, "only {n} cases");
     }
@@ -3133,7 +3280,7 @@ mod tests {
     fn attn_gemm_matches_reference() {
         let Ok(gpu) = Gpu::new() else { return };
         let Some(root) = crate::testutil::golden("kernels") else { return };
-        let Ok(ks) = gpu.attn_gemm_kernels() else { return };
+        let (Ok(ks), Ok(ks16)) = (gpu.attn_gemm_kernels(false), gpu.attn_gemm_kernels(true)) else { return };
         let mut dirs: Vec<_> = std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path()).collect();
         dirs.sort();
         let (mut worst, mut tested) = (0.0f32, 0);
@@ -3172,25 +3319,32 @@ mod tests {
                 b.as_mut_slice::<f32>().copy_from_slice(v);
                 b
             };
-            let (kc, vc) = (buf(&kb), buf(&vb));
-            let mut att = gpu.buffer(nt * nh * hs * 4).unwrap();
-            att.as_mut_slice::<f32>().fill(f32::NAN);
-            let sizes = Gpu::attn_gemm_sizes(nt, nh, hs, pos0 + nt);
-            let bufs: [Buffer; 5] = sizes.map(|n| {
-                let mut b = gpu.buffer(n).unwrap();
-                // NaN f32s / f16s: a read of something no step wrote shows.
-                b.as_mut_slice::<u32>().fill(0x7fc0_7e00);
+            let buf16 = |v: &[f32]| {
+                let mut b = gpu.buffer(v.len().next_multiple_of(2) * 2).unwrap();
+                crate::kernels::kv::f32_to_f16(&mut b.as_mut_slice::<u16>()[..v.len()], v);
                 b
-            });
-            let b = gpu.bind_attn_gemm(&ks, &qb, &kc, &vc, &bufs, &att).unwrap();
-            let shape = AttnGemmShape { hs, g: nh, qstride, kv_dim: hs, cache_off: 0, pos: pos0, ntok: nt, window, scale: 1.0 / (hs as f32).sqrt() };
-            let cmds = gpu.record(|r| Gpu::record_attn_gemm(r, &b, &shape, &mut |r, _| r.barrier())).unwrap();
-            gpu.submit(&cmds, false).unwrap();
-            let (abs, _) = crate::testutil::max_errors(att.as_slice::<f32>(), &want);
-            let vmax = vb.iter().fold(0.0f32, |m, x| m.max(x.abs()));
-            let bound = 4.0 * 2f32.powi(-11) * vmax;
-            assert!(abs <= bound, "{name}: abs {abs:.2e}, {:.2e} of max |v| (bound {bound:.2e})", abs / vmax);
-            worst = worst.max(abs / vmax);
+            };
+            // The cache in f32, then in f16 (the stages round to f16 anyway).
+            for (ks, kc, vc) in [(&ks, buf(&kb), buf(&vb)), (&ks16, buf16(&kb), buf16(&vb))] {
+                let mut att = gpu.buffer(nt * nh * hs * 4).unwrap();
+                att.as_mut_slice::<f32>().fill(f32::NAN);
+                let sizes = Gpu::attn_gemm_sizes(nt, nh, hs, pos0 + nt);
+                let bufs: [Buffer; 5] = sizes.map(|n| {
+                    let mut b = gpu.buffer(n).unwrap();
+                    // NaN f32s / f16s: a read of something no step wrote shows.
+                    b.as_mut_slice::<u32>().fill(0x7fc0_7e00);
+                    b
+                });
+                let b = gpu.bind_attn_gemm(ks, &qb, &kc, &vc, &bufs, &att).unwrap();
+                let shape = AttnGemmShape { hs, g: nh, qstride, kv_dim: hs, cache_off: 0, pos: pos0, ntok: nt, window, scale: 1.0 / (hs as f32).sqrt() };
+                let cmds = gpu.record(|r| Gpu::record_attn_gemm(r, &b, &shape, &mut |r, _| r.barrier())).unwrap();
+                gpu.submit(&cmds, false).unwrap();
+                let (abs, _) = crate::testutil::max_errors(att.as_slice::<f32>(), &want);
+                let vmax = vb.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+                let bound = 4.0 * 2f32.powi(-11) * vmax;
+                assert!(abs <= bound, "{name}: abs {abs:.2e}, {:.2e} of max |v| (bound {bound:.2e})", abs / vmax);
+                worst = worst.max(abs / vmax);
+            }
             tested += 1;
         }
         println!("Gemma attention as products: {tested} cases vs numpy, worst {worst:.2e} of max |v|");

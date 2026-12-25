@@ -1,0 +1,30 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// act(a) · b straight into 8 bits (nibble-pair order) for the int8 product
+// that reads it: geglu.comp, then quant_x.comp with PAIRS, without the trip
+// through memory and the barrier between them. The push constants are
+// geglu.comp's, except the last: the tokens (n a multiple of 32; token t's
+// rows start at t · as_ and t · bs). One thread per 32-value piece of one
+// token: dispatch ceil(tokens · n / 32 / 64).
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { vec4 a[]; };
+layout(std430, binding = 1) readonly buffer B { vec4 b[]; };
+layout(std430, binding = 2) writeonly buffer Q { uvec4 xq[]; };
+layout(push_constant) uniform P { uint n; uint as_; uint bs; uint tokens; };
+// 0: GELU (tanh form), 1: SiLU (LFM3's FFN).
+layout(constant_id = 0) const uint ACT = 0;
+
+#include "quant_piece.glsl"
+
+void main() {
+    uint id = gl_WorkGroupID.y * gl_NumWorkGroups.x * 64 + gl_GlobalInvocationID.x, nb = n / 32;
+    if (id >= nb * tokens) return;
+    uint t = id / nb, p = id % nb;
+    vec4 v[8];
+    for (uint k = 0; k < 8; k++) {
+        vec4 x = a[(t * as_) / 4 + 8 * p + k];
+        vec4 z = ACT == 0 ? 2.0 * 0.7978846 * x * (1.0 + 0.044715 * x * x) : x;
+        v[k] = x / (1.0 + exp(-z)) * b[(t * bs) / 4 + 8 * p + k];
+    }
+    quant_piece(v, true, xq[3 * id], xq[3 * id + 1], xq[3 * id + 2]);
+}

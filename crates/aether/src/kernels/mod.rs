@@ -25,9 +25,39 @@ pub use kv::{F16Row, KvRow, Q8Row};
 use crate::pool::{SharedOut, ThreadPool};
 use crate::quant::{BlockQ8_0, BlockQ8_K, QK, QK_K};
 use crate::weight::Weight;
-pub use scalar::{
-    add_inplace, argmax, rmsnorm, rmsnorm_inplace, rope_adjacent, rope_adjacent_div, rope_halves, rope_halves_pairs, rope_halves_pairs_div, softmax,
-};
+pub use scalar::{add_inplace, argmax, rope_adjacent, rope_adjacent_div, rope_halves, rope_halves_pairs, rope_halves_pairs_div, softmax};
+
+/// `out = weight · x / √(mean(x²) + eps)` (see [`scalar::rmsnorm`]); the
+/// sum of squares in four NEON accumulators on aarch64 (one float chain is
+/// the slowest part of the scalar loop).
+#[inline]
+pub fn rmsnorm(out: &mut [f32], x: &[f32], weight: &[f32], eps: f32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        assert!(out.len() == x.len() && weight.len() == x.len());
+        let scale = neon::rms_scale(x, eps);
+        for ((o, &v), &w) in out.iter_mut().zip(x).zip(weight) {
+            *o = w * (scale * v);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    scalar::rmsnorm(out, x, weight, eps);
+}
+
+/// [`rmsnorm`] in place.
+#[inline]
+pub fn rmsnorm_inplace(x: &mut [f32], weight: &[f32], eps: f32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        assert_eq!(weight.len(), x.len());
+        let scale = neon::rms_scale(x, eps);
+        for (v, &w) in x.iter_mut().zip(weight) {
+            *v = w * (scale * *v);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    scalar::rmsnorm_inplace(x, weight, eps);
+}
 
 /// RMSNorm each head of `x` with the same gain (LFM3's QK-norm).
 pub fn rmsnorm_heads(x: &mut [f32], weight: &[f32], head_size: usize, eps: f32) {
@@ -446,6 +476,43 @@ pub fn matmul_batch_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w:
     });
 }
 
+/// [`matmul_on`] / [`matmul_batch_on`] for a bf16 matrix: the f32 kernels'
+/// results on the widened matrix, bit for bit.
+fn bf16_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w: &[u16], t: usize) {
+    let (n, d) = (x.len() / t.max(1), out.len() / t.max(1));
+    assert_eq!((x.len(), out.len(), w.len()), (t * n, t * d, d * n), "shapes");
+    let o = SharedOut(out.as_mut_ptr());
+    let rows = |r: std::ops::Range<usize>| {
+        #[cfg(target_arch = "aarch64")]
+        if t == 1 {
+            // SAFETY: each block of rows goes to exactly one thread.
+            let mine = unsafe { std::slice::from_raw_parts_mut(o.ptr().add(r.start), r.len()) };
+            return neon::gemv_bf16(mine, x, &w[r.start * n..r.end * n]);
+        }
+        // Four rows at a time (a tile of the f32 kernels) widened into a
+        // buffer that stays in L1 while every token uses it.
+        let (mut wide, mut tile) = (crate::aligned::AlignedBuf::zeros(4 * n), vec![0.0f32; 4 * t]);
+        for i in r.clone().step_by(4) {
+            let k = 4.min(r.end - i);
+            let (wide, tile) = (&mut wide[..k * n], &mut tile[..k * t]);
+            crate::weight::widen_bf16(wide, &w[i * n..(i + k) * n]);
+            if t == 1 {
+                matmul(tile, x, wide)
+            } else {
+                matmul_batch(tile, x, wide, t)
+            }
+            for (tt, v) in tile.chunks_exact(k).enumerate() {
+                // SAFETY: rows i..i + k of token tt are this call's alone.
+                unsafe { std::slice::from_raw_parts_mut(o.ptr().add(tt * d + i), k) }.copy_from_slice(v);
+            }
+        }
+    };
+    match pool.filter(|p| p.threads() > 1) {
+        Some(p) => p.for_blocks(d, crate::pool::block_size(d, p.threads(), ROW_BLOCK), &rows),
+        None => rows(0..d),
+    }
+}
+
 /// One row block of [`matmul_batch_on`] on the scalar kernel: every token,
 /// each row summed exactly as [`scalar::matmul`] sums it.
 #[cfg(not(target_arch = "aarch64"))]
@@ -468,9 +535,19 @@ fn quantize_activations(pool: Option<&ThreadPool>, x: &[f32], t: usize) -> Vec<B
     q
 }
 
+/// Whether decode runs without one of its work splits, for A/B runs:
+/// `AETHER_DECODE_OFF=wide-heads` (wide heads' attention one whole head a
+/// thread, not in chunks). Read once. The results differ by rounding at
+/// most.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn decode_off(what: &str) -> bool {
+    static OFF: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OFF.get_or_init(|| std::env::var("AETHER_DECODE_OFF").unwrap_or_default()).split(',').any(|w| w == what)
+}
+
 /// Quantizes `t` activation vectors (`x` is `[t, n]`, n a multiple of 32)
 /// to Q8_0 for the integer dot-product kernels, into `q` (its memory
-/// reused), one token per piece across `pool`.
+/// reused), one token at a time across `pool`.
 fn quantize_activations_into(pool: Option<&ThreadPool>, x: &[f32], t: usize, q: &mut Vec<BlockQ8_0>) {
     let n = x.len() / t;
     q.clear();
@@ -514,7 +591,7 @@ fn wants_q8_k(w: &Weight, n: usize) -> bool {
 }
 
 /// Quantizes `t` activation vectors to Q8_K (256 values per block), one
-/// token per piece across `pool`. K-quant matrices use these: one f32 scale
+/// token at a time across `pool`. K-quant matrices use these: one f32 scale
 /// per super-block lets their sub-block scales stay in int32.
 fn quantize_q8_k_activations(pool: Option<&ThreadPool>, x: &[f32], t: usize, q: &mut Vec<BlockQ8_K>) {
     let n = x.len() / t;
@@ -609,7 +686,7 @@ fn dot1(w: &Weight, i: usize, nb: usize, x: &[BlockQ8_0], xk: Option<&[BlockQ8_K
         Weight::Q6_K(b) => crate::quant::scalar::dot_q6_k_q8_k(&b[i * nb / 8..(i + 1) * nb / 8], k()),
         #[cfg(not(target_arch = "aarch64"))]
         Weight::Q1_0(b) => crate::quant::scalar::dot_q1_0_q8_0(&b[i * nb / 4..(i + 1) * nb / 4], x),
-        Weight::F32(_) => unreachable!(),
+        Weight::F32(_) | Weight::BF16(_) => unreachable!(),
         Weight::Q8_0x4(_) | Weight::Q4_0x4(_) | Weight::Q5_0x4(_) | Weight::Q4_Kx4(_) | Weight::Q6_Kx4(_) => unreachable!("repacked rows go four at a time"),
     }
 }
@@ -680,7 +757,7 @@ fn dot4(w: &Weight, i: usize, nb: usize, x: &[BlockQ8_0], xd: &[f32], xk: Option
                 Weight::Q5_0x4(b) => neon_quant::gemv4_q5_0x4(&b[group(i, nb)], x, xd),
                 Weight::Q4_Kx4(b) => neon_quant::dot4_q4_k_q8_k_x4(&b[group(i, nb / 8)], k()),
                 Weight::Q6_Kx4(b) => neon_quant::dot4_q6_k_q8_k_x4(&b[group(i, nb / 8)], k()),
-                Weight::F32(_) => unreachable!(),
+                Weight::F32(_) | Weight::BF16(_) => unreachable!(),
             }
         }
     }
@@ -735,7 +812,7 @@ fn mmla4<const P: usize>(w: &Weight, rows: [usize; 4], ps: [usize; P], xp: &[neo
             Weight::Q2_0(b) => neon_quant::mmla4_q2_0(rows.map(|i| &b[i * nb / 2..(i + 1) * nb / 2]), x),
             Weight::Q2_0t(b) => neon_quant::mmla4_q2_0(rows.map(|i| &b[i * nb / 2..(i + 1) * nb / 2]), x),
             Weight::IQ1_S(_) => unreachable!("IQ1_S has no smmla kernel; linear_* keep it off this path"),
-            Weight::F32(_) => unreachable!(),
+            Weight::F32(_) | Weight::BF16(_) => unreachable!(),
         }
     }
 }
@@ -1174,6 +1251,9 @@ fn pieces_with(mats: &[(usize, usize)], threads: usize, t: usize, tail: Option<u
 pub fn linear_batch_on(pool: Option<&ThreadPool>, out: &mut [f32], x: &[f32], w: &Weight, t: usize) {
     let _site = crate::pool::profile::scope();
     let (n, d) = (x.len() / t.max(1), out.len() / t.max(1));
+    if let Weight::BF16(b) = w {
+        return bf16_on(pool, out, x, b, t);
+    }
     let Weight::F32(f) = w else {
         assert_eq!((x.len(), out.len()), (t * n, t * d), "shapes");
         #[cfg(target_arch = "aarch64")]
@@ -1238,7 +1318,7 @@ pub fn linear_many_batch_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], 
     let _site = crate::pool::profile::scope();
     assert_eq!(outs.len(), ws.len(), "one output per matrix");
     let p = pool.filter(|p| p.threads() > 1);
-    if p.is_none() || ws.iter().any(|w| matches!(w, Weight::F32(_))) {
+    if p.is_none() || ws.iter().any(|w| matches!(w, Weight::F32(_) | Weight::BF16(_))) {
         for (o, w) in outs.iter_mut().zip(ws) {
             linear_batch_on(pool, o, x, w, t);
         }
@@ -1314,7 +1394,7 @@ type EachInput = (Acts, Option<Vec<i32>>, bool);
 pub fn linear_each_on(pool: Option<&ThreadPool>, outs: &mut [&mut [f32]], xs: &[&[f32]], ws: &[&Weight]) {
     let _site = crate::pool::profile::scope();
     assert!(outs.len() == ws.len() && xs.len() == ws.len(), "one input and one output per matrix");
-    let Some(p) = pool.filter(|p| p.threads() > 1 && !ws.iter().any(|w| matches!(w, Weight::F32(_)))) else {
+    let Some(p) = pool.filter(|p| p.threads() > 1 && !ws.iter().any(|w| matches!(w, Weight::F32(_) | Weight::BF16(_)))) else {
         for ((o, x), w) in outs.iter_mut().zip(xs).zip(ws) {
             linear_on(pool, o, x, w);
         }
@@ -1477,6 +1557,43 @@ mod tests {
             worst = worst.max(rel);
         }
         println!("matmul_batch: {} cases vs numpy, worst relative error {worst:.2e}", cs.len());
+    }
+
+    /// Products with a bf16 matrix ([`Weight::BF16`], as [`Weight::repack`]
+    /// makes it) against numpy, on one thread and three, for one token and
+    /// several; and the same bits as the f32 matrix gives, which is what
+    /// lets a model's matrices change format without a new reference run.
+    #[test]
+    fn bf16_products_match_numpy() {
+        let cs = cases("bf16_");
+        if cs.is_empty() {
+            return;
+        }
+        std::thread::spawn(move || {
+            let online = crate::sys::affinity::online_cpus().unwrap();
+            let pool = ThreadPool::new(&online[..3.min(online.len())]).unwrap();
+            for dir in &cs {
+                let (w, (xs, x), want) = (arr(dir, "w"), read_npy(&dir.join("x.npy")), arr(dir, "out"));
+                let f32s = || {
+                    let mut b = crate::aligned::AlignedBuf::zeros(w.len());
+                    b.copy_from_slice(&w);
+                    Weight::from(b)
+                };
+                let (f, b) = (f32s(), f32s().repack(xs[1]));
+                assert!(matches!(b, Weight::BF16(_)) && b.bytes() * 2 == f.bytes());
+                for p in [None, Some(&pool)] {
+                    let (mut got, mut as_f32) = (vec![f32::NAN; want.len()], vec![0.0; want.len()]);
+                    linear_batch_on(p, &mut got, &x, &b, xs[0]);
+                    linear_batch_on(p, &mut as_f32, &x, &f, xs[0]);
+                    let (_, rel) = max_errors(&got, &want);
+                    assert!(rel <= 1e-6 * (xs[1] as f32).sqrt().max(4.0), "{}: rel {rel:.2e}", dir.display());
+                    assert_eq!(got, as_f32, "{}", dir.display());
+                }
+            }
+            assert!(cs.len() >= 10);
+        })
+        .join()
+        .unwrap();
     }
 
     /// Row-split threading must not change a single bit: each output row is

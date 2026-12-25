@@ -113,4 +113,4 @@ fn shaders(out: &std::path::Path) {
 }
 
 /// The shaders compiled a second time for an f16 KV cache.
-const KV16: [&str; 4] = ["qkv_norm", "attention", "attention_gqa", "attention_flash_gemma"];
+const KV16: [&str; 5] = ["qkv_norm", "attention", "attention_gqa", "attention_flash_gemma", "attn_stage"];

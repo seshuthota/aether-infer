@@ -6,9 +6,8 @@
 // The bytes are our repacked groups (dsp/qx_hvx.h). Q4_0's path is
 // a table lookup from the nibble to fp16 (nibble - 8), times the row's scale.
 // Q5_0 adds the fifth bit and subtracts 16. Q8_0 subtracts 128 from the
-// stored byte. Q4_K's nibbles are the code q itself, and the f32 vectors
-// are already d·scale and dmin·min, so the tile holds q·(d·scale) −
-// (dmin·min). Q6_K's bytes are the signed code q−32, times d·scale of
+// stored byte. Q4_K's nibbles are the code q itself, and the tile holds
+// q·(d·scale) − (dmin·min). Q6_K's bytes are the signed code q−32, times d·scale of
 // inputs 0..15 or 16..31.
 #ifndef AETHER_HMX_TILES_H
 #define AETHER_HMX_TILES_H
@@ -40,19 +39,24 @@ static inline HVX_Vector pair_f32(HVX_Vector p, HVX_Vector scale, HVX_Vector off
     return to_f16_pairs(lo, hi);
 }
 
-// One quant vector's four bytes per lane into the two tile vectors of
-// that slot: bytes 0, 1 are inputs 4k and 4k+1, bytes 2, 3 are 4k+2 and
-// 4k+3. `bias` is subtracted before the f16 scale (8, 16, 128 or 0).
-// `extend` sign-extends each byte, for Q6_K's int8 codes.
-static inline void tile_pair(HVX_Vector q, HVX_Vector scale, int bias, int extend, HVX_Vector *t0, HVX_Vector *t1) {
+// A slot's four bytes per lane as two vectors of halfwords: bytes 0, 1
+// (inputs 4k and 4k+1 of slot k) and bytes 2, 3. `extend` sign-extends
+// each byte, for Q6_K's int8 codes.
+static inline void halves(HVX_Vector q, int extend, HVX_Vector *p01, HVX_Vector *p23) {
     const HVX_Vector b0 = Q6_V_vsplat_R(0xff), b1 = Q6_V_vsplat_R(0xff0000);
-    HVX_Vector p01 = Q6_V_vor_VV(Q6_V_vand_VV(q, b0), Q6_V_vand_VV(Q6_Vw_vasl_VwR(q, 8), b1));
-    HVX_Vector p23 = Q6_V_vor_VV(Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(q, 16), b0), Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(q, 8), b1));
+    *p01 = Q6_V_vor_VV(Q6_V_vand_VV(q, b0), Q6_V_vand_VV(Q6_Vw_vasl_VwR(q, 8), b1));
+    *p23 = Q6_V_vor_VV(Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(q, 16), b0), Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(q, 8), b1));
     if (extend) {
-        p01 = Q6_Vh_vasr_VhR(Q6_Vh_vasl_VhR(p01, 8), 8);
-        p23 = Q6_Vh_vasr_VhR(Q6_Vh_vasl_VhR(p23, 8), 8);
+        *p01 = Q6_Vh_vasr_VhR(Q6_Vh_vasl_VhR(*p01, 8), 8);
+        *p23 = Q6_Vh_vasr_VhR(Q6_Vh_vasl_VhR(*p23, 8), 8);
     }
-    HVX_Vector off = Q6_Vh_vsplat_R(bias);
+}
+
+// A slot into its two tile vectors: (byte - bias) · scale in fp16, `bias`
+// being 8, 16 or 128.
+static inline void tile_pair(HVX_Vector q, HVX_Vector scale, int bias, HVX_Vector *t0, HVX_Vector *t1) {
+    HVX_Vector p01, p23, off = Q6_Vh_vsplat_R(bias);
+    halves(q, 0, &p01, &p23);
     *t0 = Q6_Vhf_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_Vh_vsub_VhVh(p01, off)), scale);
     *t1 = Q6_Vhf_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_Vh_vsub_VhVh(p23, off)), scale);
 }
@@ -84,69 +88,90 @@ static inline void byte_pair(HVX_Vector q, HVX_Vector scale, HVX_Vector *t) {
     t[1] = Q6_Vhf_vmpy_VhfVhf(Q6_V_hi_W(v), scale);
 }
 
-// Group g's nb blocks, `piece_vectors(fmt)` vectors each, into nb tiles.
-static inline void hmx_weight_tiles(HVX_Vector *t, const HVX_Vector *w, uint32 nb, uint32 fmt) {
-    const HVX_Vector nib = Q6_Vb_vsplat_R(0x0f), lut = nibble_lut();
-    for (uint32 b = 0; b < nb; b++, t += 16) {
-        if (fmt == F_Q8_0) {
-            HVX_Vector s = to_f16_pairs(w[8], w[8]);
-            const HVX_Vector sign = Q6_Vb_vsplat_R(0x80);  // - 128, as int8
-            for (int k = 0; k < 8; k++) byte_pair(Q6_V_vxor_VV(w[k], sign), s, &t[2 * k]);
-            w += 9;
-        } else if (fmt == F_Q6_K) {
-            // The bytes are the signed codes q − 32. The product is made in
-            // f32 and rounded once: with the scale rounded to fp16 first
-            // (byte_pair) it was up to 1e-3 off, and LFM3 Q4_K_M's logits
-            // left the CPU's by more than api.rs's DSP-to-CPU test allows.
-            const HVX_Vector b0 = Q6_V_vsplat_R(0xff), b1 = Q6_V_vsplat_R(0xff0000);
+// The low or the high halves of each lane's fp16 pair, in both halves.
+static inline HVX_Vector both_halves(HVX_Vector h, int high) {
+    HVX_Vector lo = Q6_V_vand_VV(h, Q6_V_vsplat_R(0xffff)), hi = Q6_Vuw_vlsr_VuwR(h, 16);
+    return high ? Q6_V_vor_VV(hi, Q6_Vw_vasl_VwR(hi, 16)) : Q6_V_vor_VV(lo, Q6_Vw_vasl_VwR(lo, 16));
+}
+
+// hmx_weight_tiles for one format: `fmt` is a constant where this is
+// called, so the loop has only that format's code.
+static inline __attribute__((always_inline)) void weight_tiles_fmt(HVX_Vector *t, const HVX_Vector *w, uint32 nb, uint32 fmt) {
+    const HVX_Vector lut = nibble_lut(), sign = Q6_Vb_vsplat_R(0x80);
+    const uint32 span = chunk_pieces(fmt);
+    for (uint32 c = 0; c < nb; c += span) {
+        const uint32 m = nb - c < span ? nb - c : span;
+        const struct chunk_d d = chunk_scales(fmt, w, m);
+        for (uint32 j = 0; j < m; j++, t += 16) {
+            const HVX_Vector *pq = piece_quants(fmt, w, j);
+            HVX_Vector q[8], s0, s1;
+            if (!is_k(fmt)) {
+                // The fp16 scale as the file has it.
+                s0 = both_halves(w[m * quant_vectors(fmt)], j);
+                if (fmt == F_Q4_0) {
+                    for (int k = 0; k < 4; k++) {
+                        lut_pair(pq[k], lut, s0, &t[2 * k]);
+                        lut_pair(Q6_Vuh_vlsr_VuhR(pq[k], 4), lut, s0, &t[2 * k + 8]);
+                    }
+                } else if (fmt == F_Q8_0) {
+                    // - 128, as int8.
+                    for (int k = 0; k < 8; k++) byte_pair(Q6_V_vxor_VV(pq[k], sign), s0, &t[2 * k]);
+                } else {
+                    piece_slots(fmt, pq, q);
+                    for (int k = 0; k < 8; k++) tile_pair(q[k], s0, 16, &t[2 * k], &t[2 * k + 1]);
+                }
+                continue;
+            }
+            // The product is made in f32 and rounded once: with Q6_K's scale
+            // rounded to fp16 first (byte_pair) it was up to 1e-3 off, and
+            // LFM3 Q4_K_M's logits left the CPU's by more than api.rs's
+            // DSP-to-CPU test allows.
+            piece_slots(fmt, pq, q);
+            piece_scales(fmt, w, d, j, &s0, &s1);
             for (int k = 0; k < 8; k++) {
-                HVX_Vector q = w[k];
-                HVX_Vector p01 = Q6_V_vor_VV(Q6_V_vand_VV(q, b0), Q6_V_vand_VV(Q6_Vw_vasl_VwR(q, 8), b1));
-                HVX_Vector p23 = Q6_V_vor_VV(Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(q, 16), b0), Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(q, 8), b1));
-                p01 = Q6_Vh_vasr_VhR(Q6_Vh_vasl_VhR(p01, 8), 8);
-                p23 = Q6_Vh_vasr_VhR(Q6_Vh_vasl_VhR(p23, 8), 8);
-                HVX_Vector s = k < 4 ? w[8] : w[9];
-                t[2 * k] = pair_f32(p01, s, s, 0);
-                t[2 * k + 1] = pair_f32(p23, s, s, 0);
+                HVX_Vector p01, p23;
+                halves(q[k], fmt == F_Q6_K, &p01, &p23);
+                // Q6_K: values 0..15 (slots 0..3) and 16..31 have their own.
+                HVX_Vector s = fmt == F_Q6_K && k >= 4 ? s1 : s0;
+                t[2 * k] = pair_f32(p01, s, s1, fmt == F_Q4_K);
+                t[2 * k + 1] = pair_f32(p23, s, s1, fmt == F_Q4_K);
             }
-            w += 10;
-        } else if (fmt == F_Q4_K) {
-            const HVX_Vector b0 = Q6_V_vsplat_R(0xff), b1 = Q6_V_vsplat_R(0xff0000);
-            for (int k = 0; k < 4; k++)
-                for (int h = 0; h < 2; h++) {
-                    HVX_Vector q = Q6_V_vand_VV(h ? Q6_Vuh_vlsr_VuhR(w[k], 4) : w[k], nib);
-                    HVX_Vector p01 = Q6_V_vor_VV(Q6_V_vand_VV(q, b0), Q6_V_vand_VV(Q6_Vw_vasl_VwR(q, 8), b1));
-                    HVX_Vector p23 = Q6_V_vor_VV(Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(q, 16), b0), Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(q, 8), b1));
-                    t[8 * h + 2 * k] = pair_f32(p01, w[4], w[5], 1);
-                    t[8 * h + 2 * k + 1] = pair_f32(p23, w[4], w[5], 1);
-                }
-            w += 6;
-        } else if (fmt == F_Q5_0) {
-            HVX_Vector s = to_f16_pairs(w[5], w[5]);
-            for (int k = 0; k < 4; k++)
-                for (int h = 0; h < 2; h++) {
-                    int slot = h ? 4 + k : k;
-                    HVX_Vector q = Q6_V_vor_VV(Q6_V_vand_VV(h ? Q6_Vuh_vlsr_VuhR(w[k], 4) : w[k], nib), bit4(w[4], slot));
-                    tile_pair(q, s, 16, 0, &t[8 * h + 2 * k], &t[8 * h + 2 * k + 1]);
-                }
-            w += 6;
-        } else {
-            // Q4_0. Quant vector k's lane holds bytes 4k..4k+3; the low
-            // nibbles are inputs 4k..4k+3 and the high nibbles the same
-            // 16 on.
-            HVX_Vector s = to_f16_pairs(w[4], w[4]);
-            for (int k = 0; k < 4; k++) {
-                lut_pair(w[k], lut, s, &t[2 * k]);
-                lut_pair(Q6_Vuh_vlsr_VuhR(w[k], 4), lut, s, &t[2 * k + 8]);
-            }
-            w += 5;
         }
+        w += chunk_vectors(fmt, m);
     }
 }
 
-// Bytes of a 32-row group per 32 inputs. For the CPU's blocks (F_Q4_KX4,
-// F_Q6_KX4) that is an average: eight blocks of four rows make 256 inputs.
-static inline uint32 piece_bytes(uint32 fmt) { return fmt == F_Q4_KX4 ? 592 : fmt == F_Q6_KX4 ? 840 : piece_vectors(fmt) * 128; }
+// nb pieces of a group, whole chunks (qx_hvx.h) from w on but for a
+// group's last, into nb tiles.
+static inline void hmx_weight_tiles(HVX_Vector *t, const HVX_Vector *w, uint32 nb, uint32 fmt) {
+    switch (fmt) {
+        case F_Q4_0: weight_tiles_fmt(t, w, nb, F_Q4_0); break;
+        case F_Q5_0: weight_tiles_fmt(t, w, nb, F_Q5_0); break;
+        case F_Q8_0: weight_tiles_fmt(t, w, nb, F_Q8_0); break;
+        case F_Q4_K: weight_tiles_fmt(t, w, nb, F_Q4_K); break;
+        default: weight_tiles_fmt(t, w, nb, F_Q6_K); break;
+    }
+}
+
+// Bytes of one of the CPU's blocks (F_Q4_KX4, F_Q6_KX4), four rows by 256
+// inputs. Eight make 32 rows, so it is also a group's bytes per 32 inputs.
+static inline uint32 block_bytes(uint32 fmt) { return fmt == F_Q4_KX4 ? 592 : 840; }
+
+// Pieces that are expanded together: a chunk of ours, a block's eight.
+static inline uint32 unit_pieces(uint32 fmt) { return fmt < N_FORMATS ? chunk_pieces(fmt) : 8; }
+// The first piece of unit u of a run of groups of nb pieces each (counted
+// through the run; a group's last unit may be short).
+static inline uint32 unit_start(uint32 fmt, uint32 nb, uint32 u) {
+    const uint32 span = unit_pieces(fmt), units = (nb + span - 1) / span;
+    return u / units * nb + u % units * span;
+}
+// Bytes of a group, and in our layout those before piece i of a run of
+// groups, i starting a unit.
+static inline uint32 group_bytes(uint32 fmt, uint32 nb) { return fmt < N_FORMATS ? group_vectors(fmt, nb) * 128 : nb * block_bytes(fmt); }
+static inline size_t bytes_before(uint32 fmt, uint32 nb, uint32 i) {
+    const uint32 span = chunk_pieces(fmt);
+    return (size_t) (i / nb) * group_bytes(fmt, nb) + i % nb / span * chunk_vectors(fmt, span) * 128;
+}
 
 // Eight vectors of eight 16-byte pieces, transposed.
 static inline void transpose_16(HVX_Vector *v) {
@@ -266,14 +291,17 @@ static inline void hmx_block_tiles(HVX_Vector *t, const char *w, size_t stride, 
 }
 
 // Tiles from .. to of a run of groups of nb tiles at w, in any product
-// format; t is tile `from`'s place. For the CPU's blocks from and to are
-// multiples of eight.
+// format; t is tile `from`'s place. Both start a unit (unit_start).
 static inline void hmx_expand(HVX_Vector *t, const char *w, uint32 from, uint32 to, uint32 nb, uint32 fmt) {
-    const uint32 pb = piece_bytes(fmt);
     if (fmt < N_FORMATS) {
-        hmx_weight_tiles(t, (const HVX_Vector *) (w + (size_t) from * pb), to - from, fmt);
+        for (uint32 end; from < to; t += (size_t) (end - from) * 16, from = end) {
+            end = (from / nb + 1) * nb;
+            if (end > to) end = to;
+            hmx_weight_tiles(t, (const HVX_Vector *) (w + bytes_before(fmt, nb, from)), end - from, fmt);
+        }
         return;
     }
+    const uint32 pb = block_bytes(fmt);
     const size_t band = nb / 8 * pb;  // four rows: nb / 8 blocks of pb bytes
     for (uint32 i = from; i < to; i += 8, t += 8 * 16) hmx_block_tiles(t, w + i / nb * band * 8 + i % nb / 8 * pb, band, fmt);
 }

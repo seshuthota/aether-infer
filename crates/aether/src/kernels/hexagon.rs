@@ -274,14 +274,14 @@ impl Dsp {
     /// shared memory, in the DSP kernel's layout: groups of 32 rows (the
     /// last padded with zeros); per group and block, four 128-byte vectors
     /// whose 32-bit lane j holds 4 quant bytes of row j (vector k: bytes
-    /// 4k..4k+3 of the block), then a vector of the 32 rows' f32 scales.
+    /// 4k..4k+3 of the block), and after every two blocks a vector of their
+    /// fp16 scales (dsp/qx_hvx.h).
     pub fn q4_0_matrix(&self, blocks: &[BlockQ4_0], rows: usize) -> Result<DspMatQ4_0> {
         assert!(rows > 0 && blocks.len().is_multiple_of(rows));
         let nb = blocks.len() / rows;
-        let groups = rows.div_ceil(32);
-        let mut buf = self.shared(groups * nb * 640)?;
+        let mut buf = self.shared(q4_0_bytes(rows, nb))?;
         repack_q4_0(blocks, rows, buf.as_mut_slice::<u8>());
-        self.call(REFRESH, &[&words(&[buf.fd as u32, (groups * nb * 640) as u32])], &mut [])?;
+        self.call(REFRESH, &[&words(&[buf.fd as u32, q4_0_bytes(rows, nb) as u32])], &mut [])?;
         Ok(DspMatQ4_0 { buf, rows, nb })
     }
 
@@ -474,11 +474,9 @@ impl Dsp {
 /// Writes `rows` rows of Q4_0 `blocks` in the DSP kernel's layout
 /// ([`Dsp::q4_0_matrix`]) into `out` (at least [`q4_0_bytes`] long).
 pub fn repack_q4_0(blocks: &[BlockQ4_0], rows: usize, out: &mut [u8]) {
-    let nb = blocks.len() / rows;
-    repack_pieces::<5>(rows, nb, out, |r, b| {
-        let blk = &blocks[r * nb + b];
-        let w = |k: usize| -> [u8; 4] { blk.qs[4 * k..4 * k + 4].try_into().unwrap() };
-        [w(0), w(1), w(2), w(3), f16_to_f32(blk.d).to_le_bytes()]
+    repack_pairs(DspFormat::Q4_0, blocks, rows, out, |blk, q| {
+        q.iter_mut().enumerate().for_each(|(k, q)| *q = word(&blk.qs, k));
+        blk.d
     });
 }
 
@@ -499,7 +497,7 @@ pub fn q8_0_layout(x: &[BlockQ8_0], out: &mut [u8]) {
 
 /// Bytes of a Q4_0 matrix in the DSP kernel's layout.
 pub fn q4_0_bytes(rows: usize, nb: usize) -> usize {
-    rows.div_ceil(32) * nb * 640
+    DspFormat::Q4_0.bytes(rows, nb)
 }
 
 /// The weight formats of the DSP's products (dsp/qx_hvx.h's `F_` enum).
@@ -543,15 +541,29 @@ impl DspFormat {
         }
     }
 
-    /// Vectors of 128 bytes per 32-value piece of a 32-row group
-    /// (dsp/hmx_tiles.h's `piece_bytes`), on average for the CPU's blocks.
-    fn piece_bytes(self) -> usize {
-        [640, 768, 1152, 768, 1280, 592, 840, 1040][self as usize]
+    /// Whether it is a K-quant, whose scales are per GGUF block of 8
+    /// pieces (dsp/qx_hvx.h's `is_k`).
+    fn is_k(self) -> bool {
+        matches!(self, DspFormat::Q4_K | DspFormat::Q6_K)
+    }
+
+    /// Vectors of 128 bytes per 32-row group of `nb` 32-value pieces
+    /// (dsp/qx_hvx.h's `group_vectors`): each piece's quants, and the
+    /// scales, one vector per two pieces or five per block.
+    pub fn group_vectors(self, nb: usize) -> usize {
+        nb * [4, 5, 8, 4, 8][self as usize] + if self.is_k() { nb.div_ceil(8) * 5 } else { nb.div_ceil(2) }
     }
 
     /// Bytes of a matrix of `rows` rows of `nb` pieces in its DSP layout.
     pub fn bytes(self, rows: usize, nb: usize) -> usize {
-        rows.div_ceil(32) * nb * self.piece_bytes()
+        rows.div_ceil(32)
+            * match self {
+                // The CPU's blocks, eight bands of four rows; and columns.
+                DspFormat::Q4_Kx4 => nb * 592,
+                DspFormat::Q6_Kx4 => nb * 840,
+                DspFormat::Columns => nb * 1040,
+                _ => self.group_vectors(nb) * 128,
+            }
     }
 
     /// Whether a descriptor format has an HMX tile dequantizer. The five
@@ -561,31 +573,44 @@ impl DspFormat {
     }
 }
 
-/// Writes the pieces of a matrix of `rows` rows of `nb` pieces in the
-/// DSP's layout of 32-row groups (dsp/qx_hvx.h): `piece(row, b)` gives
-/// row's 4-byte word in each of the V vectors of piece b. Rows past the
-/// last of a group are zeros.
-fn repack_pieces<const V: usize>(rows: usize, nb: usize, out: &mut [u8], piece: impl Fn(usize, usize) -> [[u8; 4]; V] + Sync) {
-    // Each group of 32 rows is one contiguous run of `nb` tiles: the
-    // groups go to the cores in turn (a 1.4 GB model took 20 s on one
-    // phone core), each tile built in a local buffer and written once.
-    let group = nb * V * 128;
+/// Bytes 4k .. 4k + 4: slot k's word.
+fn word(b: &[u8], k: usize) -> [u8; 4] {
+    b[4 * k..4 * k + 4].try_into().unwrap()
+}
+
+/// Writes a matrix of `rows` rows of `nb` pieces in the DSP's layout of
+/// 32-row groups (dsp/qx_hvx.h), a chunk of up to `span` pieces at a time:
+/// `chunk(row, b, words)` gives row's 4-byte word in each vector of the
+/// chunk that starts at piece b. Rows past the last of a group are zeros.
+fn repack_chunks(fmt: DspFormat, rows: usize, nb: usize, span: usize, out: &mut [u8], chunk: impl Fn(usize, usize, &mut [[u8; 4]]) + Sync) {
+    // Each group of 32 rows is one contiguous run of chunks: the groups go
+    // to the cores in turn (a 1.4 GB model took 20 s on one phone core),
+    // each chunk built in a local buffer and written once.
+    let group = fmt.group_vectors(nb) * 128;
     let groups = rows.div_ceil(32);
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(groups).max(1);
     let chunks = std::sync::Mutex::new(out[..groups * group].chunks_mut(group).enumerate());
     let work = || {
-        let mut tile = vec![0u8; V * 128];
+        let most = fmt.group_vectors(span);
+        let (mut tile, mut words) = (vec![0u8; most * 128], vec![[0u8; 4]; most]);
         loop {
             let next = chunks.lock().unwrap().next();
-            let Some((g, out)) = next else { break };
-            for b in 0..nb {
+            let Some((g, mut out)) = next else { break };
+            for b in (0..nb).step_by(span) {
+                let v = fmt.group_vectors(span.min(nb - b));
+                let (words, tile) = (&mut words[..v], &mut tile[..v * 128]);
                 for j in 0..32 {
-                    let words = if 32 * g + j < rows { piece(32 * g + j, b) } else { [[0; 4]; V] };
+                    words.fill([0; 4]);
+                    if 32 * g + j < rows {
+                        chunk(32 * g + j, b, words);
+                    }
                     for (v, w) in words.iter().enumerate() {
                         tile[128 * v + 4 * j..][..4].copy_from_slice(w);
                     }
                 }
-                out[b * V * 128..][..V * 128].copy_from_slice(&tile);
+                let (to, rest) = out.split_at_mut(tile.len());
+                to.copy_from_slice(tile);
+                out = rest;
             }
         }
     };
@@ -597,73 +622,86 @@ fn repack_pieces<const V: usize>(rows: usize, nb: usize, out: &mut [u8], piece: 
     });
 }
 
+/// [`repack_chunks`] for the formats whose blocks are one piece with one
+/// fp16 scale: `piece(block, words)` writes a row's words of its quant
+/// vectors and returns the scale's bits. Two pieces' quants, then their
+/// scales in one vector.
+fn repack_pairs<B: Sync>(fmt: DspFormat, blocks: &[B], rows: usize, out: &mut [u8], piece: impl Fn(&B, &mut [[u8; 4]]) -> u16 + Sync) {
+    let nb = blocks.len() / rows;
+    repack_chunks(fmt, rows, nb, 2, out, |r, b, words| {
+        let (scales, quants) = words.split_last_mut().unwrap();
+        let m = 2.min(nb - b);
+        let v = quants.len() / m;
+        for (i, q) in quants.chunks_exact_mut(v).enumerate() {
+            scales[2 * i..][..2].copy_from_slice(&piece(&blocks[r * nb + b + i], q).to_le_bytes());
+        }
+    });
+}
+
 /// Writes `rows` rows of weight `w` (Q4_0, Q5_0, Q8_0, Q4_K or Q6_K) in
 /// the DSP's layout of its format (dsp/qx_hvx.h) into `out` (at least
-/// [`DspFormat::bytes`] long). Scales are stored as f32: f16 ones as they
-/// are, the K-quants' as d·scale (and dmin·min), the products llama.cpp's
-/// dequantization computes, exact in f32.
+/// [`DspFormat::bytes`] long). The scales keep the file's precision: fp16
+/// ones as they are, the K-quants' d and dmin beside their integer scales.
 pub fn repack_qx(w: &Weight, rows: usize, out: &mut [u8]) {
-    let f32w = |v: f32| v.to_le_bytes();
-    let word = |b: &[u8], k: usize| -> [u8; 4] { b[4 * k..4 * k + 4].try_into().unwrap() };
     match w {
         Weight::Q4_0(b) => repack_q4_0(b, rows, out),
-        Weight::Q5_0(blocks) => {
-            let nb = blocks.len() / rows;
-            repack_pieces::<6>(rows, nb, out, |r, b| {
-                let blk = &blocks[r * nb + b];
-                let qh = u32::from_le_bytes(blk.qh);
-                // Bit 8i + k: the fifth bit of slot k's byte i, value 4k + i.
-                let mut hb = 0u32;
-                for k in 0..8 {
-                    for i in 0..4 {
-                        hb |= (qh >> (4 * k + i) & 1) << (8 * i + k);
-                    }
+        Weight::Q5_0(blocks) => repack_pairs(DspFormat::Q5_0, blocks, rows, out, |blk, words| {
+            let qh = u32::from_le_bytes(blk.qh);
+            // Bit 8i + k: the fifth bit of slot k's byte i, value 4k + i.
+            let mut hb = 0u32;
+            for k in 0..8 {
+                for i in 0..4 {
+                    hb |= (qh >> (4 * k + i) & 1) << (8 * i + k);
                 }
-                [word(&blk.qs, 0), word(&blk.qs, 1), word(&blk.qs, 2), word(&blk.qs, 3), hb.to_le_bytes(), f32w(f16_to_f32(blk.d))]
-            });
-        }
-        Weight::Q8_0(blocks) => {
-            let nb = blocks.len() / rows;
-            repack_pieces::<9>(rows, nb, out, |r, b| {
-                let blk = &blocks[r * nb + b];
-                // Values + 128 as unsigned bytes (dsp/qx_hvx.h).
-                let q: [u8; 32] = blk.qs.map(|v| (v as u8) ^ 0x80);
-                std::array::from_fn(|v| if v < 8 { word(&q, v) } else { f32w(f16_to_f32(blk.d)) })
-            });
-        }
+            }
+            for (k, o) in words[..4].iter_mut().enumerate() {
+                *o = word(&blk.qs, k);
+            }
+            words[4] = hb.to_le_bytes();
+            blk.d
+        }),
+        Weight::Q8_0(blocks) => repack_pairs(DspFormat::Q8_0, blocks, rows, out, |blk, words| {
+            // Values + 128 as unsigned bytes (dsp/qx_hvx.h).
+            let q: [u8; 32] = blk.qs.map(|v| (v as u8) ^ 0x80);
+            words.iter_mut().enumerate().for_each(|(k, o)| *o = word(&q, k));
+            blk.d
+        }),
         Weight::Q4_K(blocks) => {
             let nb = blocks.len() * 8 / rows;
-            repack_pieces::<6>(rows, nb, out, |r, b| {
+            repack_chunks(DspFormat::Q4_K, rows, nb, 8, out, |r, b, words| {
                 let blk = &blocks[(r * nb + b) / 8];
-                let j = b % 8;
-                // Values 32j .. 32j + 32 (crate::quant::q4_k_values's
-                // order), without decoding the rest of the block.
-                let q = |i: usize| (blk.qs[32 * (j / 2) + i] >> (4 * (j % 2))) & 0x0F;
-                // Byte i: value i in the low nibble, value i + 16 in the high.
-                let nib: [u8; 16] = std::array::from_fn(|i| q(i) | q(i + 16) << 4);
-                let (sc, m) = crate::quant::q4_k_scale_min(&blk.scales, j);
-                [word(&nib, 0), word(&nib, 1), word(&nib, 2), word(&nib, 3), f32w(f16_to_f32(blk.d) * sc as f32), f32w(f16_to_f32(blk.dmin) * m as f32)]
+                let (d, m) = (blk.d.to_le_bytes(), blk.dmin.to_le_bytes());
+                words[0] = [d[0], d[1], m[0], m[1]];
+                for j in 0..8 {
+                    let (sc, m) = crate::quant::q4_k_scale_min(&blk.scales, j);
+                    words[1 + j / 2][2 * (j % 2)..][..2].copy_from_slice(&[sc, m]);
+                    // Values 32j .. 32j + 32 (crate::quant::q4_k_values's
+                    // order), without decoding the rest of the block.
+                    let q = |i: usize| (blk.qs[32 * (j / 2) + i] >> (4 * (j % 2))) & 0x0F;
+                    // Byte i: value i in the low nibble, value i + 16 in the high.
+                    let nib: [u8; 16] = std::array::from_fn(|i| q(i) | q(i + 16) << 4);
+                    words[5 + 4 * j..][..4].iter_mut().enumerate().for_each(|(k, o)| *o = word(&nib, k));
+                }
             });
         }
         Weight::Q6_K(blocks) => {
             let nb = blocks.len() * 8 / rows;
-            repack_pieces::<10>(rows, nb, out, |r, b| {
+            repack_chunks(DspFormat::Q6_K, rows, nb, 8, out, |r, b, words| {
                 let blk = &blocks[(r * nb + b) / 8];
-                let j = b % 8;
-                // Values 32j .. 32j + 32 (crate::quant::q6_k_values's
-                // order), without decoding the rest of the block.
-                let (n, k) = (j / 4, j % 4);
-                let q: [u8; 32] = std::array::from_fn(|l| {
-                    let lo = (blk.ql[64 * n + l + 32 * (k % 2)] >> (4 * (k / 2))) & 0x0F;
-                    let hi = (blk.qh[32 * n + l] >> (2 * k)) & 3;
-                    ((lo | (hi << 4)) as i8 - 32) as u8
-                });
-                let d = f16_to_f32(blk.d);
-                std::array::from_fn(|v| match v {
-                    0..8 => word(&q, v),
-                    8 => f32w(d * blk.scales[2 * j] as f32),
-                    _ => f32w(d * blk.scales[2 * j + 1] as f32),
-                })
+                words[0][..2].copy_from_slice(&blk.d.to_le_bytes());
+                for j in 0..8 {
+                    let s = [blk.scales[2 * j] as u8, blk.scales[2 * j + 1] as u8];
+                    words[1 + j / 2][2 * (j % 2)..][..2].copy_from_slice(&s);
+                    // Values 32j .. 32j + 32 (crate::quant::q6_k_values's
+                    // order), without decoding the rest of the block.
+                    let (n, k) = (j / 4, j % 4);
+                    let q: [u8; 32] = std::array::from_fn(|l| {
+                        let lo = (blk.ql[64 * n + l + 32 * (k % 2)] >> (4 * (k / 2))) & 0x0F;
+                        let hi = (blk.qh[32 * n + l] >> (2 * k)) & 3;
+                        ((lo | (hi << 4)) as i8 - 32) as u8
+                    });
+                    words[5 + 8 * j..][..8].iter_mut().enumerate().for_each(|(k, o)| *o = word(&q, k));
+                }
             });
         }
         _ => panic!("{} has no DSP layout", w.format_name()),
@@ -685,7 +723,7 @@ pub struct DspMatQ4_0 {
 impl DspMatQ4_0 {
     /// Bytes the kernel reads per product.
     pub fn bytes(&self) -> usize {
-        self.rows.div_ceil(32) * self.nb * 640
+        q4_0_bytes(self.rows, self.nb)
     }
 }
 
@@ -771,11 +809,12 @@ mod tests {
         let exe = dir.join(name);
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("dsp/sim/{name}.c"));
         let st = Command::new(bin.join("hexagon-clang"))
-            .args(["-O2", "-mv79", "-mhvx", "-mhvx-length=128B", "-Wall", "-Werror"])
+            .args(["-O2", "-mv79", "-mhvx", "-mhvx-length=128B", "-mhmx", "-Wall", "-Werror"])
             .arg(format!("-I{}", sdk.join("incs/stddef").display()))
             .arg(&src)
             .arg("-o")
             .arg(&exe)
+            .arg("-lhexagon")
             .status()
             .unwrap();
         assert!(st.success(), "hexagon-clang failed on {}", src.display());
@@ -806,7 +845,7 @@ mod tests {
     /// goldens' llama.cpp bytes in our layout ([`repack_qx`]) and each
     /// token's x quantized by our Q8_0 quantizer (llama.cpp's bytes),
     /// against dequant(X_q8_0) @ dequant(W)ᵀ in float64 (`out_<fmt>_b`),
-    /// 1, 3 and 8 tokens a call.
+    /// 1 (by `qx_pair_rows`, two groups at once), 3 and 8 tokens a call.
     #[cfg(not(target_os = "android"))]
     #[test]
     fn sim_qx_rows_n_matches_reference() {
@@ -1044,8 +1083,131 @@ mod tests {
             ]);
             check(&d, &unpad(&std::fs::read(&out).unwrap(), n), &want, 1e-5);
         }
+        // The same step as six threads share it in decode, with the next
+        // norm: the reference has that one as Q8_0 (codes and f32 scales),
+        // so it must lie within half a step of them, and a little for the
+        // scales' rounding.
+        for d in cases("normaddq_") {
+            let (x, t, w, g, want) = (arr(&d, "x"), arr(&d, "t"), arr(&d, "w"), arr(&d, "g"), arr(&d, "out"));
+            let (n, scale) = (w.len(), arr(&d, "scale")[0]);
+            run(&[
+                "normpart",
+                &file("x.bin", &padded(&x, n)),
+                &file("t.bin", &padded(&t, n)),
+                &file("w.bin", &padded(&w, n)),
+                &file("g.bin", &padded(&g, n)),
+                &o,
+                &(x.len() / n).to_string(),
+                &n.to_string(),
+                &scale.to_string(),
+                "1e-6",
+                "6",
+            ]);
+            let got = unpad(&std::fs::read(&out).unwrap(), n);
+            let parts: Vec<&[f32]> = got.chunks_exact(x.len()).collect();
+            check(&d, parts[0], &want, 1e-5);
+            assert!(parts[0] == parts[1] && parts[2] == parts[3], "{}: the in-place or separate form differs", d.display());
+            let (qn, dn) = (arr(&d, "qn"), arr(&d, "dn"));
+            for (i, v) in parts[2].iter().enumerate() {
+                let step = dn[i / 32];
+                assert!((v - qn[i] * step).abs() <= 0.6 * step, "{}: next norm at {i}: {v}, want {} x {step}", d.display(), qn[i]);
+            }
+        }
+        for d in cases("plefinish_") {
+            let (p, t, g, want) = (arr(&d, "p"), arr(&d, "t"), arr(&d, "g"), arr(&d, "out"));
+            let n = g.len();
+            run(&[
+                "plefinish",
+                &file("p.bin", &padded(&p, n)),
+                &file("t.bin", &padded(&t, n)),
+                &file("g.bin", &padded(&g, n)),
+                &o,
+                &(p.len() / n).to_string(),
+                &n.to_string(),
+                &arr(&d, "cs")[0].to_string(),
+                "1e-6",
+            ]);
+            check(&d, &unpad(&std::fs::read(&out).unwrap(), n), &want, 1e-5);
+        }
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(n_cases >= 40, "only {n_cases} cases");
+        assert!(n_cases >= 42, "only {n_cases} cases");
+    }
+
+    /// A prompt's attention on HMX (dsp/hmx_attn.h) on the simulator's
+    /// matrix unit, against the numpy goldens the HVX attention is held to
+    /// (`sim_gemma_attention_matches_numpy`): causal and sliding-window, head
+    /// sizes 64 to 512, several K/V heads, up to 1100 positions. On one hardware
+    /// thread and (every third case) on four, all the simulator has HVX for.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn sim_hmx_attention_matches_numpy() {
+        let Some(root) = crate::testutil::golden("kernels") else { return };
+        let Some(run) = sim_program("hmx_attn") else { return };
+        let dir = std::env::temp_dir().join(format!("aether-sim-{}-hmx_attn", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // (name, case dir, [heads, kv heads, head size, first position, tokens, positions, window])
+        let mut cases = Vec::new();
+        let mut dirs: Vec<_> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).collect();
+        dirs.sort();
+        for d in dirs {
+            let name = d.file_name().unwrap().to_str().unwrap().to_string();
+            let (rest, windowed) = match (name.strip_prefix("attention_causal_"), name.strip_prefix("gemma_window_")) {
+                (Some(r), _) => (r, false),
+                (_, Some(r)) => (r, true),
+                _ => continue,
+            };
+            let (shape, tail) = rest.split_once("_p").unwrap();
+            let (tail, w) = if windowed { tail.split_once("_w").unwrap() } else { (tail, "0") };
+            let (pos0, nt) = tail.split_once("_t").unwrap();
+            let s: Vec<usize> = shape.split('x').map(|s| s.parse().unwrap()).collect();
+            let (pos0, nt, w): (usize, usize, usize) = (pos0.parse().unwrap(), nt.parse().unwrap(), w.parse().unwrap());
+            if s[2] % 64 == 0 && pos0 + nt <= 1100 {
+                cases.push((name, d, [s[0], s[1], s[2], pos0, nt, pos0 + nt, w]));
+            }
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let worst = std::sync::Mutex::new((0.0f32, String::new()));
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+        std::thread::scope(|sc| {
+            for _ in 0..threads {
+                sc.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((name, d, [nh, nkv, hs, pos0, nt, npos, window])) = cases.get(i) else { break };
+                        let sub = dir.join(name);
+                        std::fs::create_dir_all(&sub).unwrap();
+                        let arr = |n: &str| crate::testutil::read_npy(&d.join(format!("{n}.npy"))).1;
+                        let file = |n: &str, v: &[f32]| {
+                            let p = sub.join(n);
+                            std::fs::write(&p, v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+                            p.to_str().unwrap().to_string()
+                        };
+                        let (v, want) = (arr("v"), arr("out"));
+                        let vmax = v.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+                        let out = sub.join("out.bin");
+                        let mut args = vec![file("q.bin", &arr("q")), file("k.bin", &arr("k")), file("v.bin", &v), out.to_str().unwrap().to_string()];
+                        args.extend([nt, nh, nkv, hs, pos0, npos, window].map(|x| x.to_string()));
+                        args.push(if i % 3 == 0 { "4" } else { "1" }.to_string());
+                        run(&args.iter().map(String::as_str).collect::<Vec<_>>());
+                        let got: Vec<f32> = std::fs::read(&out).unwrap().as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+                        let (abs, _) = crate::testutil::max_errors(&got, &want);
+                        assert!(abs <= 4.0 * 2f32.powi(-11) * vmax, "{name}: abs {abs:.2e}, {:.2e} of max |v|", abs / vmax);
+                        let mut w = worst.lock().unwrap();
+                        if abs / vmax > w.0 {
+                            *w = (abs / vmax, name.clone());
+                        }
+                    }
+                });
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        let (windows, big) = (cases.iter().filter(|c| c.2[6] > 0).count(), cases.iter().filter(|c| c.2[2] >= 256).count());
+        let (worst, at) = worst.into_inner().unwrap();
+        println!(
+            "HMX attention on the simulator: {} cases ({windows} windowed, {big} at head size 256 / 512), worst {worst:.2e} of max |v| ({at})",
+            cases.len()
+        );
+        assert!(cases.len() >= 10 && windows >= 2 && big >= 4, "only {} cases", cases.len());
     }
 
     /// LFM3's short convolution and output gate on HVX (dsp/gemma_hvx.h),

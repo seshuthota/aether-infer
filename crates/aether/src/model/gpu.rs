@@ -57,6 +57,9 @@ enum Mat {
     Q4_0(MatQ4_0),
     Q4_0T(MatQ4_0T),
     Qx(MatQ),
+    /// [`MatQT::new_paired`]: the int8 prompt GEMM's layout for any format
+    /// (`qx_gemm_q8`), which decode reads too (`qx_gemv_t_q8`; Gemma's path).
+    QT(MatQT),
 }
 
 /// The matrices `ws` (all the same format), one under the other, as one
@@ -127,11 +130,21 @@ impl Mat {
         stacked(ws, what, |w, rows| Ok(Mat::Qx(MatQ::new(gpu, w, rows)?)))
     }
 
+    /// Every matrix in [`MatQT::new_paired`]; formats it does not have
+    /// (Q1_0, Q2_0) in `qx_gemv`'s layout.
+    fn new_qt(gpu: &Gpu, ws: &[(&Weight, usize)], what: &str) -> Result<Mat> {
+        if !matches!(ws[0].0, Weight::Q4_0(_) | Weight::Q5_0(_) | Weight::Q8_0(_) | Weight::Q4_K(_) | Weight::Q6_K(_)) {
+            return Mat::new_qx(gpu, ws, what);
+        }
+        stacked(ws, what, |w, rows| Ok(Mat::QT(MatQT::new_paired(gpu, w, rows)?)))
+    }
+
     fn rows(&self) -> usize {
         match self {
             Mat::Q4_0(m) => m.rows,
             Mat::Q4_0T(m) => m.rows,
             Mat::Qx(m) => m.rows,
+            Mat::QT(m) => m.rows,
         }
     }
 
@@ -140,6 +153,7 @@ impl Mat {
             Mat::Q4_0(m) => m.nb,
             Mat::Q4_0T(m) => m.nb,
             Mat::Qx(m) => m.nb,
+            Mat::QT(m) => m.nb,
         }
     }
 
@@ -148,6 +162,7 @@ impl Mat {
         match self {
             Mat::Q4_0(_) | Mat::Q4_0T(_) => 2,
             Mat::Qx(m) => m.ty,
+            Mat::QT(m) => m.ty,
         }
     }
 
@@ -157,6 +172,7 @@ impl Mat {
             Mat::Q4_0(m) => [&m.qs, &m.d],
             Mat::Q4_0T(m) => [&m.q, &m.d],
             Mat::Qx(m) => [&m.qs, &m.sc],
+            Mat::QT(m) => [&m.q, &m.s],
         }
     }
 
@@ -330,10 +346,10 @@ pub struct Options {
     /// format but its `MatQ4_0T` Q4_0, the classifier included).
     pub decode_f32: bool,
     /// [`GemmaGpu`]'s KV cache in f16 (half the bytes attention reads and
-    /// the cache's memory) instead of f32: the `_kv16` builds of the shaders
-    /// that write and read it; no prompt attention as products
-    /// (`attn_gemm`), no CPU-decode handover.
-    pub kv_f16: bool,
+    /// the cache's memory: the `_kv16` builds of the shaders that write and
+    /// read it) or f32; `None`: f16 where the GPU has 16-bit storage and
+    /// arithmetic.
+    pub kv_f16: Option<bool>,
     /// A prompt's attention with one workgroup per token
     /// (`attention.comp`, as decode) instead of the tiled shader
     /// (A/B timing only).
@@ -367,6 +383,50 @@ pub struct Options {
     /// thread a row, without [`Gpu::q4_0_gemv_t_split`]'s split along the
     /// blocks. A/B only.
     pub gemv_unsplit: bool,
+    /// [`GemmaGpu`]'s decode computes Gemma 4's per-layer inputs on one CPU
+    /// thread before the submit, not in the decode step. A/B only.
+    pub ple_cpu: bool,
+    /// [`GemmaGpu`]'s decode products of `MatQ4_0T` matrices with x in f32
+    /// (`q4_0_gemv_t.comp`) instead of 8 bits. A/B only.
+    pub q4_decode_f32: bool,
+    /// Rows from which those int8 products give a thread 4 rows
+    /// (`q4_0_gemv_t4_q8.comp`) instead of one; 0 keeps the default. For
+    /// tuning.
+    pub gemv4_rows: usize,
+    /// [`GemmaGpu`]'s K-quant, Q5_0 and Q8_0 layer matrices on `qx_gemv`'s
+    /// layout (the prompt in f32) instead of the int8 prompt GEMM's. A/B only.
+    pub kquant_qx: bool,
+    /// [`GemmaGpu`]'s norms, adds and gates each in their own pass, with the
+    /// next product's quantization another, instead of `norm_add_quant.comp`
+    /// and `geglu_quant.comp`. A/B only.
+    pub no_fuse: bool,
+}
+
+impl Options {
+    /// Sets the A/B switch called `name` (the bench examples' flags), each
+    /// of which puts one part of [`GemmaGpu`] back as it was before
+    /// plans/gemma4-perf-unlock.md; `old` sets them all. `gemv4=N` sets
+    /// [`Options::gemv4_rows`]. False if there is no such switch.
+    pub fn set_ab(&mut self, name: &str) -> bool {
+        let all = name == "old";
+        let mut hit = all;
+        if let Some(n) = name.strip_prefix("gemv4=").and_then(|v| v.parse().ok()) {
+            self.gemv4_rows = n;
+            return true;
+        }
+        for (n, f) in [("ple-cpu", &mut self.ple_cpu), ("q4-f32", &mut self.q4_decode_f32), ("kquant-qx", &mut self.kquant_qx), ("no-fuse", &mut self.no_fuse)]
+        {
+            if all || n == name {
+                *f = true;
+                hit = true;
+            }
+        }
+        if all || name == "kv-f32" {
+            self.kv_f16 = Some(false);
+            hit = true;
+        }
+        hit
+    }
 }
 
 /// The few-token pass with x quantized to 8 bits per 32 values and int8

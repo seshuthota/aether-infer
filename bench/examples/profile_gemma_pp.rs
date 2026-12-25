@@ -10,7 +10,8 @@
 //! keeps the f32 products (`qx_gemm`) instead of the int8 ones, and
 //! `flash` runs the attention through the one-pass shader
 //! (`Options::attn_flash`) instead of the plain products, and `sub8` that
-//! shader with 8-position tiles, for the A/Bs.
+//! shader with 8-position tiles, for the A/Bs; the switches of
+//! plans/gemma4-perf-unlock.md by name (`Options::set_ab`).
 
 use aether::kernels::vulkan::Gpu;
 use aether::model::gpu::{GemmaGpu, Options};
@@ -25,10 +26,13 @@ fn main() {
     let f32_gemm = rest.iter().any(|a| a == "f32");
     let attn_flash = rest.iter().any(|a| a == "flash" || a == "sub8");
     let flash_sub = if rest.iter().any(|a| a == "sub8") { 8 } else { 4 };
+    let mut opt = Options { profile: true, f32_gemm, attn_flash, flash_sub, ..Options::default() };
+    for e in &rest {
+        assert!(opt.set_ab(e) || ["f32", "flash", "sub8"].contains(&e.as_str()), "unknown option {e:?}");
+    }
     let (config, weights, _) = aether::model::gguf::load(&path, n.max(256)).unwrap();
     let gpu = Gpu::new().unwrap();
-    let mut m = GemmaGpu::with(&gpu, config, weights, Options { profile: true, f32_gemm, attn_flash, flash_sub, ..Options::default() })
-        .unwrap_or_else(|e| panic!("{e}"));
+    let mut m = GemmaGpu::with(&gpu, config, weights, opt).unwrap_or_else(|e| panic!("{e}"));
     let b = m.batch;
     let ids: Vec<usize> = (0..n).map(|i| 100 + (i * 37) % 5000).collect();
     // One untimed batch first: shader and buffer warm-up.

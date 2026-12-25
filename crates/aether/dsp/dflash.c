@@ -257,7 +257,7 @@ static void d_product(struct dstep *st, struct dmat m, uint32 rows, const float 
 // Two matrices of the same input whose outputs are one after another: one
 // product if they lie back to back in one format.
 static void d_pair(struct dstep *st, struct dmat a, struct dmat b, uint32 rows, const float *x, uint32 xs, uint32 nb, uint32 tokens, float *out, uint32 os, uint32 t) {
-    const uint32 vectors = rows / 32 * nb * piece_vectors(a.fmt);
+    const uint32 vectors = rows / 32 * group_vectors(a.fmt, nb);
     if (a.fmt == b.fmt && b.w == a.w + vectors) {
         d_product(st, a, 2 * rows, x, xs, nb, tokens, out, os, t);
     } else {
@@ -383,7 +383,7 @@ static void __attribute__((noinline)) d_attend_hmx(struct dstep *st, const struc
         qurt_barrier_wait(&st->bar);
         int open = 0;
         if (t == 0) {
-            int e = hmx_open(vt);
+            int e = hmx_begin(vt);
             open = !e;
             if (e && !st->err) st->err = e;
             for (uint32 i = 0; open && i < nh * rt * nb; i++) {
@@ -423,7 +423,7 @@ static void __attribute__((noinline)) d_attend_hmx(struct dstep *st, const struc
                 const uint32 h = i / (rt * ne), r = i / ne % rt, e = i % ne;
                 hmx_tile_sum(TILE_AT(AT_P, (h * rt + r) * nb), TILE_AT(AT_V, (h * ne + e) * nb), nb, TILE_AT(AT_O, i));
             }
-            hmx_close();
+            hmx_end();
         }
         qurt_barrier_wait(&st->bar);
         for (uint32 i = dspan(nh * pairs, t, T); i < dspan(nh * pairs, t + 1, T); i++) {

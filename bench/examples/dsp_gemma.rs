@@ -27,7 +27,9 @@
 //! the shared prefix. A near-tie is a gap smaller than the paths' shift.
 //!
 //! AETHER_DSP_STREAM=0 reads every layer's cache from DDR instead of
-//! streaming long contexts through VTCM (the two must agree). The numbers
+//! streaming long contexts through VTCM (the two must agree). AETHER_DSP
+//! names A/B switches, separated by spaces (`DspModel::switch`: ple-cpu,
+//! hvx-attn, one-thread-rows). The numbers
 //! compare with `aether --ppl FILE --kl-base KLBASE` (the CPU path), with
 //! `vk_gemma` (the GPU) and with `llama-perplexity --kl-divergence`.
 
@@ -41,6 +43,15 @@ use std::time::Instant;
 
 const N: usize = 640;
 const AT: [usize; 12] = [0, 100, 255, 500, 510, 511, 512, 513, 520, 600, 620, 639];
+
+/// AETHER_DSP_STREAM and the A/B switches named in AETHER_DSP.
+fn switches(m: &mut DspModel) {
+    m.stream = std::env::var("AETHER_DSP_STREAM").map_or(true, |v| v != "0");
+    for s in std::env::var("AETHER_DSP").unwrap_or_default().split_whitespace() {
+        assert!(m.switch(s), "no such switch: {s}");
+        println!("# switch {s}");
+    }
+}
 
 /// The largest logit difference over the largest |logit|, and whether the
 /// top tokens agree.
@@ -65,6 +76,7 @@ fn window(path: PathBuf, raw: &str, threads: u32) {
     let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
     let dsp = Dsp::open(&dir).unwrap_or_else(|e| panic!("{e}"));
     let mut m = DspModel::new(&dsp, config, weights, threads, 128, true).unwrap_or_else(|e| panic!("{e}"));
+    switches(&mut m);
     let vocab = m.config.vocab_size;
     // (name, rows at AT)
     let mut runs: Vec<(&str, Vec<Vec<f32>>)> = Vec::new();
@@ -142,6 +154,7 @@ fn split(path: PathBuf, prompt: &str, a: &str, b: &str, threads: u32) {
     let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
     let dsp = Dsp::open(&dir).unwrap_or_else(|e| panic!("{e}"));
     let mut m = DspModel::new(&dsp, config, weights, threads, 128, true).unwrap_or_else(|e| panic!("{e}"));
+    switches(&mut m);
     for (p, &t) in ta[..at].iter().enumerate() {
         l = m.forward(&dsp, t, p).unwrap().to_vec();
     }
@@ -186,7 +199,7 @@ fn main() {
     let t0 = Instant::now();
     let batched = mode == "batch";
     let mut m = DspModel::new(&dsp, config, weights, threads, 128, batched).unwrap_or_else(|e| panic!("{e}"));
-    m.stream = std::env::var("AETHER_DSP_STREAM").map_or(true, |v| v != "0");
+    switches(&mut m);
     let vocab = m.config.vocab_size;
     println!(
         "# {} on the DSP, {threads} threads, stream {} | upload {:.0} ms, prompt batch {} (HMX: {})",

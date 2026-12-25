@@ -167,6 +167,15 @@ pub struct DspModel {
     /// `PASS_STREAM`), else every layer reads its cache from DDR. On by
     /// default; off is the reference the phone checks the stream against.
     pub stream: bool,
+    /// Gemma 4: the per-layer inputs on one CPU thread, not on the DSP
+    /// (A/B only).
+    pub ple_cpu: bool,
+    /// Gemma's path: a prompt's attention on HMX (dsp/hmx_attn.h), else on
+    /// HVX as decode's (A/B).
+    pub hmx_attn: bool,
+    /// Gemma's path: decode's norms and quantizing shared by all threads,
+    /// else on one (A/B).
+    pub split_rows: bool,
     /// Gemma's path: which row of the final norm's rows is the last pass's
     /// last token ([`DspModel::hidden`]).
     hidden_row: usize,
@@ -330,6 +339,9 @@ impl DspModel {
             last_us: 0,
             gemma: None,
             stream: true,
+            ple_cpu: false,
+            hmx_attn: true,
+            split_rows: true,
             hidden_row: 0,
             last_pass: (0, 0),
             back: None,
@@ -348,6 +360,7 @@ impl DspModel {
             }
         };
         weights.ple_to_q8_0(&config);
+        weights.ple_table_to_q8_0(config.dim);
         lap("ple to q8_0");
         let (mut desc, w, state, b, hmx, rows) = {
             let p = gemma::plan(&config, &weights, batch, all_logits, taps)?;
@@ -395,6 +408,9 @@ impl DspModel {
             last_us: 0,
             gemma: Some(rows),
             stream: true,
+            ple_cpu: false,
+            hmx_attn: true,
+            split_rows: true,
             hidden_row: 0,
             last_pass: (0, 0),
             back: None,
@@ -407,10 +423,31 @@ impl DspModel {
         if self.gemma.is_some() { &GEMMA_STAGES } else { &STAGES }
     }
 
+    /// Sets a switch by its name, for the A/B of the benches: `no-stream`,
+    /// `ple-cpu`, `hvx-attn`, `one-thread-rows`. False: no such switch.
+    pub fn switch(&mut self, name: &str) -> bool {
+        match name {
+            "no-stream" => self.stream = false,
+            "ple-cpu" => self.ple_cpu = true,
+            "hvx-attn" => self.hmx_attn = false,
+            "one-thread-rows" => self.split_rows = false,
+            _ => return false,
+        }
+        true
+    }
+
+    /// Whether the DSP makes the per-layer inputs from the table's rows.
+    fn ple_on_dsp(&self) -> bool {
+        !self.ple_cpu && self.gemma.as_ref().is_some_and(|g| g.ple_proj)
+    }
+
     /// A Gemma pass of `n` tokens (rows written) with dsp/gemma.c's flags;
     /// the stream flag added when on.
     fn gemma_pass(&mut self, dsp: &Dsp, pos: usize, n: usize, flags: u32, dma: u32) -> Result<()> {
-        let mut flags = flags | if self.stream { gemma::PASS_STREAM } else { 0 };
+        let ple = if self.ple_on_dsp() { gemma::PASS_PLE } else { 0 };
+        let hattn = if self.hmx_attn { gemma::PASS_HATTN } else { 0 };
+        let rows = if self.split_rows { 0 } else { gemma::PASS_ROWS };
+        let mut flags = flags | ple | hattn | rows | if self.stream { gemma::PASS_STREAM } else { 0 };
         if let Some(k) = self.back {
             let at = self.last_pass.0 + k;
             assert!(pos == at || pos == 0, "a pass at {pos} after a roll-back to {at}");
@@ -541,10 +578,12 @@ impl DspModel {
     /// Writes `token`'s embedding and the RoPE table of `pos` into row `i`
     /// of the state.
     fn put_row(&mut self, i: usize, token: usize, pos: usize) {
+        let ple_on_dsp = self.ple_on_dsp();
         if let Some(g) = &self.gemma {
-            // Gemma: the embedding × √dim, its per-layer inputs (the CPU's
-            // own `ple_inputs`, from the table the DSP never sees), and a
-            // RoPE table per (head size, θ).
+            // Gemma: the embedding × √dim, its row of the per-layer table
+            // (which the DSP never sees whole), made into the per-layer
+            // inputs there or here (`ple_inputs`), and a RoPE table per
+            // (head size, θ).
             let c = &self.config;
             let (dim, n) = (c.dim, c.n_layers * c.ple_dim);
             let s = self.state.as_mut_slice::<f32>();
@@ -554,9 +593,13 @@ impl DspModel {
                 crate::kernels::scale_inplace(x, c.embed_scale);
             }
             if n > 0 {
-                let e = x.to_vec();
                 let ple = self.weights.ple.as_ref().expect("a model with `ple_dim` has the per-layer table");
-                crate::model::transformer::ple_inputs(None, c, ple, token, &e, &mut s[g.ple_at / 4 + i * n..][..n]);
+                if ple_on_dsp {
+                    ple.table.row_f32(token, &mut s[g.ple_at / 4 + i * n..][..n]);
+                } else {
+                    let e = x.to_vec();
+                    crate::model::transformer::ple_inputs(None, c, ple, token, &e, &mut s[g.ple_at / 4 + i * n..][..n]);
+                }
             }
             let rot = g.rot_at / 4 + i * g.rot_stride;
             for (hs, theta, first, freqs) in &g.rot_kinds {
@@ -860,6 +903,9 @@ mod tests {
         let (config, weights, _) = crate::model::gguf::load(&path, 320).unwrap();
         let (vocab, dim) = (config.vocab_size, config.dim);
         let mut m = DspModel::for_drafting(&dsp, config, weights, 6, 64, &TAPS).unwrap();
+        // Passes of 16 tokens or more attend on HMX, shorter ones on HVX,
+        // which round differently: bit for bit only with one of them.
+        m.hmx_attn = false;
         let tokens: Vec<usize> = (0..320).map(|i| (i * 7919 + 13) % 60000).collect();
         let wrong: Vec<usize> = (0..64).map(|i| (i * 104729 + 7) % 60000).collect();
         // The tokens up to `to`, in the same passes every time.
@@ -904,6 +950,7 @@ mod tests {
         m.few(&dsp, &[tokens[20], tokens[21], wrong[0], wrong[1]], 20).unwrap();
         m.roll_back(22);
         assert!(m.forward(&dsp, tokens[22], 22).unwrap() == &want[..], "a decode step after a rolled-back few-token pass differs");
+        m.hmx_attn = true;
         // Every row's most likely token, found on the DSP.
         let rows: Vec<u32> = m.prefill(&dsp, &tokens[..35], 0).unwrap().chunks_exact(vocab).map(|r| crate::kernels::argmax(r) as u32).collect();
         assert_eq!(m.best(), rows);

@@ -719,10 +719,11 @@ fn attend(
     s.key_cache.store(off + start * kv, kr);
     s.value_cache.store(off + start * kv, vr);
     let out = &mut b.xb[..t * qd];
+    let ring = Ring::new(s.cache_rows[l], start + t - 1);
     with_kv!(s.key_cache.view(off), s.value_cache.view(off), |kc, vc| if t == 1 {
-        attention(pool, c, l, out, q, kc, vc, &mut s.att, start)
+        attention(pool, c, l, out, q, kc, vc, &mut s.att, start, ring)
     } else {
-        attention_batch(pool, c, l, out, q, kc, vc, &mut s.att, start, t)
+        attention_batch(pool, c, l, out, q, kc, vc, &mut s.att, start, t, ring)
     });
     m.products(pool, Some(layer), At::Output, &mut [&mut b.xb2[..t * dim]], &b.xb[..t * qd], &[&a.wo], t);
 }

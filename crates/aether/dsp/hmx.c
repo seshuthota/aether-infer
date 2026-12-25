@@ -50,11 +50,11 @@
 // 1 MB, 3 MB for a pass of up to 64 tokens over 240 blocks.
 #define RAW_END (4u << 20)
 
-// Rows of X (`tokens` of nb * 32 floats, `stride` floats apart) into
-// activation tiles, tile (r, b) for tokens 32r.. and inputs 32b..; past
-// `tokens`, zeros.
-static void activations(HVX_Vector *a, const float *x, uint32 stride, uint32 nb, uint32 tokens, uint32 rows) {
-    for (uint32 r = 0; r < rows; r += 2)
+// Rows r0 .. r1 (even) of X (`tokens` of nb * 32 floats, `stride` floats
+// apart) into activation tiles, tile (r, b) for tokens 32r.. and inputs
+// 32b..; past `tokens`, zeros.
+static void activations(HVX_Vector *a, const float *x, uint32 stride, uint32 nb, uint32 tokens, uint32 r0, uint32 r1) {
+    for (uint32 r = r0; r < r1; r += 2)
         for (uint32 b = 0; b < nb; b++) {
             HVX_Vector v0 = r < tokens ? *(const HVX_Vector *) (x + (size_t) r * stride + b * 32) : Q6_V_vzero();
             HVX_Vector v1 = r + 1 < tokens ? *(const HVX_Vector *) (x + (size_t) (r + 1) * stride + b * 32) : Q6_V_vzero();
@@ -72,6 +72,23 @@ void hmx_tile_sum(const HVX_Vector *a, const HVX_Vector *wt, uint32 nb, HVX_Vect
     }
     asm volatile("mxmem(%0, %1):after.hf = acc" : : "r"(o), "r"(0) : "memory");
 }
+
+void hmx_pack(const struct hmx_product *p, uint32 t, uint32 T) {
+    const uint32 pairs = (p->tokens + 31) / 32 * 16;
+    activations((HVX_Vector *) (p->vtcm + A_AT), p->x, p->x_stride, p->nb, p->tokens, 2 * (pairs * t / T), 2 * (pairs * (t + 1) / T));
+}
+
+int hmx_begin(char *vtcm) {
+    // Output scales: each column's 32-bit word is its scale (low half,
+    // fp16 1.0) and a bias (high half, 0), then zeros.
+    HVX_Vector *sc = (HVX_Vector *) (vtcm + SCALES_AT);
+    sc[0] = Q6_V_vsplat_R(0x3c00), sc[1] = Q6_V_vzero();
+    if (HAP_compute_res_hmx_lock(vtcm_ctx)) return AEE_EFAILED;
+    asm volatile("bias = mxmem2(%0)" : : "r"(sc) : "memory");
+    return AEE_SUCCESS;
+}
+
+void hmx_end(void) { HAP_compute_res_hmx_unlock(vtcm_ctx); }
 
 // HMX on the groups g0 .. g1 whose weight tiles are in wt: for each and
 // each row of 32 tokens, the sum over all nb tiles, into out as f32.
@@ -98,25 +115,6 @@ static void gemm_groups(const struct hmx_product *p, const HVX_Vector *wt, uint3
         }
 }
 
-// The output scales into VTCM, and HMX for this thread.
-int hmx_open(char *v) {
-    // Output scales: each column's 32-bit word is its scale (low half,
-    // fp16 1.0) and a bias (high half, 0), then zeros.
-    HVX_Vector *sc = (HVX_Vector *) (v + SCALES_AT);
-    sc[0] = Q6_V_vsplat_R(0x3c00), sc[1] = Q6_V_vzero();
-    if (HAP_compute_res_hmx_lock(vtcm_ctx)) return AEE_EFAILED;
-    asm volatile("bias = mxmem2(%0)" : : "r"(sc));
-    return 0;
-}
-
-void hmx_close(void) { HAP_compute_res_hmx_unlock(vtcm_ctx); }
-
-// The activations into VTCM, and HMX for this thread.
-static int hmx_begin(const struct hmx_product *p) {
-    activations((HVX_Vector *) (p->vtcm + A_AT), p->x, p->x_stride, p->nb, p->tokens, 32 * ((p->tokens + 31) / 32));
-    return hmx_open(p->vtcm);
-}
-
 // The copies that bring a worker's raw bytes: at most three.
 struct fetched {
     void *d[3];
@@ -127,13 +125,14 @@ struct fetched {
 // a part of a group is a strip of each of its eight rows of blocks; whole
 // groups are one run again.
 static void fetch(struct fetched *f, uint32 t, char *dst, const char *src, uint32 from, uint32 to, uint32 nb, uint32 fmt, int cached) {
-    const uint32 pb = piece_bytes(fmt);
     f->d[0] = f->d[1] = f->d[2] = 0;
     if (from >= to) return;
     if (fmt < N_FORMATS) {
-        f->d[0] = dma_copy_1d(t, dst + (size_t) from * pb, src + (size_t) from * pb, (to - from) * pb, cached);
+        const size_t at = bytes_before(fmt, nb, from);
+        f->d[0] = dma_copy_1d(t, dst + at, src + at, bytes_before(fmt, nb, to) - at, cached);
         return;
     }
+    const uint32 pb = block_bytes(fmt);
     const uint32 band = nb / 8 * pb;
     for (int i = 0; i < 3 && from < to; i++) {
         uint32 end = (from / nb + 1) * nb;
@@ -157,15 +156,14 @@ static void fetch(struct fetched *f, uint32 t, char *dst, const char *src, uint3
 // waited on DRAM (LFM3-1.7B's products: 332 ms a pass against 36).
 int hmx_rows(const struct hmx_product *p, uint32 t, uint32 T, qurt_barrier_t *bar) {
     char *v = p->vtcm;
-    const uint32 nb = p->nb, groups = (p->rows + 31) / 32, pb = piece_bytes(p->fmt);
-    // Tiles expanded together: the CPU's blocks are eight wide.
-    const uint32 unit = p->fmt < N_FORMATS ? 1 : 8;
+    const uint32 nb = p->nb, groups = (p->rows + 31) / 32, gb = group_bytes(p->fmt, nb);
+    const uint32 span = unit_pieces(p->fmt), units = (nb + span - 1) / span;  // of a group
     const uint32 workers = T > 1 ? T - 1 : 1, wk = T > 1 ? t - 1 : 0;
     const uint32 raw_at = (p->tokens + 31) / 32 * nb * TILE, raw_buf = (RAW_END - raw_at) / 2 & ~127u;
     // As many groups as fit both kinds of buffer, but no more than a sixth
     // of them (so the pipeline fills soon).
     uint32 chunk = W_BUF / (nb * TILE);
-    if (chunk > raw_buf / (nb * pb)) chunk = raw_buf / (nb * pb);
+    if (chunk > raw_buf / gb) chunk = raw_buf / gb;
     if (chunk > (groups + 5) / 6) chunk = (groups + 5) / 6;
     // A group's raw bytes do not fit (nb > 409 of the widest format):
     // expanded from where they are.
@@ -175,15 +173,16 @@ int hmx_rows(const struct hmx_product *p, uint32 t, uint32 T, qurt_barrier_t *ba
     const int drive = t == 0, expand = T == 1 || t > 0;
     int locked = 0, err = 0;
     struct fetched dma[2] = {{{0}}};
-    // Worker wk's tiles of chunk s, from .. to, counted from the chunk's first.
+    // Worker wk's tiles of chunk s, from .. to (each starting a unit), counted from the chunk's first.
     uint32 from = 0, to = 0;
 #define SHARE(s)                                                                                \
     do {                                                                                        \
         uint32 c0 = (s) * chunk, n = groups - c0 < chunk ? groups - c0 : chunk;                 \
-        from = n * nb / unit * wk / workers * unit, to = n * nb / unit * (wk + 1) / workers * unit; \
+        from = unit_start(p->fmt, nb, n * units * wk / workers);                                \
+        to = unit_start(p->fmt, nb, n * units * (wk + 1) / workers);                            \
     } while (0)
 #define RAW(s) (v + raw_at + ((s) % 2) * raw_buf)
-#define SRC(s) ((const char *) p->w + (size_t) (s) * chunk * nb * pb)
+#define SRC(s) ((const char *) p->w + (size_t) (s) * chunk * gb)
 #define FETCH(s)                                                                            \
     do {                                                                                    \
         SHARE(s);                                                                           \
@@ -191,7 +190,8 @@ int hmx_rows(const struct hmx_product *p, uint32 t, uint32 T, qurt_barrier_t *ba
     } while (0)
     if (expand) FETCH(0);
     if (drive) {
-        err = hmx_begin(p);
+        if (!p->packed) hmx_pack(p, 0, 1);
+        if (!p->held) err = hmx_begin(v);
         locked = !err;
     }
     for (uint32 s = 0; s <= chunks; s++) {
@@ -213,7 +213,7 @@ int hmx_rows(const struct hmx_product *p, uint32 t, uint32 T, qurt_barrier_t *ba
 #undef SRC
 #undef RAW
 #undef SHARE
-    if (locked) hmx_close();
+    if (locked && !p->held) hmx_end();
     return err;
 }
 
@@ -248,7 +248,8 @@ static int hmx_column_rows(const struct hmx_product *p, const struct columns *c,
             dma[n % 2][1] = dma_copy_1d(t, v + COLUMN_SCALES(wk, n) + run0 * 512, c->scales + (size_t) n * c->scale_stride + run0 * 512, runs * 512, 0);
         }
         if (drive && s == 0) {
-            err = hmx_begin(p);
+            hmx_pack(p, 0, 1);
+            err = hmx_begin(v);
             locked = !err;
         }
         if (expand && from < to && s < chunks) {
@@ -258,7 +259,7 @@ static int hmx_column_rows(const struct hmx_product *p, const struct columns *c,
         if (drive && locked && s > 0) gemm_groups(p, (const HVX_Vector *) (v + W_AT + (s - 1) % 2 * W_BUF), 4 * (s - 1), 4 * s);
         if (T > 1) qurt_barrier_wait(bar);
     }
-    if (locked) hmx_close();
+    if (locked) hmx_end();
     return err;
 }
 

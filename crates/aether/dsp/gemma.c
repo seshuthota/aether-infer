@@ -21,8 +21,9 @@
 //   before their residual add, and the layer's output is scaled;
 // - GELU (tanh) in the FFN and the per-layer block, the logits soft-capped.
 //
-// The CPU writes per token the embedding row (× √dim), the per-layer
-// inputs (`ple_inputs`, from the 1.3 GB table the DSP never sees) and one
+// The CPU writes per token the embedding row (× √dim), its row of the
+// per-layer table (1.3 GB, which the DSP never sees; PASS_PLE: the DSP
+// makes the per-layer inputs of it, else they come made) and one
 // RoPE table per distinct (head size, θ). Element-wise steps are
 // dsp/gemma_hvx.h, attention dsp/gemma_attn.h; both run on hexagon-sim
 // against numpy (src/kernels/hexagon.rs).
@@ -43,6 +44,7 @@
 #include "f16_hvx.h"
 #include "gemma_attn.h"
 #include "gemma_hvx.h"
+#include "hmx_attn.h"
 #include "hvx_hexagon_protos.h"
 #include "qurt_barrier.h"
 #include "qx_hvx.h"
@@ -78,7 +80,7 @@ enum {
     G_ATT,     // S: rows of ATT_STRIDE (the widest q)
     G_HB,      // S: rows of HB_STRIDE: gate at 0, up at the layer's hidden
     G_PG,      // S: rows of ple_dim
-    G_PLE_IN,  // S: rows of layers · ple_dim, written by the CPU
+    G_PLE_IN,  // S: rows of layers · ple_dim, written by the CPU: the per-layer inputs, or (PASS_PLE) the table's rows
     G_LOGITS,  // S: rows of vocab
     G_ROT,     // S: rows of ROT_STRIDE floats, (sin, cos) pairs
     G_SCORES,  // S: MAX_THREADS rows of KV_STRIDE floats
@@ -95,6 +97,10 @@ enum {
     G_TAPS_LO,    // the tapped layers, bit l for layer l
     G_TAPS_HI,
     G_BEST,       // S: KEEP u32: with KEEP, every row's argmax after a pass with all logits
+    G_PLE_OUT,    // S: rows of layers · ple_dim, the per-layer inputs made here
+    G_PLE_PROJ,   // W: the per-layer projection, layers · ple_dim rows of dim
+    G_PLE_FMT,    // its format; N_FORMATS or more: not here (no PASS_PLE)
+    G_PLE_NORM,   // W: its gain, ple_dim floats
     G_LAYER0,
 };
 // Per layer, from G_LAYER0 on.
@@ -138,6 +144,9 @@ enum {
 #define PASS_ALL 2u     // every token's logits, else the last's (and its argmax)
 #define PASS_BEST 8u    // with PASS_ALL and KEEP: the CPU reads every token's argmax, not the logits
 #define PASS_STREAM 4u  // long contexts' attention by blocks in VTCM
+#define PASS_PLE 16u    // per-layer inputs made here from the table's rows
+#define PASS_HATTN 32u  // a prompt's attention on HMX too (hmx_attn.h)
+#define PASS_ROWS 64u   // decode's norms and quantizing on one thread (the A/B of splitting them)
 // Bits 8 up: k + 1 to start the conv layers from their state after the
 // first k tokens of the pass before (the rest were rejected drafts); 0
 // from the state it left. The KV cache needs nothing: it has no ring, and
@@ -164,6 +173,7 @@ enum {
     S_CAP,
     S_ARGMAX,
     S_START,
+    S_PLE_IN,
     N_GSTAGES
 };
 
@@ -171,6 +181,8 @@ enum {
 // (model.c's measured threshold). A block of K and V is 2 · hs · B halves:
 // 256 KB at head size 256, the same at 512 with half the positions.
 #define G_STREAM_AT 256
+// The fewest tokens of a prompt pass whose attention goes to HMX.
+#define G_HATTN_AT 16
 static inline uint32 attn_block(uint32 hs) { return hs > 256 ? 128 : 256; }
 
 struct grun {
@@ -196,11 +208,11 @@ static struct gemma {
     uint64 taps;
     int w_fd, s_fd;
     char *w, *s;
-    float *x, *xb, *tmp, *qkv, *att, *hb, *pg, *ple_in, *logits, *rot, *scores, *feats;
+    float *x, *xb, *tmp, *qkv, *att, *hb, *pg, *ple_in, *ple_out, *logits, *rot, *scores, *feats;
     char *xq;
     uint64 *prof;
-    const float *final_norm;
-    struct grun cls;
+    const float *final_norm, *ple_norm;
+    struct grun cls, ple_proj;  // ple_proj: 0 rows without one
     struct glayer l[G_MAX_LAYERS];
     // Every run's format has an HMX tile dequantizer.
     int hmx;
@@ -212,6 +224,8 @@ static struct gemma {
     float *part;
     uint32 per, blocks;
     uint32 *best;
+    float *x2;  // one token's residual: decode writes the next one beside it
+    float rs[HA_ROWS];  // hmx_attn.h's row factors
 } G;
 
 static int g_runs(struct grun *r, const uint32 *d, uint32 n, uint32 rows, uint32 nb) {
@@ -231,7 +245,8 @@ static void g_release(void) {
     release(G.w_fd);
     release(G.s_fd);
     free(G.part);
-    G.part = NULL;
+    free(G.x2);
+    G.part = G.x2 = NULL;
     G.loaded = 0;
 }
 
@@ -278,9 +293,15 @@ AEEResult aether_dsp_gemma_load(remote_handle64 h, const uint32 *d, int n) {
     G.scores = (float *) (s + d[G_SCORES]), G.prof = (uint64 *) (s + d[G_PROF]);
     G.feats = (float *) (s + d[G_FEATS]), G.best = (uint32 *) (s + d[G_BEST]);
     G.final_norm = (const float *) (w + d[G_FINAL_NORM]);
+    G.ple_out = (float *) (s + d[G_PLE_OUT]), G.ple_norm = (const float *) (w + d[G_PLE_NORM]);
     G.hmx = 1, G.max_nb = 0;
     uint32 cls[3] = {d[G_CLS], d[G_CLS_FMT], G.vocab};
     int ok = g_runs(&G.cls, cls, 1, G.vocab, G.dim / 32);
+    G.ple_proj.rows = 0;
+    if (G.pd && d[G_PLE_FMT] < N_FORMATS) {
+        uint32 pp[3] = {d[G_PLE_PROJ], d[G_PLE_FMT], G.layers * G.pd};
+        ok = ok && g_runs(&G.ple_proj, pp, 1, G.layers * G.pd, G.dim / 32);
+    }
     uint32 hs_max = 0;
     for (uint32 l = 0; ok && l < G.layers; l++) {
         const uint32 *o = d + G_LAYER0 + l * GL_N;
@@ -339,6 +360,12 @@ AEEResult aether_dsp_gemma_load(remote_handle64 h, const uint32 *d, int n) {
     G.per = (g * hs_max + 2 * g + 31u) & ~31u;
     G.blocks = (G.seq_len + 127) / 128;
     G.part = memalign(128, (size_t) MAX_FEW * G.kv_heads * G.blocks * G.per * sizeof(float));
+    G.x2 = memalign(128, (size_t) G.dim * 4);
+    if (!G.x2) {
+        G.loaded = 1;
+        g_release();
+        return AEE_ENOMEMORY;
+    }
     G.loaded = 1;
     return AEE_SUCCESS;
 }
@@ -351,6 +378,7 @@ struct gstep {
     uint32 at[MAX_THREADS];
     int err;
     char *vtcm;
+    volatile int hmx;  // thread 0 holds HMX (hmx_begin) for the whole pass
 };
 
 // Thread t's share [*b0, *b1) of row i's nb items, when n rows of nb items
@@ -372,16 +400,45 @@ static void norm_to(float *o, const float *x, const float *w, uint32 n, char *xq
     if (xq) quantize_q8_0(o, n / 32, 0, n / 32, xq);
 }
 
+// Thread t's share of norm_to for decode's one token.
+static void norm_to_part(float *o, const float *x, const float *w, uint32 n, uint32 t, uint32 T) {
+    const uint32 b0 = gspan(n / 32, t, T), b1 = gspan(n / 32, t + 1, T);
+    rmsnorm_part(o, x, w, n, G.eps, b0, b1);
+    quantize_q8_0(o, n / 32, b0, b1, xq_row(0));
+}
+
+// Thread t's share of a residual add in decode: x + w ⊙ norm(tmp), times
+// scale, and with `next` its norm by that gain into xb, quantized. The
+// other threads read all of the old x for that norm, so the new one goes
+// to *xn and the two change places (on every thread alike).
+static void x_step(float **x, float **xn, const float *w, float scale, const float *next, uint32 t, uint32 T) {
+    const uint32 nb = G.dim / 32, b0 = gspan(nb, t, T), b1 = gspan(nb, t + 1, T);
+    if (!next) {
+        norm_add_part(*x, NULL, *x, G.tmp, w, NULL, G.dim, scale, G.eps, b0, b1);
+        return;
+    }
+    norm_add_part(*xn, G.xb, *x, G.tmp, w, next, G.dim, scale, G.eps, b0, b1);
+    quantize_q8_0(G.xb, nb, b0, b1, xq_row(0));
+    float *old = *x;
+    *x = *xn, *xn = old;
+}
+
 // The product of the runs (up to nr, each its rows of the output one after
 // another) into out (rows `os` floats apart), for the pass's tokens: on
 // HVX from their Q8_0 in xq (written before), or on HMX from x (rows `xs`
 // floats apart, nb blocks). Bit k of the step's dma: by DMA in decode.
 static void g_product(struct gstep *st, const struct grun *r, uint32 nr, const float *x, uint32 xs, uint32 nb, float *out, uint32 os, uint32 k, uint32 t) {
     const uint32 T = st->threads, n = st->n;
+    if (st->flags & PASS_HMX) {
+        // Every thread packs its share of x's tiles, once for all the runs.
+        struct hmx_product p = {.nb = nb, .x = x, .x_stride = xs, .tokens = n, .vtcm = st->vtcm};
+        hmx_pack(&p, t, T);
+        qurt_barrier_wait(&st->bar);
+    }
     for (uint32 i = 0; i < nr && r[i].rows; out += r[i].rows, i++) {
         uint32 groups = r[i].rows / 32, g0 = pair_split(groups, t, T), g1 = pair_split(groups, t + 1, T);
         if (st->flags & PASS_HMX) {
-            struct hmx_product p = {r[i].w, r[i].rows, nb, x, xs, n, out, os, 0, st->vtcm, r[i].fmt, 0};
+            struct hmx_product p = {r[i].w, r[i].rows, nb, x, xs, n, out, os, 0, st->vtcm, r[i].fmt, 0, 1, 1};
             int e = hmx_rows(&p, t, T, &st->bar);
             if (e && !st->err) st->err = e;
         } else if (n == 1) {
@@ -520,12 +577,34 @@ static void __attribute__((noinline)) attend_stream(struct gstep *st, const stru
     qurt_barrier_wait(&st->bar);
 }
 
+static void g_wait(void *bar) { qurt_barrier_wait(bar); }
+
+// The pass's attention on HMX, HA_ROWS query rows of a K/V head at a time;
+// 0 where the pass does not take it (every thread gets the same answer).
+static int attend_hmx(struct gstep *st, const struct glayer *L, uint32 t) {
+    const uint32 g = G.heads / G.kv_heads, per = HA_ROWS / g, hs = L->hs;
+    if (!st->hmx || !(st->flags & PASS_HATTN) || st->n < G_HATTN_AT) return 0;
+    // The longest a call gets: a window of any length starts 63 early.
+    uint32 len = st->pos + st->n;
+    if (L->window && len > L->window + per) len = L->window + per;
+    if (!hattn_fits(per * g, (len + 127) / 64 * 64, hs)) return 0;
+    for (uint32 kvh = 0; kvh < G.kv_heads; kvh++)
+        for (uint32 i = 0; i < st->n; i += per) {
+            struct hattn a = {L->kc + (size_t) kvh * hs * G.S, L->vc + kvh * hs, hs, L->kv_dim, G.S, G.qkv + (size_t) i * G.qkv_stride + kvh * g * hs,
+                G.att + (size_t) i * G.att_stride + kvh * g * hs, G.qkv_stride, G.att_stride, g, st->n - i < per ? st->n - i : per, st->pos + i, L->window,
+                st->vtcm, G.rs, g_wait, &st->bar};
+            hattn_run(&a, t, st->threads);
+        }
+    return 1;
+}
+
 // Every token of the pass, as model.c's attend_pass: a token under the
 // stream threshold reads from DDR; the rest share one copy of each block,
 // MAX_FEW at a time, when all of them stream, else each streams alone.
 // The choices depend only on positions and the layer, so every thread
 // takes the same barriers.
 static void attend_all(struct gstep *st, const struct glayer *L, uint32 t) {
+    if (attend_hmx(st, L, t)) return;
     for (uint32 base = 0; base < st->n; base += MAX_FEW) {
         uint32 i1 = base + MAX_FEW < st->n ? base + MAX_FEW : st->n, i = base;
         for (; i < i1 && !g_stream(st, L, st->pos + i + 1); i++) attend_one_ddr(st, L, i, t);
@@ -567,6 +646,15 @@ static void gemma_thread(void *arg, uint32 t) {
     qurt_barrier_t *bar = &st->bar;
     uint64 last = HAP_perf_get_qtimer_count();
     if (t == 0) G.prof[S_START] += last - st->t0;
+    // HMX once for the pass; a pass without it stops before any product.
+    if (!hvx) {
+        if (t == 0) {
+            st->err = hmx_begin(st->vtcm);
+            st->hmx = !st->err;
+        }
+        qurt_barrier_wait(bar);
+        if (!st->hmx) return;
+    }
 #define WAIT(p)                                       \
     do {                                              \
         qurt_barrier_wait(bar);                       \
@@ -576,13 +664,43 @@ static void gemma_thread(void *arg, uint32 t) {
             last = now;                               \
         }                                             \
     } while (0)
-    // Row-wise steps take whole tokens, a run of them per thread (one
-    // token: thread 0; the norms are short next to a barrier).
+    // Row-wise steps take whole tokens, a run of them per thread. One token
+    // (decode) is split by blocks instead: ONE(n) declares this thread's
+    // share b0 .. b1 of n floats. Its norms' sums are short (48 vectors),
+    // so every thread makes them whole rather than wait for the others'.
+    const int one = hvx && n == 1 && !(st->flags & PASS_ROWS);
+    float *x = G.x, *xn = G.x2;
+#define ONE(n) const uint32 b0 = gspan((n) / 32, t, T), b1 = gspan((n) / 32, t + 1, T)
 #define ROWS for (uint32 i = gspan(n, t, T); i < gspan(n, t + 1, T); i++)
 #define XQ(i) (hvx ? xq_row(i) : NULL)
 #define ROW(buf, stride, i) ((buf) + (size_t) (i) * (stride))
+    // The per-layer inputs: the projection of x, then each layer's slice
+    // of each token (norm, the table's row) split over the threads.
+    const float *ple_in = G.ple_in;
+    if (st->flags & PASS_PLE) {
+        const uint32 row = G.layers * pd;
+        if (one) {
+            ONE(dim);
+            quantize_q8_0(x, dim / 32, b0, b1, xq_row(0));
+        } else if (hvx) {
+            ROWS quantize_q8_0(ROW(G.x, dim, i), dim / 32, 0, dim / 32, xq_row(i));
+        }
+        qurt_barrier_wait(bar);
+        g_product(st, &G.ple_proj, 1, G.x, dim, dim / 32, G.ple_out, row, 2, t);
+        qurt_barrier_wait(bar);
+        const float cs = 1.0f / sqrtf((float) dim);
+        for (uint32 k = gspan(n * G.layers, t, T); k < gspan(n * G.layers, t + 1, T); k++) {
+            float *o = G.ple_out + (size_t) k * pd;
+            ple_finish_hvx(o, o, G.ple_in + (size_t) k * pd, G.ple_norm, pd, cs, G.eps);
+        }
+        ple_in = G.ple_out;
+        WAIT(S_PLE_IN);
+    }
     // The first layer's norm.
-    ROWS norm_to(ROW(G.xb, dim, i), ROW(G.x, dim, i), G.l[0].attn_norm, dim, XQ(i));
+    if (one)
+        norm_to_part(G.xb, x, G.l[0].attn_norm, dim, t, T);
+    else
+        ROWS norm_to(ROW(G.xb, dim, i), ROW(G.x, dim, i), G.l[0].attn_norm, dim, XQ(i));
     qurt_barrier_wait(bar);
     for (uint32 l = 0; l < G.layers; l++) {
         const struct glayer *L = &G.l[l];
@@ -595,7 +713,12 @@ static void gemma_thread(void *arg, uint32 t) {
             short_conv_range(G.qkv, L->taps, state, from ? hist + (size_t) (from - 1) * dim : state, hist, dim, L->width, n, G.att, gspan(dim / 32, t, T),
                 gspan(dim / 32, t + 1, T), st->pos == 0);
             WAIT(S_CONV);
-            if (hvx) ROWS quantize_q8_0(ROW(G.att, G.att_stride, i), dim / 32, 0, dim / 32, xq_row(i));
+            if (one) {
+                ONE(dim);
+                quantize_q8_0(G.att, dim / 32, b0, b1, xq_row(0));
+            } else if (hvx) {
+                ROWS quantize_q8_0(ROW(G.att, G.att_stride, i), dim / 32, 0, dim / 32, xq_row(i));
+            }
             WAIT(S_ATTEND);
         } else {
             // The output gate reads the same normed input as q/k/v; its
@@ -621,7 +744,9 @@ static void gemma_thread(void *arg, uint32 t) {
         g_product(st, &L->wo, 1, G.att, G.att_stride, L->kind ? dim / 32 : L->q_dim / 32, G.tmp, dim, 1, t);
         WAIT(S_WO);
         // x += post_attn ⊙ norm(wo · att), then the FFN's norm.
-        ROWS {
+        if (one) {
+            x_step(&x, &xn, L->post_attn, 1.0f, L->ffn_norm, t, T);
+        } else ROWS {
             norm_add(ROW(G.x, dim, i), ROW(G.tmp, dim, i), L->post_attn, dim, 1.0f, G.eps);
             norm_to(ROW(G.xb, dim, i), ROW(G.x, dim, i), L->ffn_norm, dim, XQ(i));
         }
@@ -645,7 +770,11 @@ static void gemma_thread(void *arg, uint32 t) {
         g_product(st, &L->down, 1, G.hb, G.hb_stride, hid / 32, G.tmp, dim, 3, t);
         WAIT(S_DOWN);
         // x += post_ffn ⊙ norm(down · h), quantized for the next product.
-        ROWS {
+        if (one) {
+            x_step(&x, &xn, L->post_ffn, 1.0f, NULL, t, T);
+            ONE(dim);
+            quantize_q8_0(x, dim / 32, b0, b1, xq_row(0));
+        } else ROWS {
             norm_add(ROW(G.x, dim, i), ROW(G.tmp, dim, i), L->post_ffn, dim, 1.0f, G.eps);
             if (hvx) quantize_q8_0(ROW(G.x, dim, i), dim / 32, 0, dim / 32, xq_row(i));
         }
@@ -655,9 +784,13 @@ static void gemma_thread(void *arg, uint32 t) {
             g_product(st, &L->inp_gate, 1, G.x, dim, dim / 32, G.pg, pd, 2, t);
             WAIT(S_PLE_GATE);
             // gelu(inp_gate · x) ⊙ this layer's per-layer input.
-            ROWS {
+            if (one) {
+                ONE(pd);
+                gelu_rows(G.pg + 32 * b0, ple_in + l * pd + 32 * b0, 32 * (b1 - b0));
+                quantize_q8_0(G.pg, pd / 32, b0, b1, xq_row(0));
+            } else ROWS {
                 float *pg = ROW(G.pg, pd, i);
-                gelu_rows(pg, ROW(G.ple_in, G.layers * pd, i) + l * pd, pd);
+                gelu_rows(pg, ROW(ple_in, G.layers * pd, i) + l * pd, pd);
                 if (hvx) quantize_q8_0(pg, pd / 32, 0, pd / 32, xq_row(i));
             }
             WAIT(S_PLE_GELU);
@@ -665,17 +798,26 @@ static void gemma_thread(void *arg, uint32 t) {
             WAIT(S_PLE_PROJ);
             // x = (x + post_ple ⊙ norm(proj · g)) · out_scale, then the next
             // layer's norm (or, after the last layer, the final norm below).
-            ROWS {
+            if (one) {
+                x_step(&x, &xn, L->post_ple, L->out_scale, l + 1 < G.layers ? G.l[l + 1].attn_norm : NULL, t, T);
+            } else ROWS {
                 norm_add(ROW(G.x, dim, i), ROW(G.tmp, dim, i), L->post_ple, dim, L->out_scale, G.eps);
                 if (l + 1 < G.layers) norm_to(ROW(G.xb, dim, i), ROW(G.x, dim, i), G.l[l + 1].attn_norm, dim, XQ(i));
             }
-        } else {
+        } else if (one) {
             // No per-layer block (LFM3): the next layer's norm directly.
+            if (l + 1 < G.layers) norm_to_part(G.xb, x, G.l[l + 1].attn_norm, dim, t, T);
+        } else {
             ROWS if (l + 1 < G.layers) norm_to(ROW(G.xb, dim, i), ROW(G.x, dim, i), G.l[l + 1].attn_norm, dim, XQ(i));
         }
         if (G.taps >> l & 1) {
             const uint32 k = __builtin_popcountll(G.taps & (((uint64) 1 << l) - 1));
-            ROWS {
+            if (one) {
+                // The residual is in x or its twin, this thread's share done.
+                ONE(dim);
+                HVX_Vector *to = (HVX_Vector *) (G.feats + k * dim);
+                for (uint32 v = b0; v < b1; v++) to[v] = ((const HVX_Vector *) x)[v];
+            } else ROWS {
                 const HVX_Vector *from = (const HVX_Vector *) ROW(G.x, dim, i);
                 HVX_Vector *to = (HVX_Vector *) (ROW(G.feats, G.ntaps * dim, i) + k * dim);
                 for (uint32 v = 0; v < dim / 32; v++) to[v] = from[v];
@@ -688,12 +830,18 @@ static void gemma_thread(void *arg, uint32 t) {
     const int all = st->flags & PASS_ALL;
     float *lg = G.logits;
     if (all) {
-        ROWS norm_to(ROW(G.xb, dim, i), ROW(G.x, dim, i), G.final_norm, dim, XQ(i));
+        if (one)
+            norm_to_part(G.xb, x, G.final_norm, dim, t, T);
+        else
+            ROWS norm_to(ROW(G.xb, dim, i), ROW(G.x, dim, i), G.final_norm, dim, XQ(i));
         qurt_barrier_wait(bar);
         g_product(st, &G.cls, 1, G.xb, dim, dim / 32, G.logits, G.vocab, 4, t);
         lg = ROW(G.logits, G.vocab, n - 1);
     } else {
-        if (t == 0) norm_to(G.xb, ROW(G.x, dim, n - 1), G.final_norm, dim, xq_row(0));
+        if (one)
+            norm_to_part(G.xb, x, G.final_norm, dim, t, T);
+        else if (t == 0)
+            norm_to(G.xb, ROW(G.x, dim, n - 1), G.final_norm, dim, xq_row(0));
         qurt_barrier_wait(bar);
         uint32 groups = G.vocab / 32;
         qx_rows(G.cls.fmt, G.cls.w, xq_row(0), dim / 32, (HVX_Vector *) G.logits, pair_split(groups, t, T), pair_split(groups, t + 1, T),
@@ -719,7 +867,9 @@ static void gemma_thread(void *arg, uint32 t) {
         g_argmax(st, lg, t);
     }
     if (t == 0) G.prof[S_ARGMAX] += HAP_perf_get_qtimer_count() - last;
+    if (t == 0 && st->hmx) hmx_end();
 #undef WAIT
+#undef ONE
 #undef ROWS
 #undef XQ
 #undef ROW
@@ -732,6 +882,7 @@ AEEResult aether_dsp_gemma_pass(remote_handle64 h, uint32 pos, uint32 n, uint32 
     if (hmx ? !G.hmx || n > G.batch || !hmx_fits(G.max_nb, n) : n > MAX_FEW) return AEE_EBADPARM;
     if (G.keep ? n > G.keep || PASS_FROM(flags) > G.keep + 1 : PASS_FROM(flags) != 0) return AEE_EBADPARM;
     if ((flags & PASS_BEST) && !(G.keep && (flags & PASS_ALL))) return AEE_EBADPARM;
+    if ((flags & PASS_PLE) && !G.ple_proj.rows) return AEE_EBADPARM;
     char *vtcm = NULL;
     if (hmx) {
         uint32 bytes = 0;
