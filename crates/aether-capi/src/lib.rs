@@ -4357,6 +4357,46 @@ mod tests {
         }
     }
 
+    /// `aether_open_loops_dsp`: Dory2 at the asked loop count with its
+    /// prompt on the DSP, the count changed after, the same greedy text as
+    /// the CPU's; counts the model does not take are refused. Phone only.
+    #[test]
+    fn c_abi_loops_dsp() {
+        if !cfg!(all(feature = "hexagon", target_os = "android")) {
+            return;
+        }
+        let dir = std::env::current_exe().unwrap().parent().unwrap().to_str().unwrap().to_string();
+        let dir = CString::new(dir).unwrap();
+        let Some(model) = golden("dory2/Dory2.0-4B-Q4_K_M.gguf") else { return };
+        let path = CString::new(model.to_str().unwrap()).unwrap();
+        let prompt = CString::new("The ocean covers most of the Earth, and its deepest point is in the Mariana Trench. ".repeat(4)).unwrap();
+        let mut s: *mut AetherSession = std::ptr::null_mut();
+        let reply = |s: *mut AetherSession| {
+            let (mut out, mut stats) = (Vec::<u8>::new(), AetherStats::default());
+            // SAFETY: an open session, and `out` and `stats` outlive the call.
+            let code = unsafe { aether_generate(s, prompt.as_ptr(), 0, 0.0, 0.9, 8, 1, collect, &mut out as *mut _ as *mut c_void, &mut stats) };
+            assert_eq!(code, AETHER_OK);
+            assert!(stats.prefill_tokens >= 32 && !out.is_empty());
+            out
+        };
+        unsafe {
+            let open = |loops, s: &mut *mut AetherSession| aether_open_loops_dsp(path.as_ptr(), dir.as_ptr(), c"2-7".as_ptr(), 256, AETHER_KV_F16, loops, s);
+            assert_ne!(open(5, &mut s), AETHER_OK);
+            assert_eq!(open(1, &mut s), AETHER_OK, "{:?}", CStr::from_ptr(aether_last_error()));
+            assert_eq!((aether_loops(s), aether_prompt_on_cpu(s), aether_decode_on_cpu(s)), (1, 0, 1));
+            let one = reply(s);
+            assert_eq!((aether_set_loops(s, 2), aether_loops(s)), (AETHER_OK, 2));
+            let two = reply(s);
+            aether_close(s);
+            assert_eq!(aether_open_loops(path.as_ptr(), c"2-7".as_ptr(), 256, AETHER_KV_F16, 1, &mut s), AETHER_OK);
+            assert_eq!(aether_prompt_on_cpu(s), 1);
+            assert_eq!(reply(s), one, "1 loop");
+            assert_eq!(aether_set_loops(s, 2), AETHER_OK);
+            assert_eq!(reply(s), two, "2 loops");
+            aether_close(s);
+        }
+    }
+
     /// Gemma 4 on the GPU through the C ABI as the app opens it, with
     /// `cores`: its GPU path has no CPU prompt yet, so the session runs the
     /// prompt on the GPU (`aether_prompt_on_cpu` 0) instead of failing. In

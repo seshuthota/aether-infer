@@ -143,7 +143,8 @@ likely reason.
 
 ## The prompt on the DSP
 
-`Backend::DspWithCpuDecode` (`aether_open_dsp_cpu_decode`, the CLI's `--device
+`Backend::DspWithCpuDecode` (`aether_open_loops_dsp`, or
+`aether_open_dsp_cpu_decode` at the file's own loop count; the CLI's `--device
 hexagon --cpu-decode`) runs every matrix product of a prompt chunk of 32
 tokens or more on HMX (`dory2_dsp.rs`), one call a product through
 `hmx_product`. The GDP recurrence, attention, norms and all of decode stay on
@@ -160,13 +161,13 @@ matrices, 256 tokens, products only, tok/s by the device's own time):
 | 4 | 79 | 231 |
 
 A whole prompt of 490 tokens and 63 tokens after it, release build, Q4_K_M,
-on battery at 34 to 37 C, tok/s:
+on battery at 33 to 35 C, tok/s:
 
 | Loops | CPU prompt | DSP prompt | Decode after CPU | Decode after DSP |
 | --- | --- | --- | --- | --- |
-| 1 | | 272 | | 25.8 |
-| 2 | 50.4, 49.5 | 199.7, 195.7 | 18.2, 17.9 | 18.0, 17.8 |
-| 4 | | 118.5 | | 10.8 |
+| 1 | | 301 | | 26.2 |
+| 2 | 61.3, 53.0 | 213.0, 211.9 | 19.3, 18.3 | 19.1, 18.6 |
+| 4 | | 117.0 | | 10.1 |
 
 The greedy text is the CPU's; perplexity over 8 chunks 7.1426 against 7.1450.
 
@@ -192,10 +193,11 @@ fell by 5.6 GB. Now the CPU's run-time layouts live in shared memory
 - Decode was slower after a DSP prompt with two copies (15 against 17 to 18
   tok/s) and is not with one; the cause was not looked into.
 
-What is left of a 256-token chunk at 2 loops (1.17 s): 0.68 s in calls (the
-DSP's own time 0.52), 0.12 s in copies, the rest the CPU's, most of it the GDP
-recurrence. Fewer, larger calls and copies written by the CPU straight into
-shared buffers are the next levers.
+A 256-token chunk at 2 loops takes 1.10 s: 0.65 s in DSP calls, 0.20 s in the
+GDP recurrence on the CPU, 0.04 s in its convolution, the rest in attention,
+norms, adapters' gates and copies. An MLP's squared ReLU goes from one shared
+buffer to the other, which took two copies and 0.05 s out. The recurrence on
+HVX is the one large lever left, for at most 15 to 20% of a prompt.
 
 Speeds of builds without LTO mislead here: `group_128`'s closures are not
 inlined in them and attention takes seven times as long.
