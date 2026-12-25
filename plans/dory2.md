@@ -193,6 +193,16 @@ fell by 5.6 GB. Now the CPU's run-time layouts live in shared memory
 - Decode was slower after a DSP prompt with two copies (15 against 17 to 18
   tok/s) and is not with one; the cause was not looked into.
 
+### The KV cache's memory
+
+At 2 loops the f32 cache is 74 kB a token, 302 MB at a context of 4096. It was
+all resident from load, because `AlignedBuf` asked for 64-byte alignment and
+the standard library then writes the zeros itself. It now takes `calloc`'s
+pages and aligns inside, so a chat pays for the tokens it has: resident memory
+in mid-reply after 490 prompt tokens fell from 893 to 598 MB (shared weights
+not counted), at the same speed and text. This holds for every model with an
+f32 cache; the f16 and Q8_0 ones were allocated this way already.
+
 A 256-token chunk at 2 loops takes 1.10 s: 0.65 s in DSP calls, 0.20 s in the
 GDP recurrence on the CPU, 0.04 s in its convolution, the rest in attention,
 norms, adapters' gates and copies. An MLP's squared ReLU goes from one shared

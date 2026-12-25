@@ -7,11 +7,18 @@
 //! memory (it would free it with alignment 4, a different `Layout`), so this
 //! type asks the allocator itself and remembers how it asked.
 //!
+//! It asks for 16-byte alignment and [`ALIGN`] spare bytes, and starts at the
+//! first boundary inside. Asked for 64, the standard library cannot use
+//! `calloc` and writes the zeros itself, which makes every page of the buffer
+//! resident at once: a KV cache then costs its whole context's memory from
+//! the first token. From `calloc` a large buffer's pages arrive as they are
+//! first written.
+//!
 //! Invariants kept by every function in this module:
 //!
 //! - **Allocation**: if the buffer owns memory, `layout` is exactly the
-//!   `Layout` it was allocated with, and `Drop` frees it with that layout,
-//!   exactly once.
+//!   `Layout` that `base` was allocated with, and `Drop` frees `base` with that
+//!   layout, exactly once. `ptr` lies less than [`ALIGN`] bytes after `base`.
 //! - **Empty**: `layout.size() == 0` means nothing was allocated. The
 //!   allocator is never called with size 0 and `Drop` does not free.
 //! - **Initialised**: every element holds a valid `f32` from the start
@@ -35,6 +42,8 @@ pub struct AlignedBuf {
     /// Address of element 0. `NonNull` rather than `*mut f32`: a slice
     /// pointer must never be null, even for length 0, and the type says so.
     ptr: NonNull<f32>,
+    /// What the allocator returned, for `Drop`.
+    base: NonNull<u8>,
     /// Number of `f32` elements (not bytes).
     len: usize,
     /// The exact size and alignment passed to `alloc_zeroed`; `Drop` hands
@@ -48,9 +57,10 @@ impl AlignedBuf {
     /// Panics if `len * 4` bytes cannot be described (larger than `isize::MAX`).
     /// Aborts, like `Vec`, if the allocator has no memory to give.
     pub fn zeros(len: usize) -> AlignedBuf {
-        // `array` computes len * 4 with an overflow check and alignment 4;
-        // `align_to` raises the alignment to 64 and leaves the size alone.
-        let layout = Layout::array::<f32>(len).and_then(|l| l.align_to(ALIGN)).expect("AlignedBuf size overflows");
+        // `array` computes len * 4 with an overflow check.
+        let bytes = Layout::array::<f32>(len).expect("AlignedBuf size overflows").size();
+        let spare = if bytes == 0 { 0 } else { ALIGN };
+        let layout = Layout::from_size_align(bytes + spare, 16).expect("AlignedBuf size overflows");
 
         if layout.size() == 0 {
             // Calling the allocator with size 0 is undefined behaviour, so an
@@ -58,15 +68,18 @@ impl AlignedBuf {
             // non-null and aligned; address 64 is both, and is never read
             // because the length is 0. (`NonNull::dangling()` would give 4.)
             let ptr = NonNull::new(std::ptr::without_provenance_mut(ALIGN)).unwrap();
-            return AlignedBuf { ptr, len, layout };
+            return AlignedBuf { ptr, base: ptr.cast(), len, layout };
         }
 
         // SAFETY: `layout.size()` is non-zero (checked above), which is the
         // one requirement `alloc_zeroed` puts on its caller.
         let raw = unsafe { alloc_zeroed(layout) };
         // A null return means out of memory; abort the way `Vec` does.
-        let Some(ptr) = NonNull::new(raw.cast::<f32>()) else { handle_alloc_error(layout) };
-        AlignedBuf { ptr, len, layout }
+        let Some(base) = NonNull::new(raw) else { handle_alloc_error(layout) };
+        let skip = base.as_ptr().addr().next_multiple_of(ALIGN) - base.as_ptr().addr();
+        // SAFETY: `skip < ALIGN`, the spare bytes, so `len` floats fit after it.
+        let ptr = unsafe { base.add(skip) }.cast::<f32>();
+        AlignedBuf { ptr, base, len, layout }
     }
 
     /// Number of `f32` elements.
@@ -140,10 +153,10 @@ impl Drop for AlignedBuf {
         if self.layout.size() == 0 {
             return; // empty: nothing was allocated, so nothing to free
         }
-        // SAFETY: `ptr` came from `alloc_zeroed(self.layout)` in `zeros`, the
+        // SAFETY: `base` came from `alloc_zeroed(self.layout)` in `zeros`, the
         // layout is the same value, and `drop` runs once, so this frees a live
         // allocation exactly once with its original layout.
-        unsafe { dealloc(self.ptr.as_ptr().cast::<u8>(), self.layout) }
+        unsafe { dealloc(self.base.as_ptr(), self.layout) }
     }
 }
 
@@ -182,6 +195,38 @@ mod tests {
         b[36] = 2.5;
         b.as_mut_slice()[0] = -1.0;
         assert_eq!((b.as_slice()[0], b[36]), (-1.0, 2.5));
+    }
+
+    /// A large buffer takes memory as it is written, not when it is made: a
+    /// KV cache is sized for the whole context. 256 MB, far above what other
+    /// tests of this process may allocate meanwhile.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn pages_arrive_when_written() {
+        const MB: usize = 1 << 20;
+        let resident = |b: &AlignedBuf| -> usize {
+            // Android tags the top byte of a heap address; the map's have none.
+            let from = b.as_ptr() as usize & (usize::MAX >> 8);
+            let to = from + 4 * b.len();
+            let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+            let mut inside = false;
+            let mut kb = 0;
+            for line in smaps.lines() {
+                let range = line.split(' ').next().unwrap().split_once('-');
+                if let Some((a, z)) = range.and_then(|(a, z)| Some((usize::from_str_radix(a, 16).ok()?, usize::from_str_radix(z, 16).ok()?))) {
+                    inside = a < to && z > from;
+                } else if inside && line.starts_with("Rss:") {
+                    kb += line.split_whitespace().nth(1).unwrap().parse::<usize>().unwrap();
+                }
+            }
+            kb * 1024
+        };
+        let mut b = AlignedBuf::zeros(256 * MB / 4);
+        let empty = resident(&b);
+        assert!(empty < 128 * MB, "{} MB before any write", empty / MB);
+        b.fill(1.0);
+        let full = resident(&b);
+        assert!(full >= 250 * MB, "{} MB once written", full / MB);
     }
 
     /// An empty buffer still yields a valid empty slice.
