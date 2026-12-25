@@ -898,6 +898,46 @@ pub unsafe extern "C" fn aether_open_loops(
     })
 }
 
+/// The loops per token of a looped model (Dory2); 0 for a model without
+/// loops; `AETHER_ERR_ARGUMENT` for null.
+///
+/// # Safety
+/// `session` must come from `aether_open` and not be closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_loops(session: *const AetherSession) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract (only read).
+        match unsafe { session_arg(session.cast_mut()) } {
+            Ok(s) => s.session.loops().unwrap_or(0) as c_int,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Runs a looped model (Dory2) with `loops` loops per token from now on
+/// (`Session::set_loops`), without loading it again. Another count than
+/// `aether_loops` empties the KV cache, so the next prompt is read whole;
+/// the same one changes nothing. A count the model does not take, or a model
+/// without loops, is an error and changes nothing.
+///
+/// # Safety
+/// `session` must come from `aether_open` and not be closed; no other call
+/// may be running on it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_set_loops(session: *mut AetherSession, loops: u32) -> c_int {
+    guard(|| {
+        // SAFETY: caller's contract.
+        let s = match unsafe { session_arg(session) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        match s.session.set_loops(loops as usize) {
+            Ok(()) => AETHER_OK,
+            Err(e) => error_code(&e),
+        }
+    })
+}
+
 /// Writes the expert pack of the mixture-of-experts model at `path` to
 /// `out_path` (`Model::pack_experts`), for [`aether_open_experts`]: once,
 /// offline or at install (8.2 GB for MiniCPM5 Q4_K_M). `AETHER_ERR_ARGUMENT`
@@ -1152,7 +1192,7 @@ unsafe fn chat_opts_with(
 }
 
 /// Whether the session's model renders tools (`aether_chat_json`'s
-/// `tools`): LFM3, Qwen2.5, Qwen3, Qwen3.5, Llama 3 and Gemma 4. 1 or 0;
+/// `tools`): LFM3, Qwen2.5, Qwen3, Qwen3.5, Dory2, Llama 3 and Gemma 4. 1 or 0;
 /// a null session is 0.
 ///
 /// # Safety

@@ -37,7 +37,7 @@ written up on the companion site: <https://seshuthota.github.io/Aether/>
 | --- | --- | --- |
 | Text chat, tool calls | Gemma 4 E2B, Gemma 3 (270M, 1B), LFM3-1.7B, Qwen3.5, Qwen3 (0.6B, 1.7B), Qwen2.5, Llama 3.2 (1B, 3B), SmolLM2, llama2.c | CPU for all; GPU and DSP for Gemma 4, LFM3, Qwen2.5, SmolLM2 |
 | Mixture of experts | MiniCPM5-15B-A2.5B, experts streamed from flash with a learned read-ahead predictor | CPU |
-| Looped latent reasoning | Nemotron-Labs Dory2.0-4B: 1 to 4 loops per token, chosen at load (`--loops`) | CPU |
+| Looped latent reasoning | Nemotron-Labs Dory2.0-4B: 1 to 4 loops per token, chosen at load (`--loops`) or changed in a session (`Session::set_loops`) | CPU |
 | 1-bit and ternary weights | PrismML Bonsai (ggml `Q1_0`, `Q2_0`) | CPU |
 | Image chat | LFM3-VL (Qwen3.5's vision encoder for typed decisions) | CPU, GPU, DSP |
 | Speech to text | Whisper (tiny, base, small; timestamps, long audio), Moonshine Streaming (tiny, small) | CPU; Whisper also on the GPU and DSP |

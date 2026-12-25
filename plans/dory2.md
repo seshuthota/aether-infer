@@ -39,8 +39,22 @@ as in the reference) and once an update differ by 0.01 in mean loss.
 - No lookup or draft model: a GDP state does not roll back. The model's own
   speculative mode (draft at one loop, verify at k) would need state
   snapshots.
-- Tools are not rendered in chat.
 - Q5_K matrices do not load (Q5_K_M files); Q4_K_M, Q6_K and Q8_0 do.
+
+## Loops without a reload
+
+What depends on the loop count is small: the modulation of each step, a few
+MB for all four counts, made at load (0.2 s of 4.3 s). `Session::set_loops`
+swaps the config and allocates that count's KV cache and states; the weights
+stay. A session opened at 2 and set to 1 or 3 gives the bits of one loaded at
+1 or 3, and its own again when set back (`dory2_switches_loops`, PC and phone).
+
+## Tools
+
+The template writes a tool key by key in tags, not as JSON; the calls are
+Qwen3.5's. Checked on the template's own render of 15 conversations
+(`tools/tool_chat_golden.py`). At 2 loops Q4_K_M calls `get_weather` with
+Paris when asked for its weather.
 
 ## Speed
 
@@ -62,7 +76,9 @@ The sub-block scales cost more than the products: with two or three nonzero
 columns in 16, applying them to every row is most of the work. The int8 form
 rounds the file's values again: perplexity over 8 chunks 7.1518 against
 7.1429. It takes 868 MB for the 23 matrices; peak memory, which counts the
-file's own pages too, rises from 2.7 to 3.5 GB.
+file's own pages too, rose from 2.7 to 3.5 GB; giving back the file's pages of
+each `ffn_down` once converted brings it to 2.9 GB (2.7 GB for the smaller file
+below), at the same speed.
 
 GDP's recurrence (`kernels/delta_product.rs`) reads the recalls of the three
 keys and `q` from the state as the last token left it and corrects them with

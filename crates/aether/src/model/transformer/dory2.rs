@@ -26,12 +26,13 @@
 //! ```
 //!
 //! `c_i` depends only on `(i, k)`, so everything computed from it is made
-//! once at load, for the `k` the model is loaded with.
+//! once at load, for every `k` the model takes ([`Plan`], a few MB in all).
 //!
 //! The stack is unrolled: [`Config::layers`] has one entry per *step* (52 +
 //! 24 (k − 1)), so that the KV cache and the recurrent states are per loop
 //! as in every other model, while the steps of all loops share the 52
-//! layers' weights ([`Looped::layers`]).
+//! layers' weights ([`Looped::layers`]). The config alone says how many
+//! loops a [`Transformer`] runs, so those of one [`Weights`] can differ.
 
 use super::*;
 use crate::format::gguf::{Gguf, Value};
@@ -111,11 +112,18 @@ struct Seam {
     exit: AlignedBuf,
 }
 
+/// What running a token through `seams.len()` loops takes besides the
+/// layers.
+struct Plan {
+    steps: Vec<Step>,
+    seams: Vec<Seam>,
+}
+
 /// The weights of a looped model, in place of [`Weights::layers`].
 pub struct Looped {
     pub layers: Vec<Layer>,
-    steps: Vec<Step>,
-    seams: Vec<Seam>,
+    /// One loop, two, and so on up to the most the model takes.
+    plans: Vec<Plan>,
     /// `W` and `b` of the state update's gate.
     update: Weight,
     update_bias: AlignedBuf,
@@ -125,9 +133,24 @@ pub struct Looped {
 }
 
 impl Looped {
-    /// Loops per token.
-    pub fn loops(&self) -> usize {
-        self.seams.len()
+    /// The loops per token that `c`, a config of this model, runs.
+    pub fn loops(&self, c: &Config) -> usize {
+        (c.n_layers - self.layers.len()) / self.n_recurrent + 1
+    }
+
+    /// `c` with `loops` loops per token; `None` if the model does not take
+    /// that many.
+    pub(super) fn with_loops(&self, c: &Config, loops: usize) -> Option<Config> {
+        if loops == 0 || loops > self.plans.len() {
+            return None;
+        }
+        let (input, rest) = c.layers.split_at(self.n_input);
+        let recurrent = &rest[..self.n_recurrent];
+        let output = &rest[self.loops(c) * self.n_recurrent..];
+        let mut layers = input.to_vec();
+        (0..loops).for_each(|_| layers.extend_from_slice(recurrent));
+        layers.extend_from_slice(output);
+        Some(Config { n_layers: layers.len(), layers, ..c.clone() })
     }
 
     pub(super) fn map_matrices(self, c: &Config, f: &impl Fn(Weight, usize, &str) -> Weight) -> Looped {
@@ -183,7 +206,10 @@ impl Looped {
             if let Down::Rows(w @ (Weight::Q4_K(_) | Weight::Q6_K(_) | Weight::Q4_0(_) | Weight::Q5_0(_))) = &*down
                 && Columns::fits(c.dim, c.hidden_dim)
             {
-                *down = Down::Columns(Columns::new(c.dim, c.hidden_dim, &|r, o| w.row_f32(r, o)));
+                let columns = Columns::new(c.dim, c.hidden_dim, &|r, o| w.row_f32(r, o));
+                // Nothing reads the rows again: give their pages back.
+                w.release();
+                *down = Down::Columns(columns);
             }
         }
     }
@@ -288,16 +314,17 @@ pub(crate) fn load(g: &Gguf, max_seq: usize, loops: Option<usize>) -> io::Result
         return Err(bad(format!("dory2.layer_pattern has {} layers of {n_layers}", kinds.len())));
     }
 
-    // The steps: which layer, and in which loop (from 1).
-    let order: Vec<(usize, Option<usize>)> = (0..n_input)
-        .map(|l| (l, None))
-        .chain((1..=loops).flat_map(|i| (n_input..n_input + n_recurrent).map(move |l| (l, Some(i)))))
-        .chain((n_input + n_recurrent..n_layers).map(|l| (l, Some(loops))))
-        .collect();
+    // The steps of `k` loops: which layer, and in which loop (from 1).
+    let order = |k: usize| -> Vec<(usize, Option<usize>)> {
+        (0..n_input)
+            .map(|l| (l, None))
+            .chain((1..=k).flat_map(|i| (n_input..n_input + n_recurrent).map(move |l| (l, Some(i)))))
+            .chain((n_input + n_recurrent..n_layers).map(|l| (l, Some(k))))
+            .collect()
+    };
 
     let mat = |name: &str, rows: usize, cols: usize| matrix(g, name, rows, cols);
     let vec_ = |name: &str, n: usize| vector(g, name, n)?.ok_or_else(|| bad(format!("missing tensor {name}")));
-    // c_i for every loop: MLP([φ(i / k); φ(k / K)]).
     let affine = |name: &str, x: &[f32], n: usize| -> io::Result<AlignedBuf> {
         let mut y = vec_(&format!("{name}.bias"), n)?;
         let mut o = AlignedBuf::zeros(n);
@@ -305,15 +332,6 @@ pub(crate) fn load(g: &Gguf, max_seq: usize, loops: Option<usize>) -> io::Result
         k::add_inplace(&mut y, &o);
         Ok(y)
     };
-    let c_of = (1..=loops)
-        .map(|i| {
-            let mut x = sinusoid(i as f32 / loops as f32, cond);
-            x.extend(sinusoid(loops as f32 / max_loops as f32, cond));
-            let mut h = affine("loop_cond_up", &x, cond)?;
-            k::silu_inplace(&mut h);
-            affine("loop_cond_down", &h, cond)
-        })
-        .collect::<io::Result<Vec<_>>>()?;
     let one_plus = |mut v: AlignedBuf| {
         v.iter_mut().for_each(|v| *v += 1.0);
         v
@@ -379,53 +397,66 @@ pub(crate) fn load(g: &Gguf, max_seq: usize, loops: Option<usize>) -> io::Result
         })
         .collect::<io::Result<Vec<_>>>()?;
 
-    let steps = order
-        .iter()
-        .map(|&(l, i)| {
-            let modulation = match i {
-                None => None,
-                Some(i) => {
-                    let (c, p) = (&c_of[i - 1], format!("blk.{l}"));
-                    Some(Modulation {
-                        gain: times(one_plus(affine(&format!("{p}.loop_gamma"), c, dim)?), &layers[l].norm),
-                        shift: affine(&format!("{p}.loop_beta"), c, dim)?,
-                        gate: affine(&format!("{p}.loop_adapter_gate"), c, rank)?,
-                        scale: one_plus(affine(&format!("{p}.loop_gate"), c, dim)?),
-                    })
-                }
-            };
-            Ok(Step { layer: l, modulation })
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-
     let mut rate = vec_("state_alpha.weight", dim)?;
     rate.iter_mut().for_each(|r| *r = softplus(*r));
     let entry_norm = vec_("loop_entry_norm.weight", dim)?;
-    let seams = c_of
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let exit = affine("loop_exit_gate", c, dim)?;
-            Ok(Seam {
-                entry: if i == 0 {
-                    None
-                } else {
-                    Some([
-                        times(one_plus(affine("loop_entry_gamma", c, dim)?), &entry_norm),
-                        affine("loop_entry_beta", c, dim)?,
-                        affine("loop_input_mix", c, dim)?,
-                    ])
-                },
-                exit: times(if i == 0 { one_plus(exit) } else { exit }, &rate),
+    let plan = |k: usize| -> io::Result<Plan> {
+        // c_i for every loop: MLP([φ(i / k); φ(k / K)]).
+        let c_of = (1..=k)
+            .map(|i| {
+                let mut x = sinusoid(i as f32 / k as f32, cond);
+                x.extend(sinusoid(k as f32 / max_loops as f32, cond));
+                let mut h = affine("loop_cond_up", &x, cond)?;
+                k::silu_inplace(&mut h);
+                affine("loop_cond_down", &h, cond)
             })
-        })
-        .collect::<io::Result<Vec<_>>>()?;
+            .collect::<io::Result<Vec<_>>>()?;
+        let steps = order(k)
+            .into_iter()
+            .map(|(l, i)| {
+                let modulation = match i {
+                    None => None,
+                    Some(i) => {
+                        let (c, p) = (&c_of[i - 1], format!("blk.{l}"));
+                        Some(Modulation {
+                            gain: times(one_plus(affine(&format!("{p}.loop_gamma"), c, dim)?), &layers[l].norm),
+                            shift: affine(&format!("{p}.loop_beta"), c, dim)?,
+                            gate: affine(&format!("{p}.loop_adapter_gate"), c, rank)?,
+                            scale: one_plus(affine(&format!("{p}.loop_gate"), c, dim)?),
+                        })
+                    }
+                };
+                Ok(Step { layer: l, modulation })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let seams = c_of
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let exit = affine("loop_exit_gate", c, dim)?;
+                Ok(Seam {
+                    entry: if i == 0 {
+                        None
+                    } else {
+                        Some([
+                            times(one_plus(affine("loop_entry_gamma", c, dim)?), &entry_norm),
+                            affine("loop_entry_beta", c, dim)?,
+                            affine("loop_input_mix", c, dim)?,
+                        ])
+                    },
+                    exit: times(if i == 0 { one_plus(exit) } else { exit }, &rate),
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        Ok(Plan { steps, seams })
+    };
+    let plans = (1..=max_loops).map(plan).collect::<io::Result<Vec<_>>>()?;
 
     let vocab = g.tensor("token_embd.weight").ok_or_else(|| bad("no token_embd.weight".into()))?.dims[1];
     let config = Config {
         dim,
         hidden_dim: hidden,
-        n_layers: order.len(),
+        n_layers: order(loops).len(),
         n_heads,
         n_kv_heads,
         head_dim,
@@ -434,7 +465,7 @@ pub(crate) fn load(g: &Gguf, max_seq: usize, loops: Option<usize>) -> io::Result
         rope_theta: 10000.0,
         rope_layout: RopeLayout::Halves,
         norm_eps: key("attention.layer_norm_rms_epsilon").and_then(Value::as_f64).ok_or_else(|| bad("missing rms epsilon".into()))? as f32,
-        layers: order.iter().map(|&(l, _)| kinds[l].clone()).collect(),
+        layers: order(loops).iter().map(|&(l, _)| kinds[l].clone()).collect(),
         qk_norm: false,
         output_gate: false,
         q_gate: false,
@@ -463,8 +494,7 @@ pub(crate) fn load(g: &Gguf, max_seq: usize, loops: Option<usize>) -> io::Result
         experts: None,
         looped: Some(Looped {
             layers,
-            steps,
-            seams,
+            plans,
             update: mat("state_update.weight", dim, dim)?,
             update_bias: vec_("state_update.bias", dim)?,
             n_input,
@@ -512,11 +542,13 @@ impl LoopBatch {
 pub(super) fn run<O: Observer>(pool: Option<&ThreadPool>, c: &Config, m: &Looped, s: &mut State, b: &mut Batch, start: usize, t: usize, obs: &mut O) {
     let dim = c.dim;
     let n = t * dim;
-    let looped = m.n_input..m.n_input + m.loops() * m.n_recurrent;
-    for (l, step) in m.steps.iter().enumerate() {
+    let loops = m.loops(c);
+    let plan = &m.plans[loops - 1];
+    let looped = m.n_input..m.n_input + loops * m.n_recurrent;
+    for (l, step) in plan.steps.iter().enumerate() {
         let at = looped.contains(&l).then(|| ((l - m.n_input) / m.n_recurrent, (l - m.n_input) % m.n_recurrent));
         if let Some((i, 0)) = at {
-            enter(pool, m, i, b, dim, c.norm_eps, t);
+            enter(pool, m, &plan.seams[i], b, dim, c.norm_eps, t);
             for j in 0..t {
                 obs.tap("loop_in", Some(l), start + j, &b.x[j * dim..(j + 1) * dim]);
             }
@@ -583,12 +615,11 @@ pub(super) fn run<O: Observer>(pool: Option<&ThreadPool>, c: &Config, m: &Looped
     }
 }
 
-/// The seam into loop `i` (from 0): `b.x` holds s_{i-1} and gets z_i; the
+/// The seam into a loop: `b.x` holds s_{i-1} and gets z_i; the
 /// step size of the update at the loop's end is made here, from s~_i.
-fn enter(pool: Option<&ThreadPool>, m: &Looped, i: usize, b: &mut Batch, dim: usize, eps: f32, t: usize) {
+fn enter(pool: Option<&ThreadPool>, m: &Looped, seam: &Seam, b: &mut Batch, dim: usize, eps: f32, t: usize) {
     let n = t * dim;
-    let seam = &m.seams[i];
-    if i == 0 {
+    if seam.entry.is_none() {
         b.lp.h[..n].copy_from_slice(&b.x[..n]);
         b.lp.state[..n].copy_from_slice(&b.x[..n]);
     }
@@ -837,6 +868,38 @@ mod tests {
             println!("{name}: {moved} of the probability moved, worst logit difference {worst}");
             assert!(moved < 0.02 && best(l) == best(&whole), "{name}: {moved}");
         }
+    }
+
+    /// A model switched to another loop count gives the bits of one loaded
+    /// with it, and its own again when switched back.
+    #[test]
+    fn dory2_switches_loops() {
+        let Some(p) = golden("dory2/Dory2.0-4B-Q4_K_M.gguf") else { return };
+        let ids = [791, 6864, 315, 9822, 374, 12366];
+        let open = |loops| {
+            let (c, w, _) = crate::model::gguf::load_loops(&p, 64, Some(loops)).unwrap();
+            let mut t = Transformer::new(c, w);
+            t.set_pool(ThreadPool::new(&[0, 1, 2, 3]).unwrap());
+            t.set_kv_type(KvCache::F16);
+            t
+        };
+        // A prompt, then one token on the state it left.
+        let pass = |t: &mut Transformer| {
+            let mut l = t.forward_batch(&ids[..5], 0).to_vec();
+            l.extend_from_slice(t.forward(ids[5], 5));
+            l
+        };
+        let want = [1, 3].map(|n| pass(&mut open(n)));
+        let mut t = open(2);
+        let two = pass(&mut t);
+        for (n, want) in [(1, &want[0]), (3, &want[1]), (2, &two)] {
+            assert!(t.set_loops(n));
+            assert_eq!((t.loops(), t.kv_type()), (Some(n), KvCache::F16));
+            assert!(pass(&mut t) == *want, "{n} loops");
+        }
+        assert!(want[0] != two && want[1] != two);
+        assert!(!t.set_loops(0) && !t.set_loops(5));
+        assert_eq!(t.loops(), Some(2));
     }
 
     #[test]

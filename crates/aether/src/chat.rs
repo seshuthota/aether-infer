@@ -98,7 +98,10 @@ impl ChatTemplate {
 
     /// Whether the engine renders this template's tools, calls and results.
     pub fn has_tools(&self) -> bool {
-        matches!(self, ChatTemplate::Lfm3 | ChatTemplate::Qwen25 { .. } | ChatTemplate::Qwen3 | ChatTemplate::Qwen35 | ChatTemplate::Llama3)
+        matches!(
+            self,
+            ChatTemplate::Lfm3 | ChatTemplate::Qwen25 { .. } | ChatTemplate::Qwen3 | ChatTemplate::Qwen35 | ChatTemplate::Llama3 | ChatTemplate::Dory2
+        )
     }
 
     /// The texts a call starts with in a reply.
@@ -132,7 +135,7 @@ impl ChatTemplate {
     pub(crate) fn parse_tool_calls(&self, text: &str, tools: &[Tool]) -> Option<Vec<ToolCall>> {
         match self {
             ChatTemplate::Lfm3 => crate::toolcall::parse_xml(text, tools, false),
-            ChatTemplate::Qwen35 => crate::toolcall::parse_xml(text, tools, true),
+            ChatTemplate::Qwen35 | ChatTemplate::Dory2 => crate::toolcall::parse_xml(text, tools, true),
             ChatTemplate::Qwen25 { .. } | ChatTemplate::Qwen3 => crate::toolcall::parse_hermes(text),
             ChatTemplate::Llama3 => crate::toolcall::parse_llama3(text),
             _ => None,
@@ -157,7 +160,7 @@ impl ChatTemplate {
             ChatTemplate::Lfm3 => lfm3_messages(messages, tools, thinking),
             ChatTemplate::Llama3 => llama3_messages(messages, tools),
             ChatTemplate::MiniCpm5 => minicpm5_messages(messages, thinking),
-            ChatTemplate::Dory2 => dory2_messages(messages, thinking),
+            ChatTemplate::Dory2 => dory2_messages(messages, tools, thinking),
             ChatTemplate::Unsupported => return None,
         })
     }
@@ -604,22 +607,62 @@ pub fn minicpm5_messages(messages: &[Message], thinking: bool) -> String {
     s
 }
 
-/// Dory2's template without tools (checked against its Jinja,
-/// `tools/gen_dory2_golden.py`): ChatML that always opens with a system turn,
+/// Dory2's template (checked against its Jinja, `tools/gen_dory2_golden.py`
+/// and `tools/tool_chat_golden.py`): ChatML that always opens with a system turn,
 /// empty when the conversation has none. An assistant message is trimmed and
 /// starts with a reasoning block, `<think></think>` if it has none; before
-/// the last user message only the answer after the block is kept.
-pub fn dory2_messages(messages: &[Message], thinking: bool) -> String {
-    let mut s = String::new();
-    if messages.first().is_none_or(|m| m.role != Role::System) {
-        s.push_str("<|im_start|>system\n<|im_end|>\n");
+/// the last user message only the answer after the block is kept. The tools
+/// follow the system text, each parameter in tags of its own
+/// ([`dory2_tool`]); calls are written and read as Qwen3.5's.
+pub fn dory2_messages(messages: &[Message], tools: &[Tool], thinking: bool) -> String {
+    let system = messages.first().filter(|m| m.role == Role::System).map_or("", |m| m.content.as_str());
+    let mut s = format!("<|im_start|>system\n{system}");
+    if !tools.is_empty() {
+        if !system.is_empty() {
+            s.push_str("\n\n");
+        }
+        s.push_str("# Tools\n\nYou have access to the following functions:\n\n<tools>");
+        tools.iter().for_each(|t| dory2_tool(&mut s, &t.function));
+        s.push_str("\n</tools>");
+        s.push_str(QWEN35_CALL_FORMAT);
     }
+    s.push_str("<|im_end|>\n");
+    let first = usize::from(messages.first().is_some_and(|m| m.role == Role::System));
     let last_user = messages.iter().rposition(|m| m.role == Role::User);
-    for (i, m) in messages.iter().enumerate() {
+    for (i, m) in messages.iter().enumerate().skip(first) {
         let content = m.content.as_str();
         match m.role {
             Role::System | Role::User => s.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", m.role.name(), content)),
-            Role::Tool => tool_response(&mut s, messages, i, content, true),
+            Role::Tool => {
+                // Results in a row share a user turn, which one that starts
+                // the conversation does not open.
+                if i > first && messages[i - 1].role != Role::Tool {
+                    s.push_str("<|im_start|>user\n");
+                }
+                s.push_str(&format!("<tool_response>\n{content}\n</tool_response>\n"));
+                if messages.get(i + 1).is_none_or(|n| n.role != Role::Tool) {
+                    s.push_str("<|im_end|>\n");
+                }
+            }
+            Role::Assistant if !m.tool_calls.is_empty() => {
+                let text = if last_user.is_some_and(|u| i < u) {
+                    let answer = match content.rsplit_once("</think>") {
+                        Some((_, after)) => after,
+                        None => content.split("<think>").next().unwrap_or_default(),
+                    };
+                    format!("<think></think>{answer}")
+                } else if content.contains("<think>") || content.contains("</think>") {
+                    content.trim().to_string()
+                } else {
+                    format!("<think></think>{content}").trim().to_string()
+                };
+                s.push_str(&format!("<|im_start|>assistant\n{text}\n"));
+                for call in &m.tool_calls {
+                    s.push_str(&xml_call(call));
+                    s.push('\n');
+                }
+                s.push_str("<|im_end|>\n");
+            }
             Role::Assistant => {
                 let (open, close) = (content.contains("<think>"), content.contains("</think>"));
                 let text = if !open && !close {
@@ -635,6 +678,67 @@ pub fn dory2_messages(messages: &[Message], thinking: bool) -> String {
     }
     s.push_str("<|im_start|>assistant\n");
     s.push_str(if thinking { "<think>\n" } else { "<think></think>" });
+    s
+}
+
+/// One tool in Dory2's list: its name, description, parameters and whatever
+/// else its JSON has, a tag each.
+fn dory2_tool(s: &mut String, f: &Json) {
+    let tag = |s: &mut String, name: &str, text: &str| s.push_str(&format!("\n<{name}>{text}</{name}>"));
+    // The keys without a line of their own in the template.
+    let others = |s: &mut String, v: &Json, handled: &[&str]| {
+        for (k, v) in v.as_object().unwrap_or_default().iter().filter(|(k, _)| !handled.contains(&k.as_str())) {
+            tag(s, k, &python_str(v));
+        }
+    };
+    s.push_str("\n<function>");
+    tag(s, "name", f.get("name").and_then(Json::as_str).unwrap_or_default());
+    if let Some(d) = f.get("description") {
+        tag(s, "description", python_str(d).trim());
+    }
+    s.push_str("\n<parameters>");
+    let schema = f.get("parameters").unwrap_or(&Json::Null);
+    for (name, p) in schema.get("properties").and_then(Json::as_object).unwrap_or_default() {
+        s.push_str("\n<parameter>");
+        tag(s, "name", name);
+        if let Some(t) = p.get("type") {
+            tag(s, "type", &python_repr(t, true));
+        }
+        if let Some(d) = p.get("description") {
+            tag(s, "description", python_str(d).trim());
+        }
+        if let Some(e) = p.get("enum") {
+            tag(s, "enum", &e.to_python_compact());
+        }
+        others(s, p, &["name", "type", "description", "enum"]);
+        s.push_str("\n</parameter>");
+    }
+    others(s, schema, &["type", "properties", "required"]);
+    if let Some(r) = schema.get("required") {
+        tag(s, "required", &r.to_python_compact());
+    }
+    s.push_str("\n</parameters>");
+    others(s, f, &["type", "name", "description", "parameters"]);
+    s.push_str("\n</function>");
+}
+
+/// Python's `repr` of a value, or `str` of the outermost one: as
+/// [`python_str`], but a list is `['string', 'null']`.
+fn python_repr(v: &Json, outermost: bool) -> String {
+    match v {
+        Json::Arr(a) => format!("[{}]", a.iter().map(|v| python_repr(v, false)).collect::<Vec<_>>().join(", ")),
+        Json::Str(s) if !outermost => format!("'{s}'"),
+        v => python_str(v),
+    }
+}
+
+/// A call as Qwen3.5 and Dory2 write it, each argument in a tag.
+fn xml_call(call: &ToolCall) -> String {
+    let mut s = format!("<tool_call>\n<function={}>\n", call.name);
+    for (name, v) in call.arguments.as_object().unwrap_or_default() {
+        s.push_str(&format!("<parameter={name}>\n{}\n</parameter>\n", python_str(v)));
+    }
+    s.push_str("</function>\n</tool_call>");
     s
 }
 
@@ -782,11 +886,7 @@ pub fn qwen35_messages(messages: &[Message], tools: &[Tool], thinking: bool) -> 
                     } else if !answer.trim().is_empty() {
                         s.push_str("\n\n");
                     }
-                    s.push_str(&format!("<tool_call>\n<function={}>\n", call.name));
-                    for (name, v) in call.arguments.as_object().unwrap_or_default() {
-                        s.push_str(&format!("<parameter={name}>\n{}\n</parameter>\n", python_str(v)));
-                    }
-                    s.push_str("</function>\n</tool_call>");
+                    s.push_str(&xml_call(call));
                 }
                 s.push_str("<|im_end|>\n");
             }
@@ -1462,7 +1562,7 @@ pub(crate) mod tests {
     }
 
     /// T1, T4 and T5 (plans/tool-calling.md): tools, calls and results in
-    /// LFM3, Qwen2.5, Qwen3, Qwen3.5, Llama 3.2 and Gemma 4 against
+    /// LFM3, Qwen2.5, Qwen3, Qwen3.5, Dory2, Llama 3.2 and Gemma 4 against
     /// transformers' `apply_chat_template` with each model's own template,
     /// byte for byte (tools/tool_chat_golden.py: a call and its result, two
     /// calls, one call's results in two messages, odd argument values,
@@ -1481,6 +1581,7 @@ pub(crate) mod tests {
             ("qwen3-0.6b/tool_chat.json", Some(ChatTemplate::Qwen3)),
             ("qwen35/tool_chat.json", Some(ChatTemplate::Qwen35)),
             ("llama3.2-1b/tool_chat.json", Some(ChatTemplate::Llama3)),
+            ("dory2/tool_chat.json", Some(ChatTemplate::Dory2)),
             ("gemma4/tool_chat.json", None),
         ];
         for (gold, template) in templates {

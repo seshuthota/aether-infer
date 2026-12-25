@@ -16,6 +16,7 @@ decides whether to call (OpenAI's `tool_choice: "auto"`).
 | LFM3 (1.7B; not LFM3-Audio) | `<tools>` in the system turn | `<tool_call>` with `<function=..>` / `<parameter=..>` |
 | Qwen2.5, Qwen3 | `# Tools` in the system turn | `<tool_call>` with `{"name", "arguments"}` |
 | Qwen3.5 | `# Tools` in the system turn | as LFM3's, values as Python writes them |
+| Dory2.0-4B | `# Tools` in the system turn, a tag per key | as Qwen3.5's |
 | Llama 3.2 | in the first user message | bare `{"name", "parameters"}` |
 | Gemma 4 | declarations in the system turn | `<\|tool_call>call:NAME{..}` |
 

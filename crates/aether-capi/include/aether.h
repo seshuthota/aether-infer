@@ -147,6 +147,16 @@ int aether_open_experts(const char *path, const char *cores, uint32_t max_seq, i
  * take, or any but 0 for a model without loops, is AETHER_ERR_LOAD. */
 int aether_open_loops(const char *path, const char *cores, uint32_t max_seq, int kv_cache, uint32_t loops, AetherSession **out);
 
+/* The loops per token of a looped model (Dory2); 0 for a model without loops. */
+int aether_loops(const AetherSession *session);
+
+/* Runs a looped model with this many loops per token from now on (1 to 4 for
+ * Dory2.0-4B), without loading it again. A count other than aether_loops
+ * empties the KV cache, so the next prompt is read whole; the same one changes
+ * nothing. A count the model does not take, or a model without loops, is an
+ * error and changes nothing. Not during a call on the session. */
+int aether_set_loops(AetherSession *session, uint32_t loops);
+
 /* Writes the expert pack of the MoE model at path to out_path, for aether_open_experts' expert_pack: the
  * experts with each one's matrices side by side, so a cache miss is one read (8.2 GB for MiniCPM5 Q4_K_M; once,
  * offline or at install). AETHER_ERR_ARGUMENT for a model without experts, AETHER_ERR_LOAD on a read or write
@@ -248,7 +258,7 @@ int aether_chat(AetherSession *session, const AetherMessage *msgs, size_t n,
 int aether_chat_prompt_len(AetherSession *session, const AetherMessage *msgs, size_t n, size_t *len);
 
 /* Whether the session's model renders tools for aether_chat_json (LFM3,
- * Qwen2.5, Qwen3, Qwen3.5, Llama 3, Gemma 4): 1 or 0. docs/tools.md. */
+ * Qwen2.5, Qwen3, Qwen3.5, Dory2, Llama 3, Gemma 4): 1 or 0. docs/tools.md. */
 int aether_has_tools(const AetherSession *session);
 
 /* aether_chat with the conversation and tools as JSON, for tool calling.

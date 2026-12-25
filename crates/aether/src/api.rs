@@ -326,7 +326,8 @@ pub struct LoadOptions {
     /// count, 4 for Dory2.0-4B; NVIDIA recommends 2). More loops answer
     /// better and cost more time and KV cache per token. A count the model
     /// does not take, or any for a model without loops, is
-    /// [`ErrorKind::Load`].
+    /// [`ErrorKind::Load`]. [`Session::set_loops`] changes it for a session
+    /// without loading again.
     pub loops: Option<usize>,
 }
 
@@ -724,8 +725,18 @@ impl Model {
         };
         // An idle engine (the one loaded with the model, or a dropped
         // session's) keeps its KV cache and changes cores.
-        if let (Some(p), Engine::Cpu(s)) = (own, &mut engine) {
-            s.model.set_pool(p);
+        #[allow(irrefutable_let_patterns)]
+        if let Engine::Cpu(s) = &mut engine {
+            if let Some(p) = own {
+                s.model.set_pool(p);
+            }
+            // As loaded, whatever the last session set.
+            if let Some(cpu) = &self.shared.cpu
+                && let Some(n) = cpu.weights.looped.as_ref().map(|l| l.loops(&cpu.config))
+                && s.model.loops() != Some(n)
+            {
+                s.model.set_loops(n);
+            }
         }
         Ok((engine, draft))
     }
@@ -3116,6 +3127,41 @@ impl Session {
         self.forget_from(0);
     }
 
+    /// The loops per token of a looped model (Dory2, [`LoadOptions::loops`]);
+    /// `None` for a model without loops.
+    pub fn loops(&self) -> Option<usize> {
+        match &*self.engine {
+            Engine::Cpu(s) => s.model.loops(),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
+    /// Runs a looped model with `loops` loops per token from now on, in this
+    /// session only (a new one starts with [`LoadOptions::loops`]). Nothing
+    /// is loaded again, but each loop has its own KV cache: another count
+    /// empties it as [`Session::clear`] does, so the next prompt is read
+    /// whole. The count it already has changes nothing. A count the model
+    /// does not take is [`ErrorKind::InvalidInput`], a model without loops
+    /// [`ErrorKind::Unsupported`].
+    pub fn set_loops(&mut self, loops: usize) -> Result<(), Error> {
+        match self.loops() {
+            None => return Err(Error::unsupported("a loop count is for looped models (a dory2 GGUF on the CPU)")),
+            Some(now) if now == loops => return Ok(()),
+            Some(_) => {}
+        }
+        let done = match &mut *self.engine {
+            Engine::Cpu(s) => s.model.set_loops(loops),
+            #[allow(unreachable_patterns)]
+            _ => false,
+        };
+        if !done {
+            return Err(Error::invalid(format!("{loops} loops: more than this model runs, or none")));
+        }
+        self.clear();
+        Ok(())
+    }
+
     /// Whether `token` ends a generation: the family's end-of-text and
     /// end-of-turn tokens. As [`Model::is_eog`].
     pub fn is_eog(&self, token: u32) -> bool {
@@ -3935,7 +3981,7 @@ fn render_chat(text: &Text, audio: bool, messages: &[Message], tools: &[Tool], t
     }
     let with_tools = !tools.is_empty() || messages.iter().any(|m| m.role == Role::Tool || !m.tool_calls.is_empty());
     if with_tools && (audio || !text.has_tools()) {
-        return Err(Error::unsupported("tools: the engine renders tool calls for LFM3, Qwen2.5, Qwen3, Qwen3.5, Llama 3 and Gemma 4 only"));
+        return Err(Error::unsupported("tools: the engine renders tool calls for LFM3, Qwen2.5, Qwen3, Qwen3.5, Dory2, Llama 3 and Gemma 4 only"));
     }
     text.check_tools(messages, tools).map_err(Error::invalid)?;
     if let Some(m) = messages.iter().find(|m| !m.tool_calls.is_empty() && m.role != Role::Assistant) {
@@ -5777,6 +5823,68 @@ mod tests {
             let g = Model::load(lm, &load(Backend::Gpu, true)).unwrap();
             assert!(g.shared.media_gpu.is_none(), "{name}: a GPU model made a second set of encoders");
         }
+    }
+
+    /// [`Session::set_loops`] on Dory2: this session only, an emptied cache,
+    /// and the loaded count again in the next session. Then a tool call at
+    /// that count: no other engine we use runs the model, so the reference is
+    /// the question's own answer.
+    #[test]
+    fn dory2_sessions_set_loops_and_call_tools() {
+        let Some(path) = golden("dory2/Dory2.0-4B-Q4_K_M.gguf") else { return };
+        let cores = crate::sys::affinity::online_cpus().unwrap().into_iter().take(4).collect();
+        let opts = LoadOptions { backend: Backend::Cpu { cores: Some(cores) }, context: 1024, loops: Some(2), ..Default::default() };
+        let model = Model::load(&path, &opts).unwrap();
+        let ids = model.tokenize("The capital of France is");
+        let mut s = model.session().unwrap();
+        let two = s.eval(&ids, 0).unwrap().to_vec();
+        s.set_loops(2).unwrap();
+        assert_eq!((s.loops(), s.history.len()), (Some(2), ids.len()), "the same count keeps the cache");
+        s.set_loops(1).unwrap();
+        assert_eq!((s.loops(), s.history.len()), (Some(1), 0));
+        let one = s.eval(&ids, 0).unwrap().to_vec();
+        assert!(one != two);
+        for bad in [0, 5] {
+            assert_eq!(s.set_loops(bad).unwrap_err().kind(), ErrorKind::InvalidInput);
+        }
+        assert_eq!(s.loops(), Some(1));
+        // Another session of the model beside it, then the idle one again.
+        let mut other = model.session().unwrap();
+        assert!(other.loops() == Some(2) && other.eval(&ids, 0).unwrap() == two);
+        assert!(s.eval(&ids, 0).unwrap() == one);
+        drop(s);
+        let mut s = model.session().unwrap();
+        assert!(s.loops() == Some(2) && s.eval(&ids, 0).unwrap() == two);
+
+        assert!(model.has_tools());
+        let tool = r#"{"name": "get_weather", "description": "The current weather in a city.",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}"#;
+        let opts = GenerateOptions {
+            tools: vec![Tool::from_json(tool).unwrap()],
+            thinking: Some(false),
+            temperature: Some(0.0),
+            max_tokens: 64,
+            ..Default::default()
+        };
+        let mut text = Vec::new();
+        let stats = s
+            .chat(&[Message::user("What's the weather in Paris right now?")], &opts, |t| {
+                text.extend_from_slice(t);
+                true
+            })
+            .unwrap();
+        println!("{:?} {:?}", String::from_utf8_lossy(&text), stats.tool_calls);
+        assert_eq!(stats.tool_calls.len(), 1);
+        assert_eq!((stats.tool_calls[0].name.as_str(), stats.tool_calls[0].arguments().as_str()), ("get_weather", r#"{"city": "Paris"}"#));
+    }
+
+    /// A model without loops has no count to set.
+    #[test]
+    fn set_loops_refuses_other_models() {
+        let Some(path) = stories() else { return };
+        let mut s = Model::load(&path, &LoadOptions::default()).unwrap().session().unwrap();
+        assert_eq!(s.loops(), None);
+        assert_eq!(s.set_loops(1).unwrap_err().kind(), ErrorKind::Unsupported);
     }
 
     /// T2, T4 and T5 (plans/tool-calling.md): a model's greedy replies with
