@@ -16,6 +16,8 @@ use crate::pool::{SharedOut, ThreadPool, par_chunks_mut};
 
 const TILE: usize = 128;
 const RUN: usize = 256;
+/// Vectors multiplied together.
+const BLOCK: usize = 256;
 
 /// A cache line, so that columns start on one.
 #[repr(C, align(64))]
@@ -43,23 +45,35 @@ pub struct Active {
 }
 
 impl Active {
-    /// Takes `x`, which must have no negative value.
+    /// Takes the squared ReLU of `x`, `max(x, 0)²`.
     fn set(&mut self, x: &[f32]) {
         self.entries.clear();
         self.runs.clear();
         for run in x.chunks_exact(RUN) {
-            let max = run.iter().fold(0f32, |a, &v| a.max(v));
+            let mut max = [0f32; 16];
+            for sub in run.as_chunks::<16>().0 {
+                for l in 0..16 {
+                    max[l] = if sub[l] > max[l] { sub[l] } else { max[l] };
+                }
+            }
+            let max = max.iter().fold(0f32, |a, &v| a.max(v));
+            let max = max * max;
             if max > 0.0 {
                 let inv = 127.0 / max;
-                for (b, sub) in run.chunks_exact(16).enumerate() {
-                    // Positive or zero, so any set bit is a nonzero value.
-                    if sub.iter().fold(0, |a, v| a | v.to_bits()) == 0 {
+                for (b, sub) in run.as_chunks::<16>().0.iter().enumerate() {
+                    let mut q = [0i32; 16];
+                    let mut any = 0;
+                    for l in 0..16 {
+                        let v = if sub[l] > 0.0 { sub[l] } else { 0.0 };
+                        q[l] = (v * v * inv + 0.5) as i32;
+                        any |= q[l];
+                    }
+                    if any == 0 {
                         continue;
                     }
-                    for (j, &v) in sub.iter().enumerate() {
-                        let q = (v * inv + 0.5) as i8;
+                    for (j, &q) in q.iter().enumerate() {
                         if q > 0 {
-                            self.entries.push(((b * 16 + j) as u8, q));
+                            self.entries.push(((b * 16 + j) as u8, q.min(127) as i8));
                         }
                     }
                 }
@@ -120,9 +134,9 @@ impl Columns {
         self.data.len() * 64 + self.scales.len() * 4
     }
 
-    /// `y = W x` for the `t` vectors of `x`, which have no negative value.
-    /// `active` is scratch, one per vector.
-    pub fn mul(&self, pool: Option<&ThreadPool>, y: &mut [f32], x: &[f32], t: usize, active: &mut [Active]) {
+    /// `y = W max(x, 0)²` for the `t` vectors of `x`. `active` is scratch,
+    /// one per vector.
+    pub fn mul_relu2(&self, pool: Option<&ThreadPool>, y: &mut [f32], x: &[f32], t: usize, active: &mut [Active]) {
         assert_eq!((x.len(), y.len()), (t * self.cols, t * self.rows));
         let (cols, rows) = (self.cols, self.rows);
         par_chunks_mut(pool, &mut active[..t], 1, &|i, a| a[0].set(&x[i * cols..(i + 1) * cols]));
@@ -134,15 +148,29 @@ impl Columns {
                 // checked above), and each tile is one thread's.
                 unsafe { std::slice::from_raw_parts_mut(out.ptr().add(i * rows + tile * TILE), TILE) }
             };
-            (0..t).for_each(|i| part(i).fill(0.0));
-            // All vectors over one run of columns, while it is in cache.
-            for run in 0..cols / RUN {
-                for (i, a) in active.iter().enumerate() {
-                    if t == 1 && run + 1 < cols / RUN {
-                        self.prefetch(tile, run + 1, a.run(run + 1).0);
+            if t == 1 {
+                let y = part(0);
+                y.fill(0.0);
+                for run in 0..cols / RUN {
+                    if run + 1 < cols / RUN {
+                        self.prefetch(tile, run + 1, active[0].run(run + 1).0);
                     }
-                    self.run(tile, run, a.run(run), part(i));
+                    self.run(tile, run, active[0].run(run), y);
                 }
+                return;
+            }
+            // All vectors over one run of columns, while it is in cache,
+            // summed side by side: in `y` they are `rows` apart.
+            let mut sum = vec![0f32; t.min(BLOCK) * TILE];
+            for (b, active) in active.chunks(BLOCK).enumerate() {
+                let sum = &mut sum[..active.len() * TILE];
+                sum.fill(0.0);
+                for run in 0..cols / RUN {
+                    for (a, y) in active.iter().zip(sum.chunks_exact_mut(TILE)) {
+                        self.run(tile, run, a.run(run), y);
+                    }
+                }
+                sum.chunks_exact(TILE).enumerate().for_each(|(i, y)| part(b * BLOCK + i).copy_from_slice(y));
             }
         };
         let tiles = rows / TILE;
@@ -261,15 +289,15 @@ mod tests {
             seed as f32 / u32::MAX as f32 - 0.5
         };
         let w: Vec<f32> = (0..rows * cols).map(|_| rnd()).collect();
-        // Vector 0 is 1/8 dense, 1 fully dense, 2 all zero.
+        // Vector 0 has 1/8 positive, 1 all, 2 none.
         let x: Vec<f32> = (0..t * cols)
             .map(|i| {
                 if i < cols {
-                    (rnd() - 0.375).max(0.0) * 40.0
+                    (rnd() - 0.375) * 40.0
                 } else if i < 2 * cols {
                     rnd() + 0.5
                 } else {
-                    0.0
+                    -rnd().abs()
                 }
             })
             .collect();
@@ -284,7 +312,8 @@ mod tests {
         }
         let mut y = vec![9f32; t * rows];
         let mut active = vec![Active::default(); t];
-        m.mul(Some(&pool), &mut y, &x, t, &mut active);
+        m.mul_relu2(Some(&pool), &mut y, &x, t, &mut active);
+        let x: Vec<f32> = x.iter().map(|v| v.max(0.0) * v.max(0.0)).collect();
         for (i, (x, a)) in x.chunks_exact(cols).zip(&active).enumerate() {
             let mut rounded = vec![0f32; cols];
             for run in 0..cols / RUN {

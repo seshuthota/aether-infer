@@ -39,10 +39,22 @@ as in the reference) and once an update differ by 0.01 in mean loss.
 - No lookup or draft model: a GDP state does not roll back. The model's own
   speculative mode (draft at one loop, verify at k) would need state
   snapshots.
-- Tools are not rendered in chat.
 - Q5_K matrices do not load (Q5_K_M files); Q4_K_M, Q6_K and Q8_0 do.
-- GDP's recurrence is plain Rust (9 to 11 % of the prompt's time, about 5 %
-  of decode's).
+
+## Loops without a reload
+
+What depends on the loop count is small: the modulation of each step, a few
+MB for all four counts, made at load (0.2 s of 4.3 s). `Session::set_loops`
+swaps the config and allocates that count's KV cache and states; the weights
+stay. A session opened at 2 and set to 1 or 3 gives the bits of one loaded at
+1 or 3, and its own again when set back (`dory2_switches_loops`, PC and phone).
+
+## Tools
+
+The template writes a tool key by key in tags, not as JSON; the calls are
+Qwen3.5's. Checked on the template's own render of 15 conversations
+(`tools/tool_chat_golden.py`). At 2 loops Q4_K_M calls `get_weather` with
+Paris when asked for its weather.
 
 ## Speed
 
@@ -64,7 +76,40 @@ The sub-block scales cost more than the products: with two or three nonzero
 columns in 16, applying them to every row is most of the work. The int8 form
 rounds the file's values again: perplexity over 8 chunks 7.1518 against
 7.1429. It takes 868 MB for the 23 matrices; peak memory, which counts the
-file's own pages too, rises from 2.7 to 3.5 GB.
+file's own pages too, rose from 2.7 to 3.5 GB; giving back the file's pages of
+each `ffn_down` once converted brings it to 2.9 GB (2.7 GB for the smaller file
+below), at the same speed.
+
+GDP's recurrence (`kernels/delta_product.rs`) reads the recalls of the three
+keys and `q` from the state as the last token left it and corrects them with
+the keys' dot products, so a token is one walk of the state (two at one token
+a pass) instead of four, in NEON; the convolution, SiLU and output gate use
+the polynomial `exp`. Batched `ffn_down` sums its tiles side by side before
+writing them out (72 to 52 us a vector). Together, interleaved with the
+version before (non-LTO, 2 loops, 40 to 37 C, clocks capped): prompt 33.5 to
+**44.1**, decode 15.4 to **16.9** tok/s; perplexity over 8 chunks 7.1450
+(7.1518 before).
+
+Tried on `ffn_down` and dropped, us a vector at one token against 170: tiles
+of 64 rows 186, of 256 rows 185, tiles of 64 with a steady prefetch 12
+columns ahead 201.
+
+Release build, `aether bench`, prompt 256 / decode 64: 73.9 / 26.8 tok/s at 1
+loop, 51.5 / 18.2 at 2, 28.8 / 10.0 at 4 (63.2 / 21.4, 41.8 / 14.3 and 24.4 /
+8.7 before the work on speed).
+
+What is left of decode is reading weights. The usual Q4_K_M keeps 13 of the 23
+GDP `attn_v` matrices, and the output matrix, in Q6_K. All of them in Q4_K,
+from NVIDIA's BF16 with the GGUF repository's importance matrix (`aether
+quantize --imatrix … --tensor-type attn_v=q4_k --output-tensor-type q4_k …
+Q4_K_M`; six `ffn_down` in Q6_K as in the repository's file):
+
+| File | Size | Decode, 2 loops | Perplexity, 20 chunks |
+| --- | --- | --- | --- |
+| Q8_0 | 4.39 GB | | 6.884 |
+| Q4_K_M | 2.69 GB | 17.7 | 6.902 |
+| `attn_v` and output in Q4_K, imatrix | 2.49 GB | **19.1** | 6.988 |
+| the same without the imatrix | 2.49 GB | | 6.999 |
 
 ## Checks
 
@@ -73,8 +118,25 @@ file's own pages too, rises from 2.7 to 3.5 GB.
   against flash-linear-attention, prefill against decode.
 - `dory2_ppl` (ignored): perplexity as `llama-perplexity` measures it.
 
+Against llama.cpp's implementation, without running it: the GGUF repository
+publishes the importance matrix of each 500 chunks of its calibration text,
+with the mean and mean square of every input of 307 matrices, made with a
+llama.cpp fork from a Q8_0 file at 2 loops. Our means over the first 20 chunks
+of the same text, from a Q8_0 file (1 − cosine, average over the layers),
+beside what sampling 20 chunks for 500 gives, taken from two of its own parts:
+
+| Input of | Ours against theirs | Expected of sampling |
+| --- | --- | --- |
+| `attn_q` (every mixer's input) | 0.014 | 0.016 |
+| `ssm_out` | 0.028 | 0.033 |
+| `ffn_up` | 0.020 | 0.020 |
+| `ffn_down` | 0.041 | 0.048 |
+| `attn_output` | 0.022 | 0.029 |
+
+So the forward pass agrees with theirs as closely as this can tell. From the
+Q4_K_M file `attn_output` is at 0.052: its quantization, not the code.
+
 Perplexity of Q4_K_M at 2 loops, 512 tokens a chunk, 50 chunks of the GGUF
 repository's `calib_holdout.txt`: 7.06 +/- 0.19. The repository gives 5.94 for
-BF16 and does not name its text, so the two may not be comparable; a small
-error of ours is not ruled out. An exact check needs llama.cpp's fork on the
-same text, and has not been made.
+BF16 and does not name its text; with the check above, another text is the
+likely reason.

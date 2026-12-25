@@ -6,6 +6,7 @@
 //! runs `cargo test` without a phone) they fall back to `scalar`.
 
 pub mod columns;
+pub mod delta_product;
 #[cfg(feature = "hexagon")]
 pub mod hexagon;
 pub mod kv;
@@ -296,55 +297,19 @@ pub fn relu2_inplace(x: &mut [f32]) {
     }
 }
 
-/// One token of the gated delta *product* rule for one head: as
-/// [`delta_rule_step`], with `n` updates per token, each with its own key,
-/// value and β, before the one read:
-///
-/// ```text
-/// S ← decay · S
-/// for j in 0..n:  S ← S + k_j (β_j (v_j − Sᵀk_j))ᵀ
-/// out = Sᵀq
-/// ```
-///
-/// The state is walked `n + 1` times: each walk applies one update and
-/// recalls the next key (the last one reads `q`).
-#[allow(clippy::too_many_arguments)]
-pub fn delta_product_step<'a>(
-    state: &mut [f32],
-    q: &[f32],
-    n: usize,
-    key: impl Fn(usize) -> &'a [f32],
-    value: impl Fn(usize) -> &'a [f32],
-    beta: impl Fn(usize) -> f32,
-    decay: f32,
-    out: &mut [f32],
-) {
-    let vd = out.len();
-    assert_eq!(state.len(), q.len() * vd);
-    assert!(vd <= 256 && n > 0, "v heads wider than 256");
-    let (mut delta, mut recall) = ([0f32; 256], [0f32; 256]);
-    let (delta, recall) = (&mut delta[..vd], &mut recall[..vd]);
-    for (row, &k0) in state.chunks_exact_mut(vd).zip(key(0)) {
-        for (s, r) in row.iter_mut().zip(recall.iter_mut()) {
-            *s *= decay;
-            *r += *s * k0;
+/// A causal depthwise conv of four taps over channels stored side by side,
+/// then SiLU: `out = silu(Σ_i u_i · w_i)`, tap 0 the oldest token's.
+pub fn conv4_silu(out: &mut [f32], u: [&[f32]; 4], w: [&[f32]; 4]) {
+    assert!(u.iter().chain(&w).all(|s| s.len() == out.len()));
+    #[cfg(target_arch = "aarch64")]
+    neon::conv4_silu(out, u, w);
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = u[0][i] * w[0][i] + u[1][i] * w[1][i] + u[2][i] * w[2][i] + u[3][i] * w[3][i];
         }
+        silu_inplace(out);
     }
-    for j in 0..n {
-        let b = beta(j);
-        for ((d, r), &v) in delta.iter_mut().zip(recall.iter_mut()).zip(value(j)) {
-            *d = (v - *r) * b;
-            *r = 0.0;
-        }
-        let next = if j + 1 < n { key(j + 1) } else { q };
-        for ((row, &kj), &x) in state.chunks_exact_mut(vd).zip(key(j)).zip(next) {
-            for ((s, &d), r) in row.iter_mut().zip(delta.iter()).zip(recall.iter_mut()) {
-                *s += kj * d;
-                *r += *s * x;
-            }
-        }
-    }
-    out.copy_from_slice(recall);
 }
 
 /// [`short_conv_step`] for `t` consecutive tokens.
@@ -1466,6 +1431,21 @@ mod tests {
             worst = worst.max(rel);
         }
         println!("{label}: {} cases vs numpy, worst relative error {worst:.2e}", cs.len());
+    }
+
+    /// Against its definition in f64, with a length that leaves a tail.
+    #[test]
+    fn conv4_silu_is_its_formula() {
+        let n = 23;
+        let row = |a: f64| -> Vec<f32> { (0..n).map(|i| ((i as f64 * a).sin() * 6.0) as f32).collect() };
+        let (u, w) = ([0.7, 1.3, 2.1, 2.9].map(row), [0.3, 1.1, 1.9, 2.3].map(row));
+        let mut out = vec![0f32; n];
+        conv4_silu(&mut out, [0, 1, 2, 3].map(|i| &u[i][..]), [0, 1, 2, 3].map(|i| &w[i][..]));
+        for (i, &o) in out.iter().enumerate() {
+            let v: f64 = (0..4).map(|t| f64::from(u[t][i]) * f64::from(w[t][i])).sum();
+            let want = v / (1.0 + (-v).exp());
+            assert!((f64::from(o) - want).abs() <= 1e-5 * (1.0 + v.abs()), "{i}: {o} against {want}");
+        }
     }
 
     #[test]

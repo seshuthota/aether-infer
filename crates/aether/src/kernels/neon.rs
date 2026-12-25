@@ -738,6 +738,44 @@ pub fn swiglu(gate: &mut [f32], up: &[f32]) {
     super::scalar::swiglu(&mut gate[n4..], &up[n4..]);
 }
 
+/// [`super::conv4_silu`], `sigmoid` as in [`swiglu`]. The last 0–3 channels
+/// go through a padded vector.
+#[inline(never)] // keep a separate symbol so profiles attribute time per kernel
+pub fn conv4_silu(out: &mut [f32], u: [&[f32]; 4], w: [&[f32]; 4]) {
+    assert!(u.iter().chain(&w).all(|s| s.len() == out.len()));
+    let silu = |v: float32x4_t| {
+        // SAFETY: register-only NEON ops.
+        unsafe {
+            let one = vdupq_n_f32(1.0);
+            let e = exp_neg(vnegq_f32(vabsq_f32(v)));
+            let num = vbslq_f32(vcgeq_f32(v, vdupq_n_f32(0.0)), one, e);
+            vmulq_f32(v, vdivq_f32(num, vaddq_f32(one, e)))
+        }
+    };
+    let n4 = out.len() / 4 * 4;
+    for i in (0..n4).step_by(4) {
+        // SAFETY: i + 4 <= n4, at most the length of every slice.
+        unsafe {
+            let at = |s: &[f32]| vld1q_f32(s.as_ptr().add(i));
+            let mut v = vmulq_f32(at(u[0]), at(w[0]));
+            v = vfmaq_f32(v, at(u[1]), at(w[1]));
+            v = vfmaq_f32(v, at(u[2]), at(w[2]));
+            v = vfmaq_f32(v, at(u[3]), at(w[3]));
+            vst1q_f32(out.as_mut_ptr().add(i), silu(v));
+        }
+    }
+    if n4 < out.len() {
+        let mut v = [0f32; 4];
+        for (i, v) in (n4..out.len()).zip(&mut v) {
+            *v = (0..4).map(|j| u[j][i] * w[j][i]).sum();
+        }
+        // SAFETY: four floats each way.
+        unsafe { vst1q_f32(v.as_mut_ptr(), silu(vld1q_f32(v.as_ptr()))) };
+        let n = out.len() - n4;
+        out[n4..].copy_from_slice(&v[..n]);
+    }
+}
+
 /// GELU (tanh approximation) times `up`, four lanes at a time (see
 /// [`super::gelu_tanh`]). `0.5 (1 + tanh(z)) = sigmoid(2z)`, so this is
 /// `x · sigmoid(2z) · u` with `sigmoid` as in [`swiglu`]. The last 0–3

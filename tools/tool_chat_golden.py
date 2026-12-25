@@ -7,6 +7,7 @@ template (plans/tool-calling.md, T1).
     tools/.venv/bin/python -I tools/tool_chat_golden.py hostdata/Qwen3.5-2B testdata/qwen35/tool_chat.json
     tools/.venv/bin/python -I tools/tool_chat_golden.py hostdata/Qwen3-0.6B testdata/qwen2.5-0.5b/tool_chat.json testdata/gguf/qwen2.5-0.5b-q4_0.gguf
     tools/.venv/bin/python -I tools/tool_chat_golden.py hostdata/Llama-3.2-1B-Instruct testdata/llama3.2-1b/tool_chat.json
+    tools/.venv/bin/python -I tools/tool_chat_golden.py hostdata/Qwen3-0.6B testdata/dory2/tool_chat.json testdata/dory2/Dory2.0-4B-Q4_K_M.gguf
     tools/.venv/bin/python -I tools/tool_chat_golden.py hostdata/gemma-4-E2B-it testdata/gemma4/tool_chat.json
 
 With a GGUF after the output path, its `tokenizer.chat_template` is the
@@ -147,6 +148,34 @@ CASES = [
 ]
 
 
+# For a template that prints a tool's schema key by key (Dory2).
+KEYWISE = {
+    "name": "book",
+    "description": "  Book it. ",
+    "strict": True,
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "when": {"type": ["string", "null"], "format": "date", "default": None},
+            "n": {"type": "integer", "minimum": 1, "description": " How many ", "examples": [1, 2]},
+            "who": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+        },
+        "required": ["when"],
+        "additionalProperties": False,
+    },
+}
+KEYWISE_CASES = [
+    ("keys of a schema", [user("Book.")], [KEYWISE], True),
+    (
+        "calls before the last question",
+        [user("a"), assistant("<think>\nhm\n</think>\n\nSo: ", [call("k", "book", {"n": 2})]), tool("k", "ok"), assistant("Done."), user("b")],
+        [KEYWISE],
+        True,
+    ),
+    ("a result after the system message", [system("S"), tool("k", "ok"), user("b")], [], False),
+]
+
+
 def hf_message(m):
     out = {"role": m["role"], "content": m["content"]}
     if "tool_calls" in m:
@@ -164,7 +193,7 @@ def main():
         field = gguf.GGUFReader(sys.argv[3]).fields["tokenizer.chat_template"]
         tok.chat_template = bytes(field.parts[field.data[0]]).decode()
     out = []
-    for name, messages, tools, thinking in CASES:
+    for name, messages, tools, thinking in CASES + (KEYWISE_CASES if "render_extra_keys" in tok.chat_template else []):
         case = {"name": name, "messages": messages, "tools": tools, "thinking": thinking}
         try:
             case["text"] = tok.apply_chat_template(

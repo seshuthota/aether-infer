@@ -22,7 +22,7 @@ print(r.choices[0].message.content)
 
 | Endpoint | What it takes |
 | --- | --- |
-| `POST /v1/chat/completions` | `messages` (system / developer, user, assistant (with `tool_calls`), tool (with `tool_call_id`); text, or a list of text parts and, with an LFM3-VL `--mmproj`, `image_url` parts as data URLs: [vision.md](vision.md); with an LFM3-Audio `--mmproj`, `input_audio` parts, base64 16 kHz WAV: [speech.md](speech.md)), `stream`, `stream_options.include_usage`, `max_tokens` / `max_completion_tokens` / `n_predict`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `repeat_last_n`, `chat_template_kwargs.enable_thinking`, `cache_prompt` (`false`: run the whole prompt fresh), `tools` and `tool_choice` (`auto` or `none`; LFM3, Qwen2.5, Qwen3, Qwen3.5, Llama 3.2, Gemma 4: [Tool calls](#tool-calls)) |
+| `POST /v1/chat/completions` | `messages` (system / developer, user, assistant (with `tool_calls`), tool (with `tool_call_id`); text, or a list of text parts and, with an LFM3-VL `--mmproj`, `image_url` parts as data URLs: [vision.md](vision.md); with an LFM3-Audio `--mmproj`, `input_audio` parts, base64 16 kHz WAV: [speech.md](speech.md)), `stream`, `stream_options.include_usage`, `max_tokens` / `max_completion_tokens` / `n_predict`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `repeat_last_n`, `chat_template_kwargs.enable_thinking`, `cache_prompt` (`false`: run the whole prompt fresh), `tools` and `tool_choice` (`auto` or `none`; LFM3, Qwen2.5, Qwen3, Qwen3.5, Dory2, Llama 3.2, Gemma 4: [Tool calls](#tool-calls)) |
 | `POST /v1/completions` | `prompt` (a string), and the same parameters |
 | `GET /v1/models` | The one loaded model (its name: `-a`, else the file's) |
 | `GET /health` | `{"status":"ok"}`; the server listens once the model is loaded |
@@ -137,7 +137,7 @@ slot (`-np 1`).
 ## Tool calls
 
 With `tools`, the model's template renders them into the prompt (LFM3,
-Qwen2.5, Qwen3, Qwen3.5, Llama 3.2 and Gemma 4, each in its own format,
+Qwen2.5, Qwen3, Qwen3.5, Dory2, Llama 3.2 and Gemma 4, each in its own format,
 `plans/tool-calling.md`). The
 model's calls are taken out of the text as it streams: a reply that calls
 tools has `"finish_reason": "tool_calls"` and `message.tool_calls` (ids

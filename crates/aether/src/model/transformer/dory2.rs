@@ -26,16 +26,18 @@
 //! ```
 //!
 //! `c_i` depends only on `(i, k)`, so everything computed from it is made
-//! once at load, for the `k` the model is loaded with.
+//! once at load, for every `k` the model takes ([`Plan`], a few MB in all).
 //!
 //! The stack is unrolled: [`Config::layers`] has one entry per *step* (52 +
 //! 24 (k − 1)), so that the KV cache and the recurrent states are per loop
 //! as in every other model, while the steps of all loops share the 52
-//! layers' weights ([`Looped::layers`]).
+//! layers' weights ([`Looped::layers`]). The config alone says how many
+//! loops a [`Transformer`] runs, so those of one [`Weights`] can differ.
 
 use super::*;
 use crate::format::gguf::{Gguf, Value};
 use crate::kernels::columns::{Active, Columns};
+use crate::kernels::delta_product::{Token, UPDATES, delta_product, dots};
 use crate::model::gguf::{matrix, vector};
 
 /// A Gated DeltaProduct layer: Gated DeltaNet with `householder` updates of
@@ -110,11 +112,18 @@ struct Seam {
     exit: AlignedBuf,
 }
 
+/// What running a token through `seams.len()` loops takes besides the
+/// layers.
+struct Plan {
+    steps: Vec<Step>,
+    seams: Vec<Seam>,
+}
+
 /// The weights of a looped model, in place of [`Weights::layers`].
 pub struct Looped {
     pub layers: Vec<Layer>,
-    steps: Vec<Step>,
-    seams: Vec<Seam>,
+    /// One loop, two, and so on up to the most the model takes.
+    plans: Vec<Plan>,
     /// `W` and `b` of the state update's gate.
     update: Weight,
     update_bias: AlignedBuf,
@@ -124,9 +133,24 @@ pub struct Looped {
 }
 
 impl Looped {
-    /// Loops per token.
-    pub fn loops(&self) -> usize {
-        self.seams.len()
+    /// The loops per token that `c`, a config of this model, runs.
+    pub fn loops(&self, c: &Config) -> usize {
+        (c.n_layers - self.layers.len()) / self.n_recurrent + 1
+    }
+
+    /// `c` with `loops` loops per token; `None` if the model does not take
+    /// that many.
+    pub(super) fn with_loops(&self, c: &Config, loops: usize) -> Option<Config> {
+        if loops == 0 || loops > self.plans.len() {
+            return None;
+        }
+        let (input, rest) = c.layers.split_at(self.n_input);
+        let recurrent = &rest[..self.n_recurrent];
+        let output = &rest[self.loops(c) * self.n_recurrent..];
+        let mut layers = input.to_vec();
+        (0..loops).for_each(|_| layers.extend_from_slice(recurrent));
+        layers.extend_from_slice(output);
+        Some(Config { n_layers: layers.len(), layers, ..c.clone() })
     }
 
     pub(super) fn map_matrices(self, c: &Config, f: &impl Fn(Weight, usize, &str) -> Weight) -> Looped {
@@ -182,7 +206,10 @@ impl Looped {
             if let Down::Rows(w @ (Weight::Q4_K(_) | Weight::Q6_K(_) | Weight::Q4_0(_) | Weight::Q5_0(_))) = &*down
                 && Columns::fits(c.dim, c.hidden_dim)
             {
-                *down = Down::Columns(Columns::new(c.dim, c.hidden_dim, &|r, o| w.row_f32(r, o)));
+                let columns = Columns::new(c.dim, c.hidden_dim, &|r, o| w.row_f32(r, o));
+                // Nothing reads the rows again: give their pages back.
+                w.release();
+                *down = Down::Columns(columns);
             }
         }
     }
@@ -221,6 +248,9 @@ fn sigmoid(x: f32) -> f32 {
 fn softplus(x: f32) -> f32 {
     if x > 20.0 { x } else { x.exp().ln_1p() }
 }
+
+/// The causal convolution's taps in a GDP layer.
+const TAPS: usize = 4;
 
 /// The sinusoidal embedding φ of `t` in `[0, 1]`: `n / 2` cosines, then the
 /// sines, at frequencies from 100 down to (not including) 1, evenly spaced
@@ -264,10 +294,10 @@ pub(crate) fn load(g: &Gguf, max_seq: usize, loops: Option<usize>) -> io::Result
     }
     let delta =
         DeltaShape { heads, v_heads, k_dim: num("ssm.state_size")?, v_dim: num("ssm.inner_size")? / v_heads, householder: num("ssm.householder_count")? };
-    if delta.householder == 0 || delta.v_dim > 256 {
-        return Err(bad(format!("dory2: {delta:?}")));
-    }
     let width = num("ssm.conv_kernel")?;
+    if delta.householder != UPDATES || width != TAPS || !delta.v_dim.is_multiple_of(8) || !delta.k_dim.is_multiple_of(4) {
+        return Err(bad(format!("dory2: {delta:?} with a convolution of {width} taps")));
+    }
     let pattern = key("layer_pattern").and_then(Value::as_str).ok_or_else(|| bad("missing dory2.layer_pattern".into()))?;
     // No position encoding: a RoPE that turns no pair.
     let rope = crate::model::config::Rope { theta: 10000.0, pairs: 0, layout: RopeLayout::Halves, freqs: Vec::new() };
@@ -284,16 +314,17 @@ pub(crate) fn load(g: &Gguf, max_seq: usize, loops: Option<usize>) -> io::Result
         return Err(bad(format!("dory2.layer_pattern has {} layers of {n_layers}", kinds.len())));
     }
 
-    // The steps: which layer, and in which loop (from 1).
-    let order: Vec<(usize, Option<usize>)> = (0..n_input)
-        .map(|l| (l, None))
-        .chain((1..=loops).flat_map(|i| (n_input..n_input + n_recurrent).map(move |l| (l, Some(i)))))
-        .chain((n_input + n_recurrent..n_layers).map(|l| (l, Some(loops))))
-        .collect();
+    // The steps of `k` loops: which layer, and in which loop (from 1).
+    let order = |k: usize| -> Vec<(usize, Option<usize>)> {
+        (0..n_input)
+            .map(|l| (l, None))
+            .chain((1..=k).flat_map(|i| (n_input..n_input + n_recurrent).map(move |l| (l, Some(i)))))
+            .chain((n_input + n_recurrent..n_layers).map(|l| (l, Some(k))))
+            .collect()
+    };
 
     let mat = |name: &str, rows: usize, cols: usize| matrix(g, name, rows, cols);
     let vec_ = |name: &str, n: usize| vector(g, name, n)?.ok_or_else(|| bad(format!("missing tensor {name}")));
-    // c_i for every loop: MLP([φ(i / k); φ(k / K)]).
     let affine = |name: &str, x: &[f32], n: usize| -> io::Result<AlignedBuf> {
         let mut y = vec_(&format!("{name}.bias"), n)?;
         let mut o = AlignedBuf::zeros(n);
@@ -301,15 +332,6 @@ pub(crate) fn load(g: &Gguf, max_seq: usize, loops: Option<usize>) -> io::Result
         k::add_inplace(&mut y, &o);
         Ok(y)
     };
-    let c_of = (1..=loops)
-        .map(|i| {
-            let mut x = sinusoid(i as f32 / loops as f32, cond);
-            x.extend(sinusoid(loops as f32 / max_loops as f32, cond));
-            let mut h = affine("loop_cond_up", &x, cond)?;
-            k::silu_inplace(&mut h);
-            affine("loop_cond_down", &h, cond)
-        })
-        .collect::<io::Result<Vec<_>>>()?;
     let one_plus = |mut v: AlignedBuf| {
         v.iter_mut().for_each(|v| *v += 1.0);
         v
@@ -375,53 +397,66 @@ pub(crate) fn load(g: &Gguf, max_seq: usize, loops: Option<usize>) -> io::Result
         })
         .collect::<io::Result<Vec<_>>>()?;
 
-    let steps = order
-        .iter()
-        .map(|&(l, i)| {
-            let modulation = match i {
-                None => None,
-                Some(i) => {
-                    let (c, p) = (&c_of[i - 1], format!("blk.{l}"));
-                    Some(Modulation {
-                        gain: times(one_plus(affine(&format!("{p}.loop_gamma"), c, dim)?), &layers[l].norm),
-                        shift: affine(&format!("{p}.loop_beta"), c, dim)?,
-                        gate: affine(&format!("{p}.loop_adapter_gate"), c, rank)?,
-                        scale: one_plus(affine(&format!("{p}.loop_gate"), c, dim)?),
-                    })
-                }
-            };
-            Ok(Step { layer: l, modulation })
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-
     let mut rate = vec_("state_alpha.weight", dim)?;
     rate.iter_mut().for_each(|r| *r = softplus(*r));
     let entry_norm = vec_("loop_entry_norm.weight", dim)?;
-    let seams = c_of
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let exit = affine("loop_exit_gate", c, dim)?;
-            Ok(Seam {
-                entry: if i == 0 {
-                    None
-                } else {
-                    Some([
-                        times(one_plus(affine("loop_entry_gamma", c, dim)?), &entry_norm),
-                        affine("loop_entry_beta", c, dim)?,
-                        affine("loop_input_mix", c, dim)?,
-                    ])
-                },
-                exit: times(if i == 0 { one_plus(exit) } else { exit }, &rate),
+    let plan = |k: usize| -> io::Result<Plan> {
+        // c_i for every loop: MLP([φ(i / k); φ(k / K)]).
+        let c_of = (1..=k)
+            .map(|i| {
+                let mut x = sinusoid(i as f32 / k as f32, cond);
+                x.extend(sinusoid(k as f32 / max_loops as f32, cond));
+                let mut h = affine("loop_cond_up", &x, cond)?;
+                k::silu_inplace(&mut h);
+                affine("loop_cond_down", &h, cond)
             })
-        })
-        .collect::<io::Result<Vec<_>>>()?;
+            .collect::<io::Result<Vec<_>>>()?;
+        let steps = order(k)
+            .into_iter()
+            .map(|(l, i)| {
+                let modulation = match i {
+                    None => None,
+                    Some(i) => {
+                        let (c, p) = (&c_of[i - 1], format!("blk.{l}"));
+                        Some(Modulation {
+                            gain: times(one_plus(affine(&format!("{p}.loop_gamma"), c, dim)?), &layers[l].norm),
+                            shift: affine(&format!("{p}.loop_beta"), c, dim)?,
+                            gate: affine(&format!("{p}.loop_adapter_gate"), c, rank)?,
+                            scale: one_plus(affine(&format!("{p}.loop_gate"), c, dim)?),
+                        })
+                    }
+                };
+                Ok(Step { layer: l, modulation })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let seams = c_of
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let exit = affine("loop_exit_gate", c, dim)?;
+                Ok(Seam {
+                    entry: if i == 0 {
+                        None
+                    } else {
+                        Some([
+                            times(one_plus(affine("loop_entry_gamma", c, dim)?), &entry_norm),
+                            affine("loop_entry_beta", c, dim)?,
+                            affine("loop_input_mix", c, dim)?,
+                        ])
+                    },
+                    exit: times(if i == 0 { one_plus(exit) } else { exit }, &rate),
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        Ok(Plan { steps, seams })
+    };
+    let plans = (1..=max_loops).map(plan).collect::<io::Result<Vec<_>>>()?;
 
     let vocab = g.tensor("token_embd.weight").ok_or_else(|| bad("no token_embd.weight".into()))?.dims[1];
     let config = Config {
         dim,
         hidden_dim: hidden,
-        n_layers: order.len(),
+        n_layers: order(loops).len(),
         n_heads,
         n_kv_heads,
         head_dim,
@@ -430,7 +465,7 @@ pub(crate) fn load(g: &Gguf, max_seq: usize, loops: Option<usize>) -> io::Result
         rope_theta: 10000.0,
         rope_layout: RopeLayout::Halves,
         norm_eps: key("attention.layer_norm_rms_epsilon").and_then(Value::as_f64).ok_or_else(|| bad("missing rms epsilon".into()))? as f32,
-        layers: order.iter().map(|&(l, _)| kinds[l].clone()).collect(),
+        layers: order(loops).iter().map(|&(l, _)| kinds[l].clone()).collect(),
         qk_norm: false,
         output_gate: false,
         q_gate: false,
@@ -459,8 +494,7 @@ pub(crate) fn load(g: &Gguf, max_seq: usize, loops: Option<usize>) -> io::Result
         experts: None,
         looped: Some(Looped {
             layers,
-            steps,
-            seams,
+            plans,
             update: mat("state_update.weight", dim, dim)?,
             update_bias: vec_("state_update.bias", dim)?,
             n_input,
@@ -480,6 +514,8 @@ pub(super) struct LoopBatch {
     rate: AlignedBuf,
     /// `B x~`: `[cap, rank]`.
     low: AlignedBuf,
+    /// The GDP layers' [`dots`]: `[cap, heads]`.
+    dots: Vec<[f32; 6]>,
     /// The nonzero MLP activations of each token.
     active: Vec<Active>,
 }
@@ -488,7 +524,14 @@ impl LoopBatch {
     pub(super) fn new(w: &Weights, c: &Config, cap: usize) -> LoopBatch {
         let (dim, rank) = w.looped.as_ref().map_or((0, 0), |l| (c.dim, l.rank));
         let z = |n: usize| AlignedBuf::zeros(cap * n);
-        LoopBatch { h: z(dim), state: z(dim), rate: z(dim), low: z(rank), active: vec![Active::default(); if w.looped.is_some() { cap } else { 0 }] }
+        LoopBatch {
+            h: z(dim),
+            state: z(dim),
+            rate: z(dim),
+            low: z(rank),
+            dots: vec![[0.0; 6]; if rank > 0 { cap * c.delta.heads } else { 0 }],
+            active: vec![Active::default(); if w.looped.is_some() { cap } else { 0 }],
+        }
     }
 }
 
@@ -499,11 +542,13 @@ impl LoopBatch {
 pub(super) fn run<O: Observer>(pool: Option<&ThreadPool>, c: &Config, m: &Looped, s: &mut State, b: &mut Batch, start: usize, t: usize, obs: &mut O) {
     let dim = c.dim;
     let n = t * dim;
-    let looped = m.n_input..m.n_input + m.loops() * m.n_recurrent;
-    for (l, step) in m.steps.iter().enumerate() {
+    let loops = m.loops(c);
+    let plan = &m.plans[loops - 1];
+    let looped = m.n_input..m.n_input + loops * m.n_recurrent;
+    for (l, step) in plan.steps.iter().enumerate() {
         let at = looped.contains(&l).then(|| ((l - m.n_input) / m.n_recurrent, (l - m.n_input) % m.n_recurrent));
         if let Some((i, 0)) = at {
-            enter(pool, m, i, b, dim, c.norm_eps, t);
+            enter(pool, m, &plan.seams[i], b, dim, c.norm_eps, t);
             for j in 0..t {
                 obs.tap("loop_in", Some(l), start + j, &b.x[j * dim..(j + 1) * dim]);
             }
@@ -537,10 +582,12 @@ pub(super) fn run<O: Observer>(pool: Option<&ThreadPool>, c: &Config, m: &Looped
             Body::Mlp { up, down } => {
                 let h = &mut b.hb[..t * c.hidden_dim];
                 k::linear_batch_on(pool, h, &b.xb[..n], up, t);
-                par_chunks_mut(pool, h, c.hidden_dim, &|_, r| k::relu2_inplace(r));
                 match down {
-                    Down::Rows(w) => k::linear_batch_on(pool, &mut b.xb2[..n], h, w, t),
-                    Down::Columns(m) => m.mul(pool, &mut b.xb2[..n], h, t, &mut b.lp.active),
+                    Down::Rows(w) => {
+                        par_chunks_mut(pool, h, c.hidden_dim, &|_, r| k::relu2_inplace(r));
+                        k::linear_batch_on(pool, &mut b.xb2[..n], h, w, t);
+                    }
+                    Down::Columns(m) => m.mul_relu2(pool, &mut b.xb2[..n], h, t, &mut b.lp.active),
                 }
             }
         }
@@ -568,12 +615,11 @@ pub(super) fn run<O: Observer>(pool: Option<&ThreadPool>, c: &Config, m: &Looped
     }
 }
 
-/// The seam into loop `i` (from 0): `b.x` holds s_{i-1} and gets z_i; the
+/// The seam into a loop: `b.x` holds s_{i-1} and gets z_i; the
 /// step size of the update at the loop's end is made here, from s~_i.
-fn enter(pool: Option<&ThreadPool>, m: &Looped, i: usize, b: &mut Batch, dim: usize, eps: f32, t: usize) {
+fn enter(pool: Option<&ThreadPool>, m: &Looped, seam: &Seam, b: &mut Batch, dim: usize, eps: f32, t: usize) {
     let n = t * dim;
-    let seam = &m.seams[i];
-    if i == 0 {
+    if seam.entry.is_none() {
         b.lp.h[..n].copy_from_slice(&b.x[..n]);
         b.lp.state[..n].copy_from_slice(&b.x[..n]);
     }
@@ -615,7 +661,8 @@ fn attend(pool: Option<&ThreadPool>, c: &Config, s: &mut State, b: &mut Batch, l
 fn gdp(pool: Option<&ThreadPool>, c: &Config, s: &mut State, b: &mut Batch, l: usize, p: &Gdp, t: usize) {
     let d = c.delta;
     let (dim, cd, vdim, nv, nh) = (c.dim, d.conv_dim(), d.value_dim(), d.v_heads, d.householder);
-    let (qw, vw) = (d.heads * d.k_dim, nh * vdim);
+    let kd = d.k_dim;
+    let (qw, vw) = (d.heads * kd, nh * vdim);
     let kw = nh * qw;
     {
         let (q, rest) = b.dqkv[..t * cd].split_at_mut(t * qw);
@@ -626,69 +673,87 @@ fn gdp(pool: Option<&ThreadPool>, c: &Config, s: &mut State, b: &mut Batch, l: u
     // The causal conv over each channel, SiLU, and q and k on the unit
     // sphere (q also scaled by 1/√k_dim). `row(i)` is token i's input to
     // the conv, from the saved rows before the first token.
-    let width = p.taps.len() / cd;
     let co = s.dconv_off[l];
-    let saved = &mut s.delta_conv[co..co + (width - 1) * cd];
+    let saved = &mut s.delta_conv[co..co + (TAPS - 1) * cd];
     let parts = [(0, qw), (qw, kw), (qw + kw, vw)];
     let raw = &b.dqkv;
     let scale = 1.0 / (d.k_dim as f32).sqrt();
     par_chunks_mut(pool, &mut b.dmix[..t * cd], cd, &|i, o| {
-        o.fill(0.0);
-        for (tap, w) in p.taps.chunks_exact(cd).enumerate() {
-            let j = i + tap; // row j − (width − 1) of this pass
-            for (at, n) in parts {
-                let u = if j < width - 1 { &saved[j * cd + at..j * cd + at + n] } else { &raw[t * at + (j + 1 - width) * n..t * at + (j + 2 - width) * n] };
-                o[at..at + n].iter_mut().zip(u).zip(&w[at..at + n]).for_each(|((o, u), w)| *o += u * w);
-            }
+        for (at, n) in parts {
+            // Tap j's row, counted from the first saved one.
+            let u = |tap: usize| match i + tap {
+                j if j < TAPS - 1 => &saved[j * cd + at..j * cd + at + n],
+                j => &raw[t * at + (j + 1 - TAPS) * n..t * at + (j + 2 - TAPS) * n],
+            };
+            let w = |tap: usize| &p.taps[tap * cd + at..tap * cd + at + n];
+            k::conv4_silu(&mut o[at..at + n], [u(0), u(1), u(2), u(3)], [w(0), w(1), w(2), w(3)]);
         }
-        k::silu_inplace(o);
         o[..qw + kw].chunks_exact_mut(d.k_dim).for_each(|h| k::l2norm_inplace(h, 1e-6));
         k::scale_inplace(&mut o[..qw], scale);
     });
-    // The last `width − 1` rows, for the next pass.
-    let keep = (width - 1).min(t);
+    // The last `TAPS − 1` rows, for the next pass.
+    let keep = (TAPS - 1).min(t);
     saved.copy_within(keep * cd.., 0);
-    for (r, row) in saved.chunks_exact_mut(cd).skip(width - 1 - keep).enumerate() {
+    for (r, row) in saved.chunks_exact_mut(cd).skip(TAPS - 1 - keep).enumerate() {
         let i = t - keep + r;
         for (at, n) in parts {
             row[at..at + n].copy_from_slice(&raw[t * at + i * n..t * at + (i + 1) * n]);
         }
     }
 
-    for a in b.da[..t * nv].chunks_exact_mut(nv) {
+    par_chunks_mut(pool, &mut b.da[..t * nv], nv, &|_, a| {
         a.iter_mut().zip(p.dt_bias.iter()).zip(p.neg_a.iter()).for_each(|((a, b), g)| *a = (g * softplus(*a + b)).exp());
-    }
-    b.db[..t * nh * nv].iter_mut().for_each(|b| *b = sigmoid(*b));
+    });
+    par_chunks_mut(pool, &mut b.db[..t * nh * nv], nh * nv, &|_, b| b.iter_mut().for_each(|b| *b = sigmoid(*b)));
 
-    let (mix, decay, beta) = (&b.dmix, &b.da, &b.db);
+    let mix = &b.dmix;
+    let keys = |i: usize, kh: usize| {
+        let row = &mix[i * cd..(i + 1) * cd];
+        (&row[kh * kd..(kh + 1) * kd], std::array::from_fn(|j| &row[qw + j * qw + kh * kd..qw + j * qw + (kh + 1) * kd]))
+    };
+    par_chunks_mut(pool, &mut b.lp.dots[..t * d.heads], d.heads, &|i, o| {
+        o.iter_mut().enumerate().for_each(|(kh, o)| {
+            let (q, k) = keys(i, kh);
+            *o = dots(q, k);
+        });
+    });
+
+    let (decay, beta, dot) = (&b.da, &b.db, &b.lp.dots);
     let so = s.delta_off[l];
-    let (kd, vd, repeat) = (d.k_dim, d.v_dim, d.v_heads / d.heads);
+    let (vd, repeat) = (d.v_dim, d.v_heads / d.heads);
     assert!(b.dout.len() >= t * vdim);
     let o = SharedOut(b.dout.as_mut_ptr());
     par_chunks_mut(pool, &mut s.delta_state[so..so + d.state_len()], kd * vd, &|h, st| {
         // Each q/k head serves `repeat` consecutive v heads.
         let kh = h / repeat;
-        for i in 0..t {
+        let token = |i: usize| {
             let row = &mix[i * cd..(i + 1) * cd];
+            let (q, k) = keys(i, kh);
+            Token {
+                q,
+                k,
+                dots: dot[i * d.heads + kh],
+                v: std::array::from_fn(|j| &row[qw + kw + j * vdim + h * vd..qw + kw + j * vdim + (h + 1) * vd]),
+                beta: std::array::from_fn(|j| beta[(i * nh + j) * nv + h]),
+                decay: decay[i * nv + h],
+            }
+        };
+        delta_product(st, vd, t, token, |i, at, x| {
+            assert!(i < t && at + x.len() <= vd);
             // SAFETY: head h writes only its own v_dim slice of each token's
-            // row, and every head is handed to exactly one thread (length
+            // row, and every head is handed to exactly one thread (lengths
             // checked above).
-            let out = unsafe { std::slice::from_raw_parts_mut(o.ptr().add(i * vdim + h * vd), vd) };
-            let q = &row[kh * kd..(kh + 1) * kd];
-            let key = |j: usize| &row[qw + j * qw + kh * kd..qw + j * qw + (kh + 1) * kd];
-            let value = |j: usize| &row[qw + kw + j * vdim + h * vd..qw + kw + j * vdim + (h + 1) * vd];
-            let strength = |j: usize| beta[(i * nh + j) * nv + h];
-            k::delta_product_step(st, q, nh, key, value, strength, decay[i * nv + h], out);
-        }
+            unsafe { std::slice::from_raw_parts_mut(o.ptr().add(i * vdim + h * vd + at), x.len()) }.copy_from_slice(x);
+        });
     });
 
-    let z = &b.dz;
-    par_chunks_mut(pool, &mut b.dout[..t * vdim], vdim, &|i, r| {
-        // Gated, then normed in one group per q/k head (as in Mamba-2).
-        r.iter_mut().zip(&z[i * vdim..(i + 1) * vdim]).for_each(|(o, &z)| *o *= z * sigmoid(z));
-        r.chunks_exact_mut(vdim / d.heads).zip(p.norm.chunks_exact(vdim / d.heads)).for_each(|(r, g)| k::rmsnorm_inplace(r, g, c.norm_eps));
+    // Gated, then normed in one group per q/k head (as in Mamba-2).
+    let out = &b.dout;
+    par_chunks_mut(pool, &mut b.dz[..t * vdim], vdim, &|i, z| {
+        k::swiglu(z, &out[i * vdim..(i + 1) * vdim]);
+        z.chunks_exact_mut(vdim / d.heads).zip(p.norm.chunks_exact(vdim / d.heads)).for_each(|(z, g)| k::rmsnorm_inplace(z, g, c.norm_eps));
     });
-    k::linear_batch_on(pool, &mut b.xb2[..t * dim], &b.dout[..t * vdim], &p.out, t);
+    k::linear_batch_on(pool, &mut b.xb2[..t * dim], &b.dz[..t * vdim], &p.out, t);
 }
 
 #[cfg(test)]
@@ -732,7 +797,7 @@ mod tests {
         println!("PPL {:.4}, {:.1} s", v.exp(), at.elapsed().as_secs_f64());
     }
 
-    /// [`k::delta_product_step`] against flash-linear-attention's reference
+    /// [`delta_product`] against flash-linear-attention's reference
     /// (`tools/gen_dory2_golden.py`).
     #[test]
     fn delta_product_matches_fla() {
@@ -741,17 +806,32 @@ mod tests {
         let j = Json::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
         let f = |k: &str| -> Vec<f32> { j.get(k).unwrap().as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect() };
         let (q, key, v, decay, beta, want, end) = (f("q"), f("k"), f("v"), f("decay"), f("beta"), f("out"), f("state"));
-        let (n, kd, vd) = (3, 8, 4);
+        let (n, kd, vd, t) = (3, 8, 8, decay.len());
         let mut state = vec![0f32; kd * vd];
-        let mut out = vec![0f32; vd];
-        for i in 0..decay.len() {
-            let (k_of, v_of) = (|j: usize| &key[(i * n + j) * kd..][..kd], |j: usize| &v[(i * n + j) * vd..][..vd]);
-            k::delta_product_step(&mut state, &q[i * kd..][..kd], n, k_of, v_of, |j| beta[i * n + j], decay[i], &mut out);
-            for (a, b) in out.iter().zip(&want[i * vd..]) {
-                assert!((a - b).abs() < 1e-5, "token {i}: {a} against {b}");
-            }
+        let mut out = vec![0f32; t * vd];
+        // The kernel takes eight columns: the reference's four, twice.
+        let twice = |x: &[f32]| x.chunks_exact(vd / 2).flat_map(|c| [c, c].concat()).collect::<Vec<f32>>();
+        let (v, want, end) = (twice(&v), twice(&want), twice(&end));
+        let keys = |i: usize| (&q[i * kd..][..kd], std::array::from_fn(|j| &key[(i * n + j) * kd..][..kd]));
+        let token = |i: usize| Token {
+            q: keys(i).0,
+            k: keys(i).1,
+            dots: dots(keys(i).0, keys(i).1),
+            v: std::array::from_fn(|j| &v[(i * n + j) * vd..][..vd]),
+            beta: std::array::from_fn(|j| beta[i * n + j]),
+            decay: decay[i],
+        };
+        // In one pass, and a token a pass.
+        let one = |s: &mut [f32], o: &mut [f32], from: usize, t: usize| {
+            delta_product(s, vd, t, |i| token(from + i), |i, at, x| o[(from + i) * vd + at..][..x.len()].copy_from_slice(x));
+        };
+        let mut single = (state.clone(), out.clone());
+        (0..t).for_each(|i| one(&mut single.0, &mut single.1, i, 1));
+        one(&mut state, &mut out, 0, t);
+        for (state, out) in [(&state, &out), (&single.0, &single.1)] {
+            assert!(out.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-5), "{out:?} against {want:?}");
+            assert!(state.iter().zip(&end).all(|(a, b)| (a - b).abs() < 1e-5));
         }
-        assert!(state.iter().zip(&end).all(|(a, b)| (a - b).abs() < 1e-5));
     }
 
     /// One pass, two passes and a decode after a pass give the same logits, up to
@@ -766,6 +846,12 @@ mod tests {
         let whole = t.forward_batch(&ids, 0).to_vec();
         let best = |l: &[f32]| (0..l.len()).max_by(|&a, &b| l[a].total_cmp(&l[b])).unwrap();
         assert_eq!(Tokenizer::from_gguf(&g).unwrap().decode(&[best(&whole)]), " Berlin");
+        let probs = |l: &[f32]| {
+            let max = l[best(l)];
+            let e: Vec<f32> = l.iter().map(|v| (v - max).exp()).collect();
+            let sum: f32 = e.iter().sum();
+            e.into_iter().map(|e| e / sum).collect::<Vec<f32>>()
+        };
         // The last three tokens as a second pass, then one by one.
         let cut = ids.len() - 3;
         t.forward_batch(&ids[..cut], 0);
@@ -777,9 +863,43 @@ mod tests {
         }
         for (name, l) in [("split", &split), ("step", &step)] {
             let worst = l.iter().zip(&whole).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-            println!("{name}: worst logit difference {worst}");
-            assert!(worst < 0.5 && best(l) == best(&whole), "{name}: {worst}");
+            // The share of probability that moved, 0 to 1.
+            let moved = probs(l).iter().zip(probs(&whole)).map(|(a, b)| (a - b).abs()).sum::<f32>() / 2.0;
+            println!("{name}: {moved} of the probability moved, worst logit difference {worst}");
+            assert!(moved < 0.02 && best(l) == best(&whole), "{name}: {moved}");
         }
+    }
+
+    /// A model switched to another loop count gives the bits of one loaded
+    /// with it, and its own again when switched back.
+    #[test]
+    fn dory2_switches_loops() {
+        let Some(p) = golden("dory2/Dory2.0-4B-Q4_K_M.gguf") else { return };
+        let ids = [791, 6864, 315, 9822, 374, 12366];
+        let open = |loops| {
+            let (c, w, _) = crate::model::gguf::load_loops(&p, 64, Some(loops)).unwrap();
+            let mut t = Transformer::new(c, w);
+            t.set_pool(ThreadPool::new(&[0, 1, 2, 3]).unwrap());
+            t.set_kv_type(KvCache::F16);
+            t
+        };
+        // A prompt, then one token on the state it left.
+        let pass = |t: &mut Transformer| {
+            let mut l = t.forward_batch(&ids[..5], 0).to_vec();
+            l.extend_from_slice(t.forward(ids[5], 5));
+            l
+        };
+        let want = [1, 3].map(|n| pass(&mut open(n)));
+        let mut t = open(2);
+        let two = pass(&mut t);
+        for (n, want) in [(1, &want[0]), (3, &want[1]), (2, &two)] {
+            assert!(t.set_loops(n));
+            assert_eq!((t.loops(), t.kv_type()), (Some(n), KvCache::F16));
+            assert!(pass(&mut t) == *want, "{n} loops");
+        }
+        assert!(want[0] != two && want[1] != two);
+        assert!(!t.set_loops(0) && !t.set_loops(5));
+        assert_eq!(t.loops(), Some(2));
     }
 
     #[test]

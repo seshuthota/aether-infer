@@ -1795,6 +1795,26 @@ impl Transformer {
         (s.slide_k, s.slide_v) = (KvBuf::zeros(kv, slide), KvBuf::zeros(kv, slide));
     }
 
+    /// The loops per token of a looped model (Dory2), `None` for others.
+    pub fn loops(&self) -> Option<usize> {
+        self.weights.looped.as_ref().map(|l| l.loops(&self.config))
+    }
+
+    /// Runs a looped model with `loops` loops per token from now on, with an
+    /// emptied KV cache of the size they need; the weights stay as they are.
+    /// `false`, changing nothing, if the model does not take that many (or
+    /// has no loops).
+    pub fn set_loops(&mut self, loops: usize) -> bool {
+        let Some(config) = self.weights.looped.as_ref().and_then(|l| l.with_loops(&self.config, loops)) else { return false };
+        let kv = self.kv_type();
+        // Free the old cache before allocating the new one.
+        (self.state.key_cache, self.state.value_cache) = (KvBuf::zeros(kv, 0), KvBuf::zeros(kv, 0));
+        let pool = self.pool.take();
+        *self = Transformer::on_kv(config, Arc::clone(&self.weights), kv);
+        self.pool = pool;
+        true
+    }
+
     /// The threads the matrix products run on, if any (the vision encoder
     /// borrows them).
     pub fn pool(&self) -> Option<&ThreadPool> {
